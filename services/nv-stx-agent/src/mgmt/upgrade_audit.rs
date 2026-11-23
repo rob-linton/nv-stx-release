@@ -42,7 +42,9 @@
 //! - Each record that settles an `activation_uncertain` or `failed_after_boundary` upgrade (`completed`,
 //!   `reverted_uncommitted`, `superseded_by_loaded`) is journalled with one `dep.upgrade.settled` event (0x000A000D)
 //!   in its batch: action [`ACTION_UPGRADES_SETTLE`] (`agent.upgrade.settle`), details the upgrade, its digests, the
-//!   state code it settled into and the loaded digest. Both numbers are the XO register's (23 November 2026).
+//!   state code it settled into and the loaded digest. Both numbers are the XO register's (23 November 2026). The
+//!   loaded digest is empty only for a `reverted_uncommitted` record from the all-zero bootstrap `from_digest`, settled
+//!   by its `0x0044` from fingerprint with key 11 absent (XO ruling on #3905's MAJOR).
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::upgrade_record::{CoreUpgradeRecord, Drain, StateCode};
@@ -165,8 +167,9 @@ struct Facts {
     /// A `started` event (`dep.upgrade.started`), else `planned`.
     started: bool,
     drain_required: bool,
-    /// A `dep.upgrade.settled` event: the `0x8041` state code settled into and the loaded digest.
-    settled: Option<(u32, [u8; 32])>,
+    /// A `dep.upgrade.settled` event: the `0x8041` state code settled into and the loaded digest (absent only for a
+    /// `reverted_uncommitted` record without one: the bootstrap core's from fingerprint settle).
+    settled: Option<(u32, Option<[u8; 32]>)>,
 }
 
 /// The event of `by` journalling `record` (its state `planned` or `started`) on `node` at `occurred_unix_ns` in `mode`,
@@ -321,7 +324,8 @@ fn build(
             from_digest: f.from_digest.to_vec(),
             to_digest: f.to_digest.to_vec(),
             state,
-            loaded_digest: loaded.to_vec(),
+            // an absent loaded digest is an empty field, never an executable hash (XO ruling on #3905's MAJOR)
+            loaded_digest: loaded.map(|l| l.to_vec()).unwrap_or_default(),
         })
     } else if started {
         Details::DepUpgradeStarted(proto::DepUpgradeStarted {
@@ -430,6 +434,15 @@ pub(crate) fn settled_event(
     ) {
         return None;
     }
+    // the loaded digest is required, except for a `reverted_uncommitted` record from the bootstrap core (all-zero
+    // `from_digest`) settled by its 0x0044 from fingerprint, which has none (XO ruling on #3905's MAJOR)
+    let loaded = match record.loaded_digest_after_restart {
+        Some(l) => Some(l),
+        None if record.state == StateCode::RevertedUncommitted && record.from_digest == [0; 32] => {
+            None
+        }
+        None => return None,
+    };
     let f = Facts {
         kind_code: DEP_UPGRADE_SETTLED,
         action: ACTION_UPGRADES_SETTLE,
@@ -440,10 +453,7 @@ pub(crate) fn settled_event(
         to_digest: record.to_digest,
         started: false,
         drain_required: false,
-        settled: Some((
-            u32::from(record.state.code()),
-            record.loaded_digest_after_restart?,
-        )),
+        settled: Some((u32::from(record.state.code()), loaded)),
     };
     Some(build(
         event_id,

@@ -228,6 +228,9 @@ fn a_checked_200_activates_the_pending_binding_in_one_batch() {
 /// Every terminal answer journals the failure batch with its cause and stops polling after that one redeem: the
 /// binding `removed` (g stays in the floor), the claim at rev 3 `failed` with nothing sealed and no keys 8-10, and
 /// `con.binding.removed`. The view shows `removed` with the cause. ALLOW: the 200 test above.
+///
+/// CT-CON-03 and CT-CON-06, card half (WP-D4-16 task 5): a console answering `CON_AUTHORIZATION_CONSUMED` (a claim
+/// consumed elsewhere) activates nothing.
 #[test]
 fn each_terminal_answer_fails_the_claim_with_its_cause() {
     let cases = [
@@ -564,6 +567,9 @@ fn reopen(c: &Card, keys: &Keys, epoch: u64, wall_ms: u64) -> Arc<ConsoleHost> {
 /// again by a restarted store with a later wall clock, at a seq above that clock, and activates once; a third start
 /// finds it consumed and sends nothing. DENY: a seal that does not open (another key epoch, or another MK) fails
 /// `unsealable` and the console receives no redeem.
+///
+/// CT-CON-03 and CT-CON-06, card half (WP-D4-16 task 5): a claim an `0x8020` `ConsumedClaim` names is never redeemed
+/// again (the third start sends nothing and polls nothing), after exactly one activation batch.
 #[test]
 fn resume_polls_the_eligible_claim_once_and_never_sends_an_unsealable_one() {
     // DENY: another key epoch

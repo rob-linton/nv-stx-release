@@ -911,6 +911,27 @@ impl Flat {
                     f.u(&format!("{p}snapshot_ts"), x.snapshot_ts);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakImportAdmitted(x)) => {
+                    let p = f.m("details.bak_import_admitted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}objects_total"), x.objects_total);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakImportRefused(x)) => {
+                    let p = f.m("details.bak_import_refused");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}import_id"), &x.import_id);
+                    f.b(&format!("{p}export_id"), &x.export_id);
+                    f.u(&format!("{p}check"), u64::from(x.check));
+                    f.s(&format!("{p}code"), &x.code);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::BakRestoreValidated(x)) => {
                     let p = f.m("details.bak_restore_validated");
                     if let Some(c) = &x.common {
@@ -936,6 +957,16 @@ impl Flat {
                     f.u(&format!("{p}stage_generation"), x.stage_generation);
                     f.b(&format!("{p}plan_digest"), &x.plan_digest);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BakRestoreStaged(x)) => {
+                    let p = f.m("details.bak_restore_staged");
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.u(&format!("{p}staged_batches"), u64::from(x.staged_batches));
+                    f.u(&format!("{p}staged_rows"), x.staged_rows);
+                    f.b(&format!("{p}stage_chain"), &x.stage_chain);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
                 }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");

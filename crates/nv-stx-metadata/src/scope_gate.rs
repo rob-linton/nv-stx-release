@@ -108,6 +108,14 @@
 //! `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get only), its actor's Idempotency
 //! `0x0B` rows and outbox partition 0. No range read, no delete, no marker (self-marked), never any other `0xB0` kind.
 //!
+//! (S4.18 T4-3a; ruling Q2 with nv-stx2's SEAM-03 conditions) [`ScopePurpose::RestoreStage`], CP-019's staging
+//! transactions for ONE restore, has the ticket's shape narrowed to that restore: the `0xB0` kind `0x06` RestoreRecord
+//! of its own restore and the kind `0x0D` RestoreHead of its namespace, each by its exact key (point get, compare-and-set
+//! at the revision read), and outbox partition 0; and, through the raw staged path only ([`ScopeGate::staged_write`],
+//! [`ScopeGate::staged_range`]), the NamespaceStaging `0x31` rows under its restore's own header `01 31 tenant namespace
+//! restore` (insert, the one range of that header, delete). No other `0xB0` kind or restore, no idempotency record, no
+//! marker (self-marked), no other `0x31` header; every other purpose is refused the raw staged path.
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -419,6 +427,7 @@ use crate::admin_audit::created_tenant;
 use crate::authority::BACKUP_KIND_CHECKPOINT;
 use crate::authority::BACKUP_KIND_COVERAGE;
 use crate::authority::BACKUP_KIND_EXPORT;
+use crate::authority::BACKUP_KIND_IMPORT;
 use crate::authority::BACKUP_KIND_KEY_DEPENDENCY;
 use crate::authority::BACKUP_KIND_POLICY;
 use crate::authority::BACKUP_KIND_RESTORE;
@@ -562,13 +571,14 @@ fn namespace_admin(purpose: ScopePurpose) -> bool {
     )
 }
 
-/// (S4.18 T4-1b) Whether `purpose` writes its `0xB0` rows under the ticket rules: `BackupTicket` and `RestoreAdmin`.
-/// Each point-read `0xB0` row is remembered, and a write of one is insert-if-absent or a compare-and-set at the revision
-/// read, never a plain put; its idempotency record and outbox events are inserted ([`ScopeGate::put`]).
+/// (S4.18 T4-1b) Whether `purpose` writes its `0xB0` rows under the ticket rules: `BackupTicket`, `RestoreAdmin` and
+/// (S4.18 T4-3a) `RestoreStage`. Each point-read `0xB0` row is remembered, and a write of one is insert-if-absent or a
+/// compare-and-set at the revision read, never a plain put; its idempotency record and outbox events are inserted
+/// ([`ScopeGate::put`]).
 fn ticketed(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin
+        ScopePurpose::BackupTicket | ScopePurpose::RestoreAdmin | ScopePurpose::RestoreStage
     )
 }
 
@@ -618,6 +628,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionRevoke
             | ScopePurpose::FeedDelivery
             | ScopePurpose::HeldKeyMarker
+            | ScopePurpose::ImportAdmit
             | ScopePurpose::IngressGroups
             | ScopePurpose::IngressGroupsWrite
             | ScopePurpose::InstallationAdmin
@@ -636,6 +647,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ProviderOwnedRead
             | ScopePurpose::ProviderOwnedRecords
             | ScopePurpose::RestoreAdmin
+            | ScopePurpose::RestoreStage
             | ScopePurpose::RetireCensus
             | ScopePurpose::ProtectionCensus
             | ScopePurpose::ProtectionAudit
@@ -1145,6 +1157,12 @@ pub fn family_admitted(
             _ => false,
         };
     }
+    // SEAM-03 INV-MD-02: (S4.18 T4-3a; ruling Q2, nv-stx2's SEAM-03 conditions) a staging scope inserts, range-reads
+    // and deletes its restore's 0x31 rows (`ScopeGate::staged_write` and `staged_range` pin the restore's own header);
+    // it never point-reads one, and no other purpose's arm names the 0x31 domain
+    if purpose == ScopePurpose::RestoreStage && domain == DomainClass::NamespaceStaging {
+        return matches!(op, Put | Scan | Delete);
+    }
     // SEAM-03 INV-MD-02: a grant scope reaches its own namespace's domain only
     if domain != DomainClass::Namespace {
         return false;
@@ -1312,6 +1330,28 @@ pub fn family_admitted(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
                 | (FAMILY_DESTINATION, Get)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.18 T4-3a) the staging scope's 0x30 rows: its restore's record and the namespace's head
+        // (`ScopeGate` pins both keys, compare-and-set only) and outbox partition 0; no idempotency, no destination
+        ScopePurpose::RestoreStage => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
+        // SEAM-03 INV-MD-02: (S4.18 T5-2, nv-stx5's purpose 56) the destination namespace's own ImportRecord 0xB0 rows
+        // (kind narrowed by `ScopeGate`), its fence, Destination, bucket-name and bucket rows read only, the actor's
+        // idempotency record and outbox partition 0; no range read, no delete
+        ScopePurpose::ImportAdmit => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_NAMESPACE_FENCE, Get)
+                | (FAMILY_DESTINATION, Get)
+                | (crate::authority::FAMILY_BUCKET_NAME_CATALOG, Get)
+                | (FAMILY_BUCKET_RECORD, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -1521,6 +1561,18 @@ pub struct ScopeGate {
     /// (S4.10a) A `BucketAdmin` scope of CreateBucket ([`OP_CREATE_BUCKET`]): the one scope that may write a
     /// BucketEncryptionProfile `0xC1` row, and only insert-if-absent ([`ScopeGate::put`]).
     bucket_create: bool,
+    /// (S4.18 T4-3a) A `RestoreStage` scope's pins: its restore's `0x31` header and the exact keys of its RestoreRecord
+    /// and its namespace's RestoreHead. `None` for every other scope (boxed, as `feed_audit`).
+    stage: Option<Box<StagePins>>,
+}
+
+/// (S4.18 T4-3a) What a `RestoreStage` gate pins (ruling Q2): every `0x31` key and range under `header`
+/// (`01 31 tenant namespace restore`), and the only two `0xB0` keys it reaches.
+#[derive(Debug)]
+struct StagePins {
+    header: Vec<u8>,
+    record: Vec<u8>,
+    head: Vec<u8>,
 }
 
 /// (S3.6 slice 3; S2.x-M2) The add-credential arm's keys, each built by the codec under the verified scope from the
@@ -1888,6 +1940,7 @@ impl ScopeGate {
                             | ScopePurpose::BackupTicket
                             // (S4.18 T4-1b) a restore create's or abort's actor too
                             | ScopePurpose::RestoreAdmin
+                            | ScopePurpose::ImportAdmit
                             // (S4.10b2-1b) a key-domain registration's actor too
                             | ScopePurpose::SecurityDomainRegistrationAdmin
                     ))
@@ -2355,7 +2408,25 @@ impl ScopeGate {
             }
             _ => None,
         };
+        // SEAM-03 INV-MD-02: (S4.18 T4-3a, ruling Q2) a staging scope's three pins, built by the codec under the verified
+        // scope from its one restore: the 0x31 header, its RestoreRecord key and its namespace's RestoreHead key
+        let stage = match (scope.purpose(), scope.stage_restore(), t, n) {
+            (ScopePurpose::RestoreStage, Some(rd), Some(t), Some(n)) => {
+                let mut header =
+                    crate::key::KeyBuf::staging(t.as_bytes(), n.as_bytes(), rd.as_bytes(), 0)?
+                        .finish()?;
+                header.pop();
+                Some(Box::new(StagePins {
+                    header,
+                    record: crate::authority::RestoreRecordKey { restore: *rd }.encode(scope)?,
+                    head: crate::authority::RestoreHeadKey { namespace: n }.encode(scope)?,
+                }))
+            }
+            // a RestoreStage scope without its restore reaches nothing
+            _ => None,
+        };
         Ok(Self {
+            stage,
             namespace_create,
             purpose: scope.purpose(),
             header,
@@ -2477,6 +2548,9 @@ impl ScopeGate {
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if ticketed(self.purpose) {
             return self.ticket_key(family, key, false);
+        }
+        if self.purpose == ScopePurpose::ImportAdmit {
+            return self.import_key(family, key, false);
         }
         if self.purpose == ScopePurpose::BindingAdmin {
             return self.binding_key(family, key);
@@ -2637,6 +2711,19 @@ impl ScopeGate {
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
         let restore = self.purpose == ScopePurpose::RestoreAdmin;
+        // SEAM-03 INV-MD-02: (S4.18 T4-3a) a staging scope names exactly its restore's record and its namespace's head
+        // (compare-and-set, by `put`'s ticket rule), and outbox partition 0; nothing else, its idempotency rows included
+        if self.purpose == ScopePurpose::RestoreStage {
+            let ok = match (family, self.stage.as_deref()) {
+                (FAMILY_BACKUP_RECORD, Some(p)) => key == p.record || key == p.head,
+                (FAMILY_OUTBOX_PARTITION_HEAD, Some(_)) => tail == PROFILE_PARTITION,
+                (FAMILY_OUTBOX_EVENT, Some(_)) => {
+                    tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION)
+                }
+                _ => false,
+            };
+            return if ok { Ok(()) } else { Err(violation()) };
+        }
         let ok = match family {
             // SEAM-03 INV-MD-02: (S4.18 T4-1b) the restore's own kinds; the policy, the state (latest accepted) and
             // the checkpoint (the same-cluster cross-check) read only
@@ -2662,6 +2749,33 @@ impl ScopeGate {
                 _ => false,
             },
             FAMILY_DESTINATION => !write,
+            FAMILY_IDEMPOTENCY => self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice())),
+            // SEAM-03 INV-MD-30: the namespace-level partition 0 only: its head, its events
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `ImportAdmit` (S4.18 T5-2): `key` (of `family`, already checked to be this scope's) is one the scope may
+    /// name, for a write when `write`: a `0xB0` row of kind `0x08` (ImportRecord) only; the namespace's own fence row (its
+    /// one key), a `0x0E` Destination, `0x02` bucket-name or `0x03` bucket row read only; an Idempotency `0x0B` row of its
+    /// own actor; outbox partition 0's head, or an event in it.
+    fn import_key(&self, family: u8, key: &[u8], write: bool) -> Result<(), MdError> {
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            // SEAM-03 INV-MD-02: SEAM-24 INV-BAK-19: an import writes its own record only, never another 0xB0 kind
+            FAMILY_BACKUP_RECORD => tail.first() == Some(&BACKUP_KIND_IMPORT),
+            // The destination namespace's fence (SEAM-06), its one row (empty tail), read for I1 in the admit's txn
+            FAMILY_NAMESPACE_FENCE => !write && tail.is_empty(),
+            FAMILY_DESTINATION | FAMILY_BUCKET_RECORD => !write,
+            crate::authority::FAMILY_BUCKET_NAME_CATALOG => !write,
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
                 .as_ref()
@@ -4279,6 +4393,19 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S4.18 T5-2) an import's record, idempotency record and outbox events are inserted only
+        // (never a plain put, an overwrite or a compare-and-set of a record); the partition head moves by
+        // compare-and-set (INV-MD-31)
+        if self.purpose == ScopePurpose::ImportAdmit {
+            self.import_key(R::FAMILY, key, true)?;
+            let ok = match R::FAMILY {
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => expected == Some(None),
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         self.meter_key(R::FAMILY, key)?;
         // SEAM-03 INV-MD-02: (S3.9 slice 5, nv-stx7's SEAM-14 condition 2 of 18 November 2026) OutboxEvent has no
         // producer field, so the producer is the purpose: only a job request's own scope (purpose 43) appends a
@@ -4765,6 +4892,52 @@ impl ScopeGate {
         Ok(())
     }
 
+    /// (S4.18 T4-3a; ruling Q2, nv-stx2's SEAM-03 conditions) Before a raw staged write of `key`: an insert of verbatim
+    /// value bytes when `put`, else a delete. Only a `RestoreStage` scope, and only a key strictly under its own restore's
+    /// `0x31` header (`01 31 tenant namespace restore ‖ family ‖ tuple`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for every other purpose, another restore's or namespace's header, another domain, or a key
+    /// that does not decode.
+    // SEAM-03 INV-MD-02: the 0x31 domain is reachable only by its own restore's staging scope
+    pub fn staged_write(&mut self, key: &[u8], put: bool) -> Result<(), MdError> {
+        self.refuse_export_write()?;
+        let header = self.stage_header()?;
+        let (h, _) = read_header(key).map_err(|_| violation())?;
+        if h.domain != DomainClass::NamespaceStaging
+            || key.len() <= header.len()
+            || !key.starts_with(header)
+        {
+            return Err(violation());
+        }
+        let op = if put { FamilyOp::Put } else { FamilyOp::Delete };
+        self.admit(DomainClass::NamespaceStaging, h.family, op)?;
+        self.wrote = true;
+        Ok(())
+    }
+
+    /// (S4.18 T4-3a) The one range a `RestoreStage` scope may read of the `0x31` domain: its own restore's header,
+    /// `[header, strinc(header))`, built here from the verified scope (SEAM-03 INV-MD-07), never by the caller.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for every other purpose.
+    pub fn staged_range(&self) -> Result<KeyRange, MdError> {
+        let header = self.stage_header()?;
+        self.live()?;
+        Ok(KeyRange {
+            start: header.to_vec(),
+            end: crate::key::strinc(header).map_err(|_| violation())?,
+        })
+    }
+
+    /// A `RestoreStage` scope's `0x31` header; refused for every other purpose.
+    fn stage_header(&self) -> Result<&[u8], MdError> {
+        match self.stage.as_deref() {
+            Some(p) if self.purpose == ScopePurpose::RestoreStage => Ok(&p.header),
+            _ => Err(violation()),
+        }
+    }
+
     /// Whether `r` is a meter checkpoint row of this `LbAdapter` scope's own producer.
     fn own_meter_row(&self, r: &IdempotencyRecord) -> bool {
         self.meter_producer
@@ -4850,6 +5023,8 @@ impl ScopeGate {
             | ScopePurpose::BackupTicket
             // (S4.18 T4-1b) as the restore create and abort are
             | ScopePurpose::RestoreAdmin
+            // (S4.18 T5-2) the import admit's commit is self-marked
+            | ScopePurpose::ImportAdmit
             | ScopePurpose::LimitsAdmin
             // (S4.19 T3) self-marked: the infrastructure domain has no marker row
             | ScopePurpose::BudgetGrantAdmin

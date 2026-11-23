@@ -21,6 +21,7 @@ fn inputs(state: S, gate: Gate) -> ReconcileInputs {
         updater_active: false,
         reached_installed: true,
         gate,
+        from_fingerprint_matches: false,
     }
 }
 

@@ -43,6 +43,8 @@ mod prepare;
 mod preset_dropin;
 mod queue;
 mod release;
+// S4.23 T2 P3: storage's role unit and worker-unit plumbing, compiled, which InstallRelease installs
+mod role_files;
 #[cfg(test)]
 mod tests;
 mod unit_control;

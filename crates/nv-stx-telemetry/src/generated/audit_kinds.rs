@@ -286,11 +286,20 @@ pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 /// `bak.export.started` (owner SEAM-24).
 pub const BAK_EXPORT_STARTED: u32 = 0x0009_000A;
 
+/// `bak.import.admitted` (owner SEAM-24).
+pub const BAK_IMPORT_ADMITTED: u32 = 0x0009_000B;
+
+/// `bak.import.refused` (owner SEAM-24).
+pub const BAK_IMPORT_REFUSED: u32 = 0x0009_000C;
+
 /// `bak.restore.validated` (owner SEAM-24).
 pub const BAK_RESTORE_VALIDATED: u32 = 0x0009_000D;
 
 /// `bak.restore.started` (owner SEAM-24).
 pub const BAK_RESTORE_STARTED: u32 = 0x0009_000E;
+
+/// `bak.restore.staged` (owner SEAM-24).
+pub const BAK_RESTORE_STAGED: u32 = 0x0009_000F;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -1298,6 +1307,24 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-24",
     },
     KindRow {
+        code: BAK_IMPORT_ADMITTED,
+        name: "bak.import.admitted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportAdmitted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_IMPORT_REFUSED,
+        name: "bak.import.refused",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportRefused",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
         code: BAK_RESTORE_VALIDATED,
         name: "bak.restore.validated",
         streams: &[Stream::Namespace],
@@ -1312,6 +1339,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakRestoreStarted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_STAGED,
+        name: "bak.restore.staged",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreStaged",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },
