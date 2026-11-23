@@ -1095,21 +1095,14 @@ fn ct_auz_04_no_permit_wait_outlasts_the_login_deadline_at_the_agents_concurrenc
                     answers.push(asked.elapsed());
                     assert_eq!(r, Err(AuthError::LoginFailed));
                 }
-                (std::thread::current().id(), answers)
+                answers
             })
         })
         .collect();
     go.wait();
     std::thread::sleep(STARVATION_RUN);
     stop.store(true, Ordering::Relaxed);
-    let joined: Vec<(std::thread::ThreadId, Vec<Duration>)> =
-        callers.into_iter().map(|c| c.join().unwrap()).collect();
-    // WIP instrumentation (to be removed)
-    wip_permit_report(
-        &auth.hash_pool().wip_events(),
-        &joined.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-    );
-    let per_caller: Vec<Vec<Duration>> = joined.into_iter().map(|(_, a)| a).collect();
+    let per_caller: Vec<Vec<Duration>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
     // one uncontended answer, so the log can show the wait estimate (longest answer minus one computation)
     let asked = Instant::now();
     let _ = auth.verify(
@@ -1152,185 +1145,6 @@ fn ct_auz_04_no_permit_wait_outlasts_the_login_deadline_at_the_agents_concurrenc
         longest.as_secs_f64(),
         LOGIN_REQUEST_DEADLINE.as_secs()
     );
-}
-
-/// WIP instrumentation (to be removed): aggregates the pool's ordered permit events per caller and prints a summary,
-/// the hand-off classification after every release that found a waiter, and the first 40 events.
-#[allow(clippy::print_stderr, clippy::too_many_lines)]
-fn wip_permit_report(
-    events: &[nv_stx_auth::local::WipPermitEvent],
-    tids: &[std::thread::ThreadId],
-) {
-    use nv_stx_auth::local::WipPermitEvent as E;
-    let who = |t: &std::thread::ThreadId| {
-        tids.iter()
-            .position(|x| x == t)
-            .map_or_else(|| "main".to_string(), |i| format!("C{i}"))
-    };
-    let idx = |t: &std::thread::ThreadId| tids.iter().position(|x| x == t);
-    #[derive(Default, Debug)]
-    struct Per {
-        arrivals: u64,
-        arrived_blocked: u64,
-        taken: u64,
-        taken_on_entry: u64,
-        taken_after_wake: u64,
-        wakes: u64,
-        futile_wakes: u64,
-        max_wait_ms: f64,
-        max_wakes_one_wait: u32,
-        releases: u64,
-    }
-    let mut per: Vec<Per> = (0..tids.len()).map(|_| Per::default()).collect();
-    for e in events {
-        match e {
-            E::Arrive { tid, in_flight, .. } => {
-                if let Some(i) = idx(tid) {
-                    per[i].arrivals += 1;
-                    if *in_flight >= 2 {
-                        per[i].arrived_blocked += 1;
-                    }
-                }
-            }
-            E::Wake { tid, can_take, .. } => {
-                if let Some(i) = idx(tid) {
-                    per[i].wakes += 1;
-                    if !can_take {
-                        per[i].futile_wakes += 1;
-                    }
-                }
-            }
-            E::Take {
-                tid,
-                wakes,
-                wait_ns,
-                ..
-            } => {
-                if let Some(i) = idx(tid) {
-                    per[i].taken += 1;
-                    if *wakes == 0 {
-                        per[i].taken_on_entry += 1;
-                    } else {
-                        per[i].taken_after_wake += 1;
-                    }
-                    per[i].max_wait_ms = per[i].max_wait_ms.max(*wait_ns as f64 / 1e6);
-                    per[i].max_wakes_one_wait = per[i].max_wakes_one_wait.max(*wakes);
-                }
-            }
-            E::Release { tid, .. } => {
-                if let Some(i) = idx(tid) {
-                    per[i].releases += 1;
-                }
-            }
-        }
-    }
-    // after each release that found a waiter: who takes the next permit, and how fast the releaser re-arrives versus
-    // how fast the first waiter wakes
-    let (mut by_releaser_on_entry, mut by_other_on_entry, mut by_woken, mut none) =
-        (0u64, 0u64, 0u64, 0u64);
-    let (mut reentry_us, mut wake_us): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    for (k, e) in events.iter().enumerate() {
-        let E::Release {
-            at_ns: rel_at,
-            tid: rel_tid,
-            waiting,
-            ..
-        } = e
-        else {
-            continue;
-        };
-        if *waiting == 0 {
-            continue;
-        }
-        let rest = &events[k + 1..];
-        if let Some(E::Arrive { at_ns, .. }) = rest
-            .iter()
-            .find(|x| matches!(x, E::Arrive { tid, .. } if tid == rel_tid))
-        {
-            reentry_us.push((at_ns - rel_at) as f64 / 1e3);
-        }
-        if let Some(E::Wake { at_ns, .. }) = rest.iter().find(|x| matches!(x, E::Wake { .. })) {
-            wake_us.push((at_ns - rel_at) as f64 / 1e3);
-        }
-        match rest.iter().find(|x| matches!(x, E::Take { .. })) {
-            Some(E::Take { tid, wakes: 0, .. }) if tid == rel_tid => by_releaser_on_entry += 1,
-            Some(E::Take { wakes: 0, .. }) => by_other_on_entry += 1,
-            Some(E::Take { .. }) => by_woken += 1,
-            _ => none += 1,
-        }
-    }
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
-    };
-    let (n_re, n_wk) = (reentry_us.len(), wake_us.len());
-    let (med_re, med_wk) = (median(&mut reentry_us), median(&mut wake_us));
-    let max_re = reentry_us.last().copied().unwrap_or(f64::NAN);
-    let min_wk = wake_us.first().copied().unwrap_or(f64::NAN);
-    eprintln!("WIP-PERMIT events={}", events.len());
-    for (i, p) in per.iter().enumerate() {
-        eprintln!("WIP-PERMIT C{i} {p:?}");
-    }
-    eprintln!(
-        "WIP-PERMIT next take after a release that found a waiter: releaser re-entering {by_releaser_on_entry}, \
-         another thread on entry {by_other_on_entry}, a woken waiter {by_woken}, none {none}"
-    );
-    eprintln!(
-        "WIP-PERMIT release->releaser re-arrives: n={n_re} median {med_re:.1} us max {max_re:.1} us; \
-         release->first wake: n={n_wk} median {med_wk:.1} us min {min_wk:.1} us"
-    );
-    for e in events.iter().take(40) {
-        let line = match e {
-            E::Arrive {
-                at_ns,
-                tid,
-                seq,
-                in_flight,
-                waiting,
-            } => format!(
-                "{:>12.3} ms ARRIVE  {} seq={seq} in_flight={in_flight} waiting={waiting}",
-                *at_ns as f64 / 1e6,
-                who(tid)
-            ),
-            E::Wake {
-                at_ns,
-                tid,
-                seq,
-                can_take,
-                in_flight,
-                waiting,
-            } => format!(
-                "{:>12.3} ms WAKE    {} seq={seq} can_take={can_take} in_flight={in_flight} waiting={waiting}",
-                *at_ns as f64 / 1e6,
-                who(tid)
-            ),
-            E::Take {
-                at_ns,
-                tid,
-                seq,
-                wakes,
-                wait_ns,
-                in_flight,
-                waiting,
-            } => format!(
-                "{:>12.3} ms TAKE    {} seq={seq} wakes={wakes} wait={:.3} ms in_flight={in_flight} waiting={waiting}",
-                *at_ns as f64 / 1e6,
-                who(tid),
-                *wait_ns as f64 / 1e6
-            ),
-            E::Release {
-                at_ns,
-                tid,
-                in_flight,
-                waiting,
-            } => format!(
-                "{:>12.3} ms RELEASE {} in_flight={in_flight} waiting={waiting}",
-                *at_ns as f64 / 1e6,
-                who(tid)
-            ),
-        };
-        eprintln!("WIP-PERMIT {line}");
-    }
 }
 
 fn pw_bytes(_: &SecretBytes) -> &'static [u8] {

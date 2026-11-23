@@ -262,68 +262,6 @@ pub struct HashPoolStats {
     pub peak_in_flight: u64,
 }
 
-/// WIP instrumentation (to be removed): one hash-permit event, recorded under the pool's mutex in order.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub enum WipPermitEvent {
-    /// An acquirer entered `acquire` (fresh).
-    Arrive {
-        /// Nanoseconds since the pool's first event.
-        at_ns: u64,
-        /// The acquiring thread.
-        tid: std::thread::ThreadId,
-        /// Arrival sequence number in this pool.
-        seq: u64,
-        /// Permits held at arrival.
-        in_flight: usize,
-        /// Waiters at arrival, this one included.
-        waiting: usize,
-    },
-    /// A waiter returned from `Condvar::wait`.
-    Wake {
-        /// Nanoseconds since the pool's first event.
-        at_ns: u64,
-        /// The woken thread.
-        tid: std::thread::ThreadId,
-        /// Its arrival sequence number.
-        seq: u64,
-        /// Whether it may take a permit now.
-        can_take: bool,
-        /// Permits held at the wake.
-        in_flight: usize,
-        /// Waiters at the wake.
-        waiting: usize,
-    },
-    /// An acquirer took a permit.
-    Take {
-        /// Nanoseconds since the pool's first event.
-        at_ns: u64,
-        /// The taking thread.
-        tid: std::thread::ThreadId,
-        /// Its arrival sequence number.
-        seq: u64,
-        /// Wakeups before it took (0: took on entry, never waited).
-        wakes: u32,
-        /// Nanoseconds from arrival to take.
-        wait_ns: u64,
-        /// Permits held after the take.
-        in_flight: usize,
-        /// Waiters left after the take.
-        waiting: usize,
-    },
-    /// A holder released its permit.
-    Release {
-        /// Nanoseconds since the pool's first event.
-        at_ns: u64,
-        /// The releasing thread.
-        tid: std::thread::ThreadId,
-        /// Permits held after the release.
-        in_flight: usize,
-        /// Waiters at the release.
-        waiting: usize,
-    },
-}
-
 struct PermitState {
     in_flight: usize,
     /// Local-socket attempts waiting for a permit; while any waits, no remote attempt takes one (§3.5.1).
@@ -331,18 +269,6 @@ struct PermitState {
     /// Every attempt waiting for a permit (counters only).
     waiting: usize,
     peak: usize,
-    // WIP instrumentation (to be removed)
-    wip_base: Option<Instant>,
-    wip_seq: u64,
-    wip_events: Vec<WipPermitEvent>,
-}
-
-impl PermitState {
-    // WIP instrumentation (to be removed)
-    fn wip_now(&mut self) -> u64 {
-        let base = *self.wip_base.get_or_insert_with(Instant::now);
-        u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
 }
 
 /// The [`HASH_PERMITS`] hash permits (SEAM-14 §3.5.1 "Hash permits"). [`HashPermitPool::process`] is the one pool
@@ -382,22 +308,9 @@ impl HashPermitPool {
                 local_waiting: 0,
                 waiting: 0,
                 peak: 0,
-                wip_base: None,
-                wip_seq: 0,
-                wip_events: Vec::new(),
             }),
             freed: Condvar::new(),
         }
-    }
-
-    /// WIP instrumentation (to be removed): the ordered permit events so far.
-    #[doc(hidden)]
-    pub fn wip_events(&self) -> Vec<WipPermitEvent> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wip_events
-            .clone()
     }
 
     /// The process's one pool, the one [`LocalAccountAuthenticator::new`] uses.
@@ -438,15 +351,6 @@ impl Drop for PermitGuard<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.in_flight -= 1;
-        // WIP instrumentation (to be removed)
-        let at_ns = s.wip_now();
-        let ev = WipPermitEvent::Release {
-            at_ns,
-            tid: std::thread::current().id(),
-            in_flight: s.in_flight,
-            waiting: s.waiting,
-        };
-        s.wip_events.push(ev);
         // local and remote waiters wait on different conditions, so wake them all to re-check
         self.0.freed.notify_all();
     }
@@ -463,37 +367,11 @@ impl HashPermitPool {
             s.local_waiting += 1;
         }
         s.waiting += 1;
-        // WIP instrumentation (to be removed)
-        let tid = std::thread::current().id();
-        let arrived = s.wip_now();
-        s.wip_seq += 1;
-        let seq = s.wip_seq;
-        let mut wakes: u32 = 0;
-        let ev = WipPermitEvent::Arrive {
-            at_ns: arrived,
-            tid,
-            seq,
-            in_flight: s.in_flight,
-            waiting: s.waiting,
-        };
-        s.wip_events.push(ev);
         while !may_take(&s, local) {
             s = self
                 .freed
                 .wait(s)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // WIP instrumentation (to be removed)
-            wakes += 1;
-            let at_ns = s.wip_now();
-            let ev = WipPermitEvent::Wake {
-                at_ns,
-                tid,
-                seq,
-                can_take: may_take(&s, local),
-                in_flight: s.in_flight,
-                waiting: s.waiting,
-            };
-            s.wip_events.push(ev);
         }
         if local {
             s.local_waiting -= 1;
@@ -501,18 +379,6 @@ impl HashPermitPool {
         s.waiting -= 1;
         s.in_flight += 1;
         s.peak = s.peak.max(s.in_flight);
-        // WIP instrumentation (to be removed)
-        let at_ns = s.wip_now();
-        let ev = WipPermitEvent::Take {
-            at_ns,
-            tid,
-            seq,
-            wakes,
-            wait_ns: at_ns.saturating_sub(arrived),
-            in_flight: s.in_flight,
-            waiting: s.waiting,
-        };
-        s.wip_events.push(ev);
         if local && s.local_waiting == 0 && s.in_flight < HASH_PERMITS {
             // remote waiters held back by this attempt may have gone back to sleep while a permit is still free
             self.freed.notify_all();
