@@ -1173,3 +1173,78 @@ fn s58_the_lb_release_carries_its_role_unit_and_worker_plumbing() {
         );
     }
 }
+
+/// The cp-012-ec native-dependency `.nvx` for `arch`, written by `package-native-dep --dist`'s producer, read back
+/// as a pin with the package verifier (`profile_nvx::read_pin`, the digest the card computes).
+fn ec_pin(arch: crate::cdylib_nvx::tests::Arch, tag: &str) -> crate::profile_nvx::Pin {
+    let cd = crate::cdylib_nvx::tests::dist(arch, None, |_| {});
+    let row = crate::cdylib_nvx::cdylib_dep("cp-012-ec").unwrap();
+    let (template, files) = crate::cdylib_nvx::assemble(row, &cd, &ids(), &opts()).unwrap();
+    let out = scratch(&format!("pin-{tag}"));
+    crate::core_nvx::write_unsigned(&out, "ec.nvx", template, &files, &ids(), "test").unwrap();
+    let pin = crate::profile_nvx::read_pin(&out.join("ec.nvx")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    pin
+}
+
+/// ALLOW (CP-012 PR 3a, the SEAM-19 owner's ruling P1 and condition 3): `--pin-native` on the generic-host x86_64
+/// storage release writes exactly one `dependencies[]` entry naming the cp-012-ec native-dependency by its ARTIFACT
+/// digest (the pin's manifest identity, never the library's file digest), and the pinned release still passes the
+/// target-independent verifier. DENY: a pin on another role, a pin built for another triple, and a pin that is not a
+/// native-dependency storage may pin are each refused before anything is written.
+#[test]
+fn storage_pins_the_cp012_native_dependency_by_artifact_digest() {
+    use crate::cdylib_nvx::tests::Arch;
+    let r = role("storage").unwrap();
+    let d = dist_with(
+        (STORAGE, STORAGE),
+        inventory(STORAGE, json!([]), json!([])),
+        |_| {},
+    )
+    .dist;
+    let pin = ec_pin(Arch::X86, "x86");
+    assert!(
+        check_pin(r, &d, &pin).ok(),
+        "{:?}",
+        check_pin(r, &d, &pin).errors
+    );
+    let (template, files) = assemble(r, &d, None, None, &ids(), &opts()).unwrap();
+    let pinned = pinning(template, &pin).unwrap();
+    let v = serde_json::to_value(&pinned).unwrap();
+    assert_eq!(
+        v["dependencies"],
+        json!([{"name": "cp-012-ec", "artifact_kind": "native-dependency",
+                "artifact_digest": pin.digest.to_string()}])
+    );
+    // condition 3: the pin is not the library's file digest
+    let lib = pin
+        .manifest
+        .files
+        .iter()
+        .find(|f| f.path == "lib/libnv_stx_cp_012_ec.so")
+        .unwrap();
+    assert_ne!(pin.digest.to_string(), format!("sha256:{}", lib.sha256));
+    let out = scratch("pinned-storage");
+    crate::core_nvx::write_unsigned(&out, "s.nvx", pinned, &files, &ids(), "test").unwrap();
+    let back = crate::profile_nvx::read_pin(&out.join("s.nvx")).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    assert_eq!(back.manifest.dependencies.len(), 1);
+
+    // DENY: another role
+    let kd = kms_dist();
+    assert!(!check_pin(kms(), &kd, &pin).ok());
+    // DENY: a pin built for aarch64 on the x86_64 release
+    let arm = ec_pin(Arch::Arm, "arm");
+    let f = check_pin(r, &d, &arm);
+    assert!(
+        f.errors
+            .iter()
+            .any(|e| e.contains("built for aarch64-unknown-linux-gnu")),
+        "{:?}",
+        f.errors
+    );
+    // DENY: a pin that is not a native-dependency storage may pin
+    let mut other = pin.clone();
+    other.manifest.name = "nvidia-shim".into();
+    assert!(!check_pin(r, &d, &other).ok());
+}
