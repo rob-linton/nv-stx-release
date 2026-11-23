@@ -288,7 +288,13 @@ fn staged_record(r: &pp::StagedRecord, windowed: bool) -> Result<[u8; ID_LEN]> {
 /// Checks a `StageProtected` body (PEER 1).
 pub fn validate_stage_protected(b: &pp::StageProtected) -> Result<()> {
     id(&b.stage_id, "stage_id")?;
-    id(&b.allocation, "allocation")?;
+    // SEAM-08 INV-RPC-03: 16 bytes always; all-zero is the target-chosen marker (the target picks its own write
+    // allocation and answers it in the receipt locator), never a wildcard, so only the length is checked here
+    if <[u8; ID_LEN]>::try_from(b.allocation.as_slice()).is_err() {
+        return Err(ExecError::BadId {
+            field: "allocation",
+        });
+    }
     if b.role != role::REPLICA && b.role != role::FRAGMENT {
         return Err(ExecError::BadCode {
             field: "role",

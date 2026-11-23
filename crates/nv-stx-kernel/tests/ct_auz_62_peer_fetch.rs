@@ -17,11 +17,11 @@ use nv_stx_auth::capability::{
     BucketAdminTarget, BucketBodyClaim, BucketCurrencyCheck, BucketRequestFacts, CapBodyClaim,
     CapHeader, CapOps, CurrencyCheck, FetchPurpose, HolderBinding, HolderContext, PeerFetchBinding,
     PeerFetchBodyClaim, PeerFetchCurrencyCheck, PeerFetchMintRequest, PeerFetchRequestFacts,
-    Refusal, ReplicaWriteBinding, ReplicaWriteBodyClaim, ReplicaWriteCurrencyCheck,
-    ReplicaWriteMintRequest, ReplicaWriteRequestFacts, RequestFacts, SeenTable, SessionCapKey,
-    WriterLockBodyClaim, WriterLockCurrencyCheck, WriterLockRequestFacts, device_context_digest,
-    mint_peer_fetch, mint_replica_write, verify, verify_bucket_admin, verify_peer_fetch,
-    verify_replica_write, verify_writer_lock,
+    Refusal, ReplicaAllocation, ReplicaWriteBinding, ReplicaWriteBodyClaim,
+    ReplicaWriteCurrencyCheck, ReplicaWriteMintRequest, ReplicaWriteRequestFacts, RequestFacts,
+    SeenTable, SessionCapKey, WriterLockBodyClaim, WriterLockCurrencyCheck, WriterLockRequestFacts,
+    device_context_digest, mint_peer_fetch, mint_replica_write, verify, verify_bucket_admin,
+    verify_peer_fetch, verify_replica_write, verify_writer_lock,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AdmissionRef, BoundGeneration, OperationCode};
@@ -423,7 +423,7 @@ fn ct_auz_62_peer_fetch_deny_kind_confusion_both_ways() {
     let rw = ReplicaWriteBinding {
         scope: scope(2),
         commit_id: tid::<_>(0x30),
-        allocation: tid::<_>(0xA1),
+        allocation: ReplicaAllocation::Named(tid::<_>(0xA1)),
         target: target(5),
         placement: pg(7),
         record_ids: records(&[0x61, 0x62, 0x63]),
@@ -456,7 +456,7 @@ fn ct_auz_62_peer_fetch_deny_kind_confusion_both_ways() {
             &ReplicaWriteRequestFacts {
                 scope: &scope(2),
                 commit_id: &tid::<_>(0x30),
-                allocation: &tid::<_>(0xA1),
+                allocation: &ReplicaAllocation::Named(tid::<_>(0xA1)),
                 target: &target(5),
                 placement: pg(7),
                 record_ids: &ids,

@@ -242,6 +242,9 @@ impl ProviderOpsDeps for MemOps<'_> {
     fn development(&self) -> bool {
         false
     }
+    fn boot_epoch(&self) -> Option<u32> {
+        Some(1)
+    }
 }
 
 impl RegisterDeps for MemOps<'_> {

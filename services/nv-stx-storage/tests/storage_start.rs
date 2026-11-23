@@ -865,6 +865,46 @@ fn a_bed_source_key_is_an_unknown_key_outside_a_bed_config_source_build() {
     assert_eq!(r, Ok(()), "{text}");
 }
 
+/// S4.32 S5 part 3 (XO, item 1 (b)), at the binary: a production build (no `bed-config-source`) boots with copies OFF.
+/// The copier's two inputs, the node's own `server` label and `[[storage_peers]]`, are unknown keys there (78, never
+/// READY), so no production start can bind servers or name a peer to copy to; its PRESERVE pair is the plain config,
+/// which starts. (In process, `s432_s5_a_production_put_takes_mains_path_with_no_w1_source` shows the PUT the
+/// production exec host then serves: no W1 source, main's one placement.)
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s432_s5_a_production_build_boots_with_copies_off() {
+    let s = scratch("s5-prod");
+    let pool = s.0.join("pool");
+    std::fs::create_dir(&pool).expect("pool");
+    for (what, set) in [
+        ("server", json!({ "server": "srv-a" })),
+        (
+            "storage_peers",
+            json!({ "storage_peers": [
+                { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443", "server": "srv-b" }
+            ] }),
+        ),
+    ] {
+        let cfg = config_with(&s.0, &pool, |v| {
+            for (k, x) in set.as_object().expect("an object") {
+                v[k] = x.clone();
+            }
+        });
+        let (r, text) = start_outcome(&s.0, &cfg);
+        assert_eq!(r, Err(Some(78)), "{what}: {text}");
+        assert!(text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{what}: {text}");
+    }
+    let cfg = config(&s.0, &pool);
+    let (r, text) = start_outcome(&s.0, &cfg);
+    #[cfg(feature = "bed-file-identity")]
+    if support::bed::unmapped() {
+        assert_eq!(r, Err(Some(78)));
+        assert!(!text.contains("DEP_CONFIG_UNKNOWN_KEY"), "{text}");
+        return;
+    }
+    assert_eq!(r, Ok(()), "{text}");
+}
+
 /// A complete `nv-stx.bed-metadata-source.v1` file for `bed`'s trust domain, its two ring key files 0600 beside it
 /// (CP-019's bed_source tests' `doc()` shape).
 #[cfg(feature = "bed-config-source")]

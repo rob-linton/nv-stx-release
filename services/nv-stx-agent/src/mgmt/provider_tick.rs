@@ -231,7 +231,8 @@ pub(crate) fn tick_principal(instance: &str, digest: &[u8; 32], node: NodeId) ->
 pub(crate) type Lent = Vec<(Lend, Vec<[u8; 16]>)>;
 
 /// The production lend draw: one fresh ID of `kind` from the agent's kernel (`ids::mint::<Agent, K>` over the OS
-/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C); `None` for any other kind or a failed draw.
+/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C; S4.20 P3: 0x0095 to a route); `None` for any other
+/// kind or a failed draw.
 pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
     // SEAM-02 INV-DM-24: a lent ID is drawn by the host's kernel from the CSPRNG, never derived (nv-stx's SEAM-02 YES)
     if kind == <GapRecordKind as IdKind>::KIND_CODE {
@@ -244,6 +245,15 @@ pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
         return ids::mint::<Agent, UsageCorrectionKind>(&mut OsEntropy(SystemRandom::new()))
             .ok()
             .map(|id| *id.as_bytes());
+    }
+    // SEAM-02 INV-DM-24: (S4.20 P3) the same terms for the InvoiceId a draft invoice route is lent
+    // (`cluster_dispatch::ROUTE_LEND`)
+    if kind == <nv_stx_types::id::InvoiceKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
     }
     None
 }

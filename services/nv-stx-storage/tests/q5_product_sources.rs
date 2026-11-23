@@ -30,12 +30,15 @@ const NEEDLES: [&str; 6] = [
 /// product code, and these files alone may name a write path. S6.27 R4: `drives.rs` is the PUT path's per-drive
 /// submission (its workers run the PUT's `write_records` batches). S4.32 slice S2: `exec/peer_stage.rs` is the C4 PEER
 /// target's write of a peer copy (a coordinator's records into this node's own allocation), reached only after its
-/// SEAM-14 `ReplicaWrite` token verified.
-const PUT_PATH: [&str; 4] = [
+/// SEAM-14 `ReplicaWrite` token verified. S4.32 slice S5 part 2: `exec/copier.rs` is a copied PUT's write of its
+/// copies to its peer slots (staged over C4 under a `ReplicaWrite` token), reached only from `exec/route_put.rs`.
+const PUT_PATH: [&str; 5] = [
     "exec/put.rs",
     "exec/route_put.rs",
     "drives.rs",
     "exec/peer_stage.rs",
+    // S4.32 S5 part 2: the PUT's copies write path to its peer slots (staged over C4)
+    "exec/copier.rs",
 ];
 
 fn canon(p: &Path) -> PathBuf {

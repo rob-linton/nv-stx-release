@@ -1093,6 +1093,33 @@ impl Flat {
                     );
                     f.s(&format!("{p}session_context"), &x.session_context);
                 }
+                Some(Details::BilInvoiceDrafted(x)) => {
+                    let p = f.m("details.bil_invoice_drafted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}revision"), x.revision);
+                    f.i(&format!("{p}period_start_ms"), x.period_start_ms);
+                    f.i(&format!("{p}period_end_ms"), x.period_end_ms);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                    f.t(&format!("{p}development"), x.development);
+                }
+                Some(Details::BilInvoiceFinalized(x)) => {
+                    let p = f.m("details.bil_invoice_finalized");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}revision"), x.revision);
+                    f.s(&format!("{p}number"), &x.number);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}inputs_digest"), &x.inputs_digest);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                    f.t(&format!("{p}development"), x.development);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {

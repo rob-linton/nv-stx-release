@@ -148,7 +148,8 @@ mod table;
 /// IntakeCursor `0x14`, UsageBatch `0x15`, IntervalUsage `0x16` and GapRecord `0x1A`, SEAM-25's first rows in its
 /// reserved range; 155 with S4.20 P2-2's administrative IntervalStatus `0x17` and LevelCarry `0x18`; 156 with S4.20
 /// P2-5's administrative UsageCorrection `0x1B`, not the namespace-domain `0x1B` NodeWindow; 157 with S3.6 slice 1b's
-/// administrative NamespaceNameIndex `0x2E`).
+/// administrative NamespaceNameIndex `0x2E`; 158 with S4.10b2-1's namespace SecurityDomainRegistration `0xC3`; 160 with
+/// the S4.20 P3 prerequisite's administrative Invoice `0x1C` and BillingSystem `0x1F`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -162,7 +163,7 @@ pub fn lookup(domain: Domain, tag: u8) -> Option<&'static Family> {
 
 /// Administrative tags `0x10`-`0x1F` are SEAM-25's billing families; a tag of the range with no registry row is still
 /// reserved (S4.20 P1b-1 registered `0x14`, `0x15`, `0x16` and `0x1A`; S4.20 P2-2 `0x17` and `0x18`; S4.20 P2-5
-/// `0x1B`).
+/// `0x1B`; the S4.20 P3 prerequisite `0x1C` and `0x1F`).
 pub fn reserved(domain: Domain, tag: u8) -> Option<&'static str> {
     (domain == Domain::Administrative
         && (0x10..=0x1F).contains(&tag)
@@ -473,7 +474,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 158);
+        assert_eq!(all().len(), 160);
         assert_eq!(
             lookup(Domain::Namespace, 0x1D).unwrap().name,
             "HeldKeyMarker"
@@ -536,6 +537,8 @@ mod tests {
             (0x18, "LevelCarry"),
             (0x1A, "GapRecord"),
             (0x1B, "UsageCorrection"),
+            (0x1C, "Invoice"),
+            (0x1F, "BillingSystem"),
         ] {
             assert_eq!(lookup(Domain::Administrative, tag).unwrap().name, name);
             assert_eq!(reserved(Domain::Administrative, tag), None);
@@ -543,7 +546,7 @@ mod tests {
         assert!(lookup(Domain::Administrative, 0x10).is_none());
         assert_eq!(reserved(Domain::Administrative, 0x10), Some("SEAM-25"));
         assert_eq!(reserved(Domain::Administrative, 0x19), Some("SEAM-25"));
-        assert_eq!(reserved(Domain::Administrative, 0x1F), Some("SEAM-25"));
+        assert_eq!(reserved(Domain::Administrative, 0x1E), Some("SEAM-25"));
         assert_eq!(reserved(Domain::Namespace, 0x14), None);
     }
 

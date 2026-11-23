@@ -45,6 +45,17 @@
 //!   `mgmt:tenants.users.s3_credentials.revoke`; its `{credential_id}` (a `CredentialId` text, else `AUZ_DENIED` with
 //!   nothing sent) rides after the user as path parameter [`PARAM_CREDENTIAL_ID`], never in the chain. Storage decides
 //!   before the credential is looked up, so an unauthorized caller gets the deny whether or not it exists.
+//! - **(S4.20 P3) The tenant's invoices.** `tenants.billing.invoices.create`, `.get` and `.finalize` (`POST
+//!   T/billing/invoices`, `GET T/billing/invoices/{invoice_id}`, `POST T/billing/invoices/{invoice_id}/finalize`,
+//!   [`is_system_tenant_row`]) take the same path for `mgmt:tenants.billing.invoices.{create,get,finalize}`, which only
+//!   `system.super-admin` holds (the XO's tenancy ruling of 23 November 2026; `system.billing-admin` is later). The
+//!   chain is `[the path's tenant, the namespace]`: the create body's `namespace_id`, or the get's and finalize's
+//!   `namespace_id` query word (the only one); `{invoice_id}` (an `InvoiceId` text) rides as path parameter
+//!   [`PARAM_INVOICE_ID`]; an unparseable tenant, namespace or invoice is `AUZ_DENIED` with nothing sent. A tenant-home
+//!   principal never reaches them: on its own tenant's path `AUZ_DENIED`, on another tenant's the concealed not-found,
+//!   nothing sent. The `PrincipalContext` storage sees carries no roles, so this mapping is the one super-admin gate
+//!   (storage's `route_tenant_ok` still refuses another tenant's home). The create is lent one InvoiceId
+//!   ([`super::ROUTE_LEND`]).
 //! - **(S4.2-C) The System super-admin grant.** `system.role_bindings.create` ([`is_system_grant_row`],
 //!   `POST /v1/system/role-bindings`) is a System row a system principal writes: the outer `DISPATCH` is built by
 //!   [`super::outer_request_acting`] (`Acting::SystemGrant`): the key and body bound, the chain `[System(cluster)]` of
@@ -109,9 +120,10 @@
 use nv_stx_auth::catalogue::{
     ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
     ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ACTION_TENANT_LIMITS_UPDATE,
-    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
-    ACTION_TENANTS_USERS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
-    ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_INVOICES_CREATE,
+    ACTION_TENANTS_BILLING_INVOICES_FINALIZE, ACTION_TENANTS_BILLING_INVOICES_GET,
+    ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ACTION_TENANTS_USERS_CREATE,
+    ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -212,8 +224,34 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
         OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_CREATE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_REVOKE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE),
+        // SEAM-14 INV-AUZ-17: (S4.20 P3, the XO's tenancy ruling of 23 November 2026) a tenant's invoices are a super
+        // administrator's only: no tenant-home principal reaches them (`outer_request_acting`), and storage's System
+        // evaluate allows these actions to `system.super-admin` alone
+        OP_TENANT_BILLING_INVOICES_CREATE => Some(ACTION_TENANTS_BILLING_INVOICES_CREATE),
+        OP_TENANT_BILLING_INVOICES_GET => Some(ACTION_TENANTS_BILLING_INVOICES_GET),
+        OP_TENANT_BILLING_INVOICES_FINALIZE => Some(ACTION_TENANTS_BILLING_INVOICES_FINALIZE),
         _ => None,
     }
+}
+
+/// (S4.20 P3) `POST T/billing/invoices` (CP-023's `invoice_route::CREATE_OPERATION`): a namespace's draft invoice; the
+/// agent lends it one InvoiceId ([`super::ROUTE_LEND`]).
+pub(crate) const OP_TENANT_BILLING_INVOICES_CREATE: &str = "tenants.billing.invoices.create";
+/// (S4.20 P3) `GET T/billing/invoices/{invoice_id}` (CP-023's `invoice_route::GET_OPERATION`).
+pub(crate) const OP_TENANT_BILLING_INVOICES_GET: &str = "tenants.billing.invoices.get";
+/// (S4.20 P3) `POST T/billing/invoices/{invoice_id}/finalize` (CP-023's `invoice_route::FINALIZE_OPERATION`).
+pub(crate) const OP_TENANT_BILLING_INVOICES_FINALIZE: &str = "tenants.billing.invoices.finalize";
+/// (S4.20 P3) The invoice rows' path parameter below the tenant (CP-023's `invoice_route::PARAM_INVOICE_ID`).
+pub(crate) const PARAM_INVOICE_ID: &str = "invoice_id";
+
+/// (S4.20 P3) Whether `row` is one of the three invoice rows.
+pub(crate) fn is_invoice_row(row: &RouteSpec) -> bool {
+    matches!(
+        row.operation.0,
+        OP_TENANT_BILLING_INVOICES_CREATE
+            | OP_TENANT_BILLING_INVOICES_GET
+            | OP_TENANT_BILLING_INVOICES_FINALIZE
+    )
 }
 
 /// `POST S/role-bindings` (CP-023's `system_role_bindings::OPERATION`): the System super-admin grant (S4.2-C).
@@ -492,6 +530,7 @@ impl ClusterDispatch {
             query: call.query,
             // S4.14: the KMS hop rides only on the namespace key routes (keys_dispatch), never on a System row
             kms_admin: None,
+            lent_ids: Vec::new(),
         };
         if dispatch::check_request(&outer).is_err() {
             tracing::error!(
@@ -890,6 +929,7 @@ impl ClusterDispatch {
                 .unwrap_or_default(),
             query: Vec::new(),
             kms_admin: None,
+            lent_ids: Vec::new(),
         };
         if dispatch::check_request(&outer).is_err() {
             tracing::error!(
@@ -992,3 +1032,7 @@ mod tenants_tests;
 #[cfg(test)]
 #[path = "cluster_dispatch_system_namespaces_tests.rs"]
 mod namespaces_tests;
+
+#[cfg(test)]
+#[path = "cluster_dispatch_system_invoices_tests.rs"]
+mod invoices_tests;

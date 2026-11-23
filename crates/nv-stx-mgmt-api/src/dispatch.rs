@@ -305,6 +305,39 @@ pub struct DispatchRequest {
     /// other route and refuses a key route without it. Opaque: its `Debug` shows lengths only, and it is never logged.
     #[prost(message, optional, tag = "15")]
     pub kms_admin: Option<KmsAdminHop>,
+    /// (S4.20 P3; the XO's InvoiceId lend ruling of 23 November 2026, the provider tick's `lent_ids` on a route) The
+    /// IDs the agent's kernel drew for this dispatch alone and lends to the handler, per the agent's static route lend
+    /// table (the invoice draft: exactly one SEAM-02 `InvoiceId` 0x0095). Filled by the agent only, never from the
+    /// request; a handler never sets it and an inner hop carries none (the agent refuses one). An unused ID is dropped.
+    #[prost(message, repeated, tag = "16")]
+    pub lent_ids: Vec<LentIds>,
+}
+
+/// (S4.20 P3) `nvstx.mgmt.dispatch.v1.LentIds`: one kind's IDs lent to one dispatch ([`DispatchRequest::lent_ids`]).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct LentIds {
+    /// The SEAM-02 ID kind code.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// The IDs, 16 bytes each.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub ids: Vec<Vec<u8>>,
+}
+
+impl DispatchRequest {
+    /// (S4.20 P3) The one ID of `kind` this dispatch was lent, when exactly one was: `None` for none, several, or an ID
+    /// that is not 16 bytes.
+    #[must_use]
+    pub fn lent_one(&self, kind: u32) -> Option<[u8; 16]> {
+        let mut of = self.lent_ids.iter().filter(|l| l.kind == kind);
+        let (Some(set), None) = (of.next(), of.next()) else {
+            return None;
+        };
+        match set.ids.as_slice() {
+            [one] => <[u8; 16]>::try_from(one.as_slice()).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// (S4.14) The largest [`KmsAdminHop::op_body`]: SEAM-22 `nv_stx_kms_proto::admin::MAX_OP_BODY` (CP-023's tests hold
@@ -370,6 +403,7 @@ impl fmt::Debug for DispatchRequest {
                 &self.principal_state_generation,
             )
             .field("kms_admin", &self.kms_admin)
+            .field("lent_ids", &format_args!("<{} kinds>", self.lent_ids.len()))
             .finish_non_exhaustive()
     }
 }
@@ -907,8 +941,27 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     if r.deadline_unix_ms == 0 {
         return Err(DispatchRefusal::Deadline);
     }
+    // (S4.20 P3) field 16's bounds: at most MAX_LENT_KINDS distinct non-zero u16 kinds, each with 1..=MAX_LENT_IDS IDs of
+    // 16 non-zero bytes
+    let mut kinds = Vec::with_capacity(r.lent_ids.len());
+    for l in &r.lent_ids {
+        let ok = l.kind != 0
+            && u16::try_from(l.kind).is_ok()
+            && !kinds.contains(&l.kind)
+            && (1..=MAX_LENT_IDS).contains(&l.ids.len())
+            && l.ids.iter().all(|i| id_ok(i));
+        if !ok || kinds.len() >= MAX_LENT_KINDS {
+            return Err(DispatchRefusal::Malformed);
+        }
+        kinds.push(l.kind);
+    }
     Ok(())
 }
+
+/// (S4.20 P3) Most ID kinds one dispatch is lent ([`DispatchRequest::lent_ids`]).
+pub const MAX_LENT_KINDS: usize = 4;
+/// (S4.20 P3) Most IDs of one kind one dispatch is lent.
+pub const MAX_LENT_IDS: usize = 16;
 
 /// Decodes and checks an encoded request; an encoding over [`MAX_REQUEST_ENCODED_BYTES`] is refused before decoding.
 ///
