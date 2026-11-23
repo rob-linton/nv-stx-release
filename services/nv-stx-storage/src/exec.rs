@@ -279,6 +279,10 @@ pub(crate) mod peer_client;
 // S4.32 slice S5: one PUT's cross-server placement at its W1 pin (C3, D2, R, U, local-dev) and its W6 re-check
 #[cfg(feature = "data-path")]
 pub(crate) mod cross_server;
+// S4.32 slice S5 part 2: the cross-server copier (each bound copies PUT's peer slots staged over C4 through a
+// `DynDriveIo` beside the node's own drives, and its W6 re-check)
+#[cfg(feature = "data-path")]
+pub(crate) mod copier;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;

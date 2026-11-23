@@ -53,6 +53,25 @@ pub(crate) fn admitted_from_record(rec: &ClusterMembership, own: &NodeId) -> BTr
         .collect()
 }
 
+/// (S4.32 S5, the design owner's `storage_peers` ruling) The configured peers `rec` admits: a configured node is
+/// admitted only while its `0x22` entry is Active with `instance_generation` ≥ 1 (a Declared, Joining, Draining,
+/// Drained, Fenced or Removed entry, an Active one never started, and a node absent from the record are not); the own
+/// node and a node the record names but the configuration does not never are.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+pub(crate) fn admitted_configured(
+    rec: &ClusterMembership,
+    own: &NodeId,
+    configured: &[NodeId],
+) -> BTreeSet<NodeId> {
+    rec.members
+        .iter()
+        .filter(|m| m.member_state() == MemberState::Active && m.instance_generation >= 1)
+        .filter_map(|m| <[u8; 16]>::try_from(m.node.as_slice()).ok())
+        .filter_map(|b| NodeId::from_bytes(b).ok())
+        .filter(|n| n != own && configured.contains(n))
+        .collect()
+}
+
 /// One live C4 session's tie to the admitted set: marked left when its node departs.
 pub(crate) struct PeerLink {
     node: NodeId,
@@ -168,6 +187,16 @@ impl PeerAdmittedSet {
         departed
     }
 
+    /// (S4.32 S5) [`PeerAdmittedSet::update`] with the configured peers `rec` admits ([`admitted_configured`]).
+    pub(crate) fn refresh_configured(
+        &self,
+        rec: &ClusterMembership,
+        own: &NodeId,
+        configured: &[NodeId],
+    ) -> Vec<NodeId> {
+        self.update(admitted_configured(rec, own, configured))
+    }
+
     /// [`PeerAdmittedSet::update`] with the admitted peers `rec` names ([`admitted_from_record`]).
     pub(crate) fn refresh_from_record(&self, rec: &ClusterMembership, own: &NodeId) -> Vec<NodeId> {
         self.update(admitted_from_record(rec, own))
@@ -190,6 +219,60 @@ mod tests {
             state: s as i32,
             ..Default::default()
         }
+    }
+
+    /// (S4.32 S5) DENY: a configured peer whose `0x22` entry is Fenced, Removed, Declared (seeded or by API), Joining,
+    /// Draining, Drained, or Active at instance generation 0, is not admitted; nor is an Active member the configuration
+    /// does not name, nor the own node. ALLOW: a configured Active peer at generation ≥ 1 is, and leaves on its next
+    /// refresh as Fenced.
+    #[test]
+    fn s432_s5_a_configured_peer_is_admitted_only_while_active() {
+        let at = |b: u8, s: MemberState, g: u64| Member {
+            node: vec![b; 16],
+            state: s as i32,
+            instance_generation: g,
+            ..Default::default()
+        };
+        let rec = |members: Vec<Member>| ClusterMembership {
+            cluster_epoch: 1,
+            protocol_floor: 3,
+            members,
+            ..Default::default()
+        };
+        let configured = [n(1), n(2), n(3), n(4), n(5), n(6), n(7), n(8), n(9), n(10)];
+        let r = rec(vec![
+            at(1, MemberState::Active, 1),
+            at(2, MemberState::Fenced, 1),
+            at(3, MemberState::Removed, 1),
+            at(4, MemberState::DeclaredSeeded, 1),
+            at(5, MemberState::DeclaredApi, 1),
+            at(6, MemberState::Joining, 1),
+            at(7, MemberState::Draining, 1),
+            at(8, MemberState::Drained, 1),
+            at(9, MemberState::Active, 0),
+            at(10, MemberState::Active, 7),
+            at(11, MemberState::Active, 1),
+            at(12, MemberState::Active, 1),
+        ]);
+        let got = admitted_configured(&r, &n(12), &configured);
+        assert_eq!(
+            got,
+            BTreeSet::from([n(1), n(10)]),
+            "only configured Active peers at gen >= 1"
+        );
+        // ALLOW then DENY on refresh: the Active peer is admitted, then leaves as Fenced
+        let set = PeerAdmittedSet::default();
+        set.refresh_configured(&r, &n(12), &configured);
+        assert!(set.admits(&n(1)) && set.admits(&n(10)) && !set.admits(&n(2)));
+        let fenced = rec(vec![
+            at(1, MemberState::Fenced, 1),
+            at(10, MemberState::Active, 7),
+        ]);
+        assert_eq!(
+            set.refresh_configured(&fenced, &n(12), &configured),
+            vec![n(1)]
+        );
+        assert!(!set.admits(&n(1)) && set.admits(&n(10)));
     }
 
     /// Every state but Fenced and Removed is admitted; the own node and a malformed entry never are.

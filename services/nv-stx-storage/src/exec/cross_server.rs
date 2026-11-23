@@ -35,6 +35,12 @@ use nv_stx_types::id::{CommitId, NodeId, ServerId};
 /// interval.
 pub(crate) const REFUSE_RETRY_AFTER_S: u32 = 5;
 
+/// (S4.32 S5 part 2; XO wrap-up order of 23 November 2026) Whether a bound copies PUT may be ACKED through the
+/// cross-server copier. `false` in every shipped and bed build: the `copier_missing` refusal (503, Retry-After 5) stays
+/// in place until the commit-time versioning re-read of slice G's review (a bound write that reads Enabled at commit
+/// runs two-sync, with its DENY test) lands in the same series. Only this crate's tests drive the copier's ack.
+pub(crate) const COPIER_ACKS: bool = cfg!(test);
+
 /// `protection.ec_gate_open` (DESIGN §3.2 M3): a compiled constant, false until the gate PR (S7g).
 pub(crate) const EC_GATE_OPEN: bool = false;
 
@@ -187,10 +193,21 @@ impl W1View {
 pub(crate) trait W1Source: Send + Sync {
     /// The view now (the W4 snapshot), or `None`.
     fn view(&self) -> Option<W1View>;
+
+    /// (S4.32 S5 part 2) The cross-server copier a bound copies placement (C3, D2) is written through; `None` (the
+    /// default, and every live start until S5b) keeps the fail-closed refusal ([`copier_missing`]).
+    fn copier(&self) -> Option<std::sync::Arc<super::copier::Copier>> {
+        None
+    }
 }
 
 /// The last level the W1 pin logged: 0 none yet, 1 writes served, 2 writes refused (R).
 static LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests whose PUTs reach a W1 pin with a view share the process-wide level of [`report_level`]: they hold this lock, so
+/// one test's count of the level's log lines is never moved by another's PUTs.
+#[cfg(test)]
+pub(crate) static W1_PIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// How many PUTs R1 refused since the start.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -345,6 +362,25 @@ impl ResolvedPlacement {
                 .map_or(1, |p| usize::from(p.max_slots_per_domain)),
             _ => 1,
         }
+    }
+
+    /// (S4.32 S5 part 2, DESIGN §3.5) This placement with slot `index` re-placed on `node` of `server` (its pool
+    /// `pool`, the target's own allocation's): the copier re-places a slot whose peer cannot be reached once, before any
+    /// byte, and [`Self::recheck`] then holds the held copies to the slots as re-placed, under the same caps. `None`
+    /// when no slot has that index.
+    pub(crate) fn with_slot(
+        &self,
+        index: u8,
+        node: NodeId,
+        server: ServerId,
+        pool: Option<[u8; 16]>,
+    ) -> Option<Self> {
+        let mut next = self.clone();
+        let slot = next.slots.iter_mut().find(|s| s.index == index)?;
+        slot.node = node;
+        slot.server = server;
+        slot.pool = pool;
+        Some(next)
     }
 
     /// The W6 re-check (DESIGN §3.5 rule 2) of the copies this PUT holds, `held` = (node, pool) of each durable copy,

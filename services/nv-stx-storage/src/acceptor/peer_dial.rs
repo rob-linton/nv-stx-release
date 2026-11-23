@@ -58,6 +58,7 @@ use nv_stx_identity::names;
 use nv_stx_identity::peer_binding::{
     self, Endpoint, SignerSide, TranscriptFields, Transport as BindingTransport,
 };
+use nv_stx_kernel::authority::replica_write::ReplicaTarget;
 use nv_stx_net::egress::{
     self, Destination, EgressGrant, EgressOwner, EgressPolicy, EgressPurpose, ServerIdentity,
     SystemResolver, Target,
@@ -74,8 +75,8 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::session::Side;
 use nv_stx_types::generation::ConfigGeneration;
-use nv_stx_types::id::NodeId;
-use nv_stx_types::topology::ServiceRole;
+use nv_stx_types::id::{AdmissionId, NodeId};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 use prost::Message;
 
 use super::peer_admitted::{PeerAdmittedSet, PeerLink};
@@ -264,6 +265,44 @@ pub(crate) struct PeerConn {
     admission: ExecAdmission,
     /// (MED-2) When this side last sent a frame: the acceptor's liveness counts from the last frame it received.
     last_sent: Instant,
+    /// (S4.32 S5 copier) The peer's `ReplicaWrite` holder facts, all from the HELLO_ACK and decision this dial
+    /// verified ([`replica_target_of`]); `None` when they do not name a storage service of the dialled node.
+    replica_target: Option<ReplicaTarget>,
+}
+
+/// (S4.32 S5 copier) The `ReplicaWrite` holder facts of the acceptor `node`, every one from what the dial verified: its
+/// HELLO_ACK `instance` and `admission_ref` (the ref already checked to name the verified decision and `node`), its
+/// service `{node, Storage}`, and SEAM-14's `device_context_digest(node, key 30's device admission, key 33's service
+/// key SPKI digest)` over the VERIFIED decision's service terms, exactly as the target derives its own
+/// (`exec::serve::local_service`). `None` when the decision carries no service terms, the ref names another role or
+/// node, or the device admission is not a valid id: the coordinator then mints nothing for this peer.
+pub(crate) fn replica_target_of(
+    node: NodeId,
+    instance: nv_stx_types::topology::InstanceRef,
+    admission: nv_stx_types::context::AdmissionRef,
+    decision: &AdmissionDecision,
+) -> Option<ReplicaTarget> {
+    let terms = decision.service.as_ref()?;
+    let service = ServiceInstanceRef {
+        node,
+        role: ServiceRole::Storage,
+    };
+    // SEAM-14 INV-AUZ-34: the admission names this storage service of the dialled node, never another
+    if admission.service != service || decision.common.node_id != *node.as_bytes() {
+        return None;
+    }
+    let device = AdmissionId::from_bytes(terms.device_decision.0).ok()?;
+    let device_context_digest = nv_stx_auth::capability::device_context_digest(
+        &node,
+        &device,
+        &terms.service_key_spki_sha256,
+    );
+    Some(ReplicaTarget {
+        instance,
+        service,
+        admission,
+        device_context_digest,
+    })
 }
 
 /// (S4.32 S5 prerequisite MED-2) How long a C4 session may sit idle before the coordinator redials it instead of using
@@ -537,6 +576,7 @@ pub(crate) fn dial(
         admission: me.trust.session_admission(&v.decision),
         // the HELLO_FINISH was this side's last frame
         last_sent: Instant::now(),
+        replica_target: replica_target_of(node, a.instance, a.admission_ref, &v.decision),
     })
 }
 
@@ -836,6 +876,10 @@ impl PeerCall for PeerConn {
 
     fn negotiated(&self) -> FeatureSet {
         self.negotiated
+    }
+
+    fn replica_target(&self) -> Option<ReplicaTarget> {
+        self.replica_target
     }
 
     fn call(

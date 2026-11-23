@@ -1,0 +1,717 @@
+//! S4.32 slice S5 part 2 (DESIGN §3.5, §3.6): the cross-server copier. A PUT whose W1 placement is bound copies (C3, or
+//! D2 on two servers) is written as Rob q125's copies (`PutSession::set_copies`), with each slot a pool of
+//! [`PeerDrives`]: slot 0 the session's home pool, a D2 slot on the coordinator's own node its named local pool, and each
+//! peer slot one synthetic pool per peer, whose ID is that peer's own pool (the pool its receipts name).
+//!
+//! - [`PeerDrives::write_job`] on a peer slot stages the job's records on the slot's node through
+//!   [`super::peer_client::stage_peer_slots`] (the slot deadline, the per-peer breaker, `AbandonStage` on a failed
+//!   stage; windowed above the inline bound on a session that carries windows), under a `ReplicaWrite` (kind 6) token
+//!   the coordinator kernel's issuer mints from the session's VERIFIED holder facts ([`PeerCall::replica_target`]) and
+//!   the peer's allocation ([`PeerAllocations`]). It runs on its own thread (C4 I/O blocks), so the PUT's runtime never
+//!   waits on it. The receipts come back as the target's SEAM-04 `DurabilityReceipt`s, each naming the slot's node.
+//! - A failed peer stage fails its job, so the PUT fails retryable (`IO_ADMISSION_REJECTED` with Retry-After), never
+//!   acked with fewer copies (SEAM-05 INV-IO-17); every stage it held is then abandoned ([`PeerPut::abandon_all`]).
+//! - The ONE re-place of a failed slot (DESIGN §3.5) happens at the W1 pin, before any byte ([`prepare`]): a peer whose
+//!   session cannot be opened, or whose breaker is open, is re-placed once on the next eligible node of the W4 snapshot
+//!   that no other slot holds. After that the slot's pool is fixed: object-io holds each copy's receipts to the pool
+//!   its job was sent to (`InFlight::receipts`), so a slot that fails mid-PUT is never re-placed.
+//! - [`PeerPut::w6`] is the W6 re-check (DESIGN §3.5 rule 2): each record's held copies against the placement as
+//!   re-placed, under the layout's OWN caps, over a snapshot read again; a refusal publishes nothing.
+//!
+//! [`PeerCall::replica_target`]: super::peer_client::PeerCall::replica_target
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5 part 2: no live start supplies a copier (no product W1Source, no peer allocation source) \
+                  until S5b; tests inject one"
+    )
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_auth::capability::MAX_REPLICA_RECORDS;
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+use nv_stx_errors::{NvStxError, err, io};
+use nv_stx_kernel::authority::replica_write::{ReplicaWriteIssue, issue_replica_write};
+use nv_stx_object_io::pipeline::drive_io::{DriveFuture, DriveId, DynDriveIo, WriteDone, WriteJob};
+use nv_stx_object_io::pipeline::ec::CopyRows;
+use nv_stx_rpc::proto::peer as pp;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::generation::PlacementGeneration;
+use nv_stx_types::id::{AllocationId, CommitId, NodeId, RecordId, ScopedCapabilityId, ServerId};
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::InstanceRef;
+
+use super::cross_server::{REFUSE_RETRY_AFTER_S, ResolvedPlacement, W1View, W6Refusal};
+use super::peer_client::breaker::{PeerHealth, Tuning};
+use super::peer_client::plan::{CopyPlan as PeerPlan, CopyTarget, Replace};
+use super::peer_client::{
+    MintFor, Minted, PeerConnector, PeerScope, SlotOutcome, SlotRequest, abandon, stage_peer_slots,
+};
+use super::peer_stage::{receipt_from_wire, staged_from_owned};
+
+/// Where a peer node keeps the namespace's writes: its pool (the pool ID its receipts' locators name) and its OWN
+/// allocation of the namespace on it, which `StageProtected.allocation` and the token bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerPool {
+    pub(crate) pool: DriveId,
+    pub(crate) allocation: [u8; 16],
+}
+
+/// The coordinator's source of each peer's allocation of a namespace. No SEAM-08 message, `0x22` entry or bed source
+/// carries a peer's allocation (it is drawn at the peer's pool init and lives in its `ALLOC.desc`), so it is injected;
+/// no live start has one, and without it a bound copies PUT stays refused (fail closed).
+pub(crate) trait PeerAllocations: Send + Sync {
+    /// `node`'s pool and allocation of `scope`'s namespace; `pool` names the pool when the layout does (D2), else the
+    /// node's own choice (C3). `None`: the node cannot take the slot.
+    fn locate(
+        &self,
+        node: &NodeId,
+        pool: Option<&DriveId>,
+        scope: &NamespaceScope,
+    ) -> Option<PeerPool>;
+}
+
+/// The C4 sessions and the per-peer breaker, used under one lock (a stage reads and charges both).
+struct Peers {
+    connector: Box<dyn PeerConnector + Send>,
+    health: PeerHealth,
+}
+
+/// This node's cross-server copier: its C4 sessions to its peers, their breaker, and the peers' allocations.
+pub(crate) struct Copier {
+    me: NodeId,
+    /// This coordinator kernel's SEAM-11 instance (the token's issuer).
+    issuer: InstanceRef,
+    peers: Mutex<Peers>,
+    allocations: Arc<dyn PeerAllocations>,
+    /// The breaker's monotonic clock origin.
+    epoch: Instant,
+    /// Each copied PUT's C4 budget: every stage, re-place and `AbandonStage` of it runs inside this many ms.
+    put_budget_ms: u64,
+}
+
+/// How many peer copies (one per peer slot job) the copier held since the start.
+static COPIES_PLACED: AtomicU64 = AtomicU64::new(0);
+/// How many peer slots were re-placed (once each, at the W1 pin) since the start.
+static SLOTS_REPLACED: AtomicU64 = AtomicU64::new(0);
+/// How many copied PUTs were placed below the cluster's target policy (D2: UNDER_PROTECTED) since the start.
+static BELOW_POLICY: AtomicU64 = AtomicU64::new(0);
+/// The last coverage label the copier logged: 0 none yet, 1 protected, 2 under_protected.
+static LABEL: AtomicU8 = AtomicU8::new(0);
+
+/// Peer copies held since the start.
+pub(crate) fn copies_placed_count() -> u64 {
+    COPIES_PLACED.load(Ordering::Relaxed)
+}
+
+/// Peer slots re-placed since the start.
+pub(crate) fn slots_replaced_count() -> u64 {
+    SLOTS_REPLACED.load(Ordering::Relaxed)
+}
+
+/// Copied PUTs placed below policy (UNDER_PROTECTED) since the start.
+pub(crate) fn below_policy_count() -> u64 {
+    BELOW_POLICY.load(Ordering::Relaxed)
+}
+
+/// DESIGN §3.6 reporting: one WARN per level change of the copied PUTs' coverage (protected / under_protected), never
+/// one per PUT, and the below-policy count.
+fn report_coverage(p: &ResolvedPlacement) {
+    let below = p.below_policy();
+    if below {
+        BELOW_POLICY.fetch_add(1, Ordering::Relaxed);
+    }
+    let now = if below { 2 } else { 1 };
+    if LABEL.swap(now, Ordering::AcqRel) != now {
+        let c = p.coverage();
+        tracing::warn!(
+            case = p.case().as_str(),
+            label = if below {
+                "under_protected"
+            } else {
+                "protected"
+            },
+            below_policy = below,
+            distinct_servers = c.distinct_servers,
+            tolerated_servers = c.tolerated_servers,
+            "S4.32 S5: cross-server copies now written at this coverage level"
+        );
+    }
+}
+
+fn random16() -> Option<[u8; 16]> {
+    let mut b = [0u8; 16];
+    SystemRandom::new().fill(&mut b).ok()?;
+    // an all-zero id is refused (SEAM-02); one fixed bit keeps a random id non-zero
+    b[0] |= 1;
+    Some(b)
+}
+
+/// The answer to a refused job: `code` with the PUT's Retry-After, and the job's payloads handed back unchanged.
+fn refused(job: WriteJob, code: nv_stx_errors::ErrorCode) -> WriteDone {
+    WriteDone {
+        receipts: Err(NvStxError::builder(code)
+            .retry_after(REFUSE_RETRY_AFTER_S * 1000)
+            .build()),
+        payloads: job.records.into_iter().map(|r| r.payload).collect(),
+    }
+}
+
+impl Copier {
+    /// The copier of node `me` (its kernel instance `issuer`) over `connector`, with a breaker of `tuning`, the peers'
+    /// allocations from `allocations`, and `put_budget_ms` of C4 time per PUT.
+    pub(crate) fn new(
+        me: NodeId,
+        issuer: InstanceRef,
+        connector: Box<dyn PeerConnector + Send>,
+        tuning: Tuning,
+        allocations: Arc<dyn PeerAllocations>,
+        put_budget_ms: u64,
+    ) -> Self {
+        Self {
+            me,
+            issuer,
+            peers: Mutex::new(Peers {
+                connector,
+                health: PeerHealth::new(tuning),
+            }),
+            allocations,
+            epoch: Instant::now(),
+            put_budget_ms,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn peers(&self) -> std::sync::MutexGuard<'_, Peers> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `node` can take a slot now: its breaker admits it and its C4 session opens within `within_ms`. A session
+    /// that cannot be opened is charged to the peer's breaker, as a failed stage is.
+    fn reachable(&self, node: NodeId, within_ms: u64) -> bool {
+        let now = self.now_ms();
+        let mut g = self.peers();
+        let Peers { connector, health } = &mut *g;
+        if !health.eligible(&node, now) {
+            return false;
+        }
+        match connector.session(node, within_ms) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(peer = ?node, error = ?e, "S4.32 S5: a peer slot's C4 session cannot be opened");
+                if let Some(t) = health.on_failure(&node, now) {
+                    tracing::warn!(peer = ?node, transition = ?t, "C4 peer breaker transition");
+                }
+                false
+            }
+        }
+    }
+}
+
+/// One peer slot of a copied PUT, fixed at the W1 pin.
+#[derive(Clone, Copy, Debug)]
+struct PeerSlot {
+    index: u8,
+    node: NodeId,
+    pool: DriveId,
+    allocation: [u8; 16],
+}
+
+/// One copied PUT's peer side: its slots, the token's facts, and the stages it holds.
+pub(crate) struct PeerPut {
+    copier: Arc<Copier>,
+    ctx: Arc<RequestContext>,
+    commit: CommitId,
+    scope: PeerScope,
+    placement_generation: u64,
+    topology_generation: u64,
+    /// The placement as re-placed at the W1 pin: what [`Self::w6`] holds the copies to.
+    placement: ResolvedPlacement,
+    slots: Vec<PeerSlot>,
+    /// `(node, stage)` of every stage a target answered with a receipt.
+    held: Mutex<Vec<(NodeId, [u8; 16])>>,
+    /// A peer stage failed (the PUT is then answered retryable).
+    failed: AtomicBool,
+    started: Instant,
+}
+
+impl PeerPut {
+    /// What is left of this PUT's C4 budget.
+    fn left_ms(&self) -> u64 {
+        let spent = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.copier.put_budget_ms.saturating_sub(spent)
+    }
+
+    /// Whether a peer stage of this PUT failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// The placement the copies are held to (re-placed at the W1 pin).
+    pub(crate) fn placement(&self) -> &ResolvedPlacement {
+        &self.placement
+    }
+
+    /// The `(node, stage)` of every stage this PUT holds.
+    pub(crate) fn held(&self) -> Vec<(NodeId, [u8; 16])> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn mint(&self, m: &MintFor<'_>, slot: &PeerSlot, ids: &[RecordId]) -> Option<Minted> {
+        // SEAM-14 INV-AUZ-34: the token's holder is the session's VERIFIED peer, the slot's node, never another
+        let target = m.replica_target?;
+        if target.service.node != m.node || m.node != slot.node {
+            return None;
+        }
+        let allocation = AllocationId::from_bytes(slot.allocation).ok()?;
+        let placement = PlacementGeneration::new(self.placement_generation)?;
+        let stage_id = random16()?;
+        let capability_id = ScopedCapabilityId::from_bytes(random16()?).ok()?;
+        let issued = issue_replica_write(
+            &ReplicaWriteIssue {
+                ctx: &self.ctx,
+                commit_id: self.commit,
+                allocation,
+                placement,
+                record_ids: ids,
+                target,
+                issuer: self.copier.issuer,
+                issued_at_ms: 0,
+                ttl_ms: None,
+            },
+            capability_id,
+            m.cap_key,
+        )
+        .ok()?;
+        Some(Minted {
+            stage_id,
+            allocation: slot.allocation,
+            capability: issued.token().to_vec(),
+        })
+    }
+
+    /// Stages `job`'s records on `slot`'s node (blocking: the caller's own thread) and answers its receipts.
+    fn stage_job(&self, slot: PeerSlot, job: WriteJob) -> WriteDone {
+        let staged: Option<Vec<pp::StagedRecord>> =
+            job.records.iter().map(staged_from_owned).collect();
+        let ids: Vec<RecordId> = job.records.iter().map(|r| r.record_id).collect();
+        let Some(staged) = staged.filter(|_| (1..=MAX_REPLICA_RECORDS).contains(&ids.len())) else {
+            tracing::error!(
+                records = ids.len(),
+                "S4.32 S5: a copy job has no wire form (an empty record, or more records than one token binds)"
+            );
+            self.failed.store(true, Ordering::Release);
+            return refused(job, err::ERR_INTERNAL);
+        };
+        // the slot at its own index; the slots before it are the PUT's other copies, never staged here
+        let mut targets: Vec<CopyTarget> = (0..slot.index)
+            .map(|i| CopyTarget::Local([0xF0 ^ i; 16]))
+            .collect();
+        targets.push(CopyTarget::Peer(slot.node));
+        let Ok(mut plan) = PeerPlan::new(self.copier.me, &targets) else {
+            self.failed.store(true, Ordering::Release);
+            return refused(job, err::ERR_INTERNAL);
+        };
+        let outcome = {
+            let mut g = self.copier.peers();
+            let Peers { connector, health } = &mut *g;
+            let copier = &self.copier;
+            let mut now = || copier.now_ms();
+            let mut mint = |m: &MintFor<'_>| self.mint(m, &slot, &ids);
+            // no re-place mid-PUT (module doc): the slot's pool is fixed, so no eligible peer is offered
+            stage_peer_slots(
+                &mut plan,
+                &[],
+                health,
+                &mut now,
+                connector.as_mut(),
+                &mut mint,
+                &SlotRequest {
+                    scope: &self.scope,
+                    placement_generation: self.placement_generation,
+                    topology_generation: self.topology_generation,
+                    records: &staged,
+                    put_deadline_ms: self.left_ms(),
+                },
+            )
+        };
+        match outcome.into_iter().next() {
+            Some(SlotOutcome::Held { node, receipt, .. }) => {
+                let stage = <[u8; 16]>::try_from(receipt.stage_id.as_slice()).unwrap_or([0; 16]);
+                self.held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((node, stage));
+                // SEAM-08 INV-RPC-31: the target's own SEAM-04 receipts, carried unchanged; each names the slot's node
+                let receipts: Option<Vec<DurabilityReceipt>> = receipt
+                    .receipts
+                    .iter()
+                    .map(|w| {
+                        receipt_from_wire(w)
+                            .map(|(d, _)| d)
+                            .filter(|d| d.node == slot.node)
+                    })
+                    .collect();
+                match receipts {
+                    Some(r) if r.len() == ids.len() => {
+                        COPIES_PLACED.fetch_add(1, Ordering::Relaxed);
+                        WriteDone {
+                            receipts: Ok(r),
+                            payloads: job.records.into_iter().map(|r| r.payload).collect(),
+                        }
+                    }
+                    _ => {
+                        tracing::error!(
+                            peer = ?slot.node,
+                            "S4.32 S5: a peer's receipts do not decode or name another node; no copy is counted"
+                        );
+                        self.failed.store(true, Ordering::Release);
+                        refused(job, io::IO_ADMISSION_REJECTED)
+                    }
+                }
+            }
+            Some(SlotOutcome::Failed { error, .. }) => {
+                tracing::warn!(
+                    peer = ?slot.node,
+                    slot = slot.index,
+                    error = ?error,
+                    "S4.32 S5: a peer copy failed; the PUT is refused retryable, never acked with fewer copies"
+                );
+                self.failed.store(true, Ordering::Release);
+                refused(job, io::IO_ADMISSION_REJECTED)
+            }
+            None => {
+                self.failed.store(true, Ordering::Release);
+                refused(job, err::ERR_INTERNAL)
+            }
+        }
+    }
+
+    /// Abandons every stage this PUT holds (a PUT that did not commit), inside what is left of its budget; with none
+    /// left the records stay orphans under the expired staging lease (SEAM-05 §3.25).
+    pub(crate) fn abandon_all(&self) {
+        let held: Vec<_> =
+            core::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner));
+        if held.is_empty() {
+            return;
+        }
+        let left = self.left_ms();
+        if left == 0 {
+            tracing::warn!(
+                stages = held.len(),
+                "S4.32 S5: the PUT's budget has passed; its peer stages stay orphans for the reclaimer"
+            );
+            return;
+        }
+        let mut g = self.copier.peers();
+        for (node, stage) in held {
+            match g.connector.session(node, left) {
+                Ok(call) => abandon(call, &self.scope, stage, left),
+                Err(e) => tracing::warn!(
+                    peer = ?node,
+                    error = ?e,
+                    "S4.32 S5: a peer stage cannot be abandoned (no session); its records stay orphans for the \
+                     reclaimer"
+                ),
+            }
+        }
+    }
+
+    /// The W6 re-check (DESIGN §3.5 rule 2) over each record's receipt and its copies, against `view` read again:
+    /// every record held on exactly the placement's slots (as re-placed), the layout's own per-server cap, distinct
+    /// pools and as many servers as placed. No view refuses (fail closed).
+    ///
+    /// # Errors
+    /// The first record's [`W6Refusal`].
+    pub(crate) fn w6(
+        &self,
+        view: Option<W1View>,
+        receipts: &[DurabilityReceipt],
+        copies: Option<&CopyRows>,
+    ) -> Result<(), W6Refusal> {
+        let Some(view) = view else {
+            return Err(W6Refusal::NotMember);
+        };
+        for r in receipts {
+            let mut held = vec![(r.node, r.locator.pool_id)];
+            if let Some(c) = copies {
+                held.extend(
+                    c.of(&r.record_id)
+                        .iter()
+                        .map(|c| (c.node, c.locator.pool_id)),
+                );
+            }
+            self.placement.recheck(&view.snapshot, &held)?;
+        }
+        Ok(())
+    }
+}
+
+/// A copied PUT's pools: the node's own drives, and one synthetic pool per peer slot (its ID the peer's own pool).
+pub(crate) struct PeerDrives<'a> {
+    local: &'a dyn DynDriveIo,
+    ids: Vec<DriveId>,
+    put: Arc<PeerPut>,
+}
+
+impl PeerDrives<'_> {
+    /// The PUT's peer side.
+    pub(crate) fn put(&self) -> &Arc<PeerPut> {
+        &self.put
+    }
+}
+
+impl DynDriveIo for PeerDrives<'_> {
+    fn pool_ids(&self) -> &[DriveId] {
+        &self.ids
+    }
+
+    fn write_job(&self, pool: DriveId, job: WriteJob) -> DriveFuture<'_> {
+        let Some(slot) = self.put.slots.iter().copied().find(|s| s.pool == pool) else {
+            return self.local.write_job(pool, job);
+        };
+        let put = Arc::clone(&self.put);
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-c4-stage".into())
+                .spawn(move || {
+                    let _ = tx.send(put.stage_job(slot, job));
+                });
+            if spawned.is_err() {
+                tracing::error!(
+                    "S4.32 S5: no thread for a peer copy job; the PUT is refused retryable"
+                );
+                return WriteDone {
+                    receipts: Err(NvStxError::builder(io::IO_ADMISSION_REJECTED)
+                        .retry_after(REFUSE_RETRY_AFTER_S * 1000)
+                        .build()),
+                    payloads: Vec::new(),
+                };
+            }
+            rx.await.unwrap_or_else(|_| WriteDone {
+                receipts: Err(NvStxError::builder(err::ERR_INTERNAL).build()),
+                payloads: Vec::new(),
+            })
+        })
+    }
+}
+
+/// The PEER scope of `ctx`'s commit `commit` (SEAM-08 §3.4): every field from the coordinator's own verified context.
+fn peer_scope(ctx: &RequestContext, commit: CommitId) -> PeerScope {
+    let s = ctx.scope();
+    let p = ctx.profile();
+    PeerScope {
+        tenant: *s.tenant.as_bytes(),
+        namespace: *s.namespace.as_bytes(),
+        profile_id: *p.profile_id.as_bytes(),
+        profile_version: p.profile_version.get(),
+        policy_generation: ctx.policy_generation().get(),
+        namespace_epoch: ctx.fencing().namespace_epoch.get(),
+        storage_format_version: u32::from(ctx.storage_format().0),
+        request_id: *ctx.request_id().as_bytes(),
+        commit_id: *commit.as_bytes(),
+        // the PUT's own trace context is not threaded to the copier in this slice: an empty W3C context
+        trace: vec![0u8; nv_stx_rpc::exec::TRACE_LEN],
+        config_generation: 1,
+    }
+}
+
+/// Why [`prepare`] refused a bound copies PUT before any byte (answered 503 with Retry-After).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopierRefusal {
+    /// A coordinator slot names a pool this node does not write the namespace on.
+    LocalPool,
+    /// A peer slot's node cannot take it and no other eligible node could (its one re-place found none, or failed).
+    NoPeer,
+    /// A peer's pool collides with another slot's.
+    PoolClash,
+    /// The placement's slots do not start with the coordinator's own copy.
+    NotTheLayout,
+}
+
+impl CopierRefusal {
+    /// The reason as log text.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalPool => "coordinator-pool-not-writable",
+            Self::NoPeer => "no-peer-for-a-slot",
+            Self::PoolClash => "two-slots-on-one-pool",
+            Self::NotTheLayout => "not-the-placed-layout",
+        }
+    }
+}
+
+/// What a copied PUT is written with: its pools for `PutSession::set_copies` (slot order, slot 0 the home pool), the
+/// [`PeerDrives`] they are written through, and the node-local copy pools beyond the home (their streams end with the
+/// PUT's).
+pub(crate) struct Prepared<'a> {
+    pub(crate) drives: PeerDrives<'a>,
+    pub(crate) pools: Vec<(DriveId, StoreScope)>,
+    pub(crate) local_extra: Vec<StoreScope>,
+}
+
+/// The cross-server copies of one PUT (commit `commit` of `ctx`, pinned at placement generation
+/// `placement_generation`) under `placement` (C3 or D2, from `view`), over this node's `local` drives and their write
+/// `scopes` (`home` the session's own). Each peer slot's node must be reachable now; one that is not is re-placed ONCE
+/// on the first eligible node of `view` that no slot holds (DESIGN §3.5), or the PUT is refused.
+///
+/// # Errors
+/// [`CopierRefusal`]: the PUT is answered 503 with Retry-After before any byte.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one PUT's W1 facts, each borrowed from route_put"
+)]
+pub(crate) fn prepare<'a>(
+    copier: &Arc<Copier>,
+    placement: &ResolvedPlacement,
+    view: &W1View,
+    ctx: &Arc<RequestContext>,
+    commit: CommitId,
+    placement_generation: u64,
+    local: &'a dyn DynDriveIo,
+    scopes: &[(DriveId, StoreScope)],
+    home: usize,
+) -> Result<Prepared<'a>, CopierRefusal> {
+    let me = copier.me;
+    let (home_pool, home_scope) = scopes.get(home).cloned().ok_or(CopierRefusal::LocalPool)?;
+    let slots = placement.slots();
+    let first = slots.first().ok_or(CopierRefusal::NotTheLayout)?;
+    if first.node != me {
+        return Err(CopierRefusal::NotTheLayout);
+    }
+    let ns = *ctx.scope();
+    // the breaker's peer set is the W4 eligible snapshot's (and the layout's own peers): a new peer starts closed
+    {
+        let mut g = copier.peers();
+        for n in view.eligible.iter().chain(slots.iter().map(|s| &s.node)) {
+            if *n != me {
+                g.health.add_peer(*n);
+            }
+        }
+    }
+    let mut effective = placement.clone();
+    let mut pools: Vec<(DriveId, StoreScope)> = vec![(home_pool, home_scope.clone())];
+    let mut local_extra = Vec::new();
+    let mut peer_slots = Vec::new();
+    // the nodes the slots hold, so a re-place never lands on one of them
+    let mut holding: Vec<NodeId> = slots.iter().map(|s| s.node).collect();
+    for s in slots.iter().skip(1) {
+        if s.node == me {
+            // a D2 copy on this node's own named pool; the layout's slot-0 pool stands in when it names the home pool
+            let want = match s.pool {
+                Some(p) if p == home_pool => first.pool.ok_or(CopierRefusal::LocalPool)?,
+                Some(p) => p,
+                None => return Err(CopierRefusal::LocalPool),
+            };
+            let scope = scopes
+                .iter()
+                .find(|(p, _)| *p == want)
+                .map(|(_, sc)| sc.clone())
+                .ok_or(CopierRefusal::LocalPool)?;
+            local_extra.push(scope.clone());
+            pools.push((want, scope));
+            continue;
+        }
+        let mut node = s.node;
+        let mut located = copier
+            .allocations
+            .locate(&node, s.pool.as_ref(), &ns)
+            .filter(|_| copier.reachable(node, copier.put_budget_ms));
+        if located.is_none() {
+            // DESIGN §3.5: the slot is re-placed ONCE, on the first eligible node no slot holds, before any byte
+            let mut plan =
+                PeerPlan::new(me, &[CopyTarget::Peer(node)]).map_err(|_| CopierRefusal::NoPeer)?;
+            let free: Vec<NodeId> = view
+                .eligible
+                .iter()
+                .copied()
+                .filter(|n| !holding.contains(n))
+                .collect();
+            let Replace::Replaced(next) = plan.replace(0, &free) else {
+                tracing::warn!(slot = s.index, peer = ?node, "S4.32 S5: a peer slot has no re-place; the PUT is refused");
+                return Err(CopierRefusal::NoPeer);
+            };
+            let server: ServerId = view
+                .snapshot
+                .node(&next)
+                .and_then(|v| v.server)
+                .ok_or(CopierRefusal::NoPeer)?;
+            tracing::warn!(slot = s.index, from = ?node, to = ?next, "S4.32 S5: a peer slot re-placed once, before any byte");
+            SLOTS_REPLACED.fetch_add(1, Ordering::Relaxed);
+            node = next;
+            located = copier
+                .allocations
+                .locate(&node, None, &ns)
+                .filter(|_| copier.reachable(node, copier.put_budget_ms));
+            let Some(l) = located else {
+                return Err(CopierRefusal::NoPeer);
+            };
+            effective = effective
+                .with_slot(s.index, node, server, Some(l.pool))
+                .ok_or(CopierRefusal::NotTheLayout)?;
+            holding.push(node);
+        }
+        let l = located.ok_or(CopierRefusal::NoPeer)?;
+        // SEAM-05 INV-IO-16: every copy on its own pool (a peer's pool ID colliding with another slot's is refused)
+        if pools.iter().any(|(p, _)| *p == l.pool) || local.pool_ids().contains(&l.pool) {
+            return Err(CopierRefusal::PoolClash);
+        }
+        let scope = StoreScope {
+            capability: home_scope.capability,
+            tenant: ns.tenant,
+            namespace: ns.namespace,
+            allocation: AllocationId::from_bytes(l.allocation)
+                .map_err(|_| CopierRefusal::NoPeer)?,
+            allocation_generation: home_scope.allocation_generation,
+            ops: StoreOps::WRITE,
+            // the target writes under its own placement epoch; this scope only names the copy's allocation
+            writer_epoch: Some(1),
+        };
+        pools.push((l.pool, scope));
+        peer_slots.push(PeerSlot {
+            index: s.index,
+            node,
+            pool: l.pool,
+            allocation: l.allocation,
+        });
+    }
+    report_coverage(&effective);
+    let mut ids: Vec<DriveId> = local.pool_ids().to_vec();
+    ids.extend(peer_slots.iter().map(|s| s.pool));
+    let put = Arc::new(PeerPut {
+        copier: Arc::clone(copier),
+        ctx: Arc::clone(ctx),
+        commit,
+        scope: peer_scope(ctx, commit),
+        placement_generation,
+        topology_generation: crate::exec::topology_generation().get(),
+        placement: effective,
+        slots: peer_slots,
+        held: Mutex::new(Vec::new()),
+        failed: AtomicBool::new(false),
+        started: Instant::now(),
+    });
+    Ok(Prepared {
+        drives: PeerDrives { local, ids, put },
+        pools,
+        local_extra,
+    })
+}
+
+/// The breaker tuning a copier starts with (the design's defaults).
+pub(crate) fn default_tuning() -> Tuning {
+    Tuning::default()
+}
