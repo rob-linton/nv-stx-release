@@ -207,11 +207,43 @@ fn a_missing_kernel_is_refused_and_scalar_always_runs() {
             assert_eq!(got.unwrap_err(), EcError::KernelUnavailable(kernel));
         }
     }
-    // no `simd-active` in a default build: the engine's own entry points stay on the scalar kernel
+    // no `simd-active` (a `--no-default-features` build, the A/B's A arm): the engine's own entry points stay on the
+    // scalar kernel
     if !cfg!(feature = "simd-active") {
         assert_eq!(Kernel::active(), Kernel::Scalar);
     }
     assert!(Kernel::best().available());
+}
+
+/// The default flip (23 November 2026, after the paired x86 + aarch64 A/B: simd-active faster at every cell on both
+/// arches): `simd-active` is a default feature, read from the manifest so the pin holds in every build of this test,
+/// and a build with it runs [`Kernel::best`], never scalar on a CPU with a SIMD kernel: NEON on aarch64, where it is
+/// mandatory, and one of gfni512, gfni256 and avx2 on an x86_64 that has one.
+#[test]
+fn a_default_build_runs_the_best_simd_kernel_neon_on_aarch64() {
+    let manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    assert!(
+        manifest
+            .lines()
+            .any(|l| l.trim() == r#"default = ["simd-active"]"#),
+        "simd-active is no longer CP-012's default feature"
+    );
+    if !cfg!(feature = "simd-active") {
+        return; // a `--no-default-features` build: the scalar half is pinned above
+    }
+    let active = Kernel::active();
+    assert_eq!(active, Kernel::best());
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(active, Kernel::Neon);
+    }
+    if cfg!(target_arch = "x86_64") && Kernel::best() != Kernel::Scalar {
+        assert!(
+            matches!(active, Kernel::Gfni512 | Kernel::Gfni256 | Kernel::Avx2),
+            "{}",
+            active.name()
+        );
+    }
 }
 
 /// The GF2P8AFFINEQB bit matrices equal klauspost's independently generated `gf2p811dMulMatrices`
