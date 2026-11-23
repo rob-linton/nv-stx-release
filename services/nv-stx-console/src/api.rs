@@ -152,6 +152,10 @@ pub(crate) struct Console {
     /// A test's clock for the create's §3.4.6 budget windows only (Unix ms; 0 reads the system clock).
     #[cfg(test)]
     pub(crate) budget_clock_ms: std::sync::atomic::AtomicU64,
+    /// A test's console-wide pending bound for the create (0 reads the 1024 constant), so the fair eviction is testable
+    /// without 1024 creates.
+    #[cfg(test)]
+    pub(crate) pending_per_console_cap: std::sync::atomic::AtomicUsize,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -261,6 +265,8 @@ impl Console {
             enrollment_budget: crate::metrics::EnrollmentBudget::default(),
             #[cfg(test)]
             budget_clock_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pending_per_console_cap: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
