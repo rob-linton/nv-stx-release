@@ -789,6 +789,18 @@ fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
             Ok(())
         }
     }
+    // a process-wide default that wants WARN (writing nowhere), so no callsite is ever cached as never enabled by a
+    // test thread that reaches it with no subscriber of its own: the rebuild below alone still raced with the other
+    // threads of this module (S4.20 P3's tests widened that window: the WARN count read 0 in parallel, 1 alone)
+    static WARN_INTEREST: std::sync::Once = std::sync::Once::new();
+    WARN_INTEREST.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+    });
     let log = Log::default();
     let w = log.clone();
     let sub = tracing_subscriber::fmt()
