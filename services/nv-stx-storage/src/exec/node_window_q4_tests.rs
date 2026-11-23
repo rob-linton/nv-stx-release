@@ -606,13 +606,16 @@ fn q90_q4b_a_put_racing_a_drop_decided_after_another_place_finished_lists_it_aga
 /// CP-017's cross-node barrier (NodeWindow field 7) and to be fresh. DENY: before any lease; a peer with no row yet
 /// (fewer advertising rows than holders); a peer row from a build before field 7; a row its writer stopped rewriting
 /// (older than LEASE at the snapshot, as when a node is rolled back to a build that cannot decode its own row); a lapsed
-/// lease. ALLOW: both nodes' rows fresh and advertising.
+/// lease. ALLOW: both nodes' rows fresh and advertising. S6.23 S2c MAJOR 1(a): the holders are the members {A, B} by
+/// NodeId (`members_advertise`, which replaced the row count `holders_advertise`), so a third node's advertising row
+/// makes up for nothing.
 #[test]
 fn c10_a_multi_node_complete_needs_every_holders_fresh_row_to_advertise_the_barrier() {
     let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
     let (a, b) = (node(&port, &clock, A), node(&port, &clock, B));
     let p = Places::default();
-    assert!(!a.holders_advertise(&ns(), 2), "no refresh, no lease");
+    let both = [[A; 16], [B; 16]];
+    assert!(!a.members_advertise(&ns(), &both), "no refresh, no lease");
     // A's first refresh creates its row, the second leases from a snapshot holding it
     a.refresh(&ns(), &p);
     a.refresh(&ns(), &p);
@@ -622,8 +625,8 @@ fn c10_a_multi_node_complete_needs_every_holders_fresh_row_to_advertise_the_barr
             != 0,
         "this build's rows advertise the barrier"
     );
-    assert!(a.holders_advertise(&ns(), 1));
-    assert!(!a.holders_advertise(&ns(), 2), "B has no row yet");
+    assert!(a.members_advertise(&ns(), &[[A; 16]]));
+    assert!(!a.members_advertise(&ns(), &both), "B has no row yet");
     // B on a build before field 7
     {
         let mut i = port.inner.lock().unwrap();
@@ -645,29 +648,29 @@ fn c10_a_multi_node_complete_needs_every_holders_fresh_row_to_advertise_the_barr
         );
     }
     a.refresh(&ns(), &p);
-    assert!(!a.holders_advertise(&ns(), 2), "an older build's row");
-    // a third node's advertising row does not make up for B's: every row must advertise
+    assert!(!a.members_advertise(&ns(), &both), "an older build's row");
+    // a third node's advertising row does not make up for B's: every member's row must advertise
     let c = node(&port, &clock, 0x0C);
     c.refresh(&ns(), &p);
     a.refresh(&ns(), &p);
     assert!(
-        !a.holders_advertise(&ns(), 2),
-        "two advertising rows beside an older build's"
+        !a.members_advertise(&ns(), &both),
+        "two advertising rows beside a member's older build's"
     );
     // B upgrades: its own refresh rewrites its row with the bit
     b.refresh(&ns(), &p);
     a.refresh(&ns(), &p);
-    assert!(a.holders_advertise(&ns(), 2));
+    assert!(a.members_advertise(&ns(), &both));
     // the lease lapses (A's tick thread stalled): fail closed
     clock.advance(LEASE + Duration::from_millis(1));
-    assert!(!a.holders_advertise(&ns(), 2), "a lapsed lease");
+    assert!(!a.members_advertise(&ns(), &both), "a lapsed lease");
     a.refresh(&ns(), &p);
-    assert!(a.holders_advertise(&ns(), 2));
+    assert!(a.members_advertise(&ns(), &both));
     // B rolled back: its row stays as written, never rewritten; past LEASE of TSO time it no longer counts
     port.inner.lock().unwrap().tso += u64::try_from(LEASE.as_millis()).unwrap() << 18;
     a.refresh(&ns(), &p);
     assert!(
-        !a.holders_advertise(&ns(), 2),
+        !a.members_advertise(&ns(), &both),
         "a row its writer stopped rewriting"
     );
 }
@@ -823,6 +826,75 @@ fn s623_m3_a_completes_one_sync_follows_the_membership_record() {
     assert!(gate(true), "ALLOW: two nodes with the barrier");
     lease.note_members(None);
     assert!(!gate(true), "DENY: the record unreadable");
+}
+
+/// S6.23 S2c MAJOR 1(a) (the row-count hole in the Complete). A bed Complete's one-sync gate
+/// (`complete_sync::one_sync_membership` over `bench_ack::holders_advertise_barrier`, as `SessionExec::complete_one_sync`
+/// calls it) with members {A, B} in the record. DENY: B has no row and D, a node that is no member (released or fenced,
+/// still alive and rewriting its row), has a fresh advertising row: the Complete is NOT one-sync (red on the row count:
+/// A's and D's rows, 2 >= 2 members, no gap). ALLOW: B's row is there too, so it is.
+#[test]
+fn s623_s2c_a_completes_one_sync_needs_every_member_by_node() {
+    use super::complete_sync::one_sync_membership;
+    use super::writer_lease::{DEFAULT_RENEW_MS, DEFAULT_TTL_MS, WriterLease};
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    const D: u8 = 0xD4;
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let p = Places::default();
+    let ack = super::bench_ack::object_meta_gate(None, true).unwrap();
+    ack.set_window(Arc::clone(&a));
+    let lease = Arc::new(WriterLease::new(
+        true,
+        NodeId::from_bytes([A; 16]).unwrap(),
+        [0xA1; 16],
+        DEFAULT_TTL_MS,
+        DEFAULT_RENEW_MS,
+    ));
+    ack.set_lease(Arc::clone(&lease));
+    let active = |n: u8| Member {
+        node: vec![n; 16],
+        state: MemberState::Active as i32,
+        instance_generation: 1,
+        protocol: 1,
+        windowless_acks: false,
+        pending_buckets: Vec::new(),
+        pending_all: false,
+        fenced_at_generation: 0,
+    };
+    lease.note_members(Some(&ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members: vec![active(A), active(B)],
+    }));
+    let gate = || {
+        one_sync_membership(
+            true,
+            super::bench_ack::holders_advertise_barrier(&ack, &ns()),
+        )
+    };
+    // D runs (its row fresh and advertising the barrier); B has no row
+    let d = node(&port, &clock, D);
+    d.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(
+        port.row(D).unwrap().features
+            & nv_stx_metadata::records::node_window::NODE_WINDOW_UPLOAD_BARRIER
+            != 0,
+        "harness: D's row advertises"
+    );
+    assert!(port.row(B).is_none(), "harness: B has no row");
+    assert!(
+        !gate(),
+        "DENY: a non-member's fresh row stood in for member B's missing one"
+    );
+    // B runs: both members' rows fresh and advertising
+    let b = node(&port, &clock, B);
+    b.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(gate(), "ALLOW: every member has a fresh advertising row");
 }
 
 /// S6.23 M1 arm C. ALLOW (the saving): a lone node under steady listed traffic (a refresh before every tick, so its

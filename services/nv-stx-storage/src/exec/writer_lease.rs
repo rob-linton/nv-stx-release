@@ -339,8 +339,9 @@ impl WriterLease {
     /// S6.23 M3 (design rev 2 §3 M3, M8 condition 3): the number of members of the ClusterMembership record that can hold
     /// a one-sync ack (Joining, Active, Draining, Declared-seeded: a seeded entry may be a process from before the
     /// protocol), at the `writer-lease` thread's last read: a snapshot. `None` before the first read, or when the last
-    /// read failed or found no record (fail closed: the caller advertises nothing). The count stays the Complete's
-    /// holder floor (`holders_advertise`); the windowed ack's coverage reads the member set ([`Self::ack_member_ids`]).
+    /// read failed or found no record (fail closed: the caller advertises nothing). A count only (the window start and
+    /// the one-sync demotion); every coverage decision (the windowed PUT's, the Complete's and, S6.23 S2c MAJOR 1(b),
+    /// the read side's holders floor) reads the member set ([`Self::ack_member_ids`]).
     pub(crate) fn ack_members(&self) -> Option<usize> {
         match self.ack_members.load(Ordering::Acquire) {
             0 => None,
@@ -349,7 +350,9 @@ impl WriterLease {
     }
 
     /// SEAM-05 INV-IO-01: (S6.23 S2c) the NodeIds of the members [`Self::ack_members`] counts, from the same read. A
-    /// SAFETY INPUT of the windowed ack's coverage (`NodeWindows::members_advertise`): every listed member must keep a
+    /// SAFETY INPUT of the one-sync coverage (`NodeWindows::members_advertise`: a windowed PUT's and, S2c MAJOR 1(a), a
+    /// multi-node Complete's) and, S2c MAJOR 1(b), of the read side's holders floor (`HolderFloor::covered`, every
+    /// OTHER listed member needs a fresh, non-departed row): every listed member must keep a
     /// fresh barrier-advertising row, and rows of nodes not listed neither cover nor un-cover. A stale set errs toward
     /// uncovered: a member that has left but is still listed needs a row it no longer writes (two-sync, safe), and a
     /// new member not yet listed is covered by the S2b rule that every start under the setting keeps and requires its
@@ -983,9 +986,9 @@ pub(crate) fn renew_and_join(
             ),
         }
     }
-    // S6.23 M3: the membership snapshot for the count (holders_advertise) and, S2c, the member set (the windowed ack's
-    // coverage); a failed read clears both (fail closed: a multi-node Complete and a windowed PUT take two-sync until
-    // the next pass reads it)
+    // S6.23 M3: the membership snapshot for the count and, S2c, the member set (the one-sync coverage of a windowed PUT
+    // and a Complete, and the read side's holders floor); a failed read clears both (fail closed: a multi-node Complete
+    // and a windowed PUT take two-sync, and a floored cross-node read waits, until the next pass reads it)
     // S6.23 M4: the same read feeds the Active check (and, M7, the protocol refusal) until this process is Active
     if let Some(j) = join {
         match j.port.read() {

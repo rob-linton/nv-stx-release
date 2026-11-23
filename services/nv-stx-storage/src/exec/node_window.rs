@@ -86,8 +86,9 @@
 //!   CP-017's cross-node barrier, which every start installs before its reclaimer spawns ([`RemoteReclaimWindows`]).
 //!   - **Rows fewer than holders** ([`HolderFloor`]): a lone product node keeps no window, so its answered,
 //!     unpublished one-sync writes are listed nowhere. On a multi-holder catalog a read is served across nodes only
-//!     while the namespace's rows cover the holders (each other catalog holder has a row; with membership on, at least
-//!     the membership's ack-capable count); otherwise it waits and is refused (retryable 503), never served stale. So a
+//!     while the namespace's rows cover the holders (each other catalog holder has a row; with membership on, S6.23
+//!     S2c, each other ack-capable member by NodeId has a fresh, non-departed row, and a non-member's row counts for
+//!     nothing); otherwise it waits and is refused (retryable 503), never served stale. So a
 //!     node that ran alone must restart on the multi-holder catalog (its start replays, then starts its window) before
 //!     a newcomer's reads of the namespace succeed; membership change handling is P3's.
 //!   - **Departed members** (nv-stx's ruling, limit L1). A product never deletes or settles another node's row. A
@@ -226,15 +227,11 @@ struct Cache {
     /// Another row at the last refresh's snapshot had never published `seen` (a pre-Q4 writer, which stamps without
     /// the handshake, or a node that has not refreshed yet): no read passes from the cache (XO ruling on review L3).
     unpublished_peer: bool,
-    /// q79 C10 (XO must-fix (1)): rows at the last refresh's snapshot that advertise CP-017's cross-node barrier
-    /// ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this node's own included (and always
-    /// counted, S6.23 M3).
-    barrier_rows: usize,
-    /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
-    /// a node rolled back to a build that cannot decode its own row).
-    barrier_gap: bool,
-    /// S6.23 S2c: the NodeIds of the rows [`Self::barrier_rows`] counts (the windowed ack's coverage is matched by
-    /// node, [`NodeWindows::members_advertise`]).
+    /// q79 C10 (XO must-fix (1)), S6.23 S2c: the NodeIds of the rows at the last refresh's snapshot that advertise
+    /// CP-017's cross-node barrier ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this
+    /// node's own included (and always, S6.23 M3), never a departed row ([`NODE_WINDOW_DEPARTED`], S2c review LOW).
+    /// The one-sync coverage (a windowed PUT's and a multi-node Complete's) is matched against it by member NodeId
+    /// ([`NodeWindows::members_advertise`]); the row count it replaced (S2c) let a non-member's row stand in.
     advertising: HashSet<[u8; 16]>,
     /// S6.23 M1: the last refresh's snapshot held no other non-departed row (this node is alone in the namespace):
     /// drained buckets linger ([`ALONE_LINGER`]) and the refresh publishes no `seen`.
@@ -462,11 +459,12 @@ impl NodeWindows {
         let _ = self.holders.set(floor);
     }
 
-    /// S6.29-P4a: whether `rows` (one namespace's, at one snapshot) cover the holders floor; always with none set.
-    fn covered(&self, rows: &[NodeWindow]) -> bool {
+    /// S6.29-P4a: whether `rows` (one namespace's, at the snapshot whose TSO is `at`) cover the holders floor; always
+    /// with none set.
+    fn covered(&self, at: u64, rows: &[NodeWindow]) -> bool {
         self.holders
             .get()
-            .is_none_or(|f| f.covered(self.node, rows))
+            .is_none_or(|f| f.covered(self.node, at, rows))
     }
 
     /// S6.23 M4 (design rev 2 §3 M4 step 3): the cross-node barrier ([`Self::hold_for`], [`Self::fast_pass`]) refuses
@@ -826,14 +824,16 @@ impl NodeWindows {
         // this process's own row counts as advertising: the barrier is this process's own (the Complete gate checks
         // `has_remote` itself), and a lone node does not rewrite an unlisting row, so its own row's freshness says
         // nothing about it
+        // SEAM-05 INV-IO-01: (S6.23 S2c review LOW) a departed row never advertises, this node's own included: its
+        // writer has left (a planned leave's rows, or a release's settle) and honours no barrier for the [`LEASE`] its
+        // last write stays fresh
         let fresh_from = c.saturating_sub(lease_in_tso());
         let advertises = |w: &NodeWindow| {
-            w.node.as_slice() == own
-                || (w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from)
+            w.features & NODE_WINDOW_DEPARTED == 0
+                && (w.node.as_slice() == own
+                    || (w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from))
         };
-        let barrier_rows = read.iter().filter(|w| advertises(w)).count();
-        let barrier_gap = barrier_rows < read.len();
-        // S6.23 S2c: the same rows by node, for the windowed ack's per-member coverage
+        // S6.23 S2c: by node, for the per-member one-sync coverage
         let advertising: HashSet<[u8; 16]> = read
             .iter()
             .filter(|w| advertises(w))
@@ -849,7 +849,7 @@ impl NodeWindows {
         let alone = !read
             .iter()
             .any(|w| w.node.as_slice() != own && w.features & NODE_WINDOW_DEPARTED == 0);
-        let short = !self.covered(&read);
+        let short = !self.covered(c, &read);
         // the cache before the publish: a writer that reads `seen >= L′` finds the listing already cached here
         {
             let mut cache = self.cache();
@@ -857,8 +857,6 @@ impl NodeWindows {
             e.short = short;
             e.others = others;
             e.unpublished_peer = unpublished_peer;
-            e.barrier_rows = barrier_rows;
-            e.barrier_gap = barrier_gap;
             e.advertising = advertising;
             e.alone = alone;
         }
@@ -966,27 +964,16 @@ impl NodeWindows {
         }
     }
 
-    /// q79 C10 (XO must-fix (1)): whether a multi-node one-sync Complete in `ns` is covered: under a live cache lease,
-    /// every row at the last refresh's snapshot advertises CP-017's cross-node barrier and was written within [`LEASE`]
-    /// of it (this node's own row always counts, S6.23 M3), and at least `holders` rows do (S6.23 M3: `holders` is the
-    /// ack-capable member count of the membership record, never the bed's `holders[]`). Fail closed: no refresh yet, a lapsed lease, a row from an older build or
-    /// a stale one, or fewer advertising rows than holders answer `false` (two-sync). No metadata call: the tick
-    /// thread's refresh fills the cache.
-    pub(crate) fn holders_advertise(&self, ns: &NamespaceScope, holders: usize) -> bool {
-        let now = self.clock.now();
-        self.cache().get(ns).is_some_and(|c| {
-            c.lease_until.is_some_and(|u| now < u) && !c.barrier_gap && c.barrier_rows >= holders
-        })
-    }
-
-    /// SEAM-05 INV-IO-01: (S6.23 S2c, the review's MED-1 and MED-2) whether a windowed one-sync ack in `ns` is covered:
-    /// under a live cache lease, EVERY node of `members` (the membership record's ack-capable members,
-    /// [`super::writer_lease::WriterLease::ack_member_ids`]) had a row at the last refresh's snapshot that advertises
-    /// CP-017's cross-node barrier and was written within [`LEASE`] of it (this node's own row counts while it is in the
-    /// snapshot, S6.23 M3). Matched by NodeId, never by count: a fresh row of a node that is not a member (released,
-    /// fenced, or never joined) cannot stand in for a member's missing one (MED-1), and a stale row of a departed
-    /// non-member un-covers nothing (MED-2). Fail closed: no refresh yet, a lapsed lease or an empty set answer `false`.
-    /// No metadata call.
+    /// SEAM-05 INV-IO-01: (S6.23 S2c, the review's MED-1 and MED-2) whether a one-sync ack in `ns` that other members'
+    /// reads must wait on is covered: a windowed PUT's (`BenchAck::windowed_covered`) and, S2c MAJOR 1(a), a multi-node
+    /// Complete's (q79 C10, `bench_ack::holders_advertise_barrier`, which counted rows until S2c). Under a live cache
+    /// lease, EVERY node of `members` (the membership record's ack-capable members,
+    /// [`super::writer_lease::WriterLease::ack_member_ids`]) had a non-departed row at the last refresh's snapshot that
+    /// advertises CP-017's cross-node barrier and was written within [`LEASE`] of it (this node's own row counts while
+    /// it is in the snapshot, S6.23 M3). Matched by NodeId, never by count: a fresh row of a node that is not a member
+    /// (released, fenced, or never joined) cannot stand in for a member's missing one (MED-1), and a stale row of a
+    /// departed non-member un-covers nothing (MED-2). Fail closed: no refresh yet, a lapsed lease or an empty set
+    /// answer `false`. No metadata call: the tick thread's refresh fills the cache.
     pub(crate) fn members_advertise(&self, ns: &NamespaceScope, members: &[[u8; 16]]) -> bool {
         let now = self.clock.now();
         !members.is_empty()
@@ -1388,6 +1375,8 @@ impl NodeWindows {
         let Ok((t_r, mut rows)) = self.port.rows(ns) else {
             return self.refused(None);
         };
+        // S6.23 S2c MAJOR 1(b): the TSO of the snapshot `rows` is, for the holders floor's freshness
+        let mut at = t_r;
         let mut waited = Duration::ZERO;
         loop {
             let holding = rows
@@ -1396,7 +1385,7 @@ impl NodeWindows {
                 .count();
             // S6.29-P4a: rows that do not cover the holders floor are not the whole namespace: a holder with no row may
             // hold an answered, unlisted write, so the read waits for its row (fail closed), never passes
-            if holding == 0 && self.covered(&rows) {
+            if holding == 0 && self.covered(at, &rows) {
                 return true;
             }
             if waited.saturating_add(ROW_PERIOD) > bound {
@@ -1405,7 +1394,7 @@ impl NodeWindows {
             sleep(ROW_PERIOD);
             waited = waited.saturating_add(ROW_PERIOD);
             match self.port.rows(ns) {
-                Ok((_, r)) => rows = r,
+                Ok((t, r)) => (at, rows) = (t, r),
                 Err(_) => return self.refused(None),
             }
         }
@@ -1562,26 +1551,56 @@ impl core::fmt::Debug for HolderFloor {
 }
 
 impl HolderFloor {
-    /// Whether `rows` (one namespace's, at one snapshot) cover the holders, as `own` sees them: with membership off,
-    /// every other catalog holder has a row; with it on, the rows of distinct other nodes plus this one number at least
-    /// [`product_holders`] (unknown: not covered). A departed row counts (its writer left with nothing pending).
-    pub(crate) fn covered(&self, own: NodeId, rows: &[NodeWindow]) -> bool {
+    /// Whether `rows` (one namespace's, at the snapshot whose TSO is `at`) cover the holders, as `own` sees them: with
+    /// membership off, every other catalog holder has a row (a departed one counts: its writer left with nothing
+    /// pending); with it on, see [`Self::members_covered`].
+    pub(crate) fn covered(&self, own: NodeId, at: u64, rows: &[NodeWindow]) -> bool {
         let own = own.as_bytes().as_slice();
-        let others: HashSet<&[u8]> = rows
-            .iter()
-            .map(|w| w.node.as_slice())
-            .filter(|n| *n != own)
-            .collect();
         match &self.lease {
-            None => self
-                .catalog
-                .iter()
-                .map(|n| n.as_bytes().as_slice())
-                .filter(|n| *n != own)
-                .all(|n| others.contains(n)),
-            Some(l) => product_holders(self.catalog.len(), Some(l))
-                .is_some_and(|n| others.len().saturating_add(1) >= n),
+            None => {
+                let others: HashSet<&[u8]> = rows
+                    .iter()
+                    .map(|w| w.node.as_slice())
+                    .filter(|n| *n != own)
+                    .collect();
+                self.catalog
+                    .iter()
+                    .map(|n| n.as_bytes().as_slice())
+                    .filter(|n| *n != own)
+                    .all(|n| others.contains(n))
+            }
+            Some(l) => Self::members_covered(l.ack_member_ids().as_deref(), own, at, rows),
         }
+    }
+
+    /// SEAM-05 INV-IO-01: (S6.23 S2c MAJOR 1(b), the read side of MED-1) membership on: covered only when EVERY OTHER
+    /// ack-capable member (`members`, by NodeId: this node's writer lease's
+    /// [`super::writer_lease::WriterLease::ack_member_ids`], the same cached record read the ack side uses, no metadata
+    /// call) has a fresh row in `rows`: not departed ([`NODE_WINDOW_DEPARTED`]: its writer has left, and a process
+    /// started after it may hold answered writes it never listed) and written within [`LEASE`] of `at` (a row its writer
+    /// stopped rewriting, such as a node restarted on a build that keeps no window). Rows of nodes that are not
+    /// members neither cover nor un-cover: a non-member's fresh row never stands in for a member with none, which the
+    /// count of distinct rows it replaced let happen. Unknown membership (`None`: no read yet, a failed read, no
+    /// ack-capable member) is not covered (fail closed: the read waits, then is refused, as when a member has no row).
+    fn members_covered(
+        members: Option<&[[u8; 16]]>,
+        own: &[u8],
+        at: u64,
+        rows: &[NodeWindow],
+    ) -> bool {
+        let Some(members) = members else {
+            return false;
+        };
+        let fresh_from = at.saturating_sub(lease_in_tso());
+        let fresh: HashSet<&[u8]> = rows
+            .iter()
+            .filter(|w| w.features & NODE_WINDOW_DEPARTED == 0 && w.s >= fresh_from)
+            .map(|w| w.node.as_slice())
+            .collect();
+        members
+            .iter()
+            .filter(|m| m.as_slice() != own)
+            .all(|m| fresh.contains(m.as_slice()))
     }
 }
 

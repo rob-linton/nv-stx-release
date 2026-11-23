@@ -1146,6 +1146,8 @@ pub(crate) async fn product_prestart(
                 // SKEW-STALE-READ (pilot review HIGH-2): one-sync off still joins the membership and gates its reads
                 let bench = crate::exec::bench_ack::product_reader_only(bench);
                 if let Some(ack) = &bench {
+                    // S6.23 S2c: its counts line is ticked by step 8's beat and written once at the stop
+                    crate::exec::bench_ack::counts_on_stop(ack);
                     // S6.28 L1: group publication, off unless the product key turns it on
                     ack.set_group_publication(cfg.object_meta_group_publication);
                     // q79 slice 3: multi-record one-sync, off unless the product key turns it on
@@ -1775,6 +1777,11 @@ async fn start_and_serve(
     // this node's reads and DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
     let bench = crate::exec::bench_ack::reader_only(bench, bed.is_some());
+    // S6.23 S2c: its counts line is ticked by step 8's beat and written once at the stop
+    #[cfg(feature = "bed-config-source")]
+    if let Some(ack) = &bench {
+        crate::exec::bench_ack::counts_on_stop(ack);
+    }
     // BENCH CEILING ONLY: the META host's ResolveRead and listing calls wait on the bench read barrier
     #[cfg(feature = "bed-config-source")]
     if let (Some(b), Some(ack)) = (&bed, &bench) {
@@ -2686,6 +2693,9 @@ async fn start_and_serve(
         },
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
+            // S6.23 S2c (XO, counter cadence): the counts line's ~10 s time tick, on this 1 s beat (no thread of its own)
+            #[cfg(feature = "data-path")]
+            crate::exec::bench_ack::counts_tick();
             // both are read every beat, so neither change is lost behind the other
             let (time_moved, feed_moved, kept_moved) =
                 (time_status.take_changed(), feed_changed(), kept_changed());
@@ -2711,6 +2721,10 @@ async fn start_and_serve(
     // start keeps them too; a single-holder one keeps none)
     #[cfg(feature = "data-path")]
     let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
+    // S6.23 S2c (XO, counter cadence): the counts line once more, after the planned leave let the pending one-sync
+    // publications land (the only drain the stop has), so a run kit's final read of it is exact
+    #[cfg(feature = "data-path")]
+    let _ = crate::exec::bench_ack::counts_at_stop();
     // S3.4 (SEAM-25 owner condition (b)): the product binding resolver's supervisors are stopped and joined before the
     // final seal, so no binding call counts after it
     #[cfg(feature = "data-path")]

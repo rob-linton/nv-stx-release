@@ -298,6 +298,45 @@ impl State {
     }
 }
 
+/// S6.23 S2c (XO, counter cadence): the longest the counts line goes unwritten while a counter changed
+/// ([`BenchAck::counts_tick`]), so a run kit's last read of it is at most this stale while storage runs, and exact at a
+/// clean stop ([`counts_at_stop`]).
+pub(crate) const COUNTS_TICK: Duration = Duration::from_secs(10);
+
+/// S6.23 S2c: the last write of the counts line ([`BenchAck::log_counts`]): when, and the counts it carried (`None`:
+/// never written, read as all zero).
+#[derive(Debug, Default)]
+struct CountsMark {
+    at: Option<Instant>,
+    counts: Option<Vec<u64>>,
+}
+
+/// S6.23 S2c: the process's BenchAck whose counts line the 1 s step-8 beat ticks ([`counts_tick`]) and the clean stop
+/// writes once ([`counts_at_stop`]), set by the start ([`counts_on_stop`]). Weak: the start's holders own it.
+static COUNTS_AT_STOP: std::sync::OnceLock<std::sync::Weak<BenchAck>> = std::sync::OnceLock::new();
+
+/// S6.23 S2c: names `ack` as the process's counted BenchAck (the first call wins; a process serves one start).
+pub(crate) fn counts_on_stop(ack: &Arc<BenchAck>) {
+    let _ = COUNTS_AT_STOP.set(Arc::downgrade(ack));
+}
+
+/// S6.23 S2c: the step-8 beat's [`BenchAck::counts_tick`] on the process's counted BenchAck (none set: nothing).
+pub(crate) fn counts_tick() {
+    if let Some(ack) = COUNTS_AT_STOP.get().and_then(std::sync::Weak::upgrade) {
+        ack.counts_tick(Instant::now());
+    }
+}
+
+/// S6.23 S2c: the clean stop's final counts line (step 9, after the planned leave let the pending publications land),
+/// written whatever changed, so a run kit's final read is exact; `false` when no BenchAck was counted.
+pub(crate) fn counts_at_stop() -> bool {
+    let Some(ack) = COUNTS_AT_STOP.get().and_then(std::sync::Weak::upgrade) else {
+        return false;
+    };
+    ack.log_counts();
+    true
+}
+
 /// The process's background publications (one per active start).
 #[derive(Debug, Default)]
 pub(crate) struct BenchAck {
@@ -390,6 +429,9 @@ pub(crate) struct BenchAck {
     /// S6.23 S2c: writes answered through the windowed route ([`Self::windowed_acked`]), so a run tells 0-of-N from
     /// N-of-N.
     windowed_acks: AtomicU64,
+    /// S6.23 S2c (XO, counter cadence): when the counts line was last written and the counts it carried
+    /// ([`Self::counts_tick`]).
+    counts_mark: Mutex<CountsMark>,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -1823,6 +1865,16 @@ impl BenchAck {
     /// for it nor (a departed node's stale row) blocks the namespace for good. `false` with no window, no lease or no
     /// record read (fail closed).
     pub(crate) fn windowed_covered(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        self.members_cover(scope)
+    }
+
+    /// SEAM-05 INV-IO-01: (S6.23 S2c) the member-keyed one-sync coverage of `scope` both the windowed PUT
+    /// ([`Self::windowed_covered`]) and, S2c MAJOR 1(a), a multi-node Complete ([`holders_advertise_barrier`]) are
+    /// answered on: every ack-capable member of this node's cached membership read
+    /// (`super::writer_lease::WriterLease::ack_member_ids`) has a fresh, non-departed, barrier-advertising row
+    /// (`super::node_window::NodeWindows::members_advertise`); rows of non-members count for nothing. `false` with no
+    /// window, no lease or no record read (fail closed).
+    fn members_cover(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         let Some(members) = self.lease.get().and_then(|l| l.ack_member_ids()) else {
             return false;
         };
@@ -2385,9 +2437,82 @@ impl BenchAck {
             .load(Ordering::Relaxed)
     }
 
+    /// The cumulative counts the counts line carries, in its order ([`Self::log_counts`]; the lag's quantiles move only
+    /// with its `lag_n`), for [`Self::counts_tick`]'s change test.
+    fn line_counts(&self) -> Vec<u64> {
+        vec![
+            self.published.load(Ordering::Relaxed),
+            self.lost.load(Ordering::Relaxed),
+            self.fallbacks.load(Ordering::Relaxed),
+            self.lag.count(),
+            self.answered_publications_superseded
+                .load(Ordering::Relaxed),
+            self.pre_tso.load(Ordering::Relaxed),
+            self.locked.load(Ordering::Relaxed),
+            self.answered_publications_lock_refused
+                .load(Ordering::Relaxed),
+            self.versioned_two_sync.load(Ordering::Relaxed),
+            self.answered_versioned_kept.load(Ordering::Relaxed),
+            ORPHANED_PARTS.load(Ordering::Relaxed),
+            self.no_lease_two_sync.load(Ordering::Relaxed),
+            self.unlisted_two_sync.load(Ordering::Relaxed),
+            self.windowed_acks.load(Ordering::Relaxed),
+            self.uncovered_two_sync.load(Ordering::Relaxed),
+            self.ack_mode_two_sync_count(),
+            self.too_few_holders_two_sync_count(),
+            self.versioned_holders_two_sync_count(),
+            self.bound_versioned_at_commit_count(),
+            self.groups.grouped.load(Ordering::Relaxed),
+            self.groups.groups.load(Ordering::Relaxed),
+        ]
+    }
+
+    /// S6.23 S2c (XO, counter cadence): the time tick of the counts line, beside its event triggers (every 100th
+    /// publication, the first and every 100th of each two-sync fallback): writes the line when some count changed since
+    /// its last write and that write is at least [`COUNTS_TICK`] before `now` (never written: at once). `true` when it
+    /// wrote. Called every second by storage's step-8 beat ([`counts_tick`]); no thread of its own.
+    pub(crate) fn counts_tick(&self, now: Instant) -> bool {
+        {
+            let mark = self
+                .counts_mark
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if mark
+                .at
+                .is_some_and(|t| now.saturating_duration_since(t) < COUNTS_TICK)
+            {
+                return false;
+            }
+            let counts = self.line_counts();
+            let changed = mark
+                .counts
+                .as_ref()
+                .map_or_else(|| counts.iter().any(|c| *c != 0), |last| *last != counts);
+            if !changed {
+                return false;
+            }
+        }
+        self.log_counts_at(now);
+        true
+    }
+
     /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path, superseded
     /// after the answer, pre-TSO, locked keys taken two-sync, lock-refused after the answer).
     pub(crate) fn log_counts(&self) {
+        self.log_counts_at(Instant::now());
+    }
+
+    /// [`Self::log_counts`], noting `now` and the counts written as the line's last write ([`Self::counts_tick`]). The
+    /// counts are read before the line, so a change while it is written is written again at the next tick.
+    fn log_counts_at(&self, now: Instant) {
+        let counts = self.line_counts();
+        *self
+            .counts_mark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = CountsMark {
+            at: Some(now),
+            counts: Some(counts),
+        };
         tracing::info!(
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
@@ -3363,24 +3488,21 @@ pub(crate) fn cross_node_barrier_within(
 }
 
 /// q79 C10 (XO must-fix (1)): whether every member that can hold a one-sync ack advertises CP-017's cross-node barrier
-/// in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). S6.23 M3 (design rev 2
-/// §3 M3, M8 condition 3): the threshold is the ack-capable member count of the ClusterMembership record, from the
-/// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
-/// never `holders[]`. `false` without a window of this node's own, or without a lease or a readable record (fail
-/// closed: two-sync). S6.29-P4c: a multi-holder product start's rows advertise the barrier too (every start installs
-/// it); its Complete still takes two-sync unless `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
+/// in a fresh NodeWindow row of `scope`. S6.23 M3 (design rev 2 §3 M3, M8 condition 3): the members are those of the
+/// ClusterMembership record, from the snapshot the `writer-lease` thread caches, never `holders[]`. SEAM-05 INV-IO-01:
+/// (S6.23 S2c MAJOR 1(a)) matched by member NodeId ([`BenchAck::members_cover`], the windowed PUT's coverage), never by
+/// a row count: a non-member's fresh row (a released or fenced node still writing) never stands in for a member with
+/// none, and a non-member's stale or older-build row un-covers nothing. `false` without a window of this node's own, or
+/// without a lease or a readable record (fail closed: two-sync). S6.29-P4c: a multi-holder product start's rows
+/// advertise the barrier too (every start installs it); its Complete still takes two-sync unless
+/// `product_cluster_one_sync_ready` (`complete_sync::complete_window`).
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
 ) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
-        let Some(members) = ack.lease.get().and_then(|l| l.ack_members()) else {
-            return false;
-        };
-        ack.window
-            .get()
-            .is_some_and(|w| w.holders_advertise(scope, members))
+        ack.members_cover(scope)
     }
     #[cfg(not(feature = "bed-config-source"))]
     {

@@ -511,39 +511,42 @@ fn p4a_rows_fewer_than_holders_refuse_the_read() {
 }
 
 /// The floor itself. Membership off: every other catalog holder needs a row (a stale row of a node outside the catalog
-/// does not stand in for a missing holder). Membership on: the rows of distinct other nodes plus this one number at
-/// least the record's ack-capable count, and an unknown count is never covered.
+/// does not stand in for a missing holder). Membership on (S6.23 S2c: by member NodeId): every other ack-capable member
+/// of the record has a fresh row, and an unknown membership is never covered. Rows at a snapshot of TSO 1 (all fresh).
 #[test]
 fn p4a_holder_floor_covers_only_whole_namespaces() {
     let off = HolderFloor {
         catalog: vec![id(A), id(B)],
         lease: None,
     };
-    assert!(!off.covered(id(B), &[]));
-    assert!(!off.covered(id(B), &[empty_row(B, 1)]));
+    assert!(!off.covered(id(B), 1, &[]));
+    assert!(!off.covered(id(B), 1, &[empty_row(B, 1)]));
     assert!(
-        !off.covered(id(B), &[empty_row(B, 1), empty_row(0xC3, 1)]),
+        !off.covered(id(B), 1, &[empty_row(B, 1), empty_row(0xC3, 1)]),
         "an outsider's row"
     );
-    assert!(off.covered(id(B), &[empty_row(A, 1)]));
+    assert!(off.covered(id(B), 1, &[empty_row(A, 1)]));
     let lease = Arc::new(WriterLease::new(true, id(B), [7; 16], 20_000, 5_000));
     let on = HolderFloor {
         catalog: vec![id(B)],
         lease: Some(Arc::clone(&lease)),
     };
     assert!(
-        !on.covered(id(B), &[empty_row(A, 1)]),
-        "DENY: count unknown"
+        !on.covered(id(B), 1, &[empty_row(A, 1)]),
+        "DENY: membership unknown"
     );
     lease.note_members(Some(&record(vec![
         (A, MemberState::Joining),
         (B, MemberState::Joining),
     ])));
-    assert!(!on.covered(id(B), &[empty_row(B, 1)]), "DENY: A has no row");
-    assert!(on.covered(id(B), &[empty_row(A, 1), empty_row(B, 1)]));
+    assert!(
+        !on.covered(id(B), 1, &[empty_row(B, 1)]),
+        "DENY: A has no row"
+    );
+    assert!(on.covered(id(B), 1, &[empty_row(A, 1), empty_row(B, 1)]));
     lease.note_members(None);
     assert!(
-        !on.covered(id(B), &[empty_row(A, 1)]),
+        !on.covered(id(B), 1, &[empty_row(A, 1)]),
         "DENY: a failed read is not fewer holders"
     );
 }
@@ -2120,10 +2123,8 @@ fn s623_s2c_deny_a_non_member_row_never_stands_in_for_a_member_without_one() {
     port.put(&ns(), d);
     s623_refresh(&[&a]);
     let w = a.window.as_ref().unwrap();
-    assert!(
-        w.holders_advertise(&ns(), 2),
-        "the defect's oracle: the row count alone says covered"
-    );
+    // (the defect's oracle, `holders_advertise(&ns(), 2)` = covered on the row count alone, went with the count: S2c
+    // MAJOR 1(a) moved its last caller, the Complete, to the member set)
     assert!(
         !w.members_advertise(&ns(), &[[A; 16], [B; 16]]),
         "B has no row"
@@ -2176,10 +2177,8 @@ fn s623_s2c_allow_a_departed_non_member_stale_row_does_not_uncover_the_members()
     port.put(&ns(), d);
     s623_refresh(&[&a, &b]);
     let w = a.window.as_ref().unwrap();
-    assert!(
-        !w.holders_advertise(&ns(), 2),
-        "the defect's oracle: the stale row is a gap to the row count"
-    );
+    // (the defect's oracle, `!holders_advertise(&ns(), 2)` = the stale row a gap to the row count, went with the count:
+    // S2c MAJOR 1(a))
     assert!(w.members_advertise(&ns(), &[[A; 16], [B; 16]]));
     let before = a.ack.uncovered_count();
     let t = a
@@ -2234,4 +2233,247 @@ fn s623_s2c_the_counts_line_carries_both_windowed_fields() {
         "ifpending.ticket.is_windowed(){pending.ack.windowed_acked();}",
     );
     assert!(recv < counted && counted - recv < 80, "counted on receipt");
+}
+
+/// S6.23 S2c MAJOR 1(b): A's membership-on holders floor over the record's members {A, B}, A's own lease the source.
+fn s623_s2c_floor() -> HolderFloor {
+    let lease = Arc::new(WriterLease::new(true, id(A), [7; 16], 20_000, 5_000));
+    lease.note_members(Some(&record(vec![
+        (A, MemberState::Active),
+        (B, MemberState::Active),
+    ])));
+    HolderFloor {
+        catalog: vec![id(A), id(B)],
+        lease: Some(lease),
+    }
+}
+
+/// S6.23 S2c MAJOR 1(b) DENY (the read side of MED-1). Members {A, B}; B has no row and D, a node that is no member
+/// (released or fenced, still alive and rewriting its row), has a fresh one. The floor counted distinct other rows
+/// (D's: 1 + 1 >= 2 members, covered), so A served a cross-node read past B's answered, unlisted writes. By member
+/// NodeId: not covered, from the cache and through the barrier alike (the read waits, then is refused, retryable).
+/// Neither does B's row cover while it is departed or stale (its writer left or stopped rewriting it).
+#[test]
+fn s623_s2c_deny_a_non_member_row_never_covers_the_read_floor() {
+    let floor = s623_s2c_floor();
+    let d = empty_row(D, 1000);
+    assert!(
+        !floor.covered(id(A), 1000, &[empty_row(A, 1000), d.clone()]),
+        "DENY: D's row stood in for member B's missing one"
+    );
+    let mut gone = empty_row(B, 1000);
+    gone.features = nv_stx_metadata::records::node_window::NODE_WINDOW_DEPARTED;
+    assert!(
+        !floor.covered(id(A), 1000, &[empty_row(A, 1000), gone, d.clone()]),
+        "DENY: B's only row is departed"
+    );
+    let lease_tso = u64::try_from(super::node_window::LEASE.as_millis()).unwrap() << 18;
+    let at = 3 * lease_tso;
+    assert!(
+        !floor.covered(
+            id(A),
+            at,
+            &[empty_row(A, at), empty_row(B, 1), empty_row(D, at)]
+        ),
+        "DENY: B's row is stale"
+    );
+    // end to end: A's cache and its barrier
+    let port = Arc::new(Rows::default());
+    port.put(&ns(), empty_row(A, 900));
+    port.put(&ns(), d);
+    let w = NodeWindows::new(id(A), Arc::clone(&port) as _);
+    w.require_holders(floor);
+    w.ready();
+    w.refresh(&ns(), &NoPlaces);
+    assert!(
+        !w.fast_pass(&ns(), bucket()),
+        "DENY: no cache pass on D's row"
+    );
+    let none = |_: Duration| {};
+    assert!(
+        !w.hold_for(&ns(), bucket(), Duration::from_millis(300), &none),
+        "DENY: the read is refused, never served past B"
+    );
+    assert_eq!(w.refusal_count(), 1);
+}
+
+/// S6.23 S2c MAJOR 1(b) ALLOW: every other member (B) has a fresh row, so the floor is covered whatever a non-member's
+/// row says (D's, fresh or stale) and whether or not this node's own row is in the snapshot; the cross-node read is
+/// served from the cache and through the barrier.
+#[test]
+fn s623_s2c_allow_every_other_members_fresh_row_covers_the_read_floor() {
+    let floor = s623_s2c_floor();
+    assert!(floor.covered(
+        id(A),
+        1000,
+        &[empty_row(A, 1000), empty_row(B, 1000), empty_row(D, 1000)]
+    ));
+    assert!(
+        floor.covered(id(A), 1000, &[empty_row(B, 1000)]),
+        "this node's own row is not needed"
+    );
+    let lease_tso = u64::try_from(super::node_window::LEASE.as_millis()).unwrap() << 18;
+    let at = 3 * lease_tso;
+    assert!(
+        floor.covered(id(A), at, &[empty_row(B, at), empty_row(D, 1)]),
+        "a non-member's stale row un-covers nothing"
+    );
+    let port = Arc::new(Rows::default());
+    port.put(&ns(), empty_row(A, 900));
+    port.put(&ns(), empty_row(B, 950));
+    port.put(&ns(), empty_row(D, 950));
+    let w = NodeWindows::new(id(A), Arc::clone(&port) as _);
+    w.require_holders(floor);
+    w.ready();
+    w.refresh(&ns(), &NoPlaces);
+    assert!(w.fast_pass(&ns(), bucket()), "ALLOW: the cache passes");
+    let none = |_: Duration| {};
+    assert!(
+        w.hold_for(&ns(), bucket(), Duration::from_millis(300), &none),
+        "ALLOW: the barrier passes"
+    );
+    assert_eq!(w.refusal_count(), 0);
+}
+
+/// S6.23 S2c review LOW (1(c)): members {A windowed, B windowless}, and B's only row (as a planned leave or a release
+/// leaves it) is departed, fresh and advertising the barrier. A departed row advertises nothing (its writer honours no
+/// barrier any more): A's windowed PUT takes two-sync, counted. The same row not departed covers (the contrast).
+#[test]
+fn s623_s2c_a_member_whose_only_fresh_row_is_departed_does_not_cover() {
+    let map = s623_map(&[A, B]);
+    let port = Arc::new(Rows::default());
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    let b = S623Node::new(&map, B, AckMode::OneSyncWindowed, true, None, &[A, B]);
+    s623_start(&[&a, &b], 2);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_start(&[&a, &b], 1);
+    assert!(!b.ack.window_kept(), "harness: B keeps no rows");
+    let mut gone = empty_row(B, 1000);
+    gone.features =
+        NODE_WINDOW_UPLOAD_BARRIER | nv_stx_metadata::records::node_window::NODE_WINDOW_DEPARTED;
+    port.put(&ns(), gone);
+    s623_refresh(&[&a]);
+    let w = a.window.as_ref().unwrap();
+    let both = [[A; 16], [B; 16]];
+    assert!(!w.members_advertise(&ns(), &both), "DENY: B's departed row");
+    let before = a.ack.uncovered_count();
+    assert!(
+        a.put(BucketId::from_bytes([0xA9; 16]).unwrap(), b"ka")
+            .is_none(),
+        "DENY: A acked windowed on B's departed row"
+    );
+    assert_eq!(a.ack.uncovered_count(), before + 1, "counted two-sync");
+    let mut live = empty_row(B, 1000);
+    live.features = NODE_WINDOW_UPLOAD_BARRIER;
+    port.put(&ns(), live);
+    s623_refresh(&[&a]);
+    assert!(
+        w.members_advertise(&ns(), &both),
+        "the contrast: the same row not departed covers"
+    );
+}
+
+/// S6.23 S2c (XO, counter cadence): the counts line's time tick writes only when a count changed since the line's last
+/// write (whatever wrote it: the tick, or an event trigger such as the first uncovered write), and at most once per
+/// `COUNTS_TICK`. (`orphaned_parts` is process-wide, and one `bench_replay_tests` test moves it: a "nothing changed"
+/// check holds while it has not moved since this test began, the only change another test can make here.)
+#[test]
+fn s623_s2c_the_counts_tick_writes_only_when_a_count_changed() {
+    use super::bench_ack::{COUNTS_TICK, ORPHANED_PARTS};
+    let orphans = || ORPHANED_PARTS.load(Ordering::Relaxed);
+    let o0 = orphans();
+    let ack = object_meta_gate(None, true).expect("on");
+    let lines = |text: &str| {
+        text.lines()
+            .filter(|l| l.starts_with("INFO ") && l.contains("BENCH CEILING counts"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // the line written (as the first publication would), then ticks at test times after it
+    ack.log_counts();
+    let t0 = Instant::now();
+    let (wrote, _) = super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 3));
+    assert!(!wrote || orphans() != o0, "DENY: nothing changed");
+    ack.windowed_acked();
+    let (wrote, text) = super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 3));
+    assert!(
+        wrote,
+        "ALLOW: a count changed, COUNTS_TICK since the last write"
+    );
+    let l = lines(&text);
+    assert_eq!(l.len(), 1);
+    assert!(l[0].contains("windowed_acks=1"), "{}", l[0]);
+    let (wrote, _) = super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 6));
+    assert!(!wrote || orphans() != o0, "DENY: nothing changed since");
+    ack.windowed_acked();
+    let (wrote, text) =
+        super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 4 - Duration::from_millis(1)));
+    assert!(
+        !wrote && lines(&text).is_empty(),
+        "changed, but within COUNTS_TICK of the last write"
+    );
+    let (wrote, text) = super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 4));
+    assert!(wrote, "ALLOW: changed, COUNTS_TICK since the last write");
+    assert!(lines(&text)[0].contains("windowed_acks=2"));
+    // an event trigger's write is a write too: unchanged since it, the tick writes nothing
+    ack.uncovered_two_sync();
+    let (wrote, _) = super::tests::captured(|| ack.counts_tick(t0 + COUNTS_TICK * 100));
+    assert!(
+        !wrote || orphans() != o0,
+        "DENY: unchanged since the uncovered write's line"
+    );
+}
+
+/// S6.23 S2c (XO, counter cadence): the clean stop writes the counts line once more, after the planned leave (the stop's
+/// only drain of pending one-sync publications) and before the broker stops; both starts (bed and product) name their
+/// BenchAck for it and for step 8's 1 s beat, which ticks it. Pinned in the source (a real stop needs the hosted start
+/// and a signal); the stop's call itself runs here on a named BenchAck, written whatever changed.
+#[test]
+fn s623_s2c_the_clean_stop_writes_the_counts_line_once_more() {
+    let raw = include_str!("../serve.rs");
+    let src: String = raw
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let leave = once(
+        &src,
+        "let_=tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;",
+    );
+    let counts = once(&src, "let_=crate::exec::bench_ack::counts_at_stop();");
+    let broker = once(&src, "ifletSome(b)=broker{b.stop();}");
+    assert!(
+        leave < counts && counts < broker,
+        "after the leave, before the broker stops"
+    );
+    assert_eq!(
+        src.matches("crate::exec::bench_ack::counts_on_stop(ack);")
+            .count(),
+        2,
+        "the bed and the product start each name theirs"
+    );
+    let beat = once(&src, "heartbeat.fetch_add(1,Ordering::Relaxed);");
+    let tick = once(&src, "crate::exec::bench_ack::counts_tick();");
+    assert!(beat < tick && tick - beat < 80, "ticked on the beat");
+    // the stop's call on a named BenchAck: the line, though nothing changed since its last write
+    let ack = object_meta_gate(None, true).expect("on");
+    ack.log_counts();
+    super::bench_ack::counts_on_stop(&ack);
+    let (wrote, text) = super::tests::captured(super::bench_ack::counts_at_stop);
+    assert!(wrote, "a BenchAck is named");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("INFO ") && l.contains("BENCH CEILING counts")),
+        "{text}"
+    );
 }
