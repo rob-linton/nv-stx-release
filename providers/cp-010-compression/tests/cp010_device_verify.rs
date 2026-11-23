@@ -5,10 +5,11 @@
 //! the decoder under test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Once};
 
 use nv_stx_cp_010_compression::{
     CodecError, DecoderChoice, DeviceFault, FrameChecks, Lz4BlockDevice, Lz4Form, SoftwareCodec,
@@ -215,10 +216,16 @@ fn deny_a_device_error_or_timeout_is_refused_and_no_byte_is_released() {
     }
 }
 
-/// A subscriber that writes each event as `LEVEL name=value ...` (values in their `Debug` form, so a `%` field shows
-/// its `Display` text and a string literal is quoted). tracing-subscriber is confined to the services (INV-WS-57).
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<String>>);
+/// The process-wide subscriber: it writes each event as `LEVEL name=value ...` (values in their `Debug` form, so a `%`
+/// field shows its `Display` text and a string literal is quoted) into the emitting thread's buffer. It is the global
+/// default, set once, because a scoped one races the other test threads' callsite registration (an event can be
+/// cached as uninteresting before the scoped subscriber exists). tracing-subscriber is confined to the services
+/// (INV-WS-57).
+struct Capture;
+
+thread_local! {
+    static CAPTURED: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 struct Fields<'a>(&'a mut String);
 
@@ -241,18 +248,22 @@ impl tracing::Subscriber for Capture {
         let mut line = event.metadata().level().to_string();
         event.record(&mut Fields(&mut line));
         line.push('\n');
-        self.0.lock().unwrap().push_str(&line);
+        CAPTURED.with(|c| c.borrow_mut().push_str(&line));
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Runs `f` under a subscriber that captures every event's text.
+/// Runs `f` and returns the text of every event it emitted on this thread.
 fn captured(f: impl FnOnce()) -> String {
-    let sub = Capture::default();
-    let text = sub.0.clone();
-    tracing::subscriber::with_default(sub, f);
-    text.lock().unwrap().clone()
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Capture)
+            .expect("harness: no other global subscriber");
+    });
+    CAPTURED.with(|c| c.borrow_mut().clear());
+    f();
+    CAPTURED.with(|c| c.take())
 }
 
 /// Each refusal is logged at WARN with the caller's locator and the device status; an honest decode logs nothing.
