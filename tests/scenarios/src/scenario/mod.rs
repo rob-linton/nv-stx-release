@@ -49,6 +49,9 @@
 //!              falsified_by = "known-invalid" }   # or "deliberate-omission"; the pair is an earlier positive step's id
 //! ```
 //!
+//! `pairing` may also be `"expired-or-revoked-vs-valid"` (S3.11): the request under an expired, revoked or fenced
+//! session or grant, paired with the same request under a valid one.
+//!
 //! With actors declared, an object's bytes are a function of `seed`, actor and key ([`object_index_for`]): the same key
 //! put by two actors has different bytes, and `same-as-put` names the latest earlier put of that key by the same actor.
 //!
@@ -68,6 +71,10 @@
 //! expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
 //! save            = { installation = "/id" }   # the answer's value at that JSON Pointer becomes `{installation}`
 //! ```
+//!
+//! A `mgmt` path is a `/v1/...` route or, in the development class only, a `/dev/v1/...` route of the PDK console's
+//! development API ([`DEV_API_PREFIX`]; S3.11, the agent-loop guard variants): the run binds that actor's management
+//! endpoint to the console, never to a card. Tier B refuses `/dev/` paths ([`tier_b_path_refusal`]).
 //!
 //! A `mgmt` step names `method`, `path` and `expect.status` (there is no default status), and never `key`, `size`,
 //! `via` or `body = "same-as-put"`; the mgmt fields are refused on an S3 step. A placeholder is `{name}`, `name` 1-64
@@ -348,6 +355,9 @@ pub const SCENARIO_V1: &str = "nv-stx.scenario.v1";
 pub const MAX_KEY_BYTES: usize = 1024;
 /// The largest single PUT a step may ask for (5 GiB, the S3 single-PUT limit).
 pub const MAX_PUT_BYTES: u64 = 5 << 30;
+/// The PDK console's development API (`/dev/v1`, SEAM-17 §3.18.5): a development-class `mgmt` step may name a route
+/// under it (S3.11, the agent-loop guard variants); tier B refuses it ([`tier_b_path_refusal`]).
+pub const DEV_API_PREFIX: &str = "/dev/v1/";
 
 /// A parsed, checked scenario.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -967,6 +977,9 @@ pub struct Negative {
 #[serde(rename_all = "kebab-case")]
 pub enum NegativePairing {
     DeniedVsPermittedSameFixture,
+    /// S3.11: a request under an expired, revoked or fenced session or grant, paired with the same request under a
+    /// valid one (the testkit's `ExpiredOrRevokedVsValid`).
+    ExpiredOrRevokedVsValid,
 }
 
 /// How a negative step is shown able to fail (never by disabling production security).
@@ -2431,10 +2444,14 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     }
     match &s.path {
         None => e.push(format!("step {n}: a mgmt step needs `path`")),
-        Some(p) if !p.starts_with("/v1/") || !p.bytes().all(|b| (0x21..=0x7e).contains(&b)) => e
-            .push(format!(
-                "step {n}: path `{p}` is not a `/v1/` route of visible ASCII"
-            )),
+        Some(p)
+            if !(p.starts_with("/v1/") || p.starts_with(DEV_API_PREFIX))
+                || !p.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            e.push(format!(
+                "step {n}: path `{p}` is not a `/v1/` route of visible ASCII nor a `{DEV_API_PREFIX}` one"
+            ))
+        }
         Some(p) => template("path", p, e),
     }
     match &s.body {

@@ -2116,6 +2116,56 @@ fn a_mgmt_negative_passes_refused_by_its_code_and_fails_when_accepted() {
     assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
 }
 
+/// S3.11: a negative step paired `expired-or-revoked-vs-valid` is recorded with the testkit's `ExpiredOrRevokedVsValid`
+/// pairing and validates; ALLOW: refused by its guard it passes; DENY: accepted it fails as a product failure.
+#[test]
+fn an_expired_or_revoked_pairing_is_recorded_as_the_testkits() {
+    let from = "pairing = \"denied-vs-permitted-same-fixture\", guard = \"permission_denied\"";
+    assert!(MGMT_SCENARIO.contains(from), "fixture drift");
+    let sc = Scenario::parse(&MGMT_SCENARIO.replacen(
+        from,
+        "pairing = \"expired-or-revoked-vs-valid\", guard = \"permission_denied\"",
+        1,
+    ))
+    .unwrap();
+    for (foreign_allowed, outcome, passed) in [
+        (false, Outcome::Pass, true),
+        (true, Outcome::ProductFailure, false),
+    ] {
+        let b = bed(Faults::default());
+        let (_, _, binding, _) = mgmt_stub(
+            &b,
+            MgmtFaults {
+                foreign_allowed,
+                ..MgmtFaults::default()
+            },
+        );
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &MGMT_VARS)));
+        assert_eq!(o.record.outcome, outcome);
+        let neg = o
+            .record
+            .assertions
+            .iter()
+            .find(|a| a.id == "foreign")
+            .unwrap();
+        assert_eq!(
+            neg.pairing,
+            Some(evidence::Pairing::ExpiredOrRevokedVsValid)
+        );
+        assert_eq!(neg.paired_positive.as_deref(), Some("own"));
+        assert_eq!(neg.passed, passed);
+        validated(
+            &o,
+            if passed {
+                "mgmt-neg-expired-refused"
+            } else {
+                "mgmt-neg-expired-accepted"
+            },
+        );
+    }
+}
+
 #[test]
 fn a_mgmt_501_is_unsupported() {
     let b = bed(Faults::default());

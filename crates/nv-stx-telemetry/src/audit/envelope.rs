@@ -371,6 +371,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STAGED, &LEAF),
+        (kinds::BAK_RESTORE_VERIFIED, &LEAF),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -407,6 +408,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::CON_DEV_SESSION_FAULT, &LEAF),
+        (kinds::CON_ENROLLMENT_KEY_CONFLICT, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
@@ -531,6 +533,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
+        Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -573,6 +576,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::ConDevSessionFault(_) => kinds::CON_DEV_SESSION_FAULT,
+        Details::ConEnrollmentKeyConflict(_) => kinds::CON_ENROLLMENT_KEY_CONFLICT,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
@@ -1854,6 +1858,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.stage_chain.len() == 32, "details.stage_chain")?;
             ensure(m.plan_digest.len() == 32, "details.plan_digest")
         }
+        Details::BakRestoreVerified(m) => {
+            // SEAM-24 INV-BAK-12: Verified at a generation >= 1 over at least one staged row, the levels bounded;
+            // identifiers and numbers only
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(m.rows >= 1, "details.rows")?;
+            ensure(m.buckets <= 1_024, "details.buckets")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -2254,6 +2268,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(c.seq >= 1, "details.seq")?;
             ensure(failpoint_name(&c.failpoint), "details.failpoint")?;
             ensure(id16(&c.node_id), "details.node_id")
+        }
+        Details::ConEnrollmentKeyConflict(c) => {
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(c.key_spki_sha256.len() == 32, "details.key_spki_sha256")?;
+            ensure(
+                matches!(
+                    (c.source_key.len(), c.source_key.first()),
+                    (5, Some(4)) | (9, Some(6))
+                ),
+                "details.source_key",
+            )
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;

@@ -1458,6 +1458,181 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
     });
 }
 
+/// CT-CON-16 (SEAM-23 INV-CON-16, §3.6.2, §3.6.3), the console half: a credential an administrator revoked never
+/// reconnects; only a fresh credential generation from a re-authorization does.
+///
+/// - DENY: after `POST …/credentials/revoke` the card's live session gets `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`, a
+///   reconnect with the same credential is 409 `CON_CREDENTIAL_REVOKED` and the record's revoked floor is 1; after the
+///   re-authorization the revoked credential (generation 1) is still refused, 409 `CON_BINDING_STALE` (RN-9: its leaf
+///   is no longer the stored one), and a HELLO naming generation 1 on the new leaf never gets past the open either.
+/// - ALLOW: the same card re-authorizes under the same `MK` (`prior_binding` naming this console and the binding
+///   generation; the real create, approve and redeem routes), the redeem issues credential generation 2, a channel
+///   under it is `200`, its HELLO at generation 2 gets a `HELLO_ACK` from this console, the session answers a PING and
+///   the views show it `connected` at generation 2.
+///
+/// The card half (a request under a revoked credential generation refused `CON_CREDENTIAL_REVOKED`, the re-authorized
+/// generation served) is `nv-stx-agent`'s `ct_con_16_…` in `mgmt/console/tests/delegation.rs`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ct_con_16_a_revoked_credential_never_reconnects_and_a_reauthorized_generation_does() {
+    use super::enroll::{get, post, val};
+    use crate::api::enroll::{CREATE_SCHEMA, POP_ALG, b64, hex, unb64};
+    use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr, redeem_digest};
+    use nv_stx_identity::node::NodeFingerprint;
+    const AUTHS: &str = "/v1/system/device-authorizations";
+    rt().block_on(async {
+        let b = bed("chan-ct-con-16").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
+        let g = 2;
+        let card = Card::new(&b.console, 0x66, g);
+        let token = b.token.as_str();
+        let http = |req: String| ask(&b.http, b.addr, req);
+        let node = card.node.to_text();
+        let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (st, s, _) = open(&old, b.addr, &card.node, g).await.unwrap();
+        assert_eq!(st, 200);
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&card, b.console_id, g, BINDING)).await;
+
+        // DENY: the administrator's revoke ends the live session; the same credential is refused from then on
+        let (st, body) = http(post(
+            &format!("/v1/system/registered-devices/{node}/credentials/revoke"),
+            Some(token),
+            &serde_json::json!({"reason": "ct-con-16"}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close())
+            .await
+            .unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (st, _, body) = open(&old, b.addr, &card.node, g).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_CREDENTIAL_REVOKED")
+        );
+        let revoked = b.console.device_for_test(&card.node);
+        assert_eq!(
+            (
+                revoked.state.as_str(),
+                revoked.credential_generation,
+                revoked.revoked_credential_floor
+            ),
+            ("revoked", 1, 1)
+        );
+
+        // ALLOW: a re-authorization of the same binding under the same MK (the create reserves nothing: floor g - 1)
+        let nonce = [0x16u8; 32];
+        let floor = g - 1;
+        let csr = enrollment_csr(
+            &*card.keys,
+            &card.node,
+            &enroll_request_digest(&nonce, floor),
+        )
+        .unwrap();
+        let identity = b.console.issuer_for_test().1;
+        let fingerprint = NodeFingerprint::compute(card.node.as_bytes(), &card.spki)
+            .unwrap()
+            .display();
+        let create = serde_json::json!({
+            "schema": CREATE_SCHEMA,
+            "request_id": "rq-ct-con-16",
+            "node_id": node,
+            "key_epoch": 1,
+            "csr_der_b64": b64(&csr, false),
+            "request_nonce_b64": b64(&nonce, false),
+            "binding_floor": floor,
+            "fingerprint": fingerprint,
+            "expected_console_identity": identity,
+            "requested_actions": ["dev", "observe"],
+            "device_hint": {"psid": "MT_0000000884", "model": "B3220"},
+            "agent": {"version": "0.1.0", "loaded_core_digest": format!("sha256:{}", "0".repeat(64)),
+                      "mode": "Development", "development_epoch": 2},
+            "prior_binding": {"console_id": b.console_id.to_text(), "console_identity": identity,
+                              "binding_generation": g},
+        });
+        let (st, body) = http(post(AUTHS, None, &create)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        assert_eq!(v["binding_generation"], g);
+        let (dz, dc) = (
+            v["device_authorization_id"].as_str().unwrap().to_owned(),
+            v["device_code"].as_str().unwrap().to_owned(),
+        );
+        let (st, body) = http(get(&format!("{AUTHS}/{dz}"), Some(token))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let nonce_sha256 =
+            hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &nonce).as_ref());
+        let approval = serde_json::json!({"expected_fingerprint": fingerprint,
+            "expected_request_nonce_sha256": nonce_sha256, "delegated_actions": ["observe"], "reason": "ct-con-16"});
+        let (st, body) = http(post(&format!("{AUTHS}/{dz}/approve"), Some(token), &approval))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let dz_bytes = nv_stx_types::id::DeviceAuthorizationId::parse_text(&dz).unwrap();
+        let sig = card
+            .keys
+            .sign(MK_KEY_NAME, &redeem_digest(dz_bytes.as_bytes(), &nonce, 1))
+            .unwrap();
+        let redeem = serde_json::json!({"device_code": dc, "poll_seq": 1,
+            "pop": {"alg": POP_ALG, "sig_b64": b64(&sig, false)}});
+        let (st, body) = http(post(&format!("{AUTHS}/{dz}/redeem"), None, &redeem))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let r = val(&body);
+        assert_eq!(r["credential_generation"], 2, "{body}");
+        let new_chain: Vec<CertificateDer<'static>> = r["credential_chain_der_b64"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| CertificateDer::from(unb64(c.as_str().unwrap(), false).unwrap()))
+            .collect();
+        let reauthorized = b.console.device_for_test(&card.node);
+        assert_eq!(
+            (
+                reauthorized.state.as_str(),
+                reauthorized.binding_generation,
+                reauthorized.credential_generation,
+                reauthorized.revoked_credential_floor
+            ),
+            ("registered", g, 2, 1)
+        );
+
+        // DENY (after the re-authorization): the revoked generation-1 credential still never reconnects, and the new
+        // leaf naming generation 1 is refused too; nothing of either is recorded
+        let (st, _, body) = open(&old, b.addr, &card.node, g).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_BINDING_STALE"));
+        let new = h2_client(&b.server_cert, card.certified(new_chain));
+        let (st, _, body) = open_cg(&new, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_BINDING_STALE"));
+        assert_eq!(b.console.device_for_test(&card.node), reauthorized);
+
+        // ALLOW: the fresh generation connects; its HELLO is accepted and the session is live
+        let (st, s, body) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 2)).await;
+        assert_eq!(
+            (ack.console_id, ack.binding_generation.get()),
+            (b.console_id, g)
+        );
+        s.send(FrameType::Ping, b"ctcon-16");
+        let (fh, _) = s.next_non_ping().await.expect("PONG");
+        assert_eq!(fh.frame_type, FrameType::Pong);
+        await_state(&b.http, b.addr, token, &card.node, "connected").await;
+        let (item, entry) = views(&b.http, b.addr, token, &card.node).await;
+        assert_eq!(
+            (
+                &item["credential_generation"],
+                &entry["credential_generation"]
+            ),
+            (&serde_json::json!(2), &serde_json::json!(2))
+        );
+    });
+}
+
 /// WP-D1-01 T5b: the console's own REQUEST on its odd stream, and its RESPONSE on the same stream.
 impl Session {
     /// The console's next frame that is not a PING: it must be a `con.delegation.update` REQUEST on an odd stream.

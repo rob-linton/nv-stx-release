@@ -1883,6 +1883,7 @@ fn step_assertion(r: &StepReport, s: &Step) -> Option<AssertionRecord> {
                 NegativePairing::DeniedVsPermittedSameFixture => {
                     Pairing::DeniedVsPermittedSameFixture
                 }
+                NegativePairing::ExpiredOrRevokedVsValid => Pairing::ExpiredOrRevokedVsValid,
             }),
             // the paired step's `id` is its assertion ID (`Step::assertion_id`)
             paired_positive: Some(neg.paired_positive.clone()),

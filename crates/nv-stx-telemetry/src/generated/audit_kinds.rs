@@ -301,6 +301,9 @@ pub const BAK_RESTORE_STARTED: u32 = 0x0009_000E;
 /// `bak.restore.staged` (owner SEAM-24).
 pub const BAK_RESTORE_STAGED: u32 = 0x0009_000F;
 
+/// `bak.restore.verified` (owner SEAM-24).
+pub const BAK_RESTORE_VERIFIED: u32 = 0x0009_0010;
+
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
 
@@ -423,6 +426,9 @@ pub const CON_DEV_SESSION_FAULT: u32 = 0x000B_0022;
 
 /// `con.binding.reauth_requested` (owner SEAM-23).
 pub const CON_BINDING_REAUTH_REQUESTED: u32 = 0x000B_0023;
+
+/// `con.enrollment.key_conflict` (owner SEAM-23).
+pub const CON_ENROLLMENT_KEY_CONFLICT: u32 = 0x000B_0024;
 
 /// `tel.audit.reserve_tier_changed` (owner SEAM-18).
 pub const TEL_AUDIT_RESERVE_TIER_CHANGED: u32 = 0x000C_0001;
@@ -1358,6 +1364,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-24",
     },
     KindRow {
+        code: BAK_RESTORE_VERIFIED,
+        name: "bak.restore.verified",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreVerified",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
         code: DEP_CORE_ENABLED,
         name: "dep.core.enabled",
         streams: &[Stream::Node],
@@ -1723,6 +1738,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-23",
+    },
+    KindRow {
+        code: CON_ENROLLMENT_KEY_CONFLICT,
+        name: "con.enrollment.key_conflict",
+        streams: &[Stream::Console],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ConEnrollmentKeyConflict",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-23",
     },

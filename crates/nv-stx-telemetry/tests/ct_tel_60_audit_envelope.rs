@@ -596,6 +596,12 @@ impl Flat {
                     f.s(&format!("{p}failpoint"), &x.failpoint);
                     f.b(&format!("{p}node_id"), &x.node_id);
                 }
+                Some(Details::ConEnrollmentKeyConflict(x)) => {
+                    let p = f.m("details.con_enrollment_key_conflict");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_spki_sha256"), &x.key_spki_sha256);
+                    f.b(&format!("{p}source_key"), &x.source_key);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -987,6 +993,17 @@ impl Flat {
                     f.u(&format!("{p}staged_rows"), x.staged_rows);
                     f.b(&format!("{p}stage_chain"), &x.stage_chain);
                     f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                }
+                Some(Details::BakRestoreVerified(x)) => {
+                    let p = f.m("details.bak_restore_verified");
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                    f.u(&format!("{p}rows"), x.rows);
+                    f.u(&format!("{p}buckets"), u64::from(x.buckets));
+                    f.u(&format!("{p}versions"), x.versions);
+                    f.u(&format!("{p}logical_total_bytes"), x.logical_total_bytes);
                 }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");

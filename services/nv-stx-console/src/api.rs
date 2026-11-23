@@ -147,6 +147,15 @@ pub(crate) struct Console {
     change_throttled: std::sync::Mutex<audit::RefusalFold>,
     /// `nvstx_console_enrollment_polls_total{answer}` ([`crate::metrics`]), counted by the redeem route.
     pub(crate) enrollment_polls: crate::metrics::EnrollmentPolls,
+    /// `nvstx_console_enrollment_budget_events_total{budget}` ([`crate::metrics`]), counted by the create route.
+    pub(crate) enrollment_budget: crate::metrics::EnrollmentBudget,
+    /// A test's clock for the create's §3.4.6 budget windows only (Unix ms; 0 reads the system clock).
+    #[cfg(test)]
+    pub(crate) budget_clock_ms: std::sync::atomic::AtomicU64,
+    /// A test's console-wide pending bound for the create (0 reads the 1024 constant), so the fair eviction is testable
+    /// without 1024 creates.
+    #[cfg(test)]
+    pub(crate) pending_per_console_cap: std::sync::atomic::AtomicUsize,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -253,6 +262,11 @@ impl Console {
             change_failed: std::sync::Mutex::default(),
             change_throttled: std::sync::Mutex::default(),
             enrollment_polls: crate::metrics::EnrollmentPolls::default(),
+            enrollment_budget: crate::metrics::EnrollmentBudget::default(),
+            #[cfg(test)]
+            budget_clock_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pending_per_console_cap: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -561,9 +575,10 @@ impl Console {
 }
 
 /// The throttle's source key of a peer address: interim `[4, a, b, c, d]` or `[6, the /64 prefix]`, as the agent's
-/// (SEAM-21 `SourceKey` is owed).
+/// (SEAM-21 `SourceKey` is owed). An IPv4-mapped IPv6 address is its IPv4 address (SEAM-23 §3.4.6; S5.16), so every
+/// IPv4 client of a dual-stack listener does not share the one `::ffff:0:0/64` key.
 pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
-    match peer.ip() {
+    match peer.ip().to_canonical() {
         IpAddr::V4(a) => [&[4u8][..], &a.octets()].concat(),
         IpAddr::V6(a) => [&[6u8][..], a.octets().get(..8).unwrap_or_default()].concat(),
     }
@@ -799,7 +814,7 @@ async fn route<S: AsyncRead + Unpin>(
         if let Some(dz) = pre_auth {
             return match read_body(s, &head).await {
                 Ok(body) => match dz {
-                    None => enroll::create(&body, console).await,
+                    None => enroll::create(&body, &source, console).await,
                     Some(dz) => enroll::redeem(&dz, &body, console).await,
                 },
                 Err(a) => a,
@@ -1620,7 +1635,8 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
 /// through `export::prometheus::render` in the system scope, as `text/plain; version=0.0.4`. A render refusal is the
 /// internal 500.
 fn system_metrics(console: &Console) -> Answer {
-    match console.enrollment_polls.render_sys() {
+    match crate::metrics::render_console_sys(&console.enrollment_polls, &console.enrollment_budget)
+    {
         Ok(text) => Answer::Text(crate::metrics::CONTENT_TYPE, text.into_bytes()),
         Err(e) => {
             tracing::error!(error = ?e, "console metrics: the sys-scope exposition was refused by the renderer");

@@ -146,7 +146,9 @@ fn s47_5_the_root_grants_key_admin_and_the_member_then_updates_the_profile() {
         (rows_of(&mem, 0x70), rows_of(&mem, 0x0B)),
         (before.0 + 1, before.1 + 1)
     );
-    // ALLOW: the member now updates the profile through the binding
+    // ALLOW: the member now updates the profile through the binding (S4.10b2-2: its selected default's security
+    // domain registered first, by the real b2-1 writer)
+    registered(&mem, A);
     member_updates(&mem).unwrap();
 }
 

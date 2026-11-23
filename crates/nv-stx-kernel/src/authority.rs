@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
+use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, ContextClaim, EndpointBinding, FencingRef,
     ObjectTarget, ObjectTargetClaim, OperationCode, RequestContext, RequestContextParts,
@@ -37,6 +38,7 @@ use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, EndpointId, NamespaceId, PrincipalId, RequestId, TenantId,
 };
+use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::{
     AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
 };
@@ -593,6 +595,63 @@ pub fn mint_job_context(
     request_id: RequestId,
     deadline: Deadline,
 ) -> Result<Arc<RequestContext>, DomainError> {
+    mint_job_context_as(
+        local,
+        source,
+        job,
+        fresh,
+        request_id,
+        deadline,
+        (op::PUT_OBJECT, AccessClass::Write, None),
+    )
+}
+
+/// (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`) The context an extension job's proposed version delete runs
+/// under: as [`mint_job_context`] (the source event's tenant and namespace, the fresh read's state, the job's own
+/// bucket, the job principal, a fresh `deadline`), operation `DeleteObject`, access `Delete`, and the object `key` with
+/// the version `selector` the host resolved (`Null` or a version token; never `Current`, which names no version).
+///
+/// # Errors
+/// As [`mint_job_context`]; `InvalidId` for a `Current` selector.
+// SEAM-02 INV-DM-09: as mint_job_context, the context comes from kernel authority only
+pub fn mint_job_delete_context(
+    local: &LocalService,
+    source: &RequestContext,
+    job: ExtensionJobPrincipal,
+    fresh: JobAuthorityRead,
+    request_id: RequestId,
+    deadline: Deadline,
+    target: (ObjectKey, PublicVersionSelector),
+) -> Result<Arc<RequestContext>, DomainError> {
+    let (key, selector) = target;
+    if selector == PublicVersionSelector::Current {
+        return Err(DomainError::InvalidId);
+    }
+    mint_job_context_as(
+        local,
+        source,
+        job,
+        fresh,
+        request_id,
+        deadline,
+        (
+            op::DELETE_OBJECT,
+            AccessClass::Delete,
+            Some(ObjectTarget::Unresolved { key, selector }),
+        ),
+    )
+}
+
+fn mint_job_context_as(
+    local: &LocalService,
+    source: &RequestContext,
+    job: ExtensionJobPrincipal,
+    fresh: JobAuthorityRead,
+    request_id: RequestId,
+    deadline: Deadline,
+    what: (OperationCode, AccessClass, Option<ObjectTarget>),
+) -> Result<Arc<RequestContext>, DomainError> {
+    let (operation, access, object) = what;
     let scope = *source.scope();
     // SEAM-02 INV-DM-18: the output bucket is bound only when its owner is the source namespace
     if fresh.bucket.scope.ns != scope || fresh.bucket.scope.bucket != fresh.bucket.context.bucket {
@@ -633,10 +692,10 @@ pub fn mint_job_context(
             policy_generation: fresh.policy_generation,
             storage_format: fresh.storage_format,
             principal,
-            operation: op::PUT_OBJECT,
-            access: AccessClass::Write,
+            operation,
+            access,
             bucket: Some(fresh.bucket.context),
-            object: None,
+            object,
             authorized_range: None,
             fencing: FencingRef {
                 namespace_epoch: fresh.namespace_epoch,
