@@ -101,6 +101,7 @@ use nv_stx_transport::error::TransportError;
 #[cfg(feature = "relay-slots")]
 use nv_stx_transport::local_ipc::relay::{SlotLend, SlotMemory};
 use nv_stx_transport::mint::{MintError, mint};
+use nv_stx_transport::registered::{self, Gauge, RegisteredPool, Registration};
 use nv_stx_transport::state::{Event, Slot, SlotState};
 use nv_stx_transport::verify::seal_record;
 pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};
@@ -367,6 +368,22 @@ struct Inner {
     refusals: AtomicU64,
     stale_refused: AtomicU64,
     quarantined: AtomicU64,
+    /// A heap pool's slot bytes in `nvstx_transport_registered_bytes{pool="host"}` until the pool's last handle or
+    /// lease drops (SEAM-09 §3.17); `None` over relay slots, whose `RelayPool` counts them.
+    registered: Option<Registration>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // SEAM-09 INV-TR-35: a quarantined slot's block is held for the life of the process, so it is never retired
+        let held = self
+            .quarantined
+            .load(Ordering::Relaxed)
+            .saturating_mul(self.cfg.slot_bytes);
+        if let Some(r) = &mut self.registered {
+            r.hold(held);
+        }
+    }
 }
 
 impl Inner {
@@ -414,6 +431,14 @@ impl HostPool {
     /// # Errors
     /// [`PoolConfigError`] when the configuration is refused.
     pub fn with_reuse(cfg: PoolConfig, reuse: Reuse) -> Result<Self, PoolConfigError> {
+        Self::with_reuse_in(cfg, reuse, &registered::PROCESS)
+    }
+
+    fn with_reuse_in(
+        cfg: PoolConfig,
+        reuse: Reuse,
+        gauge: &'static Gauge,
+    ) -> Result<Self, PoolConfigError> {
         let raw = cfg.check()?;
         let n = usize::try_from(cfg.slots).map_err(|_| PoolConfigError::TooManySlots)?;
         let mut entries = Vec::with_capacity(n);
@@ -445,6 +470,11 @@ impl HostPool {
                 refusals: AtomicU64::new(0),
                 stale_refused: AtomicU64::new(0),
                 quarantined: AtomicU64::new(0),
+                registered: Some(Registration::new(
+                    gauge,
+                    RegisteredPool::Host,
+                    u64::from(cfg.slots).saturating_mul(cfg.slot_bytes),
+                )),
             }),
         })
     }
@@ -500,6 +530,7 @@ impl HostPool {
                 refusals: AtomicU64::new(0),
                 stale_refused: AtomicU64::new(0),
                 quarantined: AtomicU64::new(0),
+                registered: None,
             }),
         })
     }
