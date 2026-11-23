@@ -116,6 +116,8 @@ mod repository_read;
 mod recovery;
 // (S4.18 T5-1b) a namespace export's pool payload read through this server's GET engine, at the export's snapshot
 mod export_read;
+// (S4.18 T4-3f-2a item 4) a restore's data records written into its namespace's allocation and read back
+pub(crate) mod restore_write;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
 #[cfg(feature = "dev-gate")]
@@ -741,7 +743,16 @@ fn write_scopes(
     ctx: &RequestContext,
     capability: [u8; 16],
 ) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
-    let s = ctx.scope();
+    write_scopes_ns(pools, ctx.scope(), capability)
+}
+
+/// [`write_scopes`] of the namespace `s` (S4.18 T4-3f-2a: a restore's record write has no request context; the
+/// namespace is its verified restore lease's).
+fn write_scopes_ns(
+    pools: &[PoolData],
+    s: &NamespaceScope,
+    capability: [u8; 16],
+) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
     let now = Instant::now();
     let mut first = None;
     let mut out = Vec::with_capacity(pools.len());
@@ -754,7 +765,7 @@ fn write_scopes(
             now,
         )
         .and_then(|a| {
-            scope_of(a, ctx, capability, StoreOps::WRITE)
+            scope_of_ns(a, s, capability, StoreOps::WRITE)
                 .ok_or(placement::WriteRefusal::NoAllocation)
         });
         match scope {
@@ -846,7 +857,16 @@ fn scope_of(
     capability: [u8; 16],
     ops: StoreOps,
 ) -> Option<StoreScope> {
-    let s = ctx.scope();
+    scope_of_ns(a, ctx.scope(), capability, ops)
+}
+
+/// [`scope_of`] of the namespace `s`.
+fn scope_of_ns(
+    a: &Allocation,
+    s: &NamespaceScope,
+    capability: [u8; 16],
+    ops: StoreOps,
+) -> Option<StoreScope> {
     Some(StoreScope {
         capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
         tenant: s.tenant,

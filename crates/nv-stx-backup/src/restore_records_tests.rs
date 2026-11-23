@@ -6,8 +6,8 @@
 //! - CT-BAK-35 image: ALLOW multi-part reassembly that requests exactly the parts the entry names (nv-stx7 (1)); DENY a
 //!   flipped byte, a missing middle part, an overshoot, an over-cap part; the image is never parsed before its digest.
 //! - CT-BAK-20 scope: DENY a record of another namespace (`BAK_SCOPE_MISMATCH`); ALLOW the restore's own.
-//! - V4: ALLOW a plaintext inventory with records once staging is on; DENY envelopes or key dependencies; with staging
-//!   off (this commit set) every record is refused. The record plan's parts each sit at their exact key.
+//! - V4: ALLOW a plaintext inventory with records (staging on since item 4); DENY envelopes or key dependencies; with
+//!   staging off every record is refused. The record plan's parts each sit at their exact key.
 //! - Weighted batches: with weight 0 exactly T4-3d's batches (golden row counts; `plan_batches` is the weight-0 case);
 //!   the 32 MiB record bound holds.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -457,14 +457,15 @@ fn ct_bak_28_t43f2_v4_allow_plaintext_records_deny_encrypted() {
         stored_bytes: 4096,
         ..Default::default()
     };
-    // this commit set: staging off, every record refused as before (T4-3b)
+    // staging off refuses every record (T4-3b's rule)
     assert_eq!(
-        v4_record_items(Some(&inv), 0, None, RECORD_STAGING),
+        v4_record_items(Some(&inv), 0, None, false),
         vec!["inventory records (3)".to_owned()]
     );
-    const { assert!(!RECORD_STAGING) };
+    // (item 4) record staging writes record bytes now
+    const { assert!(RECORD_STAGING) };
     // ALLOW (staging on): a plaintext manifest with records
-    assert!(v4_record_items(Some(&inv), 0, None, true).is_empty());
+    assert!(v4_record_items(Some(&inv), 0, None, RECORD_STAGING).is_empty());
     assert!(
         v4_record_items(None, 2, None, true).is_empty(),
         "no record, no record item"

@@ -3,8 +3,8 @@
 //! I/O; the caller reads every object and supplies SHA-256 ([`TrailerCrypto`]).
 //!
 //! - **V4** ([`v4_record_items`]): a plaintext inventory (no key dependency, no envelope) of at most [`MAX_VERIFY_ROWS`]
-//!   records is admitted once record staging writes record bytes ([`RECORD_STAGING`], off until T4-3f-2 item 4 lands:
-//!   until then every inventory with records stays `BAK_SCHEMA_UNSUPPORTED`). Encrypted records wait for T4-3f-2c.
+//!   records is admitted: record staging writes record bytes ([`RECORD_STAGING`], on since T4-3f-2 item 4). Encrypted
+//!   records wait for T4-3f-2c.
 //! - **Record plan** ([`record_plan`]): the signed manifest's inventory commitment and its parts, part `i` at exactly
 //!   [`verify::inventory_part_key`]`(seq, checkpoint, i)`, 1 to [`PART_READ_MAX`] bytes, a 32-byte SHA-256.
 //! - **Inventory index** ([`InventoryIndex::load`]): each part's size and SHA-256 against the plan BEFORE it is decoded,
@@ -40,9 +40,9 @@ use crate::restore_verify::MAX_VERIFY_ROWS;
 use crate::verify::{self, ObjectRefused, RepositoryScope, TrailerCrypto, TrustAnchor};
 use crate::wire;
 
-/// Whether record staging writes record bytes yet. Off until T4-3f-2 item 4 (StageMetadata stages a batch's records):
-/// while off, a checkpoint whose inventory lists any record is V4 (`BAK_SCHEMA_UNSUPPORTED`) end to end.
-pub const RECORD_STAGING: bool = false;
+/// Whether record staging writes record bytes: on since T4-3f-2 item 4 (StageMetadata stages a batch's records). Off,
+/// a checkpoint whose inventory lists any record would be V4 (`BAK_SCHEMA_UNSUPPORTED`) end to end.
+pub const RECORD_STAGING: bool = true;
 /// The most record bytes (Σ `stored_len`) one staging batch writes (CP-005's 30 s nested wait, Q-S16-1).
 pub const MAX_BATCH_RECORD_BYTES: u64 = 32 << 20;
 

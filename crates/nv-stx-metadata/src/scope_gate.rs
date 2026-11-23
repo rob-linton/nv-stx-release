@@ -120,7 +120,9 @@
 //! at the revision read), and outbox partition 0; and, through the raw staged path only ([`ScopeGate::staged_write`],
 //! [`ScopeGate::staged_range`]), the NamespaceStaging `0x31` rows under its restore's own header `01 31 tenant namespace
 //! restore` (insert, the one range of that header, delete). No other `0xB0` kind or restore, no idempotency record, no
-//! marker (self-marked), no other `0x31` header; every other purpose is refused the raw staged path.
+//! marker (self-marked), no other `0x31` header; every other purpose is refused the raw staged path. (S4.18 T4-3f-2a,
+//! nv-stx2's Q-S03-2 (a)) It also point-reads its namespace's live RecordDirectory `0x22` rows by exact key (a
+//! restored RecordId must not be live): no range read of them, no write, no other live family.
 //!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
@@ -1361,10 +1363,12 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.18 T4-3a) the staging scope's 0x30 rows: its restore's record and the namespace's head
         // (`ScopeGate` pins both keys, compare-and-set only) and outbox partition 0; no idempotency, no destination
         // (S4.18 T4-3e, V7) plus RestoreAdmin's own-namespace quota rows, for the verify true-up and a staging failure's
-        // release
+        // release; (S4.18 T4-3f-2a, nv-stx2's Q-S03-2 (a)) plus point gets of its namespace's live RecordDirectory 0x22
+        // rows (reserve_record: a restored RecordId must not be live), never a range read and never a write
         ScopePurpose::RestoreStage => matches!(
             (family, op),
             (FAMILY_BACKUP_RECORD, Get | Put)
+                | (FAMILY_RECORD_DIRECTORY, Get)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
                 | (FAMILY_QUOTA_RESERVATION, Get | Put | Delete | Scan)
@@ -2770,10 +2774,13 @@ impl ScopeGate {
             return if ok { Ok(()) } else { Err(violation()) };
         }
         // SEAM-03 INV-MD-02: (S4.18 T4-3a) a staging scope names exactly its restore's record and its namespace's head
-        // (compare-and-set, by `put`'s ticket rule), and outbox partition 0; nothing else, its idempotency rows included
+        // (compare-and-set, by `put`'s ticket rule), and outbox partition 0; nothing else, its idempotency rows included.
+        // (S4.18 T4-3f-2a, nv-stx2's Q-S03-2 (a)) It also reads a live RecordDirectory 0x22 row of its namespace by its
+        // exact key (the restored RecordId's), never writes one; `own_key` pinned the namespace
         if self.purpose == ScopePurpose::RestoreStage {
             let ok = match (family, self.stage.as_deref()) {
                 (FAMILY_BACKUP_RECORD, Some(p)) => key == p.record || key == p.head,
+                (FAMILY_RECORD_DIRECTORY, Some(_)) => !write,
                 (FAMILY_OUTBOX_PARTITION_HEAD, Some(_)) => tail == PROFILE_PARTITION,
                 (FAMILY_OUTBOX_EVENT, Some(_)) => {
                     tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION)

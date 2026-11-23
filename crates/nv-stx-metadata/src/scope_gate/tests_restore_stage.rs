@@ -318,3 +318,58 @@ fn t43b_rs_deny_range_from_foreign_key_or_other_purpose() {
         );
     }
 }
+
+/// S4.18 T4-3f-2a (nv-stx2's Q-S03-2 (a)): `reserve_record` reads a restored RecordId's live `0x22` row by its exact
+/// key in the scope's own namespace (ALLOW); never writes or range-reads `0x22`, never reads another live family
+/// (`0x11`) or another namespace's `0x22` (DENY).
+#[test]
+fn ct_bak_20_t43f2_rs_live_0x22_point_get_only() {
+    use crate::authority::{FAMILY_RECORD_DIRECTORY, ObjectVersionKey, RecordDirectoryKey};
+    use crate::records::publication::ObjectVersion;
+    use crate::records::record_directory::RecordDirectoryEntry;
+    use nv_stx_types::id::{BucketId, InternalGenerationId, RecordId};
+    use nv_stx_types::name::ObjectKey;
+    let s = st_scope(2, RD);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let rdk = |scope: &MetadataScope| {
+        RecordDirectoryKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+            record: RecordId::from_bytes([0x2A; 16]).unwrap(),
+        }
+        .encode(scope)
+        .unwrap()
+    };
+    let key = rdk(&s);
+    // SEAM-03 INV-MD-02: ALLOW: one live 0x22 row of its own namespace, by its exact key
+    g.get::<RecordDirectoryEntry>(&key).unwrap();
+    // SEAM-03 INV-MD-02: DENY: a write of it, a range read of the family or of its own prefix
+    scope_violation(
+        g.put(&key, &RecordDirectoryEntry::default(), Some(None)),
+        "0x22 insert",
+    );
+    scope_violation(g.scan_of::<RecordDirectoryEntry>(), "0x22 range read");
+    let mut end = key.clone();
+    end.push(0xFF);
+    scope_violation(
+        g.scan_range::<RecordDirectoryEntry>(&crate::key::KeyRange {
+            start: key.clone(),
+            end,
+        }),
+        "0x22 prefix read",
+    );
+    scope_violation(g.scan(FAMILY_RECORD_DIRECTORY), "0x22 family scan");
+    // SEAM-03 INV-MD-02: DENY: another live family (ObjectVersion 0x11) and another namespace's 0x22
+    let version = ObjectVersionKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+        generation: InternalGenerationId::from_bytes([0x47; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(g.get::<ObjectVersion>(&version), "0x30 0x11 get");
+    scope_violation(
+        g.get::<RecordDirectoryEntry>(&rdk(&st_scope(3, RD))),
+        "another namespace's 0x22",
+    );
+}

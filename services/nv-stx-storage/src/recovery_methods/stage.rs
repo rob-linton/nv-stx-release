@@ -57,20 +57,30 @@ use std::time::{Duration, Instant};
 use nv_stx_backup::recovery_family::{BEGIN_STAGE, COMPLETE_STAGE, STAGE_METADATA};
 use nv_stx_backup::restore::{self as plan, PlanInput, RestoreState, StageFence};
 use nv_stx_backup::restore_handle::{self, HandleKeyRing, HandleScope, KeyUse};
-use nv_stx_backup::restore_stage::{
-    CompleteReport, PART_READ_MAX, StageCode, StageCursor, StagePart, part_frames, plan_batches,
+use nv_stx_backup::restore_records::{
+    ImageAssembler, InventoryIndex, MAX_BATCH_RECORD_BYTES, RecordPlan, RepoCtx, RowFacts,
+    plan_batches_weighted, record_of,
 };
-use nv_stx_backup::verify::{RepositoryScope, TrustAnchor};
+use nv_stx_backup::restore_stage::{
+    Admit, CompleteReport, PART_READ_MAX, StageCode, StageCursor, StagePart, batch_digest,
+    part_frames,
+};
+use nv_stx_backup::verify::{RepositoryScope, TrailerCrypto as _, TrustAnchor};
 use nv_stx_backup::wire::{
     BeginStageRequest, CompleteStageRequest, StageAck, StageCompleted, StageMetadataRequest,
     StageProgress, StageTicket,
 };
-use nv_stx_cp_019_tikv_metadata::restore_stage::StageWritten;
+use nv_stx_cp_019_tikv_metadata::restore_stage::{RecordFill, StageWritten};
 use nv_stx_cp_019_tikv_metadata::token_seal::{RingKeyState, TokenRootRing};
 use nv_stx_errors::{ErrorCode, bak, err, lk};
+use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_locks::time::{QualifiedNow, UnixMillis};
+use nv_stx_metadata::authority::RecordDirectoryKey;
+use nv_stx_metadata::records::record_directory::{
+    Placement, RecordDirectoryEntry, SnapshotRecordRow, snapshot_records,
+};
 use nv_stx_metadata::records::restore::{RestoreRecord, RestoreRecordState};
-use nv_stx_types::id::{ClusterId, Id128, RepositoryId, RestoreId};
+use nv_stx_types::id::{ClusterId, Id128, RepositoryId, RestoreId, StagingLeaseId};
 use nv_stx_types::scope::NamespaceScope;
 use prost::Message as _;
 
@@ -136,6 +146,8 @@ pub(crate) struct StagePlan {
     pub(crate) checkpoint: nv_stx_types::id::CheckpointId,
     pub(crate) plan_digest: [u8; 32],
     pub(crate) parts: Vec<StagePart>,
+    /// (T4-3f-2a item 4) The signed inventory commitment and its parts, read at the first batch holding a record.
+    pub(crate) records: RecordPlan,
     repository: RepositoryScope,
     anchor: TrustAnchor,
 }
@@ -146,6 +158,35 @@ struct LoadedPart {
     index: u32,
     frames: Vec<u8>,
     batches: Vec<Range<usize>>,
+    /// (T4-3f-2a item 4) Each batch's record bytes: Σ `stored_length` of its RecordDirectory `0x22` rows.
+    weights: Vec<u64>,
+}
+
+/// (T4-3f-2a item 4) The copies one batch wrote, kept until the batch is staged: a re-call of the same batch (a CP-005
+/// retry after a timeout or a transient CP-019 refusal) stages them instead of writing the records again.
+#[derive(Debug)]
+struct WrittenBatch {
+    index: u32,
+    digest: [u8; 32],
+    fills: Vec<RecordFill>,
+}
+
+/// (T4-3f-2a item 4) One restored record for [`StagePort::restore_records`]: the source header (physical fields zero, its
+/// RecordId the source's, SEAM-04 INV-PF-34 "issued by an authority") and the stored payload, both from the image the
+/// signed inventory names.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestoredRecord<'a> {
+    pub(crate) header: &'a RecordHeaderV1,
+    pub(crate) payload: &'a [u8],
+}
+
+/// (T4-3f-2a item 4) One written copy: its record, its image as read back from the store (SEAM-04 `record_image_v1` of
+/// the read header and payload) and its placements (SEAM-05 `placement`, PUT's rule).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RestoredCopy {
+    pub(crate) record_id: [u8; 16],
+    pub(crate) image: Vec<u8>,
+    pub(crate) placements: Vec<Placement>,
 }
 
 /// What the kernel holds of a lease's staging, shared by every clone of it.
@@ -160,6 +201,12 @@ struct Held {
     /// (d2) The verified parts `bases` were computed over: a re-adopting `BeginStage` (a fresh handle, or a new start's
     /// generation) keeps `bases` only when its own verified parts are exactly these.
     bases_parts: Vec<StagePart>,
+    /// (T4-3f-2a item 4) `record_base[i]`: the record bytes of every batch before part `i`'s first, beside `bases`.
+    record_base: Vec<u64>,
+    /// (T4-3f-2a item 4) The inventory index, loaded at the first batch holding a record (a re-adoption reloads it).
+    inventory: Option<Arc<InventoryIndex>>,
+    /// (T4-3f-2a item 4) The copies of the batch written last and not yet staged.
+    written: Option<WrittenBatch>,
 }
 
 /// Whom a restore stages for (nv-stx7's Q-6): the restore start's verified caller, as the start's dispatch carried it
@@ -233,6 +280,7 @@ impl OpenStages {
             && let Ok(h) = old.try_lock()
         {
             held.bases.clone_from(&h.bases);
+            held.record_base.clone_from(&h.record_base);
             held.bases_parts.clone_from(&h.bases_parts);
         }
         let Ok(mut m) = self.held.lock() else {
@@ -374,7 +422,8 @@ pub(crate) trait StagePort: Send + Sync {
         lease: &StageLease,
         record: &RestoreRecord,
     ) -> Result<(), ErrorCode>;
-    /// CP-019's `stage_batch` of batch `index` (`frames`).
+    /// CP-019's `stage_batch` of batch `index` (`frames`); (T4-3f-2a item 4) `stage_batch_with_records` with `fills`,
+    /// one per RecordDirectory `0x22` row of the batch (none for a batch without one).
     ///
     /// # Errors
     /// CP-019's code (nothing written).
@@ -384,7 +433,32 @@ pub(crate) trait StagePort: Send + Sync {
         fence: &StageFence,
         index: u32,
         frames: &[u8],
+        fills: &[RecordFill],
     ) -> Result<StageWritten, ErrorCode>;
+    /// (T4-3f-2a item 4, `reserve_record`) CP-019's `restore_live_records` under the lease's `RestoreStage` scope: the
+    /// live RecordDirectory `0x22` row at each of `keys` (point gets, nv-stx2's Q-S03-2 (a)), `Some` where one is live.
+    ///
+    /// # Errors
+    /// CP-019's code (nothing read is trusted).
+    fn live_records(
+        &self,
+        lease: &StageLease,
+        keys: &[RecordDirectoryKey],
+    ) -> Result<Vec<Option<RecordDirectoryEntry>>, ErrorCode>;
+    /// (T4-3f-2a item 4; the record_lease RENEWAL ruling) Renews the restore's record lease (RestoreRecord field 32) for
+    /// the reclaimer (`LiveLeases::renew_restore`), at every staging step.
+    fn renew_record_lease(&self, record_lease: StagingLeaseId);
+    /// (T4-3f-2a item 4) Writes `records` into the lease's namespace under their source RecordIds on the stream of
+    /// `record_lease` (held for the call), reads each back and answers, in order, its read-back image and placements.
+    ///
+    /// # Errors
+    /// The registered code of a write or read that did not complete.
+    fn restore_records(
+        &self,
+        lease: &StageLease,
+        record_lease: StagingLeaseId,
+        records: &[RestoredRecord<'_>],
+    ) -> Result<Vec<RestoredCopy>, ErrorCode>;
     /// CP-019's `complete_stage` with the `bak.restore.staged` row.
     ///
     /// # Errors
@@ -490,6 +564,55 @@ fn fenced(record: &RestoreRecord, fence: &StageFence, state: RestoreRecordState)
             .is_ok_and(|d| fence.is_current(RestoreState::Staging, record.stage_generation, &d))
 }
 
+/// (T4-3f-2a item 4) Where a batch with records sits: its cursor index, its frames and the record bytes before it.
+struct BatchAt<'a> {
+    index: u32,
+    frames: &'a [u8],
+    prior: u64,
+}
+
+/// (T4-3f-2a item 4) The RecordDirectory `0x22` rows among `rows` of `t`/`n` (SEAM-03's `snapshot_records` over the
+/// rows whose key the registry reads as one, top-level or grouped); `None` for such a row that does not decode. A row
+/// whose key the registry refuses is no record here: CP-019's batch check refuses it, and nothing is staged.
+fn record_rows(
+    t: &[u8; 16],
+    n: &[u8; 16],
+    rows: &[(u8, &[u8], &[u8])],
+) -> Option<Vec<SnapshotRecordRow>> {
+    let is_record = |family: u8, tuple: &[u8]| {
+        nv_stx_metadata::key::KeyBuf::namespace(t, n, family)
+            .and_then(nv_stx_metadata::key::KeyBuf::finish)
+            .is_ok_and(|mut key| {
+                key.extend_from_slice(tuple);
+                // SEAM-03 INV-MD-06: the record family comes from the registry's key validation
+                nv_stx_metadata::families::validate_key(&key)
+                    .is_ok_and(|(kh, _)| kh.record_family == RECORD_DIRECTORY_FAMILY)
+            })
+    };
+    let records: Vec<(u8, &[u8], &[u8])> = rows
+        .iter()
+        .copied()
+        .filter(|&(f, tuple, _)| is_record(f, tuple))
+        .collect();
+    snapshot_records(t, n, &records).ok()
+}
+
+/// The RecordDirectory family byte.
+const RECORD_DIRECTORY_FAMILY: u8 = nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY;
+
+/// A RecordId as text for a log line (identifiers and lengths only, never a payload or key byte).
+fn rid_text(b: &[u8; 16]) -> String {
+    nv_stx_types::id::RecordId::from_bytes(*b)
+        .map_or_else(|_| "invalid".to_owned(), |r| r.to_text())
+}
+
+/// The record's record lease (field 32), when it holds a valid one.
+fn record_lease_of(r: &RestoreRecord) -> Option<StagingLeaseId> {
+    <[u8; 16]>::try_from(r.record_lease.as_slice())
+        .ok()
+        .and_then(|b| StagingLeaseId::from_bytes(b).ok())
+}
+
 impl<P: StagePort> StageMethods<P> {
     /// Answers one stage method for the admitted session `adm`, `None` for any other method.
     pub(crate) fn handle(
@@ -591,12 +714,34 @@ impl<P: StagePort> StageMethods<P> {
         let crypto = crate::scc_metadata::restores::AwsLc;
         let frames = part_frames(part, &bytes, &plan.repository, &plan.anchor, &crypto)
             .map_err(|c| Stop::Fail(stage_code(c), FailStep::Stage))?;
-        let batches = plan_batches(&frames)
-            .ok_or(Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage))?;
+        // SEAM-24 INV-BAK-12: (T4-3f-2a, nv-stx6's Q-S16-1) each batch also bounded by its record bytes (32 MiB), so
+        // one call writes at most that; a part without records batches exactly as T4-3d's planner did
+        let (t, n) = (
+            lease.scope.tenant.as_bytes(),
+            lease.scope.namespace.as_bytes(),
+        );
+        let weight = |family: u8, tuple: &[u8], value: &[u8]| {
+            record_rows(t, n, &[(family, tuple, value)])
+                .map(|r| r.first().map_or(0, |r| r.entry.stored_length))
+        };
+        let integrity = || Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage);
+        let batches = plan_batches_weighted(&frames, &weight).ok_or_else(integrity)?;
+        let weights = batches
+            .iter()
+            .map(|r| {
+                let rows = frames
+                    .get(r.clone())
+                    .and_then(nv_stx_backup::snapshot::rows)?;
+                rows.iter()
+                    .try_fold(0u64, |a, &(f, t, v)| a.checked_add(weight(f, t, v)?))
+            })
+            .collect::<Option<Vec<u64>>>()
+            .ok_or_else(integrity)?;
         Ok(LoadedPart {
             index,
             frames,
             batches,
+            weights,
         })
     }
 
@@ -612,6 +757,11 @@ impl<P: StagePort> StageMethods<P> {
     ) -> Result<u32, Stop> {
         if held.bases.is_empty() {
             held.bases.push(0);
+        }
+        if held.record_base.len() != held.bases.len() {
+            // a base carried without its record bytes is recounted from part 0 (bases and record bytes move together)
+            held.bases.truncate(1);
+            held.record_base = vec![0];
         }
         loop {
             if let Some(i) = held
@@ -635,7 +785,13 @@ impl<P: StagePort> StageMethods<P> {
             let base = held.bases[next]
                 .checked_add(count)
                 .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
+            let bytes = part
+                .weights
+                .iter()
+                .try_fold(held.record_base[next], |a, w| a.checked_add(*w))
+                .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
             held.bases.push(base);
+            held.record_base.push(bytes);
             held.loaded = Some(part);
         }
     }
@@ -672,6 +828,7 @@ impl<P: StagePort> StageMethods<P> {
                 Stop::Answer(bak::BAK_RESTORE_STATE_CONFLICT),
             ));
         }
+        self.renew(&record);
         let plan = self
             .verify(&lease, &record)
             .map_err(|s| self.stopped(&lease, &fence, s))?;
@@ -684,6 +841,7 @@ impl<P: StagePort> StageMethods<P> {
             && old.bases.len() <= plan.parts.len() + 1
         {
             held.bases.clone_from(&old.bases);
+            held.record_base.clone_from(&old.record_base);
         }
         held.bases_parts.clone_from(&plan.parts);
         let resume = self
@@ -772,7 +930,7 @@ impl<P: StagePort> StageMethods<P> {
             &sealed.checkpoint,
         ))?;
         let descriptor = read(nv_stx_backup::verify::DESCRIPTOR_KEY)?;
-        let (p, parts, _records) = plan::check_stage_plan(PlanInput {
+        let (p, parts, records) = plan::check_stage_plan(PlanInput {
             seq,
             seal: Some(seal_bytes),
             manifest: manifest.as_deref(),
@@ -804,6 +962,7 @@ impl<P: StagePort> StageMethods<P> {
             checkpoint: p.checkpoint_id,
             plan_digest,
             parts,
+            records,
             repository: RepositoryScope {
                 tenant: lease.scope.tenant,
                 namespace: lease.scope.namespace,
@@ -873,6 +1032,7 @@ impl<P: StagePort> StageMethods<P> {
         self.port
             .requester_current(&lease, &record)
             .map_err(|c| self.stopped(&lease, &fence, Stop::Answer(c)))?;
+        self.renew(&record);
         self.stage_batch(&lease, &fence, &record, &req)
             .map_err(|s| self.stopped(&lease, &fence, s))
     }
@@ -912,11 +1072,60 @@ impl<P: StagePort> StageMethods<P> {
             .cloned()
             .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
         let last_local = local + 1 == loaded.batches.len();
+        // the record bytes of every batch before this one (nv-stx8's running Σ, from the snapshot rows)
+        let prior = loaded
+            .weights
+            .get(..local)
+            .and_then(|w| {
+                w.iter()
+                    .try_fold(*held.record_base.get(req.part as usize)?, |a, x| {
+                        a.checked_add(*x)
+                    })
+            })
+            .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
         let frames = loaded
             .frames
             .get(range)
-            .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
-        let w = match self.port.stage(lease, fence, req.batch_index, frames) {
+            .ok_or(Stop::Answer(err::ERR_INTERNAL))?
+            .to_vec();
+        let rows = u32::try_from(nv_stx_backup::snapshot::rows(&frames).map_or(0, |r| r.len()))
+            .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
+        let next_part = if last_local { req.part + 1 } else { req.part };
+        let (t, n) = (
+            lease.scope.tenant.as_bytes(),
+            lease.scope.namespace.as_bytes(),
+        );
+        let records = nv_stx_backup::snapshot::rows(&frames)
+            .and_then(|r| record_rows(t, n, &r))
+            .ok_or(Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage))?;
+        let fills = if records.is_empty() {
+            Vec::new()
+        } else {
+            let at = BatchAt {
+                index: req.batch_index,
+                frames: &frames,
+                prior,
+            };
+            match self.stage_records(lease, record, &plan, &mut held, &at, &records)? {
+                Some(fills) => fills,
+                // SEAM-24 INV-BAK-12: (CP-005 counts no replayed ack) a replayed batch writes no record and no row
+                None => {
+                    return Ok(StageAck {
+                        batch_index: req.batch_index,
+                        rows,
+                        replayed: true,
+                        next_part,
+                        next_batch_index: req.batch_index.saturating_add(1),
+                        done: last_local && next_part == parts,
+                    }
+                    .encode_to_vec());
+                }
+            }
+        };
+        let w = match self
+            .port
+            .stage(lease, fence, req.batch_index, &frames, &fills)
+        {
             Ok(w) => w,
             Err(c)
                 if c == bak::BAK_SCHEMA_UNSUPPORTED
@@ -925,11 +1134,10 @@ impl<P: StagePort> StageMethods<P> {
             {
                 return Err(Stop::Fail(c, FailStep::Stage));
             }
+            // a transient refusal keeps the batch's copies for its re-call (`Held::written`)
             Err(c) => return Err(Stop::Answer(c)),
         };
-        let rows = u32::try_from(nv_stx_backup::snapshot::rows(frames).map_or(0, |r| r.len()))
-            .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
-        let next_part = if last_local { req.part + 1 } else { req.part };
+        held.written = None;
         Ok(StageAck {
             batch_index: req.batch_index,
             rows,
@@ -939,6 +1147,261 @@ impl<P: StagePort> StageMethods<P> {
             done: last_local && next_part == parts,
         }
         .encode_to_vec())
+    }
+
+    /// (T4-3f-2a item 4; the record_lease RENEWAL ruling) Renews `record`'s record lease (field 32) at a staging step,
+    /// so the reclaimer keeps the restore's rowless copies; a record without one has nothing to renew.
+    fn renew(&self, record: &RestoreRecord) {
+        if let Some(l) = record_lease_of(record) {
+            // SEAM-05 INV-IO-23: (nv-stx's Q-S05-1 (a)) the driver keeps the lease alive at every step; it lapses
+            // when no driver does
+            self.port.renew_record_lease(l);
+        }
+    }
+
+    /// (T4-3f-2a item 4) The records of batch `at` (its RecordDirectory `0x22` rows `records`), in this order, each
+    /// refusal before any record byte is written: the cursor (a replay: `None`, no record I/O; out of turn: a state
+    /// conflict); a re-call of the batch written last answers its copies; the inventory index (loaded once); every
+    /// row's entry from the signed inventory, their bytes summed (above 32 MiB, or the running Σ past the record's
+    /// field 31: `BAK_REPOSITORY_INTEGRITY`, nothing written); `reserve_record` (a live `0x22` row of the same
+    /// RecordId: refused); each record's `rec/` parts by the entry alone, its image SHA-256 the entry's before any
+    /// parse, then SEAM-04's inverse against the entry, the row and the restore's scope; the write; each copy read back
+    /// with the entry's image SHA-256. Answers the batch's fills.
+    fn stage_records(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        plan: &StagePlan,
+        held: &mut Held,
+        at: &BatchAt<'_>,
+        records: &[SnapshotRecordRow],
+    ) -> Result<Option<Vec<RecordFill>>, Stop> {
+        let fail = |c: ErrorCode| Stop::Fail(c, FailStep::Stage);
+        let integrity = || fail(bak::BAK_REPOSITORY_INTEGRITY);
+        let digest = batch_digest(at.frames);
+        // SEAM-24 INV-BAK-12: (nv-stx6's SEAM-16 Q-S16-1 (2)) a re-called batch is a Replay or fails closed, never a second
+        // write of its records
+        match cursor_of(record)?.admit(at.index, &digest) {
+            Admit::Apply => {}
+            Admit::Replay => return Ok(None),
+            Admit::Conflict => return Err(Stop::Answer(bak::BAK_RESTORE_STATE_CONFLICT)),
+        }
+        if let Some(w) = held
+            .written
+            .as_ref()
+            .filter(|w| w.index == at.index && w.digest == digest)
+        {
+            return Ok(Some(w.fills.clone()));
+        }
+        held.written = None;
+        let Some(record_lease) = record_lease_of(record) else {
+            tracing::error!(restore = %lease.restore.to_text(), "recovery: a staging restore has no record lease; its records are not written");
+            return Err(Stop::Answer(err::ERR_INTERNAL));
+        };
+        let ctx = RepoCtx {
+            scope: &plan.repository,
+            anchor: &plan.anchor,
+            crypto: &crate::scc_metadata::restores::AwsLc,
+        };
+        let inventory = match held.inventory.clone() {
+            Some(i) => i,
+            None => {
+                let i = Arc::new(self.inventory(lease, record, plan, &ctx)?);
+                held.inventory = Some(Arc::clone(&i));
+                i
+            }
+        };
+        // SEAM-14 INV-AUZ-30: (nv-stx7's Q-S14-1 (1)) each record's entry comes only from the signed inventory
+        let entries = records
+            .iter()
+            .map(|r| inventory.get(&r.record_id).copied().ok_or_else(integrity))
+            .collect::<Result<Vec<_>, Stop>>()?;
+        let bytes = entries
+            .iter()
+            .try_fold(0u64, |a, e| a.checked_add(e.stored_len))
+            .ok_or_else(integrity)?;
+        // SEAM-24 INV-BAK-12: (nv-stx6's SEAM-16 Q-S16-1 (1)) the batch's record bytes from the inventory BEFORE any record
+        // I/O; above the call's bound the batch is refused whole, never written in part
+        // SEAM-21 INV-ADM-02: (nv-stx8's Q-S21-1 (1)) the running Σ of written record bytes never passes field 31
+        let total = at.prior.checked_add(bytes).ok_or_else(integrity)?;
+        if bytes > MAX_BATCH_RECORD_BYTES || record.reserve_estimate.is_none_or(|f| total > f) {
+            tracing::warn!(
+                restore = %lease.restore.to_text(),
+                batch = at.index,
+                records = records.len(),
+                bytes,
+                prior = at.prior,
+                "recovery: a restore batch's record bytes pass its bound; refused before any record is written"
+            );
+            return Err(integrity());
+        }
+        self.reserve(lease, records)?;
+        let mut images = Vec::with_capacity(records.len());
+        for e in &entries {
+            images.push(self.image(lease, record, e, &ctx)?);
+        }
+        let mut parsed = Vec::with_capacity(records.len());
+        for ((r, e), image) in records.iter().zip(&entries).zip(&images) {
+            let facts = RowFacts {
+                record_id: r.record_id,
+                stored_length: r.entry.stored_length,
+                security_domain: <[u8; 16]>::try_from(r.entry.security_domain.as_slice())
+                    .map_err(|_| integrity())?,
+                encryption_code: r
+                    .entry
+                    .representation
+                    .as_ref()
+                    .and_then(|x| x.encryption.as_ref())
+                    .map(|x| x.code),
+            };
+            parsed.push(
+                record_of(
+                    image,
+                    e,
+                    &facts,
+                    &lease.scope.tenant,
+                    &lease.scope.namespace,
+                )
+                .map_err(|c| fail(stage_code(c)))?,
+            );
+        }
+        let writes: Vec<RestoredRecord<'_>> = parsed
+            .iter()
+            .map(|(header, payload)| RestoredRecord { header, payload })
+            .collect();
+        self.port.renew_record_lease(record_lease);
+        let copies = self.port.restore_records(lease, record_lease, &writes)?;
+        if copies.len() != writes.len() {
+            return Err(Stop::Answer(err::ERR_INTERNAL));
+        }
+        let mut fills = Vec::with_capacity(copies.len());
+        for ((copy, e), (h, payload)) in copies.into_iter().zip(&entries).zip(&parsed) {
+            if copy.record_id != e.record_id {
+                return Err(Stop::Answer(err::ERR_INTERNAL));
+            }
+            // SEAM-04 INV-PF-34: (Q-S04-2) the copy re-files the source record: its image is the one the signed entry
+            // names, or the staging fails and nothing is published
+            if crate::scc_metadata::restores::AwsLc.sha256(&copy.image) != e.sha256 {
+                let header_only = nv_stx_format::record::record_from_image_v1(&copy.image, None)
+                    .is_ok_and(|(copied, bytes)| bytes == *payload && copied != *h);
+                tracing::warn!(
+                    restore = %lease.restore.to_text(),
+                    record = %rid_text(&e.record_id),
+                    stored_len = e.stored_len,
+                    header_only,
+                    "recovery: a restored record read back with another image; the staging fails"
+                );
+                return Err(fail(if header_only {
+                    bak::BAK_SCHEMA_UNSUPPORTED
+                } else {
+                    bak::BAK_REPOSITORY_INTEGRITY
+                }));
+            }
+            fills.push(RecordFill {
+                record_id: copy.record_id,
+                placements: copy.placements,
+            });
+        }
+        tracing::info!(
+            restore = %lease.restore.to_text(),
+            batch = at.index,
+            records = fills.len(),
+            bytes,
+            "recovery: a restore batch's records are written and read back"
+        );
+        held.written = Some(WrittenBatch {
+            index: at.index,
+            digest,
+            fills: fills.clone(),
+        });
+        Ok(Some(fills))
+    }
+
+    /// (T4-3f-2a item 4) The inventory index of `plan` from its parts, each read by its exact manifest key within the
+    /// cap and checked against the signed commitment; its Σ `stored_len` must be the record's field 31.
+    fn inventory(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        plan: &StagePlan,
+        ctx: &RepoCtx<'_>,
+    ) -> Result<InventoryIndex, Stop> {
+        let integrity = || Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage);
+        // SEAM-21 INV-ADM-02: the start reserved field 31, the verified manifest's stored bytes; any other is refused
+        if record.reserve_estimate != Some(plan.records.stored_bytes) {
+            return Err(integrity());
+        }
+        let mut parts = Vec::with_capacity(plan.records.parts.len());
+        for p in &plan.records.parts {
+            // SEAM-24 INV-BAK-07: (nv-stx7's Q-6) only a part the manifest lists, by its exact key, within the cap
+            parts.push(
+                self.port
+                    .read_object(lease, record, &p.key, PART_READ_MAX)?
+                    .ok_or_else(integrity)?,
+            );
+        }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        InventoryIndex::load(&plan.records, &refs, ctx)
+            .map_err(|c| Stop::Fail(stage_code(c), FailStep::Stage))
+    }
+
+    /// (T4-3f-2a item 4, `reserve_record`) Refuses the batch when any of its restored RecordIds has a live `0x22` row:
+    /// the same row facts are the Rollback reuse T4-3f-2d decides (`BAK_SCHEMA_UNSUPPORTED`), any other a RecordId live
+    /// with other bytes (`BAK_REPOSITORY_INTEGRITY`, SEAM-24 §3.14.3).
+    fn reserve(&self, lease: &StageLease, records: &[SnapshotRecordRow]) -> Result<(), Stop> {
+        let fail = |c: ErrorCode| Stop::Fail(c, FailStep::Stage);
+        // a top-level 0x22 row (no writer on main since D37 K2) has no live key to prove absent: fail closed
+        let keys = records
+            .iter()
+            .map(|r| r.live_key.clone())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| fail(bak::BAK_SCHEMA_UNSUPPORTED))?;
+        let live = self.port.live_records(lease, &keys)?;
+        if live.len() != keys.len() {
+            return Err(Stop::Answer(err::ERR_INTERNAL));
+        }
+        for (r, l) in records.iter().zip(&live) {
+            let Some(l) = l else { continue };
+            // SEAM-24 INV-BAK-29: a restored RecordId is never live; never reallocated, never overwritten
+            let same = l.stored_length == r.entry.stored_length
+                && l.payload_crc32c == r.entry.payload_crc32c
+                && l.security_domain == r.entry.security_domain
+                && l.representation == r.entry.representation;
+            tracing::warn!(
+                restore = %lease.restore.to_text(),
+                record = %rid_text(&r.record_id),
+                same,
+                "recovery: a restored RecordId is live in the namespace; the staging fails"
+            );
+            return Err(fail(if same {
+                bak::BAK_SCHEMA_UNSUPPORTED
+            } else {
+                bak::BAK_REPOSITORY_INTEGRITY
+            }));
+        }
+        Ok(())
+    }
+
+    /// (T4-3f-2a item 4) The image of the record `entry` names, reassembled from its `rec/` parts read through the
+    /// restore read path: only the keys the entry names (never a listing), each within the cap; a read the path refuses
+    /// (a requester revoked between batches) is that refusal, nothing written.
+    fn image(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        entry: &nv_stx_backup::inventory::Entry,
+        ctx: &RepoCtx<'_>,
+    ) -> Result<Vec<u8>, Stop> {
+        let fail = |c: StageCode| Stop::Fail(stage_code(c), FailStep::Stage);
+        let mut a = ImageAssembler::new(*entry).map_err(fail)?;
+        loop {
+            let key = a.next_key().ok_or(fail(StageCode::Integrity))?;
+            // SEAM-24 INV-BAK-07: (nv-stx7's Q-S14-1 (2)) the 960 KiB cap, never raised; an over-cap part is refused
+            let part = self.port.read_object(lease, record, &key, PART_READ_MAX)?;
+            if let Some(image) = a.push(part.as_deref(), ctx).map_err(fail)? {
+                return Ok(image);
+            }
+        }
     }
 
     /// 0x0221 (module docs).
@@ -955,6 +1418,7 @@ impl<P: StagePort> StageMethods<P> {
         let record = self
             .current(&lease, &fence, true)
             .map_err(|c| self.stopped(&lease, &fence, Stop::Answer(c)))?;
+        self.renew(&record);
         let cursor = cursor_of(&record)?;
         if !report.matches(&cursor) {
             if record.state() == RestoreRecordState::Staged {

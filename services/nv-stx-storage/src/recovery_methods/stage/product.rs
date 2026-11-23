@@ -29,15 +29,19 @@ use nv_stx_backup::restore::StageFence;
 use nv_stx_backup::restore_stage::CompleteReport;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_cp_019_tikv_metadata::restore_stage::{
-    ACTION_RESTORES_STAGE, StageWritten, StagedFacts, StagingFailedFacts,
+    ACTION_RESTORES_STAGE, RecordFill, StageWritten, StagedFacts, StagingFailedFacts,
 };
 use nv_stx_cp_019_tikv_metadata::restore_verify::{NoTrueUp, VerifiedFacts};
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
+use nv_stx_encoded_store::store::{RecordWrite, Representation};
 use nv_stx_errors::{ErrorCode, NvStxError, err};
+use nv_stx_metadata::authority::RecordDirectoryKey;
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 use nv_stx_metadata::records::restore::RestoreRecord;
 use nv_stx_telemetry::audit::proto::{self, audit_details::Details, audit_outcome::Outcome};
 use nv_stx_types::id::ClusterId;
+use nv_stx_types::id::{RecordId, SecurityDomainId, StagingLeaseId};
 use nv_stx_types::scope::NamespaceScope;
 
 #[cfg(feature = "backup-loopback")]
@@ -49,7 +53,7 @@ use nv_stx_errors::Deadline;
 #[cfg(feature = "backup-loopback")]
 use nv_stx_types::id::RepositoryId;
 
-use super::{FailStep, StageLease, StagePort, Verification};
+use super::{FailStep, RestoredCopy, RestoredRecord, StageLease, StagePort, Verification};
 use crate::exec::source::ExecSource;
 use crate::recovery_methods::BlockingWriter;
 use crate::recovery_methods::port::{AuditAt, kernel_audit};
@@ -444,16 +448,96 @@ where
         fence: &StageFence,
         index: u32,
         frames: &[u8],
+        fills: &[RecordFill],
     ) -> Result<StageWritten, ErrorCode> {
+        let w = &self.writer.writer;
+        self.writer.rt.block_on(async {
+            let (scope, _) = w.restore_stage_scope(lease.scope, lease.restore).await?;
+            // (T4-3f-2a) a batch without a record row has no fill; CP-019 refuses a 0x22 row without one
+            w.meta
+                .authority()
+                .restore_stage_batch_with_records(&scope, fence, index, frames, fills)
+                .await
+                .map_err(|e| code(&e))
+        })
+    }
+
+    fn live_records(
+        &self,
+        lease: &StageLease,
+        keys: &[RecordDirectoryKey],
+    ) -> Result<Vec<Option<RecordDirectoryEntry>>, ErrorCode> {
         let w = &self.writer.writer;
         self.writer.rt.block_on(async {
             let (scope, _) = w.restore_stage_scope(lease.scope, lease.restore).await?;
             w.meta
                 .authority()
-                .restore_stage_batch(&scope, fence, index, frames)
+                .restore_live_records(&scope, keys)
                 .await
                 .map_err(|e| code(&e))
         })
+    }
+
+    fn renew_record_lease(&self, record_lease: StagingLeaseId) {
+        self.writer
+            .writer
+            .reclaim
+            .live()
+            .renew_restore(record_lease);
+    }
+
+    fn restore_records(
+        &self,
+        lease: &StageLease,
+        record_lease: StagingLeaseId,
+        records: &[RestoredRecord<'_>],
+    ) -> Result<Vec<RestoredCopy>, ErrorCode> {
+        let w = &self.writer.writer;
+        let Some(data) = w.data.get() else {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        let writes = records
+            .iter()
+            .map(|r| {
+                let h = r.header;
+                Ok(RecordWrite {
+                    record_id: RecordId::from_bytes(h.record_id).map_err(|_| err::ERR_INTERNAL)?,
+                    kind: h.kind,
+                    security_domain: SecurityDomainId::from_bytes(h.security_domain)
+                        .map_err(|_| err::ERR_INTERNAL)?,
+                    representation: Representation::of(h),
+                    logical_length: h.logical_length,
+                    payload: r.payload,
+                    tlvs: &h.tlvs,
+                    staging_lease: record_lease,
+                })
+            })
+            .collect::<Result<Vec<_>, ErrorCode>>()?;
+        // SEAM-05 INV-IO-23: (Q-S05-1) the copies are held for the call and guarded by the renewed lease after it
+        let live = w.reclaim.live();
+        live.renew_restore(record_lease);
+        let _hold = live.hold(record_lease);
+        let written =
+            self.writer
+                .rt
+                .block_on(data.write_restored(&lease.scope, record_lease, &writes))?;
+        written
+            .into_iter()
+            .map(|c| {
+                // SEAM-05 INV-IO-16: (Q-S05-2) placed from its receipt by PUT's own rule, at the node's current
+                // placement generation (FIRST until TOP records exist, as every PUT of this node)
+                let placement = nv_stx_object_io::pipeline::publication::placement(
+                    &c.receipt,
+                    nv_stx_types::generation::PlacementGeneration::FIRST.get(),
+                )
+                .map_err(|e| e.code())?;
+                Ok(RestoredCopy {
+                    record_id: *c.receipt.record_id.as_bytes(),
+                    image: c.image,
+                    placements: vec![placement],
+                })
+            })
+            .collect()
     }
 
     fn complete(

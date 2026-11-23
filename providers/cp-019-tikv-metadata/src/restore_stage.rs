@@ -48,12 +48,14 @@ use nv_stx_backup::snapshot;
 use nv_stx_errors::{NvStxError, bak, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition,
-    RestoreHeadKey, RestoreRecordKey, ScopePurpose, TxnOptions,
+    RecordDirectoryKey, RestoreHeadKey, RestoreRecordKey, ScopePurpose, TxnOptions,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::records::publication::encode_body;
-use nv_stx_metadata::records::record_directory::{Placement, snapshot_records};
+use nv_stx_metadata::records::record_directory::{
+    Placement, RecordDirectoryEntry, snapshot_records,
+};
 use nv_stx_metadata::records::restore::{RestoreHead, RestoreRecord, RestoreRecordState};
 use nv_stx_metadata::value::encode_value;
 use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
@@ -747,6 +749,42 @@ async fn pending_of<T: GuardedTxn>(
     Ok(held.record.discard_pending.then_some(open))
 }
 
+/// (S4.18 T4-3f-2a item 4, `reserve_record`; nv-stx2's Q-S03-2 (a)) The live RecordDirectory `0x22` rows at exactly
+/// `keys` (one staging batch's restored RecordIds, at most [`nv_stx_backup::restore_stage::MAX_BATCH_ROWS`]) in the
+/// scope's own namespace, the namespace the broker derived from the scope, by point get in one read-only transaction:
+/// `Some` where a row is live. No range read.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` (not this restore's staging scope); `MD_BOUND_EXCEEDED` for more keys than one batch holds;
+/// `MD_DEADLINE`; the store's class.
+pub async fn live_records<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+    keys: &[RecordDirectoryKey],
+) -> Result<Vec<Option<RecordDirectoryEntry>>, MdError> {
+    stage_scope(scope, None)?;
+    if keys.len() > nv_stx_backup::restore_stage::MAX_BATCH_ROWS {
+        return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+    }
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        // SEAM-03 INV-MD-02: (Q-S03-2 (a)) one point get per restored RecordId under 0x30 0x22; the gate refuses a scan
+        match txn.get::<RecordDirectoryEntry>(k).await {
+            Ok(r) => out.push(r.map(|r| r.record)),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        }
+    }
+    let _ = txn.rollback().await;
+    Ok(out)
+}
+
 /// (S4.18 T4-3d) The scope's restore record now, read in one read-only transaction under its `RestoreStage` scope:
 /// what the storage kernel checks a presented stage fence against before any staging call (`None`: no such record).
 ///
@@ -793,6 +831,33 @@ impl crate::authority::TikvAuthority {
         frames: &[u8],
     ) -> Result<StageWritten, MdError> {
         stage_batch(self, scope, fence, index, frames).await
+    }
+
+    /// (S4.18 T4-3f-2a) Stages one batch with its records' fills ([`stage_batch_with_records`]).
+    ///
+    /// # Errors
+    /// As [`stage_batch_with_records`].
+    pub async fn restore_stage_batch_with_records(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        index: u32,
+        frames: &[u8],
+        fills: &[RecordFill],
+    ) -> Result<StageWritten, MdError> {
+        stage_batch_with_records(self, scope, fence, index, frames, fills).await
+    }
+
+    /// (S4.18 T4-3f-2a) The live `0x22` rows at `keys` ([`live_records`]).
+    ///
+    /// # Errors
+    /// As [`live_records`].
+    pub async fn restore_live_records(
+        &self,
+        scope: &MetadataScope,
+        keys: &[RecordDirectoryKey],
+    ) -> Result<Vec<Option<RecordDirectoryEntry>>, MdError> {
+        live_records(self, scope, keys).await
     }
 
     /// (S4.18 T4-3d) Completes the staging ([`complete_stage`]).

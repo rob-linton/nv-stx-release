@@ -223,6 +223,55 @@ fn ct_bak_20_t43f2_allow_fill_staged_verbatim_coverage_none_floor3_and_floor4() 
     assert_eq!(after, before);
 }
 
+/// item 4 `reserve_record` (nv-stx2's Q-S03-2 (a)): ALLOW point gets of exactly the named RecordIds under `0x30 0x22`
+/// in the scope's own namespace (a live row answers `Some`, an absent one `None`, one read each, nothing written);
+/// DENY a scope that is not this restore's staging scope, and more keys than one batch holds.
+#[test]
+fn ct_bak_20_t43f2_live_records_point_gets_only_the_named_records() {
+    let (mem, s) = staging_restore();
+    let live = RecordDirectoryEntry {
+        placements: vec![placement(0x61)],
+        coverage: None,
+        stripe: None,
+        ..source_record(RID1, 4096, false)
+    };
+    let key = record_key(RID1);
+    mem.insert_value(
+        key.clone(),
+        ns_value(
+            &key,
+            RECORD_DIRECTORY_SCHEMA_ID,
+            &nv_stx_metadata::records::publication::encode_body(&live).unwrap(),
+        ),
+    );
+    let k = |rid: [u8; 16]| RecordDirectoryKey {
+        bucket: BucketId::from_bytes(BKT).unwrap(),
+        key: ObjectKey::from_wire_bytes(BIG).unwrap(),
+        record: RecordId::from_bytes(rid).unwrap(),
+    };
+    let (before, reads) = (mem.snapshot(), mem.reads());
+    let got = block_on(crate::restore_stage::live_records(
+        &mem,
+        &sscope(A, R),
+        &[k(RID1), k(RID2)],
+    ))
+    .unwrap();
+    assert_eq!(got, vec![Some(live), None]);
+    assert_eq!(mem.reads() - reads, 2, "one point get per named RecordId");
+    assert_eq!(mem.snapshot(), before);
+    // SEAM-03 INV-MD-02: DENY: a RestoreAdmin scope; more than one batch's RecordIds
+    let e = block_on(crate::restore_stage::live_records(&mem, &s, &[k(RID1)])).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    let many = vec![k(RID1); nv_stx_backup::restore_stage::MAX_BATCH_ROWS + 1];
+    let e = block_on(crate::restore_stage::live_records(
+        &mem,
+        &sscope(A, R),
+        &many,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_BOUND_EXCEEDED);
+}
+
 /// One plain policy row beside the records.
 fn frames_row() -> SourceRow {
     let (t, v) = source_row(A, A, 0);

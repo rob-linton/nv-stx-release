@@ -31,11 +31,13 @@ const NEEDLES: [&str; 6] = [
 /// submission (its workers run the PUT's `write_records` batches). S4.32 slice S2: `exec/peer_stage.rs` is the C4 PEER
 /// target's write of a peer copy (a coordinator's records into this node's own allocation), reached only after its
 /// SEAM-14 `ReplicaWrite` token verified.
-const PUT_PATH: [&str; 4] = [
+const PUT_PATH: [&str; 5] = [
     "exec/put.rs",
     "exec/route_put.rs",
     "drives.rs",
     "exec/peer_stage.rs",
+    // S4.18 T4-3f-2a item 4: a restore's data records, written under their source RecordIds after the staging checks
+    "exec/serve/restore_write.rs",
 ];
 
 fn canon(p: &Path) -> PathBuf {

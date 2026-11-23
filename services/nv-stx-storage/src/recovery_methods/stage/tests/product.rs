@@ -375,8 +375,27 @@ impl StagePort for ProductPort {
         fence: &StageFence,
         index: u32,
         frames: &[u8],
+        fills: &[RecordFill],
     ) -> Result<StageWritten, ErrorCode> {
-        self.script.stage(lease, fence, index, frames)
+        self.script.stage(lease, fence, index, frames, fills)
+    }
+    fn live_records(
+        &self,
+        lease: &StageLease,
+        keys: &[RecordDirectoryKey],
+    ) -> Result<Vec<Option<RecordDirectoryEntry>>, ErrorCode> {
+        self.script.live_records(lease, keys)
+    }
+    fn renew_record_lease(&self, record_lease: StagingLeaseId) {
+        self.script.renew_record_lease(record_lease);
+    }
+    fn restore_records(
+        &self,
+        lease: &StageLease,
+        record_lease: StagingLeaseId,
+        records: &[RestoredRecord<'_>],
+    ) -> Result<Vec<RestoredCopy>, ErrorCode> {
+        self.script.restore_records(lease, record_lease, records)
     }
     fn complete(
         &self,

@@ -161,12 +161,28 @@ fn part(frames: &[u8]) -> Vec<u8> {
 /// The home repository's sealed `Full` at [`SEQ`] listing one snapshot part per entry of `rows`, signed by `op`: its
 /// objects by key, and the manifest digest the seal accepts.
 fn repository(op: &EcdsaKeyPair, rows: &[usize]) -> (HashMap<String, Vec<u8>>, [u8; 32]) {
+    let parts: Vec<Vec<u8>> = rows
+        .iter()
+        .enumerate()
+        .map(|(p, n)| frames(p, *n))
+        .collect();
+    repository_of(op, &parts, HashMap::new(), None)
+}
+
+/// (T4-3f-2a) [`repository`] with each snapshot part's frames `parts`, the extra objects `extra` (inventory and `rec/`
+/// parts) and the manifest's `inventory`.
+fn repository_of(
+    op: &EcdsaKeyPair,
+    parts: &[Vec<u8>],
+    extra: HashMap<String, Vec<u8>>,
+    inventory: Option<wire::Inventory>,
+) -> (HashMap<String, Vec<u8>>, [u8; 32]) {
     let mut der = P256_SPKI_PREFIX.to_vec();
     der.extend_from_slice(op.public_key().as_ref());
-    let mut objects = HashMap::new();
+    let mut objects = extra;
     let mut receipts = Vec::new();
-    for (p, n) in rows.iter().enumerate() {
-        let bytes = part(&frames(p, *n));
+    for (p, f) in parts.iter().enumerate() {
+        let bytes = part(f);
         let key = verify::snapshot_part_key(SEQ, &ck(), u32::try_from(p).unwrap());
         receipts.push(wire::Receipt {
             key: key.clone(),
@@ -194,6 +210,7 @@ fn repository(op: &EcdsaKeyPair, rows: &[usize]) -> (HashMap<String, Vec<u8>>, [
             .map(u32::from)
             .collect(),
         snapshot_parts: receipts,
+        inventory,
         ..wire::Manifest::default()
     };
     let mh = header(ObjectKind::Manifest, FLAG_SIGNED_TRAILER, SEQ);
@@ -294,6 +311,23 @@ struct Script {
     calls: Mutex<Vec<&'static str>>,
     /// (d2) A transient refusal of the batch at this index, once (nothing written).
     stage_fault: Mutex<Option<(u32, ErrorCode)>>,
+    /// (T4-3f-2a item 4) The scripted record store and live `0x22` rows.
+    rec: RecordScript,
+}
+
+/// (T4-3f-2a item 4) The scripted record half: live `0x22` rows by RecordId, each write call's RecordIds, the record
+/// lease renewals, the fills each staged batch carried, and faults.
+#[derive(Default)]
+pub(super) struct RecordScript {
+    pub(super) live: Mutex<HashMap<[u8; 16], RecordDirectoryEntry>>,
+    pub(super) live_reads: Mutex<Vec<Vec<RecordDirectoryKey>>>,
+    pub(super) writes: Mutex<Vec<Vec<[u8; 16]>>>,
+    pub(super) renewals: Mutex<Vec<StagingLeaseId>>,
+    pub(super) fills: Mutex<Vec<(u32, Vec<RecordFill>)>>,
+    /// Flip one byte of every read-back image (a copy that differs from the source).
+    pub(super) flip_copy: Mutex<bool>,
+    /// The requester re-check's refusal from now on (a revocation between batches).
+    pub(super) requester_fault: Mutex<Option<ErrorCode>>,
 }
 
 fn written(r: &RestoreRecord, replayed: bool) -> StageWritten {
@@ -331,7 +365,7 @@ impl StagePort for Arc<Script> {
     }
     fn requester_current(&self, _: &StageLease, _: &RestoreRecord) -> Result<(), ErrorCode> {
         // the scripted read path authorizes nothing; the product's re-check is `product`'s
-        Ok(())
+        self.rec.requester_fault.lock().unwrap().map_or(Ok(()), Err)
     }
     fn stage(
         &self,
@@ -339,7 +373,11 @@ impl StagePort for Arc<Script> {
         fence: &StageFence,
         index: u32,
         frames: &[u8],
+        fills: &[RecordFill],
     ) -> Result<StageWritten, ErrorCode> {
+        if !fills.is_empty() {
+            self.rec.fills.lock().unwrap().push((index, fills.to_vec()));
+        }
         let mut r = self.record.lock().unwrap();
         if !fenced(&r, fence, RestoreRecordState::Staging) {
             return Err(bak::BAK_RESTORE_STATE_CONFLICT);
@@ -369,6 +407,54 @@ impl StagePort for Arc<Script> {
             Admit::Replay => Ok(written(&r, true)),
             Admit::Conflict => Err(bak::BAK_RESTORE_STATE_CONFLICT),
         }
+    }
+    fn live_records(
+        &self,
+        _: &StageLease,
+        keys: &[RecordDirectoryKey],
+    ) -> Result<Vec<Option<RecordDirectoryEntry>>, ErrorCode> {
+        self.rec.live_reads.lock().unwrap().push(keys.to_vec());
+        let live = self.rec.live.lock().unwrap();
+        Ok(keys
+            .iter()
+            .map(|k| live.get(k.record.as_bytes()).cloned())
+            .collect())
+    }
+    fn renew_record_lease(&self, record_lease: StagingLeaseId) {
+        self.rec.renewals.lock().unwrap().push(record_lease);
+    }
+    fn restore_records(
+        &self,
+        _: &StageLease,
+        record_lease: StagingLeaseId,
+        records: &[RestoredRecord<'_>],
+    ) -> Result<Vec<RestoredCopy>, ErrorCode> {
+        self.rec
+            .writes
+            .lock()
+            .unwrap()
+            .push(records.iter().map(|r| r.header.record_id).collect());
+        let flip = *self.rec.flip_copy.lock().unwrap();
+        Ok(records
+            .iter()
+            .map(|r| {
+                // the store's copy: the source header with this pool's physical fields and the restore's lease
+                let mut h = r.header.clone();
+                h.allocation_id = [0xA7; 16];
+                h.allocation_generation = 3;
+                h.segment_generation = 5;
+                h.staging_lease_id = *record_lease.as_bytes();
+                let mut image = nv_stx_format::record::record_image_v1(&h, r.payload).unwrap();
+                if flip {
+                    *image.last_mut().unwrap() ^= 0x01;
+                }
+                RestoredCopy {
+                    record_id: h.record_id,
+                    image,
+                    placements: vec![records::copy_placement(h.record_id)],
+                }
+            })
+            .collect())
     }
     fn complete(
         &self,
@@ -471,7 +557,12 @@ struct Env {
 /// recorded), with a synced clock and a ring whose key 1 is `Active`.
 fn env(rows: &[usize]) -> Env {
     let op = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
-    let (objects, digest) = repository(&op, rows);
+    let repo = repository(&op, rows);
+    env_of(&op, repo)
+}
+
+/// [`env`] over the repository `objects` signed by `op` whose sealed manifest digest is `digest`.
+fn env_of(op: &EcdsaKeyPair, (objects, digest): (HashMap<String, Vec<u8>>, [u8; 32])) -> Env {
     let mut der = P256_SPKI_PREFIX.to_vec();
     der.extend_from_slice(op.public_key().as_ref());
     let record = RestoreRecord {
@@ -505,6 +596,7 @@ fn env(rows: &[usize]) -> Env {
         verify_script: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
         stage_fault: Mutex::new(None),
+        rec: RecordScript::default(),
     });
     let clock = Arc::new(TestClock(Mutex::new(Some((LOWER, LOWER + WIDTH)))));
     let stages = Arc::new(OpenStages::default());
@@ -1183,6 +1275,9 @@ fn ct_bak_20_t43d2_deny_bases_are_not_kept_over_other_parts() {
 
 // S4.18 T4-3d d2: the restore start through CP-005's real stager over a real session socket
 mod e2e;
+
+// S4.18 T4-3f-2a item 4: StageMetadata stages a batch's data records
+mod records;
 
 // S4.18 T4-3d d1b: the product restore read path (the backup read mint is a backup-loopback build's only)
 #[cfg(feature = "backup-loopback")]

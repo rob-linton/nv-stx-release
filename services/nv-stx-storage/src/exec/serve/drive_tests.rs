@@ -2057,3 +2057,8 @@ async fn e2_chained_sweep(first_case: u16, part: bool) {
 #[cfg(feature = "data-path")]
 #[cfg(test)]
 mod restore_guard_tests;
+
+// S4.18 T4-3f-2a item 4: a restore's record write and read-back on this module's real pools
+#[cfg(feature = "data-path")]
+#[cfg(test)]
+mod restore_write_tests;

@@ -620,10 +620,11 @@ fn ct_bak_28_deny_incremental_or_encrypted_is_schema_unsupported() {
     );
 }
 
-/// CT-BAK-28 DENY (S4.18 T4-3b, ruling Q10): a checkpoint whose inventory lists data records is V4 until T4-3f stages
-/// records, refused at planning so nothing is staged.
+/// CT-BAK-28 (S4.18 T4-3f-2a item 4 lifts T4-3b's V4 for plaintext records): ALLOW a checkpoint whose inventory lists
+/// plaintext data records plans (staging writes their bytes); DENY an encrypted one (key dependencies or envelopes:
+/// T4-3f-2c), refused at planning so nothing is staged.
 #[test]
-fn ct_bak_28_t43b_deny_inventory_records_v4() {
+fn ct_bak_28_t43f2_v4_plaintext_records_plan_encrypted_records_refused() {
     let op = key();
     let a = anchor(&op);
     let m = wire::Manifest {
@@ -634,14 +635,20 @@ fn ct_bak_28_t43b_deny_inventory_records_v4() {
         }),
         ..manifest(HOME)
     };
-    // (S4.18 T4-3f) the stored bytes are no longer an item: the start carries them (RestoreRecord field 31)
+    // ALLOW: plaintext records are no V4 item now
+    assert!(plan(&repo_of(&op, &m, HOME), &a).is_ok());
+    // DENY: the same records under an envelope set (encrypted records wait for T4-3f-2c)
+    let enc = wire::Manifest {
+        envelopes: Some(wire::Envelopes {
+            records: 3,
+            ..Default::default()
+        }),
+        ..m
+    };
     assert_unsupported(
-        &refused(plan(&repo_of(&op, &m, HOME), &a)),
-        &["inventory records (3)"],
+        &refused(plan(&repo_of(&op, &enc, HOME), &a)),
+        &["encrypted inventory records (3)"],
     );
-    // (S4.18 T4-3f-2a) the record plan refuses it the same way while record staging is off (item 4 not landed)
-    let r = check_stage_plan(input(&repo_of(&op, &m, HOME), &a, HOME)).unwrap_err();
-    assert_unsupported(&r, &["inventory records (3)"]);
 }
 
 /// CT-BAK-28 ALLOW (S4.18 T4-3f-2a): a checkpoint without records plans with an empty record plan.

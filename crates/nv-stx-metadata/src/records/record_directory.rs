@@ -295,6 +295,10 @@ pub struct SnapshotRecordRow {
     pub header: crate::value::ValueHeader,
     /// The snapshot body.
     pub entry: RecordDirectoryEntry,
+    /// (item 4, `reserve_record`) The key the row would have in the live namespace domain (an ObjectGroup `0xE7` row's
+    /// bucket, object key and record), for a point get of exactly it; `None` for a top-level `0x22` row, which no
+    /// writer on main produces since D37 K2.
+    pub live_key: Option<crate::authority::RecordDirectoryKey>,
 }
 
 /// (S4.18 T4-3f-2a) The RecordDirectory `0x22` rows among one snapshot batch's `rows` (`family`, key tuple after the
@@ -321,13 +325,27 @@ pub fn snapshot_records(
             continue;
         }
         let (_, mut r) = crate::key::read_header(&key)?;
-        if kh.family == FAMILY_OBJECT_GROUP {
-            r.id()?;
-            r.esc()?;
+        let group = if kh.family == FAMILY_OBJECT_GROUP {
+            let bucket = r.id()?;
+            let object = r.esc()?;
             r.byte()?;
-        }
+            Some((bucket, object))
+        } else {
+            None
+        };
         let record_id = r.id()?;
         r.finish()?;
+        let live_key = match group {
+            Some((bucket, object)) => Some(crate::authority::RecordDirectoryKey {
+                bucket: nv_stx_types::id::BucketId::from_bytes(bucket)
+                    .map_err(|_| bad("RecordDirectory key names no bucket"))?,
+                key: nv_stx_types::name::ObjectKey::from_wire_bytes(&object)
+                    .map_err(|_| bad("RecordDirectory key names no object key"))?,
+                record: nv_stx_types::id::RecordId::from_bytes(record_id)
+                    .map_err(|_| bad("RecordDirectory key names no record"))?,
+            }),
+            None => None,
+        };
         // SEAM-03 INV-MD-05: the value decodes under the namespace key it was backed up from, its owner that key's
         let v = crate::value::decode_value(&kh, value, &[])?;
         if v.header.schema_id != RECORD_DIRECTORY_SCHEMA_ID {
@@ -339,6 +357,7 @@ pub fn snapshot_records(
             record_id,
             header: v.header,
             entry,
+            live_key,
         });
     }
     Ok(out)

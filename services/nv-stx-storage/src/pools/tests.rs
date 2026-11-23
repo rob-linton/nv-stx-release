@@ -1365,13 +1365,16 @@ fn no_write_path_reaches_an_opened_pool() {
         // D9 pilot (MASTER_PLAN "INTEGRATE FIRST"): the PUT path is product code, and these files alone may name a
         // write path (the same list as `tests/q5_product_sources.rs`'s `PUT_PATH`). S6.27 R4: `drives.rs` is the PUT
         // path's per-drive submission (its workers run the PUT's `write_records` batches). S4.32 S2: `exec/peer_stage.rs`
-        // is the C4 PEER target's write of a peer copy, after its `ReplicaWrite` token verified (q5's `PUT_PATH` too)
+        // is the C4 PEER target's write of a peer copy, after its `ReplicaWrite` token verified (q5's `PUT_PATH` too).
+        // S4.18 T4-3f-2a item 4: `exec/serve/restore_write.rs` is a restore's write of its data records under their
+        // source RecordIds, after the staging checks of `recovery_methods::stage` (q5's `PUT_PATH` too)
         let put_path = f.strip_prefix(crate_dir.join("src")).is_ok_and(|r| {
             [
                 "exec/put.rs",
                 "exec/route_put.rs",
                 "drives.rs",
                 "exec/peer_stage.rs",
+                "exec/serve/restore_write.rs",
             ]
             .iter()
             .any(|p| r == std::path::Path::new(p))

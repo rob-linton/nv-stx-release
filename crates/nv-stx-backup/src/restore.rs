@@ -495,8 +495,8 @@ fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), P
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
-    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10; T4-3f-2a) data records are restored only once record staging
-    // writes their bytes, so until then a checkpoint whose inventory lists any is refused before anything is staged
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10; T4-3f-2a) data records are restored only by a staging that writes
+    // their bytes (plaintext since item 4); an encrypted one is refused before anything is staged
     unsupported.extend(crate::restore_records::v4_record_items(
         m.inventory.as_ref(),
         m.key_dependencies.len(),

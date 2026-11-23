@@ -12,6 +12,10 @@
 //! - ALLOW: create's validated restore → start (202 `staging`, generation 1) → CP-005 stages every batch of both
 //!   parts and completes → the record is `Verified` and the GET shows `verified`; the dispatch ended, so the lease is
 //!   no longer live.
+//! - (S4.18 T4-3f-2a item 4) ALLOW: a namespace whose checkpoint holds a non-inline object (two data records, a
+//!   signed inventory, their `rec/` parts) restores through `Verified`: the batch's records are read by their signed
+//!   entries, written once under their source RecordIds, read back with the entries' image SHA-256 and staged filled;
+//!   the record lease is renewed while the restore runs.
 //! - Resume (ruling Q-4): generation 1's batch 1 is refused (a transient CP-019 refusal), CP-005 sends no completion
 //!   and the restore stays `Staging(1)`; a new start (generation 2) resumes at the cursor (batch 1, never batch 0
 //!   again) and completes at generation 2.
@@ -349,5 +353,41 @@ fn s418_t43d_m3_a_new_start_resumes_at_the_cursor() {
         (rec.state(), rec.stage_generation, rec.staged_batches),
         (RestoreRecordState::Verified, 2, 3)
     );
+    s.close();
+}
+
+#[test]
+fn s418_t43f2_m3_a_restore_with_records_stages_them_through_verified() {
+    let (frames, recs) = super::records::two_records();
+    let e = super::records::world(&frames, &recs, |_| {});
+    validated(&e);
+    let ops = Ops {
+        script: Arc::clone(&e.script),
+    };
+    let s = session(&e, "records");
+    let r = s.start(&ops, 0x53);
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    s.wait_ended(1);
+    assert_eq!(staged(&e), vec![0]);
+    assert_eq!(*e.script.calls.lock().unwrap(), vec!["complete", "verify"]);
+    assert!(e.script.fails.lock().unwrap().is_empty());
+    let (r1, r2) = (super::records::rid(1), super::records::rid(2));
+    // the record bytes: written once under the source RecordIds, each copy's read-back image checked, staged filled
+    assert_eq!(super::records::writes(&e), vec![vec![r1, r2]]);
+    let fills = e.script.rec.fills.lock().unwrap().clone();
+    assert_eq!(
+        fills
+            .iter()
+            .map(|(i, f)| (*i, f.iter().map(|x| x.record_id).collect::<Vec<_>>()))
+            .collect::<Vec<_>>(),
+        vec![(0, vec![r1, r2])]
+    );
+    assert_eq!(
+        e.script.record.lock().unwrap().state(),
+        RestoreRecordState::Verified
+    );
+    let renewals = e.script.rec.renewals.lock().unwrap().clone();
+    assert!(!renewals.is_empty());
+    assert!(renewals.iter().all(|l| *l == super::records::lease()));
     s.close();
 }
