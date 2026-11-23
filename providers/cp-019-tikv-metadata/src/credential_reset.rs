@@ -1,0 +1,472 @@
+//! S4.10 P2 part (a): the store half of SEAM-14 §3.4 "Administrative reset" (the XO's rulings of 23 November 2026 and
+//! nv-stx7's SEAM-14 conditions (a1)-(a3)): [`issue`] writes one single-use, expiring CredentialReset `0x27` for one
+//! tenant principal, and [`redeem`] consumes it and sets that principal's password, the store step behind SEAM-14's
+//! `ChangeProof::Reset`. Both run under a self-marked `CredentialReset` scope (purpose 61) of the target's home tenant,
+//! which names the target; the routes (parts (b) and (c)) build it from a kernel-minted grant. Nothing here knows a
+//! session.
+//!
+//! - **Token.** Never seen here: the caller passes its SHA-256 ([`TokenHash`]), stored as `secret_hash` and compared in
+//!   constant time ([`TokenHash::ct_eq`]). Neither the hash, the verifier nor the login name is ever logged.
+//! - **Two kinds, one redeem path** (nv-stx7's condition (a2)). An issue naming a login is a FIRST credential: refused
+//!   if the target has any LocalCredential `0x25` row or the login's PrincipalByLoginName `0x05` row exists (condition
+//!   (a1)); its `credential_id` is the caller's fresh one. An issue naming none resets the target's one Active `0x25`:
+//!   refused unless exactly one exists. The redeem reads which kind the `0x27` row is: a first credential inserts `0x25`
+//!   at generation 1 and `0x05` (insert-if-absent, so a name taken since the issue, or by a racing redeem, refuses the
+//!   commit: condition (a1)); a reset sets the new verifier on the `0x25` row by compare-and-set and bumps its
+//!   generation. Both move the `0x27` row Outstanding -> Consumed by compare-and-set at the revision read (single use),
+//!   in the same transaction.
+//! - **One refusal.** Every redeem failure before the commit (no row, a row that fails its checks, another target, a
+//!   consumed or expired reset, a wrong token, an inactive principal, a stale credential, a taken name) is one
+//!   [`Redeem::Refused`] with nothing written, so an unknown and an expired token answer alike. A lost race is
+//!   [`Redeem::Conflict`], nothing committed.
+//! - **Commit identity.** Self-marked: the `0x27` row records the issuing CommitId and, when consumed, the redeeming
+//!   one, so an `MD_AMBIGUOUS_COMMIT` is settled by re-reading that row.
+//!
+//! Owed (parts (b) and (c)): the product scope constructor, the token text, the routes and their audit events; and the
+//! session revocation SEAM-14 §3.4 asks of a reset of an existing credential (no session row binds a credential
+//! generation today).
+
+use core::fmt;
+
+use nv_stx_auth::local::{LoginName, PhcString};
+use nv_stx_auth::token::TokenHash;
+use nv_stx_errors::{NvStxError, md};
+use nv_stx_metadata::authority::{
+    CredentialResetKey, GuardedTxn, LocalCredentialKey, LoginNameKey, MdError, MetadataAuthority,
+    MetadataScope, PrincipalKey, ScopePurpose, ScopedRange, TxnMode, TxnOptions,
+};
+use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
+use nv_stx_metadata::records::credential_reset::{
+    CredentialReset, MAX_RESET_TTL_MS, RESET_CONSUMED, RESET_OUTSTANDING,
+};
+use nv_stx_metadata::records::local_account::{
+    CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry,
+};
+use nv_stx_metadata::records::tenant_create::ROOT_KIND_LOCAL_USER;
+use nv_stx_types::id::{CommitId, CredentialId, PrincipalId, RealmId, TenantId};
+
+use crate::cluster_issue::{RECORD_FAULTS, concealed};
+
+/// What one issue writes. The target and its tenant are the scope's.
+pub struct IssueRequest<'a> {
+    /// The product realm of the credential and its `0x05` row.
+    pub realm: RealmId,
+    /// The issuing principal (recorded for the audit event).
+    pub issued_by: PrincipalId,
+    /// A fresh CredentialId (kernel-minted), used only for a first credential.
+    pub fresh_credential: CredentialId,
+    /// `Some`: a first credential with this canonical login name; `None`: a reset of the existing credential.
+    pub login: Option<&'a LoginName>,
+    /// SHA-256 of the token text.
+    pub token_hash: TokenHash,
+    /// Storage's qualified time, ms since the epoch.
+    pub now_ms: u64,
+    /// The reset's lifetime, 1 ms..=24 h.
+    pub ttl_ms: u64,
+}
+
+/// Why an issue was refused, with nothing written (the issuer is an administrator; the route chooses the rendering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueRefusal {
+    /// `ttl_ms` outside 1 ms..=24 h, or no lifetime left before `u64::MAX`.
+    Lifetime,
+    /// The target is absent, not Active, not a local user or not homed in the scope's tenant.
+    Principal,
+    /// A first credential was asked for a target that has one (condition (a2)).
+    HasCredential,
+    /// A reset was asked for a target without exactly one Active credential (condition (a2)).
+    NoCredential,
+    /// The login name is taken in the realm (condition (a1)).
+    LoginTaken,
+}
+
+/// What [`issue`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issue {
+    /// Committed: the `0x27` row of `credential`, Outstanding until `expires_at_ms`.
+    Issued {
+        credential: CredentialId,
+        expires_at_ms: u64,
+    },
+    /// Refused before anything was written.
+    Refused(IssueRefusal),
+    /// The commit conflicted (a concurrent issue or redeem of the same credential): nothing committed.
+    Conflict,
+}
+
+/// What one redeem presents. The target and its tenant are the scope's.
+pub struct RedeemRequest<'a> {
+    /// The reset's credential (the token's locator).
+    pub credential: CredentialId,
+    /// SHA-256 of the presented token text.
+    pub token_hash: TokenHash,
+    /// The new Argon2id verifier (already hashed under the policy).
+    pub verifier: &'a PhcString,
+    /// Storage's qualified time, ms since the epoch.
+    pub now_ms: u64,
+}
+
+/// What [`redeem`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Redeem {
+    /// Committed: the credential's new generation (1 for a first credential).
+    Redeemed {
+        credential: CredentialId,
+        generation: u64,
+    },
+    /// Refused before anything was written (one answer for every cause).
+    Refused,
+    /// The commit conflicted (a racing redeem of the same reset, or of the same login name): nothing committed.
+    Conflict,
+}
+
+impl fmt::Debug for Redeem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Redeemed { .. } => "Redeemed",
+            Self::Refused => "Refused",
+            Self::Conflict => "Conflict",
+        })
+    }
+}
+
+fn violation() -> MdError {
+    NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
+}
+
+/// The scope's tenant, target and CommitId: only a self-marked `CredentialReset` scope of a tenant with a target.
+fn reset_scope(scope: &MetadataScope) -> Result<(TenantId, PrincipalId, CommitId), MdError> {
+    // SEAM-03 INV-MD-02: only the reset scope writes a reset, and its commit is self-marked
+    match (
+        scope.purpose(),
+        scope.tenant_id(),
+        scope.target_user(),
+        scope.self_marked_commit(),
+    ) {
+        (ScopePurpose::CredentialReset, Some(t), Some(p), Some(c)) => Ok((t, p, *c)),
+        _ => Err(violation()),
+    }
+}
+
+fn options(scope: &MetadataScope, max_mutations: u16) -> TxnOptions {
+    TxnOptions {
+        mode: TxnMode::Pessimistic,
+        max_mutations,
+        max_write_bytes: 8 * 1024,
+        deadline: scope.deadline(),
+    }
+}
+
+/// The target's `0x04` row read for update: present, Active, a local user, homed in `tenant`.
+async fn active_target<T: GuardedTxn>(
+    txn: &mut T,
+    op: &'static str,
+    tenant: TenantId,
+    target: PrincipalId,
+) -> Result<bool, MdError> {
+    let got = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: Some(tenant),
+            principal: target,
+        })
+        .await
+        .map(|o| o.map(|v| v.record));
+    Ok(concealed(op, "0x04", got)?.is_some_and(|p| {
+        p.state == PRINCIPAL_ACTIVE
+            && p.kind == ROOT_KIND_LOCAL_USER
+            && p.principal_id.as_slice() == target.as_bytes()
+            && p.home_tenant_id.as_slice() == tenant.as_bytes()
+    }))
+}
+
+/// The target's `0x25` rows (at most two: the conditions need only "none" or "exactly one").
+async fn target_credentials<T: GuardedTxn>(
+    txn: &mut T,
+) -> Result<Vec<(LocalCredentialKey, LocalCredentialBody)>, MdError> {
+    let rows = txn
+        .scan(
+            &ScopedRange::<LocalCredentialBody>::reset_target_credentials(),
+            2,
+        )
+        .await?;
+    Ok(rows.into_iter().map(|(k, v)| (k, v.record)).collect())
+}
+
+/// Whether `login` is free in `realm` (its `0x05` row absent; a row that fails its checks is taken, never free).
+async fn login_free<T: GuardedTxn>(
+    txn: &mut T,
+    realm: RealmId,
+    login: &[u8],
+) -> Result<bool, MdError> {
+    let key = LoginNameKey {
+        realm_id: *realm.as_bytes(),
+        login: login.to_vec(),
+    };
+    match txn.get::<LoginNameEntry>(&key).await {
+        Ok(found) => Ok(found.is_none()),
+        // SEAM-03 INV-MD-05: a foreign or malformed 0x05 row still holds its name (and raises the alarm)
+        Err(e) if RECORD_FAULTS.contains(&e.code()) => {
+            concealed("credential_reset", "0x05", Err::<Option<()>, _>(e))?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Issues one reset for the scope's target (module docs).
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `CredentialReset` scope, before anything is read.
+/// - `MD_AMBIGUOUS_COMMIT` (settled by re-reading the `0x27` row: its `commit_id` is the scope's), and the store's
+///   failure class: never a refusal.
+pub async fn issue<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: &IssueRequest<'_>,
+) -> Result<Issue, MdError> {
+    let (tenant, target, commit) = reset_scope(scope)?;
+    // a reset expires (SEAM-14 §3.4 "Administrative reset"): default 1 h, at most 24 h
+    let expires = req.now_ms.checked_add(req.ttl_ms);
+    let Some(expires_at_ms) = expires.filter(|_| (1..=MAX_RESET_TTL_MS).contains(&req.ttl_ms))
+    else {
+        return Ok(Issue::Refused(IssueRefusal::Lifetime));
+    };
+    let mut txn = authority.begin(scope, options(scope, 1)).await?;
+    let staged = stage_issue(&mut txn, req, tenant, target, commit, expires_at_ms).await;
+    let credential = match staged {
+        Ok(Ok(c)) => c,
+        Ok(Err(why)) => {
+            let _ = txn.rollback().await;
+            return Ok(Issue::Refused(why));
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    match txn.commit(None).await {
+        Ok(_) => Ok(Issue::Issued {
+            credential,
+            expires_at_ms,
+        }),
+        Err(e) if e.code() == md::MD_CONFLICT => Ok(Issue::Conflict),
+        Err(e) => Err(e),
+    }
+}
+
+async fn stage_issue<T: GuardedTxn>(
+    txn: &mut T,
+    req: &IssueRequest<'_>,
+    tenant: TenantId,
+    target: PrincipalId,
+    commit: CommitId,
+    expires_at_ms: u64,
+) -> Result<Result<CredentialId, IssueRefusal>, MdError> {
+    if !active_target(txn, "credential_reset_issue", tenant, target).await? {
+        return Ok(Err(IssueRefusal::Principal));
+    }
+    let existing = target_credentials(txn).await?;
+    let credential = match req.login {
+        // SEAM-03 INV-MD-16: (SEAM-14 §3.4, nv-stx7's conditions (a1), (a2)) a first credential only for a target with
+        // none, under a free name
+        Some(login) => {
+            if !existing.is_empty() {
+                return Ok(Err(IssueRefusal::HasCredential));
+            }
+            if !login_free(txn, req.realm, login.as_str().as_bytes()).await? {
+                return Ok(Err(IssueRefusal::LoginTaken));
+            }
+            req.fresh_credential
+        }
+        // (a2): a reset of the target's one Active credential in this realm
+        None => match existing.as_slice() {
+            [(k, c)]
+                if c.state == CREDENTIAL_ACTIVE
+                    && c.realm_id.as_slice() == req.realm.as_bytes() =>
+            {
+                k.credential
+            }
+            _ => return Ok(Err(IssueRefusal::NoCredential)),
+        },
+    };
+    let key = CredentialResetKey {
+        home: tenant,
+        credential,
+    };
+    // a newer reset of the same credential supersedes an earlier one (consumed, expired or outstanding) at the revision
+    // read; a row that fails its checks reads as absent and is never overwritten (the insert-if-absent conflicts)
+    let got = txn.get_for_update::<CredentialReset>(&key).await;
+    let got = concealed("credential_reset_issue", "0x27", got)?;
+    // a reset of another principal under the same credential ID is never superseded
+    if got
+        .as_ref()
+        .is_some_and(|v| v.record.target_principal_id.as_slice() != target.as_bytes())
+    {
+        return Ok(Err(IssueRefusal::Principal));
+    }
+    let prior = got.map(|v| v.revision);
+    let body = CredentialReset {
+        credential_id: credential.as_bytes().to_vec(),
+        target_principal_id: target.as_bytes().to_vec(),
+        home_tenant_id: tenant.as_bytes().to_vec(),
+        issued_by: req.issued_by.as_bytes().to_vec(),
+        issued_at_ms: req.now_ms,
+        expires_at_ms,
+        // SEAM-14 INV-AUZ-42: only the token's hash is stored
+        secret_hash: req.token_hash.as_bytes().to_vec(),
+        single_use: true,
+        realm_id: req.realm.as_bytes().to_vec(),
+        login_name: req.login.map(|l| l.as_str().to_owned()).unwrap_or_default(),
+        state: RESET_OUTSTANDING,
+        commit_id: commit.as_bytes().to_vec(),
+        consumed_commit_id: Vec::new(),
+    };
+    txn.put_if_revision(&key, &body, prior)?;
+    Ok(Ok(credential))
+}
+
+/// Redeems one reset for the scope's target, setting its password to `req.verifier` (module docs).
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `CredentialReset` scope, before anything is read.
+/// - `MD_AMBIGUOUS_COMMIT` (settled by re-reading the `0x27` row: Consumed with `consumed_commit_id` the scope's), and
+///   the store's failure class: never a refusal.
+pub async fn redeem<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: &RedeemRequest<'_>,
+) -> Result<Redeem, MdError> {
+    let (tenant, target, commit) = reset_scope(scope)?;
+    let mut txn = authority.begin(scope, options(scope, 3)).await?;
+    match stage_redeem(&mut txn, req, tenant, target, commit).await {
+        Ok(Some(generation)) => match txn.commit(None).await {
+            Ok(_) => Ok(Redeem::Redeemed {
+                credential: req.credential,
+                generation,
+            }),
+            // SEAM-03 INV-MD-16: (nv-stx7's condition (a1)) a racing redeem of the same reset or the same name
+            Err(e) if e.code() == md::MD_CONFLICT => Ok(Redeem::Conflict),
+            Err(e) => Err(e),
+        },
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            Ok(Redeem::Refused)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// The redeem's reads, checks and writes: `Ok(Some(generation))` when every write is queued, `Ok(None)` for a refusal
+/// (nothing queued), `Err` for a store failure.
+async fn stage_redeem<T: GuardedTxn>(
+    txn: &mut T,
+    req: &RedeemRequest<'_>,
+    tenant: TenantId,
+    target: PrincipalId,
+    commit: CommitId,
+) -> Result<Option<u64>, MdError> {
+    const OP: &str = "credential_reset_redeem";
+    let key = CredentialResetKey {
+        home: tenant,
+        credential: req.credential,
+    };
+    let got = txn.get_for_update::<CredentialReset>(&key).await;
+    let Some(row) = concealed(OP, "0x27", got)? else {
+        return Ok(None);
+    };
+    let r = &row.record;
+    // SEAM-14 INV-AUZ-41: (§3.4) single use, unexpired, this target and home, the token's hash (constant time); every
+    // failure is the one refusal, so an unknown, a used and an expired token answer alike
+    let hash_ok = <[u8; 32]>::try_from(r.secret_hash.as_slice())
+        .is_ok_and(|h| TokenHash::from_bytes(h).ct_eq(&req.token_hash));
+    if !hash_ok
+        || r.state != RESET_OUTSTANDING
+        || req.now_ms >= r.expires_at_ms
+        || r.target_principal_id.as_slice() != target.as_bytes()
+        || r.home_tenant_id.as_slice() != tenant.as_bytes()
+        || r.credential_id.as_slice() != req.credential.as_bytes()
+    {
+        return Ok(None);
+    }
+    if !active_target(txn, OP, tenant, target).await? {
+        return Ok(None);
+    }
+    let Some(realm) = <[u8; 16]>::try_from(r.realm_id.as_slice())
+        .ok()
+        .and_then(|b| RealmId::from_bytes(b).ok())
+    else {
+        return Ok(None);
+    };
+    let cred_key = LocalCredentialKey {
+        home: Some(tenant),
+        principal: target,
+        credential: req.credential,
+    };
+    let generation = if r.login_name.is_empty() {
+        // a reset: the named credential, Active in the reset's realm, gets the new verifier and the next generation
+        let got = txn.get_for_update::<LocalCredentialBody>(&cred_key).await;
+        let Some(cur) = concealed(OP, "0x25", got)? else {
+            return Ok(None);
+        };
+        let c = &cur.record;
+        let Some(next) = c.generation.checked_add(1) else {
+            return Ok(None);
+        };
+        if c.state != CREDENTIAL_ACTIVE || c.realm_id.as_slice() != realm.as_bytes() {
+            return Ok(None);
+        }
+        let body = LocalCredentialBody {
+            verifier: req.verifier.as_str().to_owned(),
+            generation: next,
+            must_change: false,
+            ..c.clone()
+        };
+        txn.put_if_revision(&cred_key, &body, Some(cur.revision))?;
+        next
+    } else {
+        // a first credential (nv-stx7's conditions (a1), (a2)): still no credential, and the name still free; both
+        // rows inserted if absent, so a name taken by a racing redeem refuses the commit
+        if !target_credentials(txn).await?.is_empty()
+            || !login_free(txn, realm, r.login_name.as_bytes()).await?
+        {
+            return Ok(None);
+        }
+        let body = LocalCredentialBody {
+            credential_id: req.credential.as_bytes().to_vec(),
+            principal_id: target.as_bytes().to_vec(),
+            realm_id: realm.as_bytes().to_vec(),
+            verifier: req.verifier.as_str().to_owned(),
+            generation: 1,
+            must_change: false,
+            state: CREDENTIAL_ACTIVE,
+        };
+        txn.put_if_revision(&cred_key, &body, None)?;
+        let entry = LoginNameEntry {
+            principal_id: target.as_bytes().to_vec(),
+            credential_id: req.credential.as_bytes().to_vec(),
+            home_tenant_id: tenant.as_bytes().to_vec(),
+        };
+        let login_key = LoginNameKey {
+            realm_id: *realm.as_bytes(),
+            login: r.login_name.as_bytes().to_vec(),
+        };
+        txn.put_if_revision(&login_key, &entry, None)?;
+        1
+    };
+    // SEAM-03 INV-MD-16: (SEAM-14 §3.4) single use, by compare-and-set at the revision read; the consume records this
+    // transaction's CommitId
+    let consumed = CredentialReset {
+        state: RESET_CONSUMED,
+        consumed_commit_id: commit.as_bytes().to_vec(),
+        ..r.clone()
+    };
+    txn.put_if_revision(&key, &consumed, Some(row.revision))?;
+    Ok(Some(generation))
+}
+
+#[cfg(test)]
+#[path = "credential_reset_tests.rs"]
+mod tests;
