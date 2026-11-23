@@ -167,7 +167,7 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
             ("Service".to_owned(), "UMask".to_owned()),
             ("Service".to_owned(), "MemorySwapMax".to_owned()),
             // S0.9 task 4: the UCX process-global pins, equal to vendor-pins.toml process_env
-            // (tests/ucx_process_env_units.rs pins the values)
+            // (tests/ucx_process_env_units.rs pins the values), and S6.28 fix B's GLIBC_TUNABLES (pinned below)
             ("Service".to_owned(), "Environment".to_owned()),
         ])
         .collect();
@@ -457,6 +457,91 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
             .iter()
             .any(|r| r[0] == "g" && r[1] == "nvstx-lb"),
         "a storage-only card has the nvstx-lb group too"
+    );
+}
+
+/// Every `[Service]` `Environment=` value naming `GLIBC_TUNABLES` in a unit text, in order.
+fn glibc_tunables(text: &str) -> Vec<String> {
+    tokens(&unit_lines(text, false), "Service", "Environment")
+        .into_iter()
+        .filter_map(|w| w.strip_prefix("GLIBC_TUNABLES=").map(str::to_owned))
+        .collect()
+}
+
+/// The dynamic loader of this host (x86_64 or aarch64 glibc), whose `--list-tunables` (glibc >= 2.33) prints every
+/// tunable's value after parsing `GLIBC_TUNABLES`.
+fn loader() -> &'static str {
+    ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or_else(|| panic!("harness: no glibc dynamic loader on this host (NO DATA)"))
+}
+
+/// `glibc.malloc.tcache_count` as glibc itself parses it from `tunables` (None: GLIBC_TUNABLES unset).
+fn glibc_tcache_count(tunables: Option<&str>) -> u64 {
+    let mut cmd = std::process::Command::new(loader());
+    cmd.arg("--list-tunables").env_clear();
+    if let Some(t) = tunables {
+        cmd.env("GLIBC_TUNABLES", t);
+    }
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("harness: {} --list-tunables (NO DATA): {e}", loader()));
+    assert!(
+        out.status.success(),
+        "harness: --list-tunables failed (NO DATA)"
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("glibc.malloc.tcache_count:"))
+        .unwrap_or_else(|| panic!("harness: no tcache_count tunable listed (NO DATA): {text}"));
+    let hex = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.strip_prefix("0x"))
+        .unwrap_or_else(|| panic!("harness: unparsed tunable line (NO DATA): {line}"));
+    u64::from_str_radix(hex, 16).expect("a hex tunable value")
+}
+
+/// S6.28 fix B: the storage unit gives storage exactly one glibc malloc tunable, the per-thread cache's chunk count per
+/// size class (32, glibc's default 7). The BF3 64 KiB PUT c32 profile put 71 % of storage's malloc/free time behind the
+/// per-thread cache and none in mmap/munmap/madvise/brk, so no arena, trim, mmap or tcache_max knob is set (glibc 2.39
+/// caps tcache_max at its default, 1032 bytes). The lb's unit carries none: its allocation was not the measured cost.
+///
+/// Oracle for the value reaching malloc: glibc's own loader parses the unit's string (`--list-tunables`), so a misspelt
+/// name, which glibc ignores silently, would fail here; the paired DENY shows the oracle tells the two apart.
+#[test]
+fn s628_storage_unit_sets_only_the_glibc_tcache_count() {
+    let text = read(UNIT);
+    assert_eq!(
+        glibc_tunables(&text),
+        ["glibc.malloc.tcache_count=32"],
+        "exactly one GLIBC_TUNABLES assignment, with exactly one tunable"
+    );
+    // DENY: glibc's legacy malloc variables would set the knobs the data does not support, beside the tunable
+    let env = tokens(&unit_lines(&text, false), "Service", "Environment");
+    assert!(
+        !env.iter()
+            .any(|w| w.starts_with("MALLOC_") || w.starts_with("LD_PRELOAD=")),
+        "no MALLOC_* variable and no preloaded allocator: {env:?}"
+    );
+    assert!(
+        glibc_tunables(&read("packaging/lb/systemd/nv-stx-lb.service")).is_empty(),
+        "the lb unit sets no malloc tunable"
+    );
+    // ALLOW: glibc reads the shipped string as tcache_count 32
+    let shipped = glibc_tunables(&text).remove(0);
+    assert_eq!(glibc_tcache_count(Some(&shipped)), 32);
+    // DENY (the oracle's own pair): unset, or a misspelt name, leaves glibc's value where it was
+    let unset = glibc_tcache_count(None);
+    assert_ne!(
+        unset, 32,
+        "harness: the baseline already reads 32 (NO DATA)"
+    );
+    assert_eq!(
+        glibc_tcache_count(Some("glibc.malloc.tcache_cnt=32")),
+        unset
     );
 }
 

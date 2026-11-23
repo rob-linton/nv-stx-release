@@ -49,6 +49,13 @@ Environment=UCX_MEM_MALLOC_HOOKS=n
 Environment=UCX_MEM_MALLOC_RELOC=n
 Environment=UCX_RCACHE_ENABLE=n
 Environment=UCX_VFS_ENABLE=n
+# S6.28 fix B (allocation cost per PUT): glibc malloc's per-thread cache holds 32 chunks per size class, not 7. The BF3
+# on-CPU profile of 64 KiB PUT c32 (card glibc 2.39-0ubuntu8.8, symbolised with its libc6-dbg) put 0.954 ms/PUT in
+# malloc/free, 71 % of it behind the per-thread cache: smallbin refills, fastbin consolidation, the locked free and
+# coalesce path, the arena lock; 0 % in mmap/munmap/madvise/brk, so no trim or mmap threshold is set. glibc 2.39 caps
+# tcache_max at 1032 bytes, so the count is the only per-thread cache knob. Applied only after a paired card A/B win
+# against main (operator q133); without the line, glibc's default of 7 applies
+Environment=GLIBC_TUNABLES=glibc.malloc.tcache_count=32
 ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
 Restart=on-failure
 RestartSec=5s
