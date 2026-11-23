@@ -279,6 +279,8 @@ fn row(mount: &str, pool: u8, declared: AttachmentClass) -> ConfiguredRow {
         node_id: OWN,
         pool_id: [pool; 16],
         fs_uuid: [pool.wrapping_add(100); 16],
+        pool_generation: None,
+        source: RowSource::Catalog,
     }
 }
 
@@ -542,6 +544,7 @@ async fn every_pool_opened_and_hosted_is_ready() {
             pool_id: [2; 16],
             fs_uuid: [102; 16],
             attachment: observed,
+            pool_generation: None,
         }
     );
 }
@@ -1940,4 +1943,293 @@ fn q134_a_pool_drive_below_the_read_ahead_target_is_counted_once() {
     assert_eq!(read_ahead_kb(&sys, &mount), None);
     assert_eq!(check_read_ahead(&sys, &mounts), 0);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---- q192 G5 PR3 (part A): the Pool 0x08 records beside the catalog's rows ----------------------------------
+
+mod q192_records {
+    use std::collections::BTreeMap;
+
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::{PolicySnapshot, PolicyStateStore, ScanPairs};
+    use nv_stx_metadata::records::pool::{PoolRow, encode_pool_record};
+    use nv_stx_types::id::{NodeId, PoolId};
+
+    use super::*;
+
+    /// The record of `row(mount, pool, DpuPcie)` (the same identity the catalog row names), at POOL.desc `generation`.
+    fn record(mount: &str, pool: u8, generation: u64) -> PoolRow {
+        PoolRow {
+            pool: PoolId::from_bytes([pool; 16]).unwrap(),
+            node: NodeId::from_bytes(OWN).unwrap(),
+            mount: PathBuf::from(mount),
+            fs_uuid: [pool.wrapping_add(100); 16],
+            attachment: AttachmentClass::DpuPcie,
+            pool_generation: generation,
+        }
+    }
+
+    /// The catalog's `rows` under cluster `[1; 16]` (the `row` helper's) with `records` read beside them.
+    fn sources(
+        rows: Vec<ConfiguredRow>,
+        records: Result<Vec<PoolRow>, &'static str>,
+    ) -> CatalogPoolRows {
+        CatalogPoolRows {
+            cluster: [1; 16],
+            rows: Ok(rows),
+        }
+        .with_records(records)
+    }
+
+    fn open_with(
+        ms: &[&str],
+        src: CatalogPoolRows,
+    ) -> (Opening<Lc, Disc, TestHost>, Calls, Arc<AtomicUsize>) {
+        let (lc, calls, _) = Lc::new(&[(A, Act::Open), (B, Act::Open)]);
+        let (disc, dcalls) = Disc::new(0, pcie(ms));
+        let hosted = Arc::new(AtomicUsize::new(0));
+        let o = Opening {
+            opener: Opener::start(lc, disc, mounts(ms), src, OWN, Handle::current()),
+            host: TestHost(Arc::clone(&hosted)),
+        };
+        (o, calls, dcalls)
+    }
+
+    /// ALLOW: a pool no catalog row names is registered by its Pool 0x08 record alone and opens; `open` gets the
+    /// record's identity and its POOL.desc generation (which CP-014 checks against the descriptor).
+    #[tokio::test(start_paused = true)]
+    async fn q192_allow_a_record_only_registration_opens_the_pool() {
+        let (mut o, calls, _) = open_with(&[A], sources(Vec::new(), Ok(vec![record(A, 1, 7)])));
+        let r = run_until(&mut o, 1, Duration::from_secs(1)).await;
+        assert_eq!(
+            r.statuses.last(),
+            Some(&DataReady::Ready),
+            "{:?}",
+            r.statuses
+        );
+        assert_eq!(calls.of(A), 1);
+        let reg = calls.0.lock().unwrap()[0].1;
+        assert_eq!(
+            (reg.cluster_id, reg.node_id, reg.pool_id, reg.fs_uuid),
+            ([1; 16], OWN, [1; 16], [101; 16])
+        );
+        assert_eq!(reg.pool_generation, Some(7));
+    }
+
+    /// ALLOW: a catalog row and a record that agree are one row, opened once, carrying the record's generation; a
+    /// catalog row with no record still opens with no generation check (PRESERVE).
+    #[tokio::test(start_paused = true)]
+    async fn q192_allow_an_agreeing_row_and_record_open_once() {
+        let src = sources(
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                row(B, 2, AttachmentClass::DpuPcie),
+            ],
+            Ok(vec![record(A, 1, 3)]),
+        );
+        let (mut o, calls, _) = open_with(&[A, B], src);
+        let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
+        assert_eq!(
+            r.statuses.last(),
+            Some(&DataReady::Ready),
+            "{:?}",
+            r.statuses
+        );
+        assert_eq!((calls.of(A), calls.of(B)), (1, 1));
+        let regs = calls.0.lock().unwrap().clone();
+        let gen_of = |m: &str| {
+            regs.iter()
+                .find(|(p, _)| p == Path::new(m))
+                .unwrap()
+                .1
+                .pool_generation
+        };
+        assert_eq!((gen_of(A), gen_of(B)), (Some(3), None));
+    }
+
+    /// DENY: a catalog row and a record of one pool that disagree on any one field (mount, fs_uuid, attachment, node)
+    /// refuse that pool, `registration-sources-disagree`, with no `open` call for it; the other pool still opens.
+    #[tokio::test(start_paused = true)]
+    async fn q192_deny_a_catalog_row_and_a_record_that_disagree_refuse_the_pool() {
+        let differing = [
+            (
+                "mount",
+                PoolRow {
+                    mount: PathBuf::from("/pools/elsewhere"),
+                    ..record(A, 1, 1)
+                },
+            ),
+            (
+                "fs_uuid",
+                PoolRow {
+                    fs_uuid: [0x77; 16],
+                    ..record(A, 1, 1)
+                },
+            ),
+            (
+                "attachment",
+                PoolRow {
+                    attachment: AttachmentClass::HostExported,
+                    ..record(A, 1, 1)
+                },
+            ),
+            (
+                "node_id",
+                PoolRow {
+                    node: NodeId::from_bytes([9; 16]).unwrap(),
+                    ..record(A, 1, 1)
+                },
+            ),
+        ];
+        for (field, rec) in differing {
+            let src = sources(
+                vec![
+                    row(A, 1, AttachmentClass::DpuPcie),
+                    row(B, 2, AttachmentClass::DpuPcie),
+                ],
+                Ok(vec![rec]),
+            );
+            let (mut o, calls, _) = open_with(&[A, B], src);
+            let r = run_until(&mut o, 2, Duration::from_secs(5)).await;
+            assert_eq!(r.statuses, vec![not_open()], "{field}");
+            assert_eq!(
+                calls.of(A),
+                0,
+                "{field}: the disagreeing pool is never opened"
+            );
+            assert_eq!(calls.of(B), 1, "{field}: the other pool is still opened");
+            assert_eq!(
+                o.opener
+                    .inputs
+                    .log()
+                    .last
+                    .get(Path::new(A))
+                    .map(String::as_str),
+                Some("registration-sources-disagree"),
+                "{field}"
+            );
+        }
+    }
+
+    /// DENY: a record naming another pool at a catalog row's mount is a disagreement too (two rows of one mount from
+    /// two sources), never a silent pick.
+    #[test]
+    fn q192_deny_row_for_two_sources_at_one_mount_or_one_pool() {
+        let catalog = vec![row(A, 1, AttachmentClass::DpuPcie)];
+        let other_pool = ConfiguredRow::from_record([1; 16], &record(A, 5, 1));
+        let rows = merge_registrations(catalog.clone(), vec![other_pool]);
+        assert_eq!(
+            row_for(Path::new(A), &rows, OWN).err(),
+            Some("registration-sources-disagree")
+        );
+        // the same pool at two mounts (catalog /pools/a, record /pools/b)
+        let moved = ConfiguredRow::from_record([1; 16], &record(B, 1, 1));
+        let rows = merge_registrations(catalog.clone(), vec![moved]);
+        for m in [A, B] {
+            assert_eq!(
+                row_for(Path::new(m), &rows, OWN).err(),
+                Some("registration-sources-disagree"),
+                "{m}"
+            );
+        }
+        // PRESERVE: two catalog rows of one mount stay `duplicate-mount`
+        let dup = vec![
+            row(A, 1, AttachmentClass::DpuPcie),
+            row(A, 2, AttachmentClass::DpuPcie),
+        ];
+        assert_eq!(
+            row_for(Path::new(A), &dup, OWN).err(),
+            Some("duplicate-mount")
+        );
+        // the agreeing pair is one Both row
+        let same = ConfiguredRow::from_record([1; 16], &record(A, 1, 4));
+        let rows = merge_registrations(catalog, vec![same]);
+        assert_eq!(rows.len(), 1);
+        let r = row_for(Path::new(A), &rows, OWN).unwrap();
+        assert_eq!((r.source, r.pool_generation), (RowSource::Both, Some(4)));
+    }
+
+    /// DENY: records that could not be read refuse every configured mount before the host is read (their code), never
+    /// a catalog-only registration; without a catalog, records change nothing (every mount refused).
+    #[tokio::test(start_paused = true)]
+    async fn q192_deny_unreadable_records_refuse_every_mount() {
+        let src = sources(
+            vec![row(A, 1, AttachmentClass::DpuPcie)],
+            Err("MD_QUORUM_UNAVAILABLE"),
+        );
+        assert_eq!(src.rows().err(), Some("MD_QUORUM_UNAVAILABLE"));
+        let (mut o, calls, dcalls) = open_with(&[A], src);
+        let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 2).await;
+        assert_eq!(r.statuses, vec![not_open()]);
+        assert_eq!((calls.total(), dcalls.load(Ordering::SeqCst)), (0, 0));
+        assert_eq!(
+            CatalogPoolRows::NONE
+                .with_records(Ok(vec![record(A, 1, 1)]))
+                .rows()
+                .err(),
+            Some("DEP_CONFIG_INVALID")
+        );
+    }
+
+    /// An in-memory store for the start's one read.
+    struct Mem(BTreeMap<Vec<u8>, Vec<u8>>, bool);
+    struct MemSnap(BTreeMap<Vec<u8>, Vec<u8>>);
+
+    impl PolicySnapshot for MemSnap {
+        async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+            Ok(self.0.get(&key).cloned())
+        }
+        async fn scan(
+            &mut self,
+            start: Vec<u8>,
+            end: Vec<u8>,
+            limit: u32,
+        ) -> Result<ScanPairs, MdError> {
+            Ok(self
+                .0
+                .range(start..end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+    }
+
+    impl PolicyStateStore for Mem {
+        type Snapshot = MemSnap;
+        async fn snapshot(&self) -> Result<MemSnap, MdError> {
+            if self.1 {
+                return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
+            }
+            Ok(MemSnap(self.0.clone()))
+        }
+    }
+
+    /// ALLOW: the start's read answers every node's records, checked, through CP-019's registration source. DENY: a
+    /// store that fails, and a record that does not decode, answer their code (never an empty list).
+    #[tokio::test]
+    async fn q192_the_start_reads_the_pool_records_once_and_fails_closed() {
+        let mut map = BTreeMap::new();
+        for r in [
+            record(A, 1, 1),
+            PoolRow {
+                node: NodeId::from_bytes([9; 16]).unwrap(),
+                ..record(B, 2, 2)
+            },
+        ] {
+            let (k, v) = encode_pool_record(&r).unwrap();
+            map.insert(k, v);
+        }
+        let got = read_pool_records(&Mem(map.clone(), false)).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], record(A, 1, 1));
+        assert_eq!(
+            read_pool_records(&Mem(map.clone(), true)).await.err(),
+            Some("MD_QUORUM_UNAVAILABLE")
+        );
+        let k = map.keys().next().unwrap().clone();
+        map.insert(k, b"garbage".to_vec());
+        assert_eq!(
+            read_pool_records(&Mem(map, false)).await.err(),
+            Some("MD_VALUE_MALFORMED")
+        );
+    }
 }

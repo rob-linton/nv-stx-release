@@ -945,6 +945,14 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::security_domain_registration::SECURITY_DOMAIN_REGISTRATION_SCHEMA_ID,
             "SecurityDomainRegistration",
         ),
+        // q192 G5 PR3 part A: the infrastructure Pool body (pool.v1.proto), from its code constant
+        (
+            "infrastructure".to_string(),
+            0x08,
+            nv_stx_metadata::records::pool::POOL_RECORD_SCHEMA_ID,
+            1u16,
+            "PoolRecord".to_string(),
+        ),
         // S5.8 slice 1 (SEAM-03 owner's ruling of 15 November 2026, item 1): the infrastructure IngressGroup body
         // (schemas/records/ingress-group.v1.proto), from its code constant
         (
