@@ -5397,6 +5397,107 @@ mod bed_rerun {
                         );
                     }
 
+                    /// The 4-server world (case E3 at S = 4, filled 2, 2, 1, 1): the coordinator (server 1, six pools), B and B2
+                    /// on server 2, C and C2 on server 3, D4 alone on server 4.
+                    const D4: [u8; 16] = [0xB6; 16];
+
+                    fn world4(tag: &str, rt: &tokio::runtime::Runtime) -> World {
+                        world_with(tag, &[(B, 2), (B2, 2), (C, 3), (C2, 3), (D4, 4)], rt, false)
+                    }
+
+                    /// The member count per server of `rows` (by the node each row's one placement names), sorted, and
+                    /// whether any row is on `node`.
+                    fn spread(
+                        w: &World,
+                        rows: &[RecordDirectoryEntry],
+                        node: [u8; 16],
+                    ) -> (Vec<usize>, bool) {
+                        let mut per: std::collections::BTreeMap<u8, usize> =
+                            std::collections::BTreeMap::new();
+                        let mut on = false;
+                        for e in rows {
+                            assert_eq!(e.placements.len(), 1);
+                            let n = e.placements[0].node_id.clone();
+                            on |= n == node.to_vec();
+                            let server = w
+                                .cluster
+                                .members
+                                .iter()
+                                .find(|(m, _, _)| m.to_vec() == n)
+                                .unwrap()
+                                .1;
+                            *per.entry(server).or_default() += 1;
+                        }
+                        let mut counts: Vec<usize> = per.into_values().collect();
+                        counts.sort_unstable();
+                        (counts, on)
+                    }
+
+                    fn server_coverage(
+                        below_policy: bool,
+                        distinct_servers: u32,
+                    ) -> ProtectionCoverage {
+                        ProtectionCoverage {
+                            below_policy,
+                            distinct_servers,
+                            tolerated_servers: 1,
+                            level: CoverageLevel::Server as i32,
+                        }
+                    }
+
+                    /// S4.32 S5e part 3 (the XO's M3 ruling, 24 November 2026: MAJOR before any gate flip) DENY + ALLOW: field 16
+                    /// counts the members AS WRITTEN. At S = 4 the E3 stripe is placed 2, 2, 1, 1 (ALLOW control: every peer up,
+                    /// field 16 says 4 distinct servers). With D4 (server 4's only node) down, its member is re-placed onto the
+                    /// one-member server's spare pool, so the stripe is written 2, 2, 2: field 16 must say 3 distinct servers, never
+                    /// the selection's 4, still tolerating 1. `below_policy` is right under each target: false under
+                    /// `ec4p2-server1`, true under `ec4p2-server2` (it tolerates 1 server, not 2). RED before the fix: the
+                    /// re-placed PUT's rows carried the W1 layout's 4.
+                    #[test]
+                    fn s432_s5e3_m3_field_16_counts_the_members_as_written_not_as_selected() {
+                        for (target, below) in [
+                            (ProtectionPolicyId::Ec4p2Server1, false),
+                            (ProtectionPolicyId::Ec4p2Server2, true),
+                        ] {
+                            let rt = mt();
+                            let w = world4("m3-up", &rt);
+                            let src = EcSource::new(&w.cluster, target, 5);
+                            let body = ec_plain_body(LEN, 0x5EA);
+                            let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                            r.expect("harness: acknowledged with every peer up");
+                            let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                            assert_eq!(rows.len(), 6);
+                            let (counts, on_d4) = spread(&w, &rows, D4);
+                            assert_eq!(
+                                counts,
+                                vec![1, 1, 2, 2],
+                                "harness: E3 at S = 4 is 2, 2, 1, 1"
+                            );
+                            assert!(on_d4, "harness: server 4 holds a member");
+                            assert!(
+                                rows.iter()
+                                    .all(|e| e.coverage == Some(server_coverage(below, 4))),
+                                "{target:?}: 4 distinct servers as written: {rows:?}"
+                            );
+
+                            let w = world4("m3-replaced", &rt);
+                            w.faults[4].down.store(true, SeqCst);
+                            let src = EcSource::new(&w.cluster, target, 5);
+                            let (r, md) = put_ec(&rt, &w, &body, &src, false);
+                            r.expect("the re-placed PUT is acknowledged");
+                            let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                            assert_eq!(rows.len(), 6);
+                            let (counts, on_d4) = spread(&w, &rows, D4);
+                            assert_eq!(counts, vec![2, 2, 2], "re-placed onto a spare: {rows:?}");
+                            assert!(!on_d4, "nothing on the down node");
+                            assert!(
+                                rows.iter()
+                                    .all(|e| e.coverage == Some(server_coverage(below, 3))),
+                                "{target:?}: 3 distinct servers as written, never the selection's 4: {rows:?}"
+                            );
+                            assert_eq!(sha(&data_back(&rt, &w, &rows)), sha(&body), "sha256-equal");
+                        }
+                    }
+
                     /// DENY (nv-stx7 condition (2), the XO's requirement): at record floor 4 the same E3 stripe is written and published,
                     /// but no row carries field 16 or a member count: each stored row's bytes hold no tag 16 and a stripe of tags 1 and 2
                     /// only (read by an independent tag scan of the stored bytes), the form a writer before S5e produced.

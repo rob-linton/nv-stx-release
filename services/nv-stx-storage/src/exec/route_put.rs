@@ -1831,7 +1831,7 @@ fn cluster_ec_for(
         ClusterWrite::NotEc => return Err("not-an-ec-layout"),
     };
     let coder = coder.ok_or("no-parity-coder")?;
-    let w1 = super::ec::EcW1::of(p.selected(), &v.snapshot).ok_or("not-an-ec-layout")?;
+    let w1 = super::ec::EcW1::of(p.selected(), &v.snapshot, v.target).ok_or("not-an-ec-layout")?;
     let topology_generation = super::topology_generation().get();
     let stager = super::copier::ec_stager(
         &copier,

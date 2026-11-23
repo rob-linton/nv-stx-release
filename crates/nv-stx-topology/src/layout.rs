@@ -572,6 +572,25 @@ fn tolerated(counts: &[usize], survive: usize) -> usize {
     f
 }
 
+/// S4.32 S5e part 3 (the XO's M3 ruling, 24 November 2026): the coverage of an erasure-coded stripe of catalogue
+/// policy `policy` whose members are on `servers` (one entry per member, as they were actually written), under target
+/// `target`: the same count [`select_layout`] gives a stripe it places, taken over the members' FINAL servers, so a
+/// member re-placed onto a server another member holds is never counted as a distinct one. `None` for a policy that is
+/// not EC.
+///
+/// Pure and deterministic over these inputs (INV-TOP-46).
+pub fn ec_coverage(
+    target: &ProtectionPolicy,
+    policy: &ProtectionPolicy,
+    servers: &[ServerId],
+) -> Option<Coverage> {
+    let ProtectionScheme::Ec { k, .. } = policy.scheme else {
+        return None;
+    };
+    // SEAM-11 INV-TOP-05: the members count per physical server, as written
+    Some(coverage(target, servers, usize::from(k)))
+}
+
 /// The coverage of slots on `servers` (one entry per slot) under target `target`, surviving with `survive` slots.
 fn coverage(target: &ProtectionPolicy, servers: &[ServerId], survive: usize) -> Coverage {
     let mut per: BTreeMap<ServerId, usize> = BTreeMap::new();
