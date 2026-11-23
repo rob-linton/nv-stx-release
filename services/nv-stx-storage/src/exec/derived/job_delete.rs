@@ -128,7 +128,7 @@ impl DeleteJob for DeleteJobRow {
     }
 
     fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError> {
-        // SEAM-05 G2: the bucket policy the invoker's rights were decided on is still the bucket's
+        // Guard G2 (SEAM-05): the bucket policy the invoker's rights were decided on is still the bucket's
         if bucket.bucket_policy_generation != self.bucket_policy {
             return Err(self.refuse(Seen::PolicyMoved));
         }
@@ -235,7 +235,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         let Ok(object) = ObjectKey::from_wire_bytes(key) else {
             return Err(refused(err::ERR_CONCEALED_NOT_FOUND));
         };
-        // SEAM-06: qualified time first; without it nothing is decided (deferred)
+        // Trusted time (SEAM-06) first: without a qualified window nothing is decided (deferred)
         let window = qualified((self.time)())?;
         // per SEAM-14 §3.16: the invoking principal's own s3:DeleteObjectVersion, in one snapshot with the job's facts
         let (facts, folders, product) = self
