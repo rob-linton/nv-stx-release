@@ -5459,7 +5459,7 @@ mod bed_rerun {
                             (ProtectionPolicyId::Ec4p2Server2, true),
                         ] {
                             let rt = mt();
-                            let w = world4("m3-up", &rt);
+                            let w = world4(&format!("m3-up-{below}"), &rt);
                             let src = EcSource::new(&w.cluster, target, 5);
                             let body = ec_plain_body(LEN, 0x5EA);
                             let (r, md) = put_ec(&rt, &w, &body, &src, false);
@@ -5478,8 +5478,11 @@ mod bed_rerun {
                                     .all(|e| e.coverage == Some(server_coverage(below, 4))),
                                 "{target:?}: 4 distinct servers as written: {rows:?}"
                             );
+                            // a World holds the W1 pin lock: the first one goes before the next is built
+                            drop(src);
+                            drop(w);
 
-                            let w = world4("m3-replaced", &rt);
+                            let w = world4(&format!("m3-replaced-{below}"), &rt);
                             w.faults[4].down.store(true, SeqCst);
                             let src = EcSource::new(&w.cluster, target, 5);
                             let (r, md) = put_ec(&rt, &w, &body, &src, false);
