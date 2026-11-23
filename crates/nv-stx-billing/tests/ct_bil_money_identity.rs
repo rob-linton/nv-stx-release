@@ -220,12 +220,27 @@ fn rounding_modes_and_rating_identity() {
     assert_eq!(DigestAlgorithm::RATING_V1.digest_len(), 32);
 }
 
-/// CT-BIL-01 source scan: no `f32`/`f64` in the crate's sources.
+/// CT-BIL-01 source scan: no `f32`/`f64` in the crate's sources ((S4.20 P4a) every file under `src`, a module directory
+/// such as `src/records/` included).
 #[test]
 fn ct_bil_01_no_float_in_the_crate() {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src"
+    ))];
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.len() > 10, "the scan found the sources");
+    for p in files {
         let text = std::fs::read_to_string(&p).unwrap();
         for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             assert!(word != "f32" && word != "f64", "{}: {word}", p.display());

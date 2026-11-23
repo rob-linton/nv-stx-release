@@ -231,6 +231,32 @@ pub struct ProviderOrigin {
     /// The admitted release digest: 32 bytes, not all zero. Logged, never an allowlist key.
     #[prost(bytes = "vec", tag = "3")]
     pub release_digest: Vec<u8>,
+    /// (S4.20 P4a, P3's storage MED) The registry operation of the open route dispatch a nested `metadata.dispatch`
+    /// was relayed inside (for example `tenants.billing.invoices.create`), set by the agent's route relay from the
+    /// outer `DISPATCH` it built, never from the provider's bytes; empty for a tick's or any other forward. Storage ties
+    /// a ROUTE `records.commit`'s transition to it ([`route_operation_of`]).
+    #[prost(string, tag = "4")]
+    pub route_operation: String,
+}
+
+/// (S4.20 P4a) The longest [`ProviderOrigin::route_operation`], in bytes.
+pub const MAX_ROUTE_OPERATION_BYTES: usize = 128;
+
+/// (S4.20 P4a) The outer route operation a provider origin names ([`ProviderOrigin::route_operation`]): `None` for a
+/// host origin, an empty one, or one that is not 1 to [`MAX_ROUTE_OPERATION_BYTES`] bytes of `a-z`, `0-9`, `.` and `_`.
+#[must_use]
+pub fn route_operation_of(origin: Option<&DispatchOrigin>) -> Option<&str> {
+    match origin.and_then(|o| o.from.as_ref()) {
+        Some(OriginFrom::Provider(p)) => {
+            let op = p.route_operation.as_str();
+            let ok = (1..=MAX_ROUTE_OPERATION_BYTES).contains(&op.len())
+                && op.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'
+                });
+            ok.then_some(op)
+        }
+        _ => None,
+    }
 }
 
 /// SEAM-16 §3.19.5 host method `metadata.dispatch` (#2224): the `provider_code` of a forwarded CP-023 `REQUEST`.

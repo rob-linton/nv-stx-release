@@ -808,7 +808,9 @@ const MAX_MOUNT_LEN: usize = 4095;
 /// raw `/`-split text, because `Path::components` silently drops an interior `.` and repeated or trailing separators.
 /// Stricter than storage's `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate
 /// and nesting checks. A space or a backslash stays legal (both are path bytes); log lines render the mount escaped.
-fn bed_mount(s: &str) -> Option<PathBuf> {
+/// (q192 G5) The Pool `0x08` record's mount (`records::pool`) is held to this same rule, so a record and a catalog row
+/// of one pool compare one spelling.
+pub(crate) fn bed_mount(s: &str) -> Option<PathBuf> {
     let rest = s.strip_prefix('/')?;
     if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.chars().any(char::is_control) {
         return None;

@@ -1605,6 +1605,30 @@ fn s27c_next_binding_moves_only_on_an_effective_change() {
     let off = next_binding(&active, Target::Disabled).unwrap().unwrap();
     assert_eq!(off.disable_mode, DisableMode::Drain as i32);
     assert_eq!(next_binding(&off, Target::Disabled).unwrap(), None);
+    // S3.9 (CT-EXT-38): a cancel moves an active binding and a drained one on (a new generation, mode cancel), and
+    // changes nothing on a cancelled one; a drain of a cancelled binding changes nothing either
+    let cancelled = next_binding(&active, Target::Cancelled).unwrap().unwrap();
+    assert_eq!(
+        (
+            cancelled.generation,
+            cancelled.desired_state,
+            cancelled.disable_mode,
+            cancelled.effective_state
+        ),
+        (
+            2,
+            DesiredState::Disabled as i32,
+            DisableMode::Cancel as i32,
+            EffectiveState::Disabled as i32
+        )
+    );
+    let escalated = next_binding(&off, Target::Cancelled).unwrap().unwrap();
+    assert_eq!(
+        (escalated.generation, escalated.disable_mode),
+        (off.generation + 1, DisableMode::Cancel as i32)
+    );
+    assert_eq!(next_binding(&cancelled, Target::Cancelled).unwrap(), None);
+    assert_eq!(next_binding(&cancelled, Target::Disabled).unwrap(), None);
     // everything but the state fields is the current binding's
     assert_eq!(
         (
@@ -1620,6 +1644,106 @@ fn s27c_next_binding_moves_only_on_an_effective_change() {
             active.order
         )
     );
+}
+
+/// S3.9 (CT-EXT-38; SEAM-16 owner nv-stx6's ruling): the disable with teardown `cancel` marks the binding desired
+/// Disabled with mode Cancel AND bumps its generation in ONE transaction: the old generation's row is gone, the next is
+/// the only live row, the head advanced, and its binding.changed names Disabled with cancel; a second cancel changes
+/// nothing. A drained binding is moved on to cancel (a new generation, so its drained work is fenced too).
+#[test]
+fn s39_a_cancel_disables_and_bumps_the_generation_in_one_transaction() {
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    let before = mem.snapshot();
+    let c = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Cancel,
+        &idem(OWNER, 2, 0xD2),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(c.changed && !c.replayed);
+    assert_eq!((c.generation, c.binding_set_generation), (2, 2));
+    assert_eq!(
+        c.states,
+        Some((EffectiveState::Active, EffectiveState::Disabled))
+    );
+    coupling_of(&before, &mem.snapshot());
+    let rows = bindings_of(&mem);
+    assert_eq!(rows.len(), 1, "one live row: generation 1 is gone");
+    assert_eq!(
+        (
+            rows[0].generation,
+            rows[0].desired_state,
+            rows[0].disable_mode,
+            rows[0].effective_state
+        ),
+        (
+            2,
+            DesiredState::Disabled as i32,
+            DisableMode::Cancel as i32,
+            EffectiveState::Disabled as i32
+        )
+    );
+    let needle = BindingChanged {
+        bucket: bucket(BK),
+        binding: BindingId::from_bytes([0xB1; 16]).unwrap(),
+        binding_generation: 2,
+        binding_set_generation: 2,
+        desired: DesiredState::Disabled,
+        disable_mode: DisableMode::Cancel,
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        mem.snapshot()
+            .values()
+            .filter(|v| v.windows(needle.len()).any(|w| w == needle))
+            .count(),
+        1,
+        "one binding.changed at generation 2, Disabled with cancel"
+    );
+    let again = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Cancel,
+        &idem(OWNER, 3, 0xD3),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(!again.changed);
+    assert_eq!((again.generation, again.binding_set_generation), (2, 2));
+    // a drained binding is moved on to cancel
+    run(&mem, &s, &req(0xB2, &[1]), &idem(OWNER, 4, 0xD4), true).unwrap();
+    let d = change(
+        &mem,
+        &s,
+        0xB2,
+        Change::Disable,
+        &idem(OWNER, 5, 0xD5),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let x = change(
+        &mem,
+        &s,
+        0xB2,
+        Change::Cancel,
+        &idem(OWNER, 6, 0xD6),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(x.changed);
+    assert_eq!(x.generation, d.generation + 1);
 }
 
 // S2.7 task 3 slice 4: the owner's GET and PATCH P/config (`read_binding_config`, `update_binding_config`).

@@ -151,6 +151,7 @@ fn provider(code: u32, name: &str) -> DispatchOrigin {
             provider_code: code,
             provider: name.into(),
             release_digest: vec![0xc2; 32],
+            route_operation: String::new(),
         })),
     }
 }
@@ -1949,6 +1950,79 @@ fn s27_a_malformed_binding_create_is_refused_before_any_grant() {
     }
 }
 
+/// A binding create body naming `grant` as its `output.destination_grant`.
+fn binding_body_with_grant(grant: &str) -> String {
+    binding_body(r#"[{"hook":"put.admit","mode":"sync","deadline_ms":5}]"#).replace(
+        r#""subscriptions""#,
+        &format!(r#""output":{{"destination_grant":"{grant}"}},"subscriptions""#),
+    )
+}
+
+/// S3.9 follow-up, ALLOW: `output.destination_grant` takes the canonical `gt_…` text `nv-stxctl grant create` prints,
+/// decoded to the same 16 bytes its 32 hex digits name; the hex form still works.
+#[test]
+fn s39_a_binding_create_accepts_the_printed_gt_grant_id_and_hex() {
+    for bytes in [[0x6d; 16], [0x01; 16], {
+        let mut b = [0u8; 16];
+        b[15] = 1;
+        b
+    }] {
+        let id = nv_stx_types::id::DestinationGrantId::from_bytes(bytes).unwrap();
+        let text = id.to_text();
+        assert!(text.starts_with("gt_"), "{text}");
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let by_text =
+            plugin_binding::create_input(&binding_request(&binding_body_with_grant(&text)))
+                .unwrap()
+                .output;
+        let by_hex = plugin_binding::create_input(&binding_request(&binding_body_with_grant(&hex)))
+            .unwrap()
+            .output;
+        assert_eq!(by_text, Some(id), "{text}");
+        assert_eq!(by_hex, Some(id), "{hex}");
+        assert_eq!(by_text.map(|g| *g.as_bytes()), Some(bytes));
+    }
+}
+
+/// S3.9 follow-up, DENY: a malformed `gt_` (short, long, uppercase, a first digit above 7, a letter outside the
+/// alphabet, all zeros, hex behind the prefix), another kind's text form (`bk_…`, `in_…`), uppercase hex and all-zero
+/// hex are each `MGT_FIELD_INVALID`, as before.
+#[test]
+fn s39_a_malformed_or_foreign_grant_id_is_refused() {
+    let text = nv_stx_types::id::DestinationGrantId::from_bytes([0x6d; 16])
+        .unwrap()
+        .to_text();
+    let digits = text.strip_prefix("gt_").unwrap();
+    let bad = [
+        text[..text.len() - 1].to_owned(),
+        format!("{text}0"),
+        text.to_uppercase(),
+        format!("GT_{digits}"),
+        format!("gt_8{}", &digits[1..]),
+        format!("gt_{}u", &digits[..25]),
+        format!("gt_{}", "0".repeat(26)),
+        format!("gt_{}", "6d".repeat(16)),
+        format!("gt-{digits}"),
+        nv_stx_types::id::BucketId::from_bytes([0x6d; 16])
+            .unwrap()
+            .to_text(),
+        nv_stx_types::id::InstallationId::from_bytes([0x6d; 16])
+            .unwrap()
+            .to_text(),
+        "6D".repeat(16),
+        "00".repeat(16),
+        String::new(),
+    ];
+    for (i, grant) in bad.iter().enumerate() {
+        assert_eq!(
+            plugin_binding::create_input(&binding_request(&binding_body_with_grant(grant)))
+                .unwrap_err(),
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
+            "case {i}: {grant}"
+        );
+    }
+}
+
 /// A tenant installation create as CP-023 forwards it: `[tenant]`, no If-Match, fields 4, 9 and 14 filled.
 fn installation_request(body: &str) -> DispatchRequest {
     let mut r = profile_request();
@@ -2630,8 +2704,8 @@ fn s27c_a_binding_change_is_admitted() {
 /// kind 4, System under nv-stx3's R21), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
 /// absent, unknown or names another teardown are refused before any grant; a field 6 that names no well-formed binding
 /// (missing, another name, another kind's ID, unparseable or non-canonical text, two entries) is the concealed
-/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it); a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`),
-/// never a silent drain.
+/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it). (S3.9: a `cancel` teardown is admitted, see
+/// `s39_a_cancel_disable_is_admitted_and_answered_200`.)
 #[test]
 fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
     use plugin_binding::{
@@ -2716,14 +2790,52 @@ fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
             String::from_utf8_lossy(body)
         );
     }
-    assert_eq!(
-        change_input(
-            &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
-            Change::Disable
-        )
-        .unwrap_err(),
-        err::ERR_FEATURE_PLANNED
+}
+
+/// S3.9 (CT-EXT-38): a disable with `{"teardown":"cancel"}` is admitted (no longer 501 `ERR_FEATURE_PLANNED`) and names
+/// CP-019's cancel, never a silent drain; a drain and an enable name what they named before; and a committed cancel is
+/// answered 200 with the binding's new generation as its ETag.
+#[test]
+fn s39_a_cancel_disable_is_admitted_and_answered_200() {
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{BindingChangeDone, Change as Md};
+    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    let cancel = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    assert!(cancel.cancel);
+    assert_eq!(cancel.md(Change::Disable), Md::Cancel);
+    let drain = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"drain"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    assert!(!drain.cancel);
+    assert_eq!(drain.md(Change::Disable), Md::Disable);
+    let enable = change_input(&change_request(OP_BINDING_ENABLE, b""), Change::Enable).unwrap();
+    assert_eq!(enable.md(Change::Enable), Md::Enable);
+    let done = BindingChangeDone {
+        binding: cancel.binding,
+        generation: 2,
+        binding_set_generation: 2,
+        states: None,
+        changed: true,
+        audit: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 7,
+        },
+        audit_event_id: [0xAE; 16],
+        replayed: false,
+    };
+    let answer = plugin_binding::change_answer(
+        Ok(done),
+        cancel.scope,
+        &RID,
+        nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
     );
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.etag_revision, Some(2));
 }
 
 /// A binding read as CP-023 forwards it: `[tenant, namespace, bucket]`, the binding as field 6 `plugin_binding_id`,

@@ -242,6 +242,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     object_meta_group_publication: bool,
+    /// q193 (b) ([`OBJECT_META_GROUP_DELETE_KEY`]; operator ruling, option (b)): key DELETEs of one bucket that arrive
+    /// while another DELETE of that bucket is in flight are deleted several per metadata transaction, the bucket's
+    /// locks taken once per group. OFF when absent; a product key (every `data-path` build). Every other build: unknown
+    /// key, exit 78.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    object_meta_group_delete: bool,
     /// q79 slice 3 ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]; SEAM-05 ruling (a) of lane nv-stx on #2169): a PutObject
     /// of 2..=16 records is answered one-sync, its last record carrying the OBJECT_META v5 once every earlier record is
     /// durable. ON when absent since q79 slice 4, which landed the last of lane nv-stx's two conditions on #2180 (a failed
@@ -257,6 +264,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_chained_default")]
     object_meta_one_sync_chained: bool,
+    /// S6.21 gap 3d' ([`OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY`]; SEAM-05 owner ruling of lane nv-stx): an UploadPart
+    /// of 2..=16 records is answered one-sync as a PutObject of 2..=16 records is, its last record carrying the
+    /// OBJECT_META v5 with the part section. OFF when absent; a product key (every `data-path` build), `true` turns it
+    /// on. Without multi-record one-sync it does nothing; PutObject is unchanged either way.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "object_meta_one_sync_multipart_parts_default")]
+    object_meta_one_sync_multipart_parts: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
@@ -892,6 +906,13 @@ fn object_meta_one_sync_chained_default() -> bool {
     true
 }
 
+/// S6.21 gap 3d' (SEAM-05 owner ruling of lane nv-stx): multi-record one-sync for an UploadPart is off unless the values
+/// say `true`.
+#[cfg(feature = "data-path")]
+fn object_meta_one_sync_multipart_parts_default() -> bool {
+    false
+}
+
 /// S6.27 (XO, 12 November 2026): the per-drive writer path is on unless the values say `false`, after the i4i re-run
 /// showed a win at four drives and no loss at one.
 #[cfg(feature = "data-path")]
@@ -1132,6 +1153,10 @@ fn data_io(
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
 
+/// The key of q193 (b)'s group DELETE transactions: off unless the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_GROUP_DELETE_KEY: &str = "object_meta_group_delete";
+
 /// The key of q79's multi-record one-sync (a body of 2..=16 records): on unless the values say `false` (slice 4).
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_sync_multi_record";
@@ -1139,6 +1164,11 @@ pub(crate) const OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY: &str = "object_meta_one_
 /// The key of q79's chained one-sync (a body of more than 16 records): on unless the values say `false` (C10).
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_CHAINED_KEY: &str = "object_meta_one_sync_chained";
+
+/// The key of S6.21 gap 3d' (an UploadPart of 2..=16 records answered one-sync): off unless the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY: &str =
+    "object_meta_one_sync_multipart_parts";
 
 /// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
 /// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
@@ -2584,12 +2614,19 @@ pub(crate) struct StorageConfig {
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
+    /// q193 (b)'s group DELETE transactions ([`OBJECT_META_GROUP_DELETE_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_group_delete: bool,
     /// q79's multi-record one-sync ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]); on by default (slice 4).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_multi_record: bool,
     /// q79's chained one-sync ([`OBJECT_META_ONE_SYNC_CHAINED_KEY`]); off by default (C4).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_chained: bool,
+    /// S6.21 gap 3d': multi-record one-sync for an UploadPart ([`OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY`]); off by
+    /// default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_one_sync_multipart_parts: bool,
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
@@ -3374,9 +3411,13 @@ fn parse_inner(
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "data-path")]
+        object_meta_group_delete: v.object_meta_group_delete,
+        #[cfg(feature = "data-path")]
         object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
         #[cfg(feature = "data-path")]
         object_meta_one_sync_chained: v.object_meta_one_sync_chained,
+        #[cfg(feature = "data-path")]
+        object_meta_one_sync_multipart_parts: v.object_meta_one_sync_multipart_parts,
         #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]

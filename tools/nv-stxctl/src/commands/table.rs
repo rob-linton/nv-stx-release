@@ -2369,12 +2369,19 @@ pub(crate) const COMMANDS: &[Command] = &[
             S3_CREDENTIALS_SSM,
             Arg::req("--bucket", "bucket_name"),
             Arg::req("--release", "hex64"),
+            Arg::opt("--source-bucket", "bucket_name"),
+            Arg::opt("--grantee", "principal_id"),
             Arg::switch("--allow-delete"),
             S3_OUTPUT,
         ],
-        "Creates a destination grant on a bucket (its owner only); --allow-delete also lets the release's jobs delete.",
+        "Creates a destination grant on a bucket (its owner only); --source-bucket names the one bucket of the namespace \
+         whose jobs it serves, and needs --grantee (pr_…) when that is another bucket; --allow-delete also lets the \
+         release's jobs delete.",
     )
-    .ex(s3_ex!("grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")),
+    .ex(s3_ex!(
+        ["grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"],
+        ["grant", "create", "--bucket", "thumbs", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", "--source-bucket", "photos", "--grantee", "pr_0123456789abcdefghjkmnpqrs"]
+    )),
     s3(
         "grant.revoke",
         &["grant", "revoke"],
@@ -5073,6 +5080,20 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.billing.invoices.create", "BillingInvoiceView"),
     ("tenants.billing.invoices.get", "BillingInvoiceView"),
     ("tenants.billing.invoices.finalize", "BillingInvoiceView"),
+    ("tenants.billing.invoices.discard", "BillingInvoiceView"),
+    (
+        "tenants.billing.credit_notes.create",
+        "BillingCreditNoteView",
+    ),
+    ("tenants.billing.credit_notes.get", "BillingCreditNoteView"),
+    (
+        "tenants.billing.payment_records.create",
+        "BillingPaymentRecordView",
+    ),
+    (
+        "tenants.billing.payment_records.get",
+        "BillingPaymentRecordView",
+    ),
     ("tenants.get", "TenantView"),
     ("tenants.list", "TenantList"),
     ("namespaces.buckets.get", "BucketView"),

@@ -67,7 +67,11 @@ fn p3_the_registry_scopes_each_family() {
     ));
     assert_eq!(owned_key_scope(0x1C), Some(OwnedKeyScope::Tenant));
     assert_eq!(owned_key_scope(0x1F), Some(OwnedKeyScope::System));
-    assert_eq!(owned_key_scope(0x1E), None, "a reserved tag");
+    // (S4.20 P4a) 0x1E BillingDocument is registered now (a tenant-scope family); (S4.20 P4b1) so is 0x1D
+    // InvoiceInputPage, and 0x13 stays reserved
+    assert_eq!(owned_key_scope(0x1E), Some(OwnedKeyScope::Tenant));
+    assert_eq!(owned_key_scope(0x1D), Some(OwnedKeyScope::Tenant));
+    assert_eq!(owned_key_scope(0x13), None, "a reserved tag");
     let bil = include_str!("../../../../schemas/records/bil/families.v1.toml");
     let system: Vec<u8> = bil
         .lines()
@@ -306,16 +310,50 @@ fn s420p3_a_route_commit_writes_its_own_idempotency_record_and_audit_row() {
         Some(None),
     )
     .unwrap();
-    g.put(&event_row(&s, 0), &audit_event(), Some(None))
-        .unwrap();
+    // (S4.20 P4a, nv-stx5's L1 on #4059) as `emit` does it: partition 0's head read, the event at the order it gives
+    // next, the head moved by exactly one at the revision read
     let ph = crate::authority::OutboxPartitionHeadKey { partition: 0 }
         .encode(&s)
         .unwrap();
+    read_head(&mut g, &ph, 1, 4);
+    g.put(&event_row(&s, 0), &audit_event(), Some(None))
+        .unwrap();
+    g.put(&ph, &head(2), Some(Some(4))).unwrap();
+    g.at_commit().unwrap();
+    // an absent head (read as order 1) is moved by insert-if-absent
+    let mut g = ScopeGate::new(&s).unwrap();
     g.get::<OutboxPartitionHead>(&ph).unwrap();
-    g.put(&ph, &OutboxPartitionHead::default(), Some(Some(4)))
+    g.read::<OutboxPartitionHead>(&ph, None);
+    g.put(&ph, &head(2), Some(None)).unwrap();
+    g.put(&event_row(&s, 0), &audit_event(), Some(None))
         .unwrap();
-    g.put(&ph, &OutboxPartitionHead::default(), Some(None))
-        .unwrap();
+    g.at_commit().unwrap();
+}
+
+/// A partition head whose next event takes `next_order` (it names an event past order 1).
+pub(super) fn head(next_order: u64) -> crate::records::outbox::OutboxPartitionHead {
+    crate::records::outbox::OutboxPartitionHead {
+        next_order,
+        last_event_id: if next_order > 1 {
+            vec![9; 16]
+        } else {
+            Vec::new()
+        },
+        bytes_emitted: Some(64),
+    }
+}
+
+/// Partition 0's head `ph` as `emit` reads it: gated, then read as `head(next_order)` at `revision`.
+pub(super) fn read_head(g: &mut ScopeGate, ph: &[u8], next_order: u64, revision: u64) {
+    use crate::records::outbox::OutboxPartitionHead;
+    g.get::<OutboxPartitionHead>(ph).unwrap();
+    g.read(
+        ph,
+        Some(&Versioned {
+            record: head(next_order),
+            revision,
+        }),
+    );
 }
 
 /// (S4.20 P3) DENY: another actor's 0x0B (read or write), a 0x0B overwrite or compare-and-set, an event of another class
@@ -352,6 +390,11 @@ fn s420p3_route_audit_rows_are_the_actors_own_and_a_tick_writes_none() {
         g.put(&idem_row(&s, actor), &IdempotencyRecord::default(), None),
         "a 0x0B plain put",
     );
+    // (S4.20 P4a) the head read first, so each event below is refused for itself, not for a missing head read
+    let ph = crate::authority::OutboxPartitionHeadKey { partition: 0 }
+        .encode(&s)
+        .unwrap();
+    read_head(&mut g, &ph, 1, 4);
     scope_violation(
         g.put(&event_row(&s, 0), &OutboxEvent::default(), Some(None)),
         "an event of no audit class",

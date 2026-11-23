@@ -90,14 +90,39 @@ pub const GRANT_ACTIONS_HEADER: &[u8] = b"x-nv-stx-grant-actions";
 /// The one value [`GRANT_ACTIONS_HEADER`] takes: the grant also names `nvstx:mutation.delete`.
 pub const GRANT_ACTION_MUTATION_DELETE: &[u8] = b"mutation.delete";
 
-/// What CreateDestinationGrant's head says: the release and whether the grant also lets it delete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreateDestinationGrantArgs {
-    /// The extension release digest the grant names.
-    pub digest: [u8; 32],
+/// (S3.9 1b) The request header naming a destination grant's source bucket: a bucket name of the target's namespace.
+pub const GRANT_SOURCE_BUCKET_HEADER: &[u8] = b"x-nv-stx-grant-source-bucket";
+/// (S3.9 1b) The request header naming a destination grant's grantee: canonical SEAM-02 `PrincipalId` text (`pr_…`).
+pub const GRANT_GRANTEE_HEADER: &[u8] = b"x-nv-stx-grant-grantee";
+
+/// What CreateDestinationGrant's head check accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateGrantArgs {
+    /// The extension release's digest, from the `x-nv-stx-destination-grants` value.
+    pub release_digest: [u8; 32],
     /// (S4.25) `x-nv-stx-grant-actions: mutation.delete`: the grant names `nvstx:mutation.delete` beside
     /// `nvstx:derived.create`; false (the header absent) for a write-only grant.
     pub allow_delete: bool,
+    /// (S3.9 1b) `x-nv-stx-grant-source-bucket`: the source bucket's name exactly as signed (a valid bucket name), or
+    /// `None` when absent. nv-stx-lb resolves it to a `BucketId` in the endpoint's namespace.
+    pub source_bucket: Option<Vec<u8>>,
+    /// (S3.9 1b) `x-nv-stx-grant-grantee`: the grantee, or `None` when absent. Present whenever `source_bucket` names
+    /// another bucket than the request's (nv-stx7's pairing).
+    pub grantee: Option<nv_stx_types::id::PrincipalId>,
+}
+
+/// The one header named `name`, trimmed: `Ok(None)` absent, `Err(())` repeated.
+fn one_header<'a>(req: &'a ParsedRequest<'_>, name: &[u8]) -> Result<Option<&'a [u8]>, ()> {
+    let mut it = req
+        .headers()
+        .iter()
+        .filter(|&&(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|&(_, v)| v.trim_ascii());
+    let first = it.next();
+    if it.next().is_some() {
+        return Err(());
+    }
+    Ok(first)
 }
 
 /// (WP-D2-05 task 2 PR-2, pilot) CreateDestinationGrant's checks, before any lookup: DeleteBucket's (a valid bucket
@@ -105,20 +130,62 @@ pub struct CreateDestinationGrantArgs {
 /// exactly 64 lowercase hex digits. The grant ID is storage's to mint, never the request's. (S4.25) An optional
 /// `x-nv-stx-grant-actions` header, given once and exactly `mutation.delete`, sets `allow_delete`.
 ///
+/// (S3.9 1b) Two optional headers, each counted only when signed (an unsigned `x-nv-stx-*` header never reaches here:
+/// `parse_head` refused it, SEAM-07 INV-S3-25): [`GRANT_SOURCE_BUCKET_HEADER`], one valid bucket name, and
+/// [`GRANT_GRANTEE_HEADER`], one canonical `PrincipalId` text. A source bucket other than the request's own (bucket
+/// names are unique in a namespace) needs a grantee.
+///
 /// # Errors
 /// As [`delete_bucket_args`]; `DM_NON_CANONICAL_TEXT` (400 `InvalidArgument`) for a missing, short, long, uppercase or
-/// non-hex digest, and for an `x-nv-stx-grant-actions` header of any other value or given more than once.
-pub fn create_destination_grant_args(
-    req: &ParsedRequest<'_>,
-) -> Result<CreateDestinationGrantArgs, S3Error> {
+/// non-hex digest, and for an `x-nv-stx-grant-actions` header of any other value or given more than once; (S3.9 1b)
+/// `DM_INVALID_NAME` for a repeated or invalid source bucket name; `DM_INVALID_ID` for a
+/// repeated or non-canonical grantee, or for another source bucket with no grantee.
+pub fn create_destination_grant_args(req: &ParsedRequest<'_>) -> Result<CreateGrantArgs, S3Error> {
     delete_bucket_args(req)?;
-    let bad = || fail(nv_stx_errors::dm::DM_NON_CANONICAL_TEXT);
     // S4.25: absent is a write-only grant; anything but one exact `mutation.delete` is refused, never ignored
     let allow_delete = match crate::adapter::single_header(req, GRANT_ACTIONS_HEADER) {
         Ok(None) => false,
         Ok(Some(v)) if v.trim_ascii() == GRANT_ACTION_MUTATION_DELETE => true,
-        Ok(Some(_)) | Err(()) => return Err(bad()),
+        Ok(Some(_)) | Err(()) => return Err(fail(nv_stx_errors::dm::DM_NON_CANONICAL_TEXT)),
     };
+    let release_digest = release_digest_arg(req)?;
+    // SEAM-07 INV-S3-25: both headers are x-nv-stx-*, so parse_head already refused either one unsigned
+    let source_bucket = match one_header(req, GRANT_SOURCE_BUCKET_HEADER) {
+        Ok(None) => None,
+        Ok(Some(v)) if bucket_name(v) => Some(v.to_vec()),
+        _ => return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME)),
+    };
+    let bad_id = || fail(nv_stx_errors::dm::DM_INVALID_ID);
+    let grantee = match one_header(req, GRANT_GRANTEE_HEADER) {
+        Ok(None) => None,
+        Ok(Some(v)) => Some(
+            core::str::from_utf8(v)
+                .ok()
+                .and_then(|t| nv_stx_types::id::PrincipalId::parse_text(t).ok())
+                .ok_or_else(bad_id)?,
+        ),
+        Err(()) => return Err(bad_id()),
+    };
+    // SEAM-14 INV-AUZ-36: (S3.9 1b, nv-stx7's pairing) a grant from another bucket names its grantee; refused here,
+    // before any lookup, and again by storage
+    let cross = source_bucket
+        .as_deref()
+        .is_some_and(|s| Some(s) != req.bucket());
+    if cross && grantee.is_none() {
+        return Err(bad_id());
+    }
+    Ok(CreateGrantArgs {
+        release_digest,
+        allow_delete,
+        source_bucket,
+        grantee,
+    })
+}
+
+/// CreateDestinationGrant's release digest: the `x-nv-stx-destination-grants` value (the caller ran the
+/// DeleteBucket checks).
+fn release_digest_arg(req: &ParsedRequest<'_>) -> Result<[u8; 32], S3Error> {
+    let bad = || fail(nv_stx_errors::dm::DM_NON_CANONICAL_TEXT);
     let text = grant_query_value(req, b"x-nv-stx-destination-grants").ok_or_else(bad)?;
     // Lowercase hex only: checked here, so `from_str_radix` never sees a sign or an uppercase digit.
     if text.len() != 64 || !text.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
@@ -135,10 +202,7 @@ pub fn create_destination_grant_args(
             .and_then(|s| u8::from_str_radix(s, 16).ok())
             .ok_or_else(bad)?;
     }
-    Ok(CreateDestinationGrantArgs {
-        digest,
-        allow_delete,
-    })
+    Ok(digest)
 }
 
 /// (WP-D2-05 task 2 PR-2, pilot) RevokeDestinationGrant's checks, before any lookup: DeleteBucket's and the
