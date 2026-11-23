@@ -164,6 +164,53 @@ pub enum PublishFailure {
 pub type PublishFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PublishedVersion, PublishFailure>> + Send + 'a>>;
 
+/// (S4.25 task 2) A mutation a job proposes (SEAM-16 §3.15 `MutationProposal`; this slice implements `Delete` only,
+/// through host method 0x000E with `mutation.propose:delete`). A proposal is never an effect: the sink rechecks it at
+/// apply time and applies it through the ordinary SEAM-05 version delete or not at all (INV-EXT-26).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MutationProposal {
+    /// Permanently delete the exact version `generation` of `key` in `bucket`, only while it is still the key's current
+    /// version. The bucket is the job's own (kernel authority, never provider input) and `generation` the version the
+    /// key had at the job's catalog snapshot, resolved by the host (never named by the worker).
+    Delete {
+        /// The job's own bucket.
+        bucket: BucketId,
+        /// The object key.
+        key: Vec<u8>,
+        /// The version to delete: the key's current version at the snapshot.
+        generation: [u8; 16],
+    },
+}
+
+/// (S4.25 task 2) One proposal with the authority it is rechecked against, all kernel-read with the job's event and
+/// binding (never provider input), as [`DerivedOutputProposal`]'s.
+#[derive(Clone, Debug)]
+pub struct MutationRequest {
+    /// The proposal.
+    pub proposal: MutationProposal,
+    /// The job and fence it runs under: checked inside the delete transaction (INV-EXT-33).
+    pub job: JobFence,
+    /// The invoking principal, as [`DerivedOutputProposal::invoker`]: its own rights to the delete are decided.
+    pub invoker: Option<PrincipalId>,
+    /// The job's DestinationGrant pointer, as [`DerivedOutputProposal::grant`]: the grant must name
+    /// `nvstx:mutation.delete` for the bucket and release.
+    pub grant: OutputGrant,
+}
+
+/// (S4.25 task 2) What applying a proposal came to when it was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationOutcome {
+    /// The version is deleted.
+    Applied,
+    /// Nothing to delete: the version is gone (a redelivery's replay of an applied proposal, or another delete).
+    Absent,
+}
+
+/// The future [`PublicationSink::apply_mutation`] returns. `Err(PublishFailure::Retry(_))` is a deferral: a recheck
+/// could not be evaluated now (time not qualified, a moved epoch, a writer lock, a dependency), nothing was deleted.
+pub type MutationFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<MutationOutcome, PublishFailure>> + Send + 'a>>;
+
 /// Publishes derived output (SEAM-16 §3.15). Implemented by `nv-stx-storage` (OD-EXT-01 (a)); the broker publishes
 /// nothing any other way (INV-EXT-26).
 pub trait PublicationSink: Send + Sync {
@@ -174,6 +221,18 @@ pub trait PublicationSink: Send + Sync {
         ctx: &'a RequestContext,
         p: &'a DerivedOutputProposal,
     ) -> PublishFuture<'a>;
+
+    /// (S4.25 task 2) Rechecks `m` under `ctx` (the job's source context: only its tenant, namespace and epoch carry
+    /// over) and applies it, or refuses or defers it with nothing deleted. A sink that applies no mutation refuses
+    /// every proposal `EXT_UNSUPPORTED` (the default).
+    fn apply_mutation<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        m: &'a MutationRequest,
+    ) -> MutationFuture<'a> {
+        let _ = (ctx, m);
+        Box::pin(async { Err(PublishFailure::Refused(nv_stx_errors::ext::EXT_UNSUPPORTED)) })
+    }
 }
 
 #[cfg(test)]
