@@ -1719,7 +1719,11 @@ fn storage_launch_logs_no_interim_warn_and_no_request_fields() {
     let mut r = s_rec(&b);
     let sub = crate::log_sink::LogSubscriber::for_svc(&SINK, "helper");
     let out = tracing::subscriber::with_default(sub, || {
-        drain_queue(&b.host, &mut r, &mut Journal(s_adopted()))
+        let out = drain_queue(&b.host, &mut r, &mut Journal(s_adopted()));
+        // the capture's positive control: the launch itself writes no line, so without one an empty capture would
+        // pass every absence below vacuously (XO)
+        tracing::info!("s423-capture-canary");
+        out
     });
     assert_eq!(out.unwrap(), Done::Executed);
     let text = std::fs::read_to_string(
@@ -1727,6 +1731,16 @@ fn storage_launch_logs_no_interim_warn_and_no_request_fields() {
             .join(crate::log_sink::LOG_FILE),
     )
     .unwrap_or_default();
+    let canary = text
+        .lines()
+        .find(|l| l.contains("s423-capture-canary"))
+        .unwrap_or_else(|| panic!("the capture saw no line: {text:?}"));
+    let rec: serde_json::Value = serde_json::from_str(canary).unwrap();
+    assert_eq!(
+        (rec["schema"].as_str(), rec["svc"].as_str()),
+        (Some("nvstx.log.v1"), Some("helper")),
+        "{rec}"
+    );
     for l in text.lines() {
         let rec: serde_json::Value = serde_json::from_str(l).unwrap();
         assert_eq!(rec["schema"], "nvstx.log.v1", "{rec}");
