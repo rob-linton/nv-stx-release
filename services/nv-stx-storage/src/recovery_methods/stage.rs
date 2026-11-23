@@ -72,7 +72,7 @@ use nv_stx_backup::wire::{
 };
 use nv_stx_cp_019_tikv_metadata::restore_stage::{RecordFill, StageWritten};
 use nv_stx_cp_019_tikv_metadata::token_seal::{RingKeyState, TokenRootRing};
-use nv_stx_errors::{ErrorCode, bak, err, lk};
+use nv_stx_errors::{ErrorCode, bak, err, lk, pf};
 use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_locks::time::{QualifiedNow, UnixMillis};
 use nv_stx_metadata::authority::RecordDirectoryKey;
@@ -326,6 +326,22 @@ impl OpenStages {
         self.held.lock().ok()?.get(restore.as_bytes()).cloned()
     }
 
+    /// (T4-3f-2b) At most `max` of the held leases no `StageRestore` dispatch runs for (never sent, ended, or past
+    /// [`STAGE_LEASE_TTL`]) and `due` admits, for the automatic re-drive.
+    fn idle(&self, max: usize, due: impl Fn(&RestoreId) -> bool) -> Vec<StageLease> {
+        let now = Instant::now();
+        self.held.lock().map_or_else(
+            |_| Vec::new(),
+            |m| {
+                m.values()
+                    .filter(|l| l.live_until.is_none_or(|t| t <= now) && due(&l.restore))
+                    .take(max)
+                    .cloned()
+                    .collect()
+            },
+        )
+    }
+
     /// The lease of `restore` held now (tests outside this module).
     #[cfg(test)]
     pub(crate) fn lease(&self, restore: &RestoreId) -> Option<StageLease> {
@@ -475,6 +491,23 @@ pub(crate) trait StagePort: Send + Sync {
     /// # Errors
     /// CP-019's code (nothing written; the restore stays `Staged`).
     fn verify(&self, lease: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode>;
+    /// (T4-3f-2b item 2) CP-019's `staged_records`: the restore's staged RecordDirectory `0x22` rows, read under its
+    /// `RestoreStage` scope (read only).
+    ///
+    /// # Errors
+    /// CP-019's code (nothing read is trusted).
+    fn staged_records(&self, lease: &StageLease) -> Result<Vec<RecordDirectoryEntry>, ErrorCode>;
+    /// (T4-3f-2b item 2) The SEAM-04 image of the staged record `row` of the lease's namespace, read back whole from its
+    /// placement through the read the record write's read-back takes (read only).
+    ///
+    /// # Errors
+    /// The store's code: `PF_OWNERSHIP_MISMATCH` for a copy that is not there, `PF_CHECKSUM_MISMATCH` or
+    /// `PF_TORN_RECORD` for a damaged one, another for a read that did not complete.
+    fn read_restored(
+        &self,
+        lease: &StageLease,
+        row: &RecordDirectoryEntry,
+    ) -> Result<Vec<u8>, ErrorCode>;
     /// CP-019's `fail_staging` with `code` and the `bak.restore.stage_failed` row of `step`.
     ///
     /// # Errors
@@ -494,6 +527,9 @@ pub(crate) struct StageMethods<P> {
     /// Storage's synced kernel clock; `None` where none exists (every method then `LK_TIME_UNQUALIFIED`).
     pub(crate) clock: Option<Arc<dyn StageClock>>,
     pub(crate) stages: Arc<OpenStages>,
+    /// (T4-3f-2b) The automatic re-drive's backoff: per restore, the transient refusals in a row and when it may be
+    /// driven again ([`StageMethods::redrive_pass`]).
+    pub(crate) redrive: Mutex<HashMap<[u8; 16], (u32, Instant)>>,
 }
 
 impl<P> core::fmt::Debug for StageMethods<P> {
@@ -1468,7 +1504,7 @@ impl<P: StagePort> StageMethods<P> {
             "recovery: a restore is staged"
         );
         let state = match w.state {
-            RestoreRecordState::Staged => self.verified(&lease, &fence)?,
+            RestoreRecordState::Staged => self.verified(&lease, &fence, &record)?,
             s => s,
         };
         self.stages.forget(&lease);
@@ -1486,7 +1522,13 @@ impl<P: StagePort> StageMethods<P> {
         &self,
         lease: &StageLease,
         fence: &StageFence,
+        record: &RestoreRecord,
     ) -> Result<RestoreRecordState, ErrorCode> {
+        // SEAM-24 INV-BAK-29: (T4-3f-2b item 2) every staged copy read back and checked against the signed inventory
+        // before Verified: a missing or changed one fails the restore (step 3), a read that did not complete keeps it
+        // Staged
+        self.reread(lease, record)
+            .map_err(|s| self.stopped(lease, fence, s))?;
         match self.port.verify(lease, fence) {
             Ok(Verification {
                 state: RestoreRecordState::Verified,
@@ -1523,12 +1565,299 @@ impl<P: StagePort> StageMethods<P> {
             }
         }
     }
+
+    /// (T4-3f-2b item 2) The verify re-read: every staged record's copy read back whole through the record write's own
+    /// read path, its image's SHA-256 the signed inventory entry's. A staged record the inventory does not list, a copy
+    /// that is not there and one whose image differs fail the restore (`BAK_REPOSITORY_INTEGRITY`, step 3); a read that
+    /// did not complete answers its code (the restore stays `Staged` and is driven again).
+    fn reread(&self, lease: &StageLease, record: &RestoreRecord) -> Result<(), Stop> {
+        let rows = self.port.staged_records(lease)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let integrity = || Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Verify);
+        let inventory = {
+            let mut held = lease
+                .held
+                .lock()
+                .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
+            match held.inventory.clone() {
+                Some(i) => i,
+                None => {
+                    // a lease the kernel holds without the plan BeginStage verified (none adopted it yet)
+                    let plan = held.plan.clone().ok_or_else(|| {
+                        tracing::warn!(restore = %lease.restore.to_text(), "recovery: a staged restore's re-read waits for its verified plan");
+                        Stop::Answer(err::ERR_DEPENDENCY_UNAVAILABLE)
+                    })?;
+                    let ctx = RepoCtx {
+                        scope: &plan.repository,
+                        anchor: &plan.anchor,
+                        crypto: &crate::scc_metadata::restores::AwsLc,
+                    };
+                    let i = Arc::new(self.inventory(lease, record, &plan, &ctx).map_err(
+                        |s| match s {
+                            Stop::Fail(c, _) => Stop::Fail(c, FailStep::Verify),
+                            a => a,
+                        },
+                    )?);
+                    held.inventory = Some(Arc::clone(&i));
+                    i
+                }
+            }
+        };
+        let (mut missing, mut changed) = (0u32, 0u32);
+        for row in &rows {
+            let Some(entry) = <[u8; 16]>::try_from(row.record_id.as_slice())
+                .ok()
+                .and_then(|rid| inventory.get(&rid))
+            else {
+                changed += 1;
+                continue;
+            };
+            match self.port.read_restored(lease, row) {
+                Ok(image) if crate::recovery_methods::sha256(&image) == entry.sha256 => {}
+                Ok(_) => changed += 1,
+                Err(c) if c == pf::PF_OWNERSHIP_MISMATCH => missing += 1,
+                Err(c) if c == pf::PF_CHECKSUM_MISMATCH || c == pf::PF_TORN_RECORD => changed += 1,
+                Err(c) => {
+                    tracing::warn!(restore = %lease.restore.to_text(), code = %c, "recovery: a staged record's re-read did not complete; the restore stays staged");
+                    return Err(Stop::Answer(c));
+                }
+            }
+        }
+        if missing + changed > 0 {
+            // ids and counts only (SEAM-18): never a key or payload byte
+            tracing::warn!(
+                restore = %lease.restore.to_text(),
+                records = rows.len(),
+                missing,
+                changed,
+                "recovery: a staged restore's re-read found records missing or changed; the restore fails"
+            );
+            return Err(integrity());
+        }
+        Ok(())
+    }
+}
+
+/// (T4-3f-2b; operator q134, no operator steps) How often the automatic re-drive passes
+/// ([`StageMethods::redrive_pass`]).
+pub(crate) const REDRIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// The most restores one re-drive pass drives.
+pub(crate) const REDRIVE_MAX_PER_PASS: usize = 8;
+/// The longest a re-drive backs off a restore after transient refusals in a row (doubling from the interval).
+pub(crate) const REDRIVE_BACKOFF_MAX: Duration = Duration::from_secs(320);
+
+/// What one [`StageMethods::redrive_pass`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RedriveRun {
+    /// `Staging` restores whose `StageRestore` was dispatched again (a resume at the cursor).
+    pub(crate) redispatched: u32,
+    /// `Staged` restores verified (`Verified`).
+    pub(crate) verified: u32,
+    /// Restores refused for good (the restore failed; nothing more is driven).
+    pub(crate) failed: u32,
+    /// Restores a transient refusal backed off (driven again after the backoff).
+    pub(crate) retried: u32,
+    /// Namespaces whose restore record could not be read this pass (none of their restores driven).
+    pub(crate) read_errors: u32,
+}
+
+impl<P: StagePort> StageMethods<P> {
+    /// (S4.18 T4-3f-2b; operator q134, the XO's ruling: no operator steps) One automatic re-drive pass over the
+    /// restores this process started and still holds a stage lease of (`OpenStages`: never a restore another node
+    /// started), at most [`REDRIVE_MAX_PER_PASS`], each only while no `StageRestore` dispatch of it runs and its backoff
+    /// has passed. Each record is read once (under its own `RestoreStage` scope):
+    /// - `Staging`: its record lease renewed and its `StageRestore` dispatched again at the same generation through
+    ///   `starter` (the replayed start's re-dispatch, rulings Q-4 and Q-9: the session's `BeginStage` re-adopts the
+    ///   lease and resumes at the record's cursor);
+    /// - `Staged`: its record lease renewed and verified again (the re-read, then CP-019's verification, which accepts
+    ///   the replay: ruling M2);
+    /// - any other state (`Verified`, `Promoting`: the reclaimer holds them by state; `Failed`, `Aborted`): the lease
+    ///   is forgotten, nothing is driven.
+    ///
+    /// A refusal for good fails the restore as the session's call would; a transient one backs the restore off
+    /// (doubling up to [`REDRIVE_BACKOFF_MAX`]). A record read error skips that namespace for the pass (WARN with its
+    /// scope and the count), never the others.
+    pub(crate) fn redrive_pass(
+        &self,
+        starter: Option<&dyn crate::recovery_host::runs::CheckpointStarter>,
+    ) -> RedriveRun {
+        let now = Instant::now();
+        let mut run = RedriveRun::default();
+        let mut unreadable: Vec<NamespaceScope> = Vec::new();
+        for lease in self.stages.idle(REDRIVE_MAX_PER_PASS, |r| self.due(r, now)) {
+            if unreadable.contains(&lease.scope) {
+                continue;
+            }
+            let record = match self.port.record(&lease) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    self.settle(&lease);
+                    continue;
+                }
+                Err(c) => {
+                    // fail closed for this namespace only: none of its restores is driven this pass
+                    unreadable.push(lease.scope);
+                    run.read_errors += 1;
+                    self.back_off(&lease, now);
+                    tracing::warn!(
+                        tenant = %lease.scope.tenant,
+                        namespace = %lease.scope.namespace,
+                        code = %c,
+                        unreadable = unreadable.len(),
+                        "recovery: a restore's record could not be read for its re-drive; its namespace is skipped this pass"
+                    );
+                    continue;
+                }
+            };
+            let Some(fence) = <[u8; 32]>::try_from(record.plan_digest.as_slice())
+                .ok()
+                .map(|plan_digest| StageFence {
+                    restore: lease.restore,
+                    plan_digest,
+                    generation: lease.generation,
+                })
+            else {
+                self.settle(&lease);
+                continue;
+            };
+            if fenced(&record, &fence, RestoreRecordState::Staging) {
+                self.renew(&record);
+                if self.redispatch(&lease, &record, starter) {
+                    run.redispatched += 1;
+                    self.redrive_ok(&lease);
+                } else {
+                    run.retried += 1;
+                    self.back_off(&lease, now);
+                }
+            } else if fenced(&record, &fence, RestoreRecordState::Staged) {
+                self.renew(&record);
+                match self.verified(&lease, &fence, &record) {
+                    Ok(_) => {
+                        run.verified += 1;
+                        self.settle(&lease);
+                    }
+                    // a refusal for good forgot the lease (the restore failed or moved on)
+                    Err(_) if self.stages.get(&lease.restore).is_none() => {
+                        run.failed += 1;
+                        self.redrive_ok(&lease);
+                    }
+                    Err(_) => {
+                        run.retried += 1;
+                        self.back_off(&lease, now);
+                    }
+                }
+            } else {
+                // SEAM-24 INV-BAK-12: a restore that is over, or no longer at this lease's generation, is never driven
+                self.settle(&lease);
+            }
+        }
+        if run != RedriveRun::default() {
+            tracing::info!(
+                redispatched = run.redispatched,
+                verified = run.verified,
+                failed = run.failed,
+                retried = run.retried,
+                read_errors = run.read_errors,
+                "recovery: the restore re-drive pass ran"
+            );
+        }
+        run
+    }
+
+    /// Sends `lease`'s `StageRestore` again at its generation for its requester (the start's dispatch); `false` when
+    /// nothing could be sent.
+    fn redispatch(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        starter: Option<&dyn crate::recovery_host::runs::CheckpointStarter>,
+    ) -> bool {
+        let Some(starter) = starter else {
+            return false;
+        };
+        let request = <[u8; 16]>::try_from(record.operation_id.as_slice())
+            .unwrap_or(*lease.restore.as_bytes());
+        tracing::info!(
+            restore = %lease.restore.to_text(),
+            stage_generation = lease.generation.get(),
+            batches = record.staged_batches,
+            "recovery: a staging restore with no running dispatch is dispatched again at its cursor"
+        );
+        crate::scc_metadata::restores::stage_dispatch(
+            &self.stages,
+            Some(starter),
+            lease.scope,
+            lease.restore,
+            lease.generation,
+            lease.requester,
+            &request,
+        );
+        self.stages.live(&lease.restore, lease.generation)
+    }
+
+    /// Whether `restore` may be driven at `now` (no backoff, or it has passed).
+    fn due(&self, restore: &RestoreId, now: Instant) -> bool {
+        self.redrive.lock().map_or(false, |m| {
+            m.get(restore.as_bytes()).is_none_or(|(_, at)| *at <= now)
+        })
+    }
+
+    /// Backs `lease`'s restore off after a transient refusal: twice the last wait, from the interval up to the cap.
+    fn back_off(&self, lease: &StageLease, now: Instant) {
+        if let Ok(mut m) = self.redrive.lock() {
+            let e = m.entry(*lease.restore.as_bytes()).or_insert((0, now));
+            e.0 = e.0.saturating_add(1);
+            let wait = REDRIVE_INTERVAL
+                .saturating_mul(1u32 << e.0.min(6))
+                .min(REDRIVE_BACKOFF_MAX);
+            e.1 = now + wait;
+        }
+    }
+
+    /// Clears `lease`'s restore's backoff.
+    fn redrive_ok(&self, lease: &StageLease) {
+        if let Ok(mut m) = self.redrive.lock() {
+            m.remove(lease.restore.as_bytes());
+        }
+    }
+
+    /// Nothing more to drive: the lease forgotten and the backoff cleared.
+    fn settle(&self, lease: &StageLease) {
+        self.stages.forget(lease);
+        self.redrive_ok(lease);
+    }
+}
+
+/// (S4.18 T4-3f-2b) Runs [`StageMethods::redrive_pass`] every [`REDRIVE_INTERVAL`] on a thread of its own, for as long
+/// as `methods` lives (the recovery session's host methods hold it).
+pub(crate) fn spawn_redrive<P: StagePort + Send + Sync + 'static>(
+    methods: &Arc<StageMethods<P>>,
+    starter: Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
+) {
+    let weak = Arc::downgrade(methods);
+    let spawned = std::thread::Builder::new()
+        .name("storage-restore-redrive".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(REDRIVE_INTERVAL);
+                let Some(m) = weak.upgrade() else {
+                    return;
+                };
+                m.redrive_pass(starter.as_deref());
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "recovery: the restore re-drive thread did not start; a stalled restore waits for a new start");
+    }
 }
 
 /// The recovery methods `base` with the stage methods in front (module docs "Admission").
 pub(crate) struct WithStages<M, P> {
     pub(crate) base: M,
-    pub(crate) stages: StageMethods<P>,
+    /// (T4-3f-2b) Shared with the automatic re-drive ([`spawn_redrive`]).
+    pub(crate) stages: Arc<StageMethods<P>>,
 }
 
 /// Whether `method` is one of the three stage methods.

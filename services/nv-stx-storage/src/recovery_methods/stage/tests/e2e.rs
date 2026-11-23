@@ -190,11 +190,12 @@ fn session(e: &Env, tag: &str) -> Session {
     let stages = Arc::new(OpenStages::default());
     let methods = Arc::new(WithStages {
         base: crate::recovery_host::PlannedMethods,
-        stages: StageMethods {
+        stages: Arc::new(StageMethods {
             port: Arc::clone(&e.script),
             clock: Some(Arc::clone(&e.clock) as Arc<dyn StageClock>),
             stages: Arc::clone(&stages),
-        },
+            redrive: std::sync::Mutex::default(),
+        }),
     });
     let dir = std::env::temp_dir().join(format!("rhs-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -20,7 +20,8 @@ impl<S: ExecSource> ExecHost<S> {
     /// (S4.18 T4-3d) `clock` is storage's synced kernel clock for restore handles (SEAM-06 OD-LK-25, restore-handle
     /// issuance and expiry only); `None` where none exists (a bed), and every stage method is then refused. (A
     /// `backup-loopback` build) `authz` are the host's admitted authorization providers the restore read path decides
-    /// with, through this server's repository read.
+    /// with, through this server's repository read. (S4.18 T4-3f-2b) `starter` sends the automatic re-drive's
+    /// `StageRestore` (`POST N/backups`'s session runs; `None`: a stalled staging restore is not dispatched again).
     pub(crate) fn recovery_methods(
         &self,
         development: crate::scc_metadata::backup_policy::BackupDevelopment,
@@ -28,6 +29,7 @@ impl<S: ExecSource> ExecHost<S> {
         sealer: Option<BackupSealer>,
         attempts: Arc<OpenAttempts>,
         clock: Option<Arc<dyn crate::recovery_methods::stage::StageClock>>,
+        starter: Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
         #[cfg(feature = "backup-loopback")] authz: Option<
             nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders,
         >,
@@ -79,7 +81,12 @@ impl<S: ExecSource> ExecHost<S> {
             },
             clock,
             stages: crate::recovery_methods::stage::open_stages(),
+            redrive: std::sync::Mutex::default(),
         };
+        // S4.18 T4-3f-2b (operator q134): the automatic re-drive of this process's stalled restores, for as long as
+        // the session's host methods live
+        let stages = Arc::new(stages);
+        crate::recovery_methods::stage::spawn_redrive(&stages, starter);
         Arc::new(crate::recovery_methods::stage::WithStages {
             base: crate::recovery_methods::export::WithExports {
                 base: StorageRecoveryMethods::new(

@@ -584,6 +584,33 @@ where
         })
     }
 
+    fn staged_records(&self, lease: &StageLease) -> Result<Vec<RecordDirectoryEntry>, ErrorCode> {
+        let w = &self.writer.writer;
+        self.writer.rt.block_on(async {
+            let (scope, _) = w.restore_stage_scope(lease.scope, lease.restore).await?;
+            w.meta
+                .authority()
+                .restore_staged_records(&scope)
+                .await
+                .map_err(|e| code(&e))
+        })
+    }
+
+    fn read_restored(
+        &self,
+        lease: &StageLease,
+        row: &RecordDirectoryEntry,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let w = &self.writer.writer;
+        let Some(data) = w.data.get() else {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        };
+        // SEAM-05 INV-IO-23: a read only; the copy stays held by the restore's record lease
+        self.writer
+            .rt
+            .block_on(data.read_restored(&lease.scope, row))
+    }
+
     fn fail(
         &self,
         lease: &StageLease,

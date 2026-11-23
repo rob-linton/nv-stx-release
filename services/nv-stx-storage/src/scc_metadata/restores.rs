@@ -1860,8 +1860,8 @@ fn now_state(r: &RestoreRecord) -> RestoreRecordState {
 
 /// (S4.18 T4-3d d2) Records the kernel's stage lease of `restore` at `g` for `requester` and hands its `StageRestore`
 /// to `starter` (module docs "metadata.restore.start"). The lease is live while the dispatch runs; without a session it
-/// is recorded but not live, so a replayed start dispatches again.
-fn stage_dispatch(
+/// is recorded but not live, so a replayed start dispatches again (and, S4.18 T4-3f-2b, the automatic re-drive).
+pub(crate) fn stage_dispatch(
     stages: &Arc<OpenStages>,
     starter: Option<&dyn CheckpointStarter>,
     scope: NamespaceScope,

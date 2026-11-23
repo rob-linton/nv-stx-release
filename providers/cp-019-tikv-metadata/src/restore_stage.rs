@@ -30,7 +30,9 @@
 //!
 //! **Fail** ([`fail_staging`]): the fence; `Staging → Failed{code}` by compare-and-set with the caller's audit row; a
 //! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it. (S4.18 T4-3e)
-//! Its quota reservation is released in the same transaction ([`crate::restore_quota::release`]).
+//! Its quota reservation is released in the same transaction ([`crate::restore_quota::release`]). (S4.18 T4-3f-2b
+//! item 2) A `Staged` restore at the fence's generation and plan digest fails the same way: the kernel's re-read of
+//! its copies before `Verified` found one missing or changed. `Verified` and every other state are refused.
 //!
 //! **Discard** ([`discard_step`]), idempotent and resumable: on a `Failed` or `Aborted` restore with `discard_pending`,
 //! one transaction deletes up to [`DISCARD_PAGE`] of its `0x31` rows (the gate's one range, never `0x30` or another
@@ -604,7 +606,29 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
     code: &str,
     audit: F,
 ) -> Result<StageWritten, MdError> {
-    let row = check_stage(txn, fence).await?;
+    // SEAM-24 INV-BAK-12: (T4-3f-2b item 2) Staging, or Staged at the same fence (the verify re-read's refusal); never
+    // a Verified restore, nor a stale or foreign fence
+    let row = match txn
+        .get_for_update::<RestoreRecord>(&RestoreRecordKey {
+            restore: fence.restore,
+        })
+        .await?
+    {
+        Some(r)
+            if fenced(&r.record, fence, RestoreRecordState::Staging)
+                || fenced(&r.record, fence, RestoreRecordState::Staged) =>
+        {
+            r
+        }
+        _ => {
+            tracing::warn!(
+                restore = %fence.restore.to_text(),
+                generation = fence.generation.get(),
+                "cp-019: a staging failure on a stale fence was refused"
+            );
+            return Err(conflict());
+        }
+    };
     let mut record = row.record;
     let policy = policy_of(&record)?;
     record.state = RestoreRecordState::Failed as i32;

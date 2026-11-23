@@ -417,6 +417,16 @@ impl StagePort for ProductPort {
     ) -> Result<(), ErrorCode> {
         self.script.fail(lease, fence, code, step)
     }
+    fn staged_records(&self, lease: &StageLease) -> Result<Vec<RecordDirectoryEntry>, ErrorCode> {
+        self.script.staged_records(lease)
+    }
+    fn read_restored(
+        &self,
+        lease: &StageLease,
+        row: &RecordDirectoryEntry,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.script.read_restored(lease, row)
+    }
 }
 
 /// The kernel's stage methods over [`ProductPort`].
@@ -447,6 +457,7 @@ fn product(rows: &[usize]) -> Product {
         },
         clock: e.methods.clock.clone(),
         stages,
+        redrive: Mutex::default(),
     };
     Product {
         script: e.script,

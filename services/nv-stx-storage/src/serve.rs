@@ -1570,6 +1570,8 @@ type RecoveryInputs<S> = (
     crate::scc_metadata::backup_policy::BackupDevelopment,
     // S4.18 T4-3d: the restore-handle clock (SEAM-06 OD-LK-25 widened to restore-handle issuance and expiry only)
     Option<Arc<dyn crate::recovery_methods::stage::StageClock>>,
+    // S4.18 T4-3f-2b: what the automatic restore re-drive sends `StageRestore` with (the session `POST N/backups` uses)
+    Option<Arc<dyn crate::recovery_host::runs::CheckpointStarter>>,
 );
 
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
@@ -1583,7 +1585,7 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
     exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer, attempts, development, clock) = exec?;
+    let (host, sealer, attempts, development, clock, starter) = exec?;
     // (S4.18 T4-3d) the restore read path decides with the configured CP-018 release only, as repository.get
     #[cfg(all(feature = "backup-loopback", feature = "provider-cp-018"))]
     let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
@@ -1595,6 +1597,7 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
         sealer,
         attempts,
         clock,
+        starter,
         #[cfg(feature = "backup-loopback")]
         authz,
     ))
@@ -2343,6 +2346,8 @@ async fn start_and_serve(
                 crate::scc_metadata::backup_policy::backup_development(cfg, &ident),
                 // SEAM-06 OD-LK-25: a bed has no synced kernel clock wired; every restore stage method is refused
                 None,
+                // and so no restore stages there: nothing to re-drive
+                None,
             )
         }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -2363,6 +2368,8 @@ async fn start_and_serve(
                             ))
                                 as Arc<dyn crate::recovery_methods::stage::StageClock>
                         }),
+                    Some(Arc::clone(&e.backups)
+                        as Arc<dyn crate::recovery_host::runs::CheckpointStarter>),
                 )
             })
         }),

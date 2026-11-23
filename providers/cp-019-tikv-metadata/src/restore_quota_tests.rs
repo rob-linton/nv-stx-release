@@ -351,6 +351,73 @@ fn ct_bak_21_t43f2b_abort_of_a_verified_restore_releases_its_reservation_in_the_
     );
 }
 
+/// (S4.18 T4-3f-2b item 2) ALLOW: the RestoreStage scope of a Staged restore reads its staged record rows (the one
+/// filled record of the fixture, with its placement), writing nothing. DENY: a RestoreAdmin scope is refused, and
+/// another restore's staging scope reads none of them.
+#[test]
+fn ct_bak_20_t43f2b_staged_records_reads_only_the_restores_own_rows() {
+    let (mem, s) = granted_staged(100, 0, 60);
+    let before = mem.snapshot();
+    let rows = block_on(crate::restore_verify::staged_records(&mem, &sscope(A, R))).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record_id, vec![0x5A; 16]);
+    assert_eq!(rows[0].stored_length, 60);
+    assert!(!rows[0].placements.is_empty());
+    assert_eq!(mem.snapshot(), before, "a read writes nothing");
+    let e = block_on(crate::restore_verify::staged_records(&mem, &s)).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    assert!(
+        block_on(crate::restore_verify::staged_records(
+            &mem,
+            &sscope(A, 0xD2)
+        ))
+        .unwrap()
+        .is_empty()
+    );
+}
+
+/// (S4.18 T4-3f-2b item 2) DENY: the verify re-read's refusal fails a Staged restore: Failed{BAK_REPOSITORY_INTEGRITY}
+/// with its discard owed and its reservation released in the same transaction, never Verified. A Verified restore is
+/// never failed this way (a state conflict, nothing written).
+#[test]
+fn ct_bak_20_t43f2b_fail_staging_fails_a_staged_restore_and_releases_its_reservation() {
+    let (mem, s) = granted_staged(100, 0, 60);
+    assert_eq!(reservations(&mem), 1);
+    let begins = mem.begins();
+    let w = block_on(fail_staging(
+        &mem,
+        &sscope(A, R),
+        &fence(R, 1),
+        "BAK_REPOSITORY_INTEGRITY",
+        |_: &StagingFailedFacts| Ok(draft(0x98)),
+    ))
+    .unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one commit");
+    assert_eq!(
+        (w.state, w.discard_pending),
+        (RestoreRecordState::Failed, true)
+    );
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(r.failure_code, "BAK_REPOSITORY_INTEGRITY");
+    assert!(r.reservation_id.is_empty());
+    assert_eq!(reservations(&mem), 0);
+    assert_eq!(counter(&mem, &s), (0, 0));
+    // a Verified restore: refused, nothing written
+    let (mem, _) = granted_staged(100, 0, 60);
+    verify_quota(&mem, &Seen::default()).unwrap();
+    let before = mem.snapshot();
+    let e = block_on(fail_staging(
+        &mem,
+        &sscope(A, R),
+        &fence(R, 1),
+        "BAK_REPOSITORY_INTEGRITY",
+        |_: &StagingFailedFacts| Ok(draft(0x99)),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before);
+}
+
 #[test]
 fn t43e_release_on_abort_and_a_second_answers_gone() {
     let (mem, s) = granted_staging(100, 0, 60);

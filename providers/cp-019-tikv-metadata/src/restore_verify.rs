@@ -775,7 +775,92 @@ where
     })
 }
 
+/// (S4.18 T4-3f-2b item 2) The scope's restore's staged RecordDirectory `0x22` rows (top level, and grouped under an
+/// ObjectGroup `0xE7` key), in key order, read in one read-only transaction by the gate's one range of this restore
+/// (as verification's scan): what the storage kernel reads each copy back by before `Verified`. Reads only; a row whose
+/// value does not decode under its `0x31` key, or whose key names another record than its body, is refused.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` (not this restore's staging scope); `MD_VALUE_MALFORMED` for a row refused as above;
+/// `MD_BOUND_EXCEEDED` past [`MAX_VERIFY_ROWS`](nv_stx_backup::restore_verify::MAX_VERIFY_ROWS) rows; `MD_DEADLINE`;
+/// the store's class.
+pub async fn staged_records<A>(
+    store: &A,
+    scope: &MetadataScope,
+) -> Result<Vec<RecordDirectoryEntry>, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
+    stage_scope(scope, None)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let out = staged_record_rows(&mut txn, scope.deadline()).await;
+    let _ = txn.rollback().await;
+    out
+}
+
+async fn staged_record_rows<T: StagingTxn>(
+    txn: &mut T,
+    deadline: Deadline,
+) -> Result<Vec<RecordDirectoryEntry>, MdError> {
+    let refused = || malformed("a staged record row does not decode under its key");
+    let mut out = Vec::new();
+    let (mut after, mut read) = (None::<Vec<u8>>, 0u64);
+    loop {
+        within(deadline)?;
+        // SEAM-03 INV-MD-07: the gate's one range of this restore, resumed after the last key read, bounded as the
+        // verification's own scan
+        let page = txn.staged_scan(after.take(), MAX_SCAN_READ).await?;
+        for (key, value) in &page {
+            read += 1;
+            if read > nv_stx_backup::restore_verify::MAX_VERIFY_ROWS {
+                return Err(nv_stx_errors::NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+            }
+            let (h, mut r) = read_header(key).map_err(|_| refused())?;
+            let grouped = h.family == FAMILY_OBJECT_GROUP && h.record_family == 0x22;
+            if h.family != 0x22 && !grouped {
+                continue;
+            }
+            // SEAM-03 INV-MD-05: the value decodes under its 0x31 key, its ownership stamp the key's
+            let v = check_staged_value(key, value).map_err(|_| refused())?;
+            let e: RecordDirectoryEntry = body(&v).map_err(|_| refused())?;
+            if grouped {
+                // bucket, esc(key), the grouped family byte, then the record's tail
+                r.id().map_err(|_| refused())?;
+                esc_span(&mut r).map_err(|_| refused())?;
+                if r.byte().map_err(|_| refused())? != 0x22 {
+                    return Err(refused());
+                }
+            }
+            // SEAM-03 INV-MD-38: R9, the record a key names is its body's own
+            if r.id().map_err(|_| refused())?.as_slice() != e.record_id.as_slice() {
+                return Err(refused());
+            }
+            out.push(e);
+        }
+        if page.len() < MAX_SCAN_READ as usize {
+            break;
+        }
+        after = page.into_iter().last().map(|(k, _)| k);
+    }
+    Ok(out)
+}
+
 impl crate::authority::TikvAuthority {
+    /// (S4.18 T4-3f-2b item 2) The scope's restore's staged record rows ([`staged_records`]).
+    ///
+    /// # Errors
+    /// As [`staged_records`].
+    pub async fn restore_staged_records(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<Vec<RecordDirectoryEntry>, MdError> {
+        staged_records(self, scope).await
+    }
+
     /// `fence`'s `Staged` restore verified ([`verify_stage`]).
     ///
     /// # Errors

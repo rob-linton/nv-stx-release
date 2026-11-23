@@ -328,6 +328,14 @@ pub(super) struct RecordScript {
     pub(super) flip_copy: Mutex<bool>,
     /// The requester re-check's refusal from now on (a revocation between batches).
     pub(super) requester_fault: Mutex<Option<ErrorCode>>,
+    /// (T4-3f-2b item 2) Each written copy's image by RecordId, as the store holds it.
+    pub(super) copies: Mutex<HashMap<[u8; 16], Vec<u8>>>,
+    /// (T4-3f-2b item 2) The re-read's refusal of the next read, once (a read that does not complete).
+    pub(super) read_fault: Mutex<Option<ErrorCode>>,
+    /// (T4-3f-2b item 2) The RecordIds whose staged rows the verify re-read read back.
+    pub(super) rereads: Mutex<Vec<[u8; 16]>>,
+    /// (T4-3f-2b) The namespace whose restore record does not read (a store error).
+    pub(super) record_fault: Mutex<Option<NamespaceScope>>,
 }
 
 fn written(r: &RestoreRecord, replayed: bool) -> StageWritten {
@@ -349,7 +357,10 @@ impl StagePort for Arc<Script> {
     fn ring(&self) -> &dyn TokenRootRing {
         &self.ring
     }
-    fn record(&self, _: &StageLease) -> Result<Option<RestoreRecord>, ErrorCode> {
+    fn record(&self, lease: &StageLease) -> Result<Option<RestoreRecord>, ErrorCode> {
+        if *self.rec.record_fault.lock().unwrap() == Some(lease.scope) {
+            return Err(md::MD_QUORUM_UNAVAILABLE);
+        }
         Ok(Some(self.record.lock().unwrap().clone()))
     }
     fn read_object(
@@ -448,6 +459,11 @@ impl StagePort for Arc<Script> {
                 if flip {
                     *image.last_mut().unwrap() ^= 0x01;
                 }
+                self.rec
+                    .copies
+                    .lock()
+                    .unwrap()
+                    .insert(h.record_id, image.clone());
                 RestoredCopy {
                     record_id: h.record_id,
                     image,
@@ -521,11 +537,64 @@ impl StagePort for Arc<Script> {
         step: FailStep,
     ) -> Result<(), ErrorCode> {
         let mut r = self.record.lock().unwrap();
-        assert!(fenced(&r, fence, RestoreRecordState::Staging));
+        // (T4-3f-2b item 2) CP-019 fails a Staging restore, or a Staged one at the fence (the verify re-read)
+        assert!(
+            fenced(&r, fence, RestoreRecordState::Staging)
+                || fenced(&r, fence, RestoreRecordState::Staged)
+        );
         r.state = RestoreRecordState::Failed as i32;
         r.failure_code = code.name().unwrap().to_owned();
         self.fails.lock().unwrap().push((code, step));
         Ok(())
+    }
+    fn staged_records(&self, lease: &StageLease) -> Result<Vec<RecordDirectoryEntry>, ErrorCode> {
+        Script::staged_records(self, lease)
+    }
+    fn read_restored(
+        &self,
+        lease: &StageLease,
+        row: &RecordDirectoryEntry,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        Script::read_restored(self, lease, row)
+    }
+}
+
+impl Script {
+    /// (T4-3f-2b item 2) The staged `0x22` rows: one per fill of a staged batch, its placements the fill's.
+    fn staged_records(&self, _: &StageLease) -> Result<Vec<RecordDirectoryEntry>, ErrorCode> {
+        Ok(self
+            .rec
+            .fills
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, f)| f.iter())
+            .map(|f| RecordDirectoryEntry {
+                record_id: f.record_id.to_vec(),
+                placements: f.placements.clone(),
+                ..RecordDirectoryEntry::default()
+            })
+            .collect())
+    }
+    /// (T4-3f-2b item 2) The copy's image as the store holds it; a deleted copy is `PF_OWNERSHIP_MISMATCH` (its
+    /// segment is not there).
+    fn read_restored(
+        &self,
+        _: &StageLease,
+        row: &RecordDirectoryEntry,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        if let Some(c) = self.rec.read_fault.lock().unwrap().take() {
+            return Err(c);
+        }
+        let rid = <[u8; 16]>::try_from(row.record_id.as_slice()).unwrap();
+        self.rec.rereads.lock().unwrap().push(rid);
+        self.rec
+            .copies
+            .lock()
+            .unwrap()
+            .get(&rid)
+            .cloned()
+            .ok_or(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH)
     }
 }
 
@@ -606,6 +675,7 @@ fn env_of(op: &EcdsaKeyPair, (objects, digest): (HashMap<String, Vec<u8>>, [u8; 
             port: Arc::clone(&script),
             clock: Some(Arc::clone(&clock) as Arc<dyn StageClock>),
             stages,
+            redrive: Mutex::default(),
         },
         script,
         clock,
@@ -750,7 +820,7 @@ fn t43d_deny_a_stage_method_without_a_session_admission() {
     let e = env(&[10]);
     let with = WithStages {
         base: PlannedMethods,
-        stages: e.methods,
+        stages: Arc::new(e.methods),
     };
     let body = BeginStageRequest {
         restore_id: RD.to_vec(),
@@ -1282,3 +1352,164 @@ mod records;
 // S4.18 T4-3d d1b: the product restore read path (the backup read mint is a backup-loopback build's only)
 #[cfg(feature = "backup-loopback")]
 mod product;
+
+/// (S4.18 T4-3f-2b) A `CheckpointStarter` recording each `StageRestore` it is handed (the session runs it; `ended` is
+/// never run, so the dispatch stays live).
+#[derive(Default)]
+struct Starts(Mutex<Vec<Vec<u8>>>);
+
+impl crate::recovery_host::runs::CheckpointStarter for Starts {
+    fn opened(
+        &self,
+        _: nv_stx_types::id::BackupPolicyId,
+        _: NamespaceScope,
+        _: nv_stx_types::generation::NamespaceEpoch,
+    ) {
+    }
+    fn start(
+        &self,
+        _: Vec<u8>,
+        _: nv_stx_extension_api::provider_channel::host::DispatchIds,
+    ) -> bool {
+        false
+    }
+    fn start_restore_stage(
+        &self,
+        body: Vec<u8>,
+        _: nv_stx_extension_api::provider_channel::host::DispatchIds,
+        _: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        self.0.lock().unwrap().push(body);
+        true
+    }
+}
+
+fn dispatched(s: &Starts) -> Vec<(Vec<u8>, u64)> {
+    s.0.lock()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let r = nv_stx_backup::wire::StageRestoreRequest::decode(b.as_slice()).unwrap();
+            (r.restore_id, r.stage_generation)
+        })
+        .collect()
+}
+
+/// (S4.18 T4-3f-2b; the XO's required test, operator q134) A transient verify failure (MD_QUORUM_UNAVAILABLE) after
+/// the completion leaves the restore Staged with its lease kept; the automatic re-drive verifies it again: Verified,
+/// with no abort, no failure and no operator step. A second transient failure backs the restore off (not driven again
+/// until the backoff passes). Nothing is left to drive after.
+#[test]
+fn ct_bak_20_t43f2b_a_transient_verify_failure_re_drives_to_verified_with_no_operator_step() {
+    let e = env(&[10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    {
+        let mut v = e.script.verify_script.lock().unwrap();
+        v.push(Err(md::MD_QUORUM_UNAVAILABLE));
+        v.push(Err(md::MD_QUORUM_UNAVAILABLE));
+    }
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    // the second transient failure: retried, backed off
+    let run = e.methods.redrive_pass(None);
+    assert_eq!((run.retried, run.verified), (1, 0));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    assert_eq!(
+        e.methods.redrive_pass(None),
+        RedriveRun::default(),
+        "backed off: not driven again before its backoff passes"
+    );
+    // the backoff passed
+    e.methods.redrive.lock().unwrap().clear();
+    let run = e.methods.redrive_pass(None);
+    assert_eq!((run.verified, run.failed), (1, 0));
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert!(
+        e.script.fails.lock().unwrap().is_empty(),
+        "no abort, no failure"
+    );
+    assert_eq!(
+        *e.script.calls.lock().unwrap(),
+        vec!["complete", "verify", "verify", "verify"]
+    );
+    assert!(
+        e.methods.stages.lease(&rd()).is_none(),
+        "the lease is settled"
+    );
+    assert_eq!(e.methods.redrive_pass(None), RedriveRun::default());
+}
+
+/// (S4.18 T4-3f-2b) A Staging restore whose session died mid-staging (batch 0 of part 0 staged, no dispatch running):
+/// the re-drive dispatches its `StageRestore` again at the same generation (ruling Q-9), and the session's fresh
+/// `BeginStage` resumes at the record's cursor: batch 0 is never staged again, the rest stages and the restore
+/// completes. While that dispatch runs the restore is not dispatched again; with no session to send on, nothing is sent
+/// and the restore is backed off.
+#[test]
+fn ct_bak_20_t43f2b_a_staging_restore_whose_session_died_resumes_at_its_cursor() {
+    let e = env(&[300, 10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    // no session: nothing sent, backed off
+    let run = e.methods.redrive_pass(None);
+    assert_eq!((run.redispatched, run.retried), (0, 1));
+    e.methods.redrive.lock().unwrap().clear();
+    let starts = Starts::default();
+    let run = e.methods.redrive_pass(Some(&starts));
+    assert_eq!(run.redispatched, 1);
+    assert_eq!(dispatched(&starts), vec![(RD.to_vec(), 1)]);
+    assert!(e.methods.stages.live(&rd(), NonZeroU64::new(1).unwrap()));
+    // a running dispatch is never doubled
+    assert_eq!(e.methods.redrive_pass(Some(&starts)), RedriveRun::default());
+    assert_eq!(dispatched(&starts).len(), 1);
+    // the session's resume: a fresh handle at the same generation, at the cursor
+    let t2 = begin(&e);
+    stage(&e, &t2, 1, 0).unwrap();
+    stage(&e, &t2, 2, 1).unwrap();
+    assert_eq!(staged(&e), vec![0, 1, 2], "batch 0 is not staged again");
+    complete(&e, &t2, cursor(&e)).unwrap();
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+}
+
+/// (S4.18 T4-3f-2b) DENY: a restore that is over (Failed, Aborted) or completed (Verified: the reclaimer holds it by
+/// state) is never re-driven: nothing is dispatched or verified, and its lease is forgotten.
+#[test]
+fn ct_bak_20_t43f2b_failed_aborted_and_verified_restores_are_never_re_driven() {
+    for s in [
+        RestoreRecordState::Failed,
+        RestoreRecordState::Aborted,
+        RestoreRecordState::Verified,
+    ] {
+        let e = env(&[10]);
+        e.script.record.lock().unwrap().state = s as i32;
+        let starts = Starts::default();
+        let run = e.methods.redrive_pass(Some(&starts));
+        assert_eq!(run, RedriveRun::default(), "{s:?}");
+        assert!(dispatched(&starts).is_empty(), "{s:?}");
+        assert!(e.script.calls.lock().unwrap().is_empty(), "{s:?}");
+        assert!(e.methods.stages.lease(&rd()).is_none(), "{s:?}: forgotten");
+    }
+}
+
+/// (S4.18 T4-3f-2b) Fail closed per namespace: namespace A's restore record does not read, so A's restore is not
+/// driven this pass (counted); namespace B's Staging restore, in the same pass, is dispatched again.
+#[test]
+fn ct_bak_20_t43f2b_a_read_error_in_namespace_a_still_re_drives_namespace_b() {
+    let e = env(&[10]);
+    let ns_b = NamespaceScope {
+        tenant: home().tenant,
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x0B; 16]).unwrap(),
+    };
+    let rd_b = RestoreId::from_bytes([0xDB; 16]).unwrap();
+    assert!(
+        e.methods
+            .stages
+            .kernel_started(ns_b, rd_b, NonZeroU64::new(1).unwrap(), requester())
+    );
+    *e.script.rec.record_fault.lock().unwrap() = Some(home());
+    let starts = Starts::default();
+    let run = e.methods.redrive_pass(Some(&starts));
+    assert_eq!((run.read_errors, run.redispatched), (1, 1));
+    assert_eq!(dispatched(&starts), vec![(vec![0xDB; 16], 1)]);
+    assert!(e.methods.stages.lease(&rd()).is_some(), "A's lease is kept");
+}

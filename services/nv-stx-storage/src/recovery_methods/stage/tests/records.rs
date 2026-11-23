@@ -493,3 +493,71 @@ fn ct_bak_20_t43f2_a_re_call_after_a_timeout_mid_batch_never_writes_twice() {
     assert_eq!(cursor(&e).batches, 1);
     assert!(fails(&e).is_empty());
 }
+
+/// (S4.18 T4-3f-2b item 2) ALLOW: before Verified, every staged record's copy is read back and its image's SHA-256 is
+/// the signed inventory entry's: all present, so the restore verifies.
+#[test]
+fn ct_bak_20_t43f2b_allow_the_verify_re_read_finds_every_record_and_verifies() {
+    let (f, recs) = two_records();
+    let e = world(&f, &recs, |_| {});
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    complete(&e, &t, cursor(&e)).unwrap();
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert_eq!(*e.script.rec.rereads.lock().unwrap(), vec![rid(1), rid(2)]);
+    assert!(fails(&e).is_empty());
+}
+
+/// (S4.18 T4-3f-2b item 2) DENY: a record deleted between its staging and the verify (its copy no longer there), or
+/// one whose copy changed, fails the restore at step 3 with BAK_REPOSITORY_INTEGRITY before CP-019's verification:
+/// Failed, never Verified (CP-019's failure releases the reservation in that transaction and owes the discard).
+#[test]
+fn ct_bak_20_t43f2b_deny_a_record_deleted_or_changed_before_verify_fails_the_restore() {
+    for deleted in [true, false] {
+        let (f, recs) = two_records();
+        let e = world(&f, &recs, |_| {});
+        let t = begin(&e);
+        stage(&e, &t, 0, 0).unwrap();
+        {
+            let mut c = e.script.rec.copies.lock().unwrap();
+            if deleted {
+                c.remove(&rid(2));
+            } else {
+                *c.get_mut(&rid(2)).unwrap().last_mut().unwrap() ^= 0x01;
+            }
+        }
+        assert_eq!(
+            complete(&e, &t, cursor(&e)),
+            Err(bak::BAK_REPOSITORY_INTEGRITY),
+            "deleted {deleted}"
+        );
+        assert_eq!(state(&e), RestoreRecordState::Failed, "deleted {deleted}");
+        assert_eq!(
+            fails(&e),
+            vec![(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Verify)],
+            "deleted {deleted}"
+        );
+        assert!(
+            !e.script.calls.lock().unwrap().contains(&"verify"),
+            "deleted {deleted}: nothing verified"
+        );
+    }
+}
+
+/// (S4.18 T4-3f-2b item 2) PRESERVE: a re-read that does not complete (a transient store error) keeps the restore
+/// Staged with nothing failed; the automatic re-drive reads again and verifies it.
+#[test]
+fn ct_bak_20_t43f2b_a_transient_re_read_error_keeps_staged_and_the_re_drive_verifies() {
+    let (f, recs) = two_records();
+    let e = world(&f, &recs, |_| {});
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    *e.script.rec.read_fault.lock().unwrap() = Some(nv_stx_errors::pf::PF_IO);
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(nv_stx_errors::pf::PF_IO));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    assert!(fails(&e).is_empty());
+    let run = e.methods.redrive_pass(None);
+    assert_eq!(run.verified, 1);
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert!(fails(&e).is_empty());
+}
