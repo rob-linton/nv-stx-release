@@ -257,6 +257,10 @@ pub const CODES: &[(u32, &str)] = &[
     // `ACTION_RESTORES_STAGE`), the staging writer's completion; its route is T4-3d's, no route yet. 161 (the XO's
     // register: 160 is #3905's `agent.upgrade.settle`)
     (161, "namespaces.restores.stage"),
+    // CP-001 / S4.23 T2 (b) P1 (XO number register, 23 November 2026; 161 is nv-stx5's #3939): PUT
+    // /v1/system/config/webhook-files/{webhook_file_name}, the action of the agent's dep.storage.webhook_file_installed
+    // record (0x000A000E)
+    (162, "system.config.webhook_files.put"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

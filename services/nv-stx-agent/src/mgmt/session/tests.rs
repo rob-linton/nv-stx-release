@@ -27,6 +27,8 @@ use crate::mgmt::local;
 
 // S1.6 part 3: POST /v1/system/config/apply and what GET /v1/system/config and its export show after it
 mod config_apply;
+// CP-001 / S4.23 T2 (b) P1: PUT /v1/system/config/webhook-files/{webhook_file_name}
+mod webhook_files;
 
 /// S4.13 slice 1: the node accelerators route over a stand-in storage SCC role (owner rulings R32, R32a).
 mod accelerators;
@@ -1059,6 +1061,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/support-bundles",
         "POST /v1/system/upgrades",
         "POST /v1/system/upgrades/{upgrade_id}/start",
+        "PUT /v1/system/config/webhook-files/{webhook_file_name}",
         "PUT /v1/system/observability/config",
         "PUT /v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}",
         "PUT /v1/system/trust",
