@@ -35,6 +35,9 @@ pub struct BuildSpec {
     pub bin: Option<String>,
     /// Example target: test tooling, recorded as `artifact_kind = "example"` (INV-WS-50).
     pub example: Option<String>,
+    /// The package's library as a `cdylib` (`cargo rustc --lib --crate-type cdylib`), recorded as
+    /// `artifact_kind = "cdylib"`; `artifact` is then the library's crate name (`lib<artifact>.so`).
+    pub cdylib: bool,
     /// Target triple.
     pub target: String,
     /// `release` or `dev`.
@@ -204,9 +207,27 @@ pub fn built_path(
     }
 }
 
-/// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling.
-pub fn record_kind(example: bool) -> Option<ArtifactKind> {
-    example.then_some(ArtifactKind::Example)
+/// Where cargo leaves a `cdylib` built from the package's library: `lib<crate name>.so` in the profile directory.
+pub fn built_cdylib_path(root: &Path, target: &str, profile: &str, crate_name: &str) -> PathBuf {
+    let dir = if profile == "release" {
+        "release"
+    } else {
+        "debug"
+    };
+    root.join("target")
+        .join(target)
+        .join(dir)
+        .join(format!("lib{crate_name}.so"))
+}
+
+/// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling,
+/// `cdylib` for a provider library.
+pub fn record_kind(example: bool, cdylib: bool) -> Option<ArtifactKind> {
+    if cdylib {
+        Some(ArtifactKind::Cdylib)
+    } else {
+        example.then_some(ArtifactKind::Example)
+    }
 }
 
 /// The `cargo tree` arguments of the resolved graph that `build` audits: one package (`-p`), one target, `--locked`,
@@ -237,8 +258,10 @@ pub fn tree_args(
 /// The `cargo build` arguments of one artifact: exactly one package, never `--workspace`, because Cargo unifies
 /// features across the packages of one invocation (SEAM-01 §3.6, INV-WS-09).
 pub fn build_args(spec: &BuildSpec) -> Vec<String> {
+    // a cdylib is the package's own library under `cargo rustc`, the only cargo command that sets a crate type
+    // without a `crate-type` in the manifest (so ordinary workspace builds stay rlib-only)
     let mut a: Vec<String> = [
-        "build",
+        if spec.cdylib { "rustc" } else { "build" },
         "--locked",
         "--offline",
         "-p",
@@ -258,6 +281,9 @@ pub fn build_args(spec: &BuildSpec) -> Vec<String> {
     }
     if let Some(ex) = &spec.example {
         a.extend(["--example".to_owned(), ex.clone()]);
+    }
+    if spec.cdylib {
+        a.extend(["--lib", "--crate-type", "cdylib"].map(str::to_owned));
     }
     if let Some(j) = &spec.jobs {
         a.extend(["-j".to_owned(), j.clone()]);
@@ -385,13 +411,17 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
         eprintln!("dist: cargo build failed");
         return Ok(false);
     }
-    let built = built_path(
-        root,
-        &spec.target,
-        &spec.profile,
-        spec.example.is_some(),
-        artifact,
-    );
+    let built = if spec.cdylib {
+        built_cdylib_path(root, &spec.target, &spec.profile, artifact)
+    } else {
+        built_path(
+            root,
+            &spec.target,
+            &spec.profile,
+            spec.example.is_some(),
+            artifact,
+        )
+    };
     let raw = std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
     // 4. ELF checks and the caller's linked-code check
     let facts = elf_facts(&raw)?;
@@ -412,7 +442,11 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
     let dbg_rel = format!(".build-id/{}/{}.debug", &build_id[..2], &build_id[2..]);
     let dbg = out.join(&dbg_rel);
     std::fs::create_dir_all(dbg.parent().context("debug dir")?)?;
-    let bin_out = out.join(artifact);
+    let bin_out = if spec.cdylib {
+        out.join(format!("lib{artifact}.so"))
+    } else {
+        out.join(artifact)
+    };
     run_capture(
         Command::new(objcopy)
             .arg("--only-keep-debug")
@@ -483,7 +517,7 @@ pub fn build(spec: &BuildSpec, gates: &mut dyn Gates, out: &Path) -> Result<bool
     let record = BuildRecord {
         schema: BUILD_RECORD.into(),
         artifact: artifact.to_owned(),
-        artifact_kind: record_kind(spec.example.is_some()),
+        artifact_kind: record_kind(spec.example.is_some(), spec.cdylib),
         package: spec.package.clone(),
         version: spec.version.clone(),
         artifact_class: spec.artifact_class.clone(),
@@ -720,8 +754,59 @@ mod tests {
             built_path(root, "x86_64-unknown-linux-gnu", "dev", true, "e"),
             Path::new("/r/target/x86_64-unknown-linux-gnu/debug/examples/e")
         );
-        assert_eq!(record_kind(true), Some(ArtifactKind::Example));
-        assert_eq!(record_kind(false), None);
+        assert_eq!(record_kind(true, false), Some(ArtifactKind::Example));
+        assert_eq!(record_kind(false, false), None);
+        assert_eq!(record_kind(false, true), Some(ArtifactKind::Cdylib));
+        assert_eq!(
+            built_cdylib_path(
+                root,
+                "aarch64-unknown-linux-gnu",
+                "release",
+                "nv_stx_cp_012_ec"
+            ),
+            Path::new("/r/target/aarch64-unknown-linux-gnu/release/libnv_stx_cp_012_ec.so")
+        );
+    }
+
+    /// `dist --cdylib`: `cargo rustc` of the package's library as a cdylib, one package, the caller's features; a
+    /// binary build keeps `cargo build` with no crate type.
+    #[test]
+    fn cdylib_build_args_use_cargo_rustc_lib_crate_type() {
+        let spec = BuildSpec {
+            package: "nv-stx-cp-012-ec".into(),
+            artifact: "nv_stx_cp_012_ec".into(),
+            cdylib: true,
+            target: "x86_64-unknown-linux-gnu".into(),
+            profile: "release".into(),
+            features: vec!["cabi-export".into()],
+            ..BuildSpec::default()
+        };
+        let a = build_args(&spec);
+        assert_eq!(a[0], "rustc");
+        let s = a.join(" ");
+        assert!(s.contains("-p nv-stx-cp-012-ec"), "{s}");
+        assert!(s.contains("--lib --crate-type cdylib"), "{s}");
+        assert!(
+            s.contains("--features cabi-export") && s.contains("--release"),
+            "{s}"
+        );
+        assert!(
+            !a.iter()
+                .any(|x| x == "--bin" || x == "--no-default-features"),
+            "{s}"
+        );
+        // PRESERVE: a binary build is unchanged
+        let bin = BuildSpec {
+            cdylib: false,
+            bin: Some("nv-stx-agent".into()),
+            ..spec
+        };
+        let b = build_args(&bin);
+        assert_eq!(b[0], "build");
+        assert!(
+            !b.iter().any(|x| x == "--crate-type" || x == "--lib"),
+            "{b:?}"
+        );
     }
 
     /// CT-WS-57 (SEAM-01 0.36): the runner's tracked-file manifest in a `git archive` tree (no `.git`) leaves

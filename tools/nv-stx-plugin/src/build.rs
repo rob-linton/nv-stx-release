@@ -721,6 +721,7 @@ pub(crate) fn run_build(a: &BuildArgs) -> Result<Value, Failure> {
         artifact: name.clone(),
         bin: None,
         example: None,
+        cdylib: false,
         target: a.target.clone(),
         profile: "release".to_owned(),
         features: vec![],

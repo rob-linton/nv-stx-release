@@ -41,3 +41,6 @@ targets        = ["card"]
 owner          = "codecs"
 cp             = "CP-012"
 link-mode      = "cdylib"
+# The features `cargo xtask dist --cdylib` adds to the defaults (`simd-active`) for the shipped library: the export
+# shim only, never `doca` (OD-PF-14 (c)) and never `--no-default-features` (the scalar A arm). nv-stx7, 23 Nov 2026.
+cdylib-features = ["cabi-export"]
