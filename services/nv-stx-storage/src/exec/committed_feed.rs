@@ -405,6 +405,11 @@ pub(crate) trait FeedLease: JobLease {
         &self,
         grant: nv_stx_types::id::DestinationGrantId,
     ) -> Result<Option<DestinationGrant>, ExtError>;
+
+    /// (S3.9, CT-EXT-38) Whether the job's lease is still served, writing nothing (`Jobs::check_lease`: the job record's
+    /// holder, fence and expiry, and its binding's generation against Job field 21). `Err(EXT_LEASE_FENCED)` once it is
+    /// not (a cancel committed, a takeover); any other `Err` is the coordinator's own failure, never a pass.
+    fn fence(&self) -> Result<(), ExtError>;
 }
 
 /// (S3.9 slice 3) Why a job's source read gave no bytes.
@@ -560,6 +565,8 @@ enum LeaseStep {
     CatalogClose,
     /// (S4.25 task 2) A delete proposal against the open snapshot ([`JobLease::propose_delete`]).
     ProposeDelete(Vec<u8>),
+    /// (S3.9, CT-EXT-38) A check that the lease is still served ([`FeedLease::fence`]).
+    Fence,
 }
 
 /// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
@@ -662,6 +669,10 @@ impl FeedLease for ChannelLease {
             StepAnswer::Grant(g) => Ok(g),
             _ => Err(ExtError::DependencyUnavailable),
         }
+    }
+
+    fn fence(&self) -> Result<(), ExtError> {
+        self.ask(LeaseStep::Fence).map(|_| ())
     }
 }
 
@@ -1604,6 +1615,14 @@ impl CommittedFeed {
                         LeaseStep::ProposeDelete(key) => {
                             self.propose_delete(&job, ev, snapshot.as_ref(), key).await
                         }
+                        // S3.9 (CT-EXT-38): the output port's lease check, a read of the job record and its binding's
+                        // rows; no write, so no span line
+                        LeaseStep::Fence => job
+                            .jobs
+                            .check_lease(job.md, job.scope, job.lease)
+                            .await
+                            .map(|()| StepAnswer::Done)
+                            .map_err(|e| step_refused(&e)),
                         LeaseStep::Read { offset, len } => match self.source.as_ref() {
                             None => Err(ExtError::Unsupported),
                             Some(source) => match source.read(job.ctx, ev, offset, len).await {
@@ -1995,18 +2014,28 @@ impl CommittedFeed {
                 return Settled::Retry;
             }
             tracing::warn!(job = ?j, "object.committed feed: no binding may run a recorded job any more; cancelled");
-            if jobs.cancel(md, scope, bucket, j, node).await.is_ok() {
-                return Settled::Recorded;
+            return cancel_recorded(jobs, md, scope, bucket, j, node).await;
+        }
+        // S3.9 (CT-EXT-34/38, the existing fence path): a recorded job of an earlier generation of its binding runs on
+        // under the binding's current one, rebound first (Job field 21 moved, its old lease fenced) so a fresh worker
+        // of that generation claims it; a recorded job of another binding (its own was removed) is one no binding may
+        // run, cancelled as above. A job recorded with no binding (before S3.9) runs as before
+        if let (Some(j), Some(b)) = (known, ev.binding.as_deref())
+            && let Ok(Some(r)) = jobs.read(md, scope, j).await
+            && !r.binding_id.is_empty()
+        {
+            if r.binding_id.as_slice() != b.binding.as_slice() {
+                tracing::warn!(job = ?j, "object.committed feed: a recorded job's binding is gone; cancelled");
+                return cancel_recorded(jobs, md, scope, bucket, j, node).await;
             }
-            // a job that already ended settles as its record says; anything else is tried again
-            return match jobs.read(md, scope, j).await {
-                Ok(Some(r)) => match r.job_state() {
-                    Some(JobState::Succeeded) => Settled::Delivered,
-                    Some(JobState::DeadLetter | JobState::Cancelled) => Settled::Recorded,
-                    _ => Settled::Retry,
-                },
-                _ => Settled::Retry,
-            };
+            if r.binding_generation < b.generation
+                && let Err(e) = jobs
+                    .rebind(md, scope, bucket, j, &b.binding, b.generation)
+                    .await
+            {
+                // an ended job settles at its claim below; a live lease elsewhere refuses the claim too
+                tracing::warn!(code = %e.code(), job = ?j, "object.committed feed: a recorded job was not rebound");
+            }
         }
         let job = match known {
             Some(j) => j,
@@ -2016,7 +2045,9 @@ impl CommittedFeed {
                     return Settled::Retry;
                 };
                 let input = JobInput {
-                    binding: None,
+                    // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the job records the binding and generation it runs under
+                    // (Job fields 20/21), the fence a cancel's generation bump moves past
+                    binding: ev.binding.as_deref().map(|b| (b.binding, b.generation)),
                     hook: self.kind.hook,
                     partition,
                     order,
@@ -2047,10 +2078,19 @@ impl CommittedFeed {
             code,
         };
         let at = (spans::now_unix_ns(), Instant::now());
-        let lease = match jobs.claim(md, scope, bucket, job).await {
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a job recorded with no binding (a requested job enqueued before its
+        // binding was read, or before S3.9) is bound to the binding this delivery runs under in the claim's own
+        // transaction, before any worker holds its lease, so every job that can reach a publication carries fields 20/21
+        let binding = ev.binding.as_deref().map(|b| (b.binding, b.generation));
+        let lease = match jobs.claim_bound(md, scope, bucket, job, binding).await {
             Ok(l) => {
                 self.lease_step(ev, &l, at, true, feed("lease", None));
-                l
+                // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the lease of a job under a binding checks that binding's
+                // generation at every checkpoint and output call: its rows live in the event's bucket
+                match ev.binding {
+                    Some(_) => l.bound_in(ev.bucket_id),
+                    None => l,
+                }
             }
             Err(_) => {
                 // a job whose finish committed although its commit answered an error is not claimable again: it is
@@ -2211,7 +2251,10 @@ impl CommittedFeed {
             return false;
         };
         let input = JobInput {
-            binding: None,
+            // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a requested job records the binding and generation its page read
+            // (Job fields 20/21) as a committed job does, so a cancel fences it; one enqueued with none is bound at
+            // its claim (`Jobs::claim_bound`)
+            binding: ev.binding.as_deref().map(|b| (b.binding, b.generation)),
             hook: self.kind.hook,
             partition,
             order,
@@ -3319,6 +3362,29 @@ enum Ahead {
 
 /// (S3.4) The bucket of the first decodable `object.committed` event of `partition` after `after`, read in `t` (the
 /// page's own read) at most [`LOOKAHEAD_PAGES`] pages ahead.
+/// (S4.23 slice 1c; S3.9) A recorded job no binding may run any more, cancelled durably (§3.18.1) and recorded; a job
+/// that already ended settles as its record says, and anything else is tried again.
+async fn cancel_recorded<M: MetadataAuthority>(
+    jobs: &Jobs,
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    j: nv_stx_types::id::JobId,
+    node: AuditNode,
+) -> Settled {
+    if jobs.cancel(md, scope, bucket, j, node).await.is_ok() {
+        return Settled::Recorded;
+    }
+    match jobs.read(md, scope, j).await {
+        Ok(Some(r)) => match r.job_state() {
+            Some(JobState::Succeeded) => Settled::Delivered,
+            Some(JobState::DeadLetter | JobState::Cancelled) => Settled::Recorded,
+            _ => Settled::Retry,
+        },
+        _ => Settled::Retry,
+    }
+}
+
 async fn bucket_ahead<T: GuardedTxn + Send>(
     t: &mut T,
     partition: u16,
@@ -4292,6 +4358,9 @@ impl JobLease for OutputLease<'_> {
         if begun.is_some() {
             return Err(ExtError::WorkerResourceExceeded);
         }
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a stale worker opens nothing: its lease and its binding's generation
+        // are checked on the coordinator's record first (EXT_LEASE_FENCED once a cancel committed)
+        self.inner.fence()?;
         // SEAM-16 INV-EXT-14: (ruling Q1) the OutputPort checks the grant's record at begin
         let row = self.covering_grant(&port, "begin_output")?;
         // SEAM-16 INV-EXT-14: (ruling Q3, §3.12.4) besides DerivedOutput::check (at finish), the key must sit inside the
@@ -4341,6 +4410,10 @@ impl JobLease for OutputLease<'_> {
             );
             return Err(ExtError::WorkerResourceExceeded);
         }
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a stale worker stages nothing: the lease and the binding's generation
+        // again, before the grant (EXT_LEASE_FENCED once a cancel committed); the publication rechecks both in its
+        // own transaction
+        self.inner.fence()?;
         // SEAM-16 INV-EXT-14: (ruling Q1, with INV-EXT-26) the grant is checked again at finish, before anything is
         // staged and so before the PublicationSink can publish: still live, the same generation, the same binding. A
         // grant revoked (or reissued) between begin and finish is EXT_CAPABILITY_DENIED and nothing is staged

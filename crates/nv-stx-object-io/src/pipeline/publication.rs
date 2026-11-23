@@ -376,6 +376,111 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     fn policy_guards(&self) -> Option<(nv_stx_types::PolicyGuardSet, [u8; 16])> {
         None
     }
+
+    /// (S3.9, CT-EXT-38) The bucket of the PluginBinding the job runs under (the source event's bucket): when `Some` and
+    /// the locked job row names a binding (Job fields 20/21), every attempt reads that binding's rows locked, after the
+    /// job and grant rows, and admits the attempt only by [`admit_binding_rows`], so a cancel committed before the read
+    /// refuses it and one racing it conflicts. `None` (the default) rechecks no binding.
+    fn binding_bucket(&self) -> Option<nv_stx_types::id::BucketId> {
+        None
+    }
+
+    /// (S3.9) The refusal of an attempt [`admit_binding_rows`] refused: the job fence's own code (default
+    /// `EXT_LEASE_FENCED`, the code the publication answers for a moved fence). Nothing is written.
+    fn binding_fenced(&self) -> NvStxError {
+        NvStxError::builder(nv_stx_errors::ext::EXT_LEASE_FENCED).build()
+    }
+}
+
+/// (S3.9, CT-EXT-38; SEAM-16 §3.7.3, owner nv-stx6's ruling) The binding-generation rule of a job's publication, over
+/// the binding's row at the job's generation (`at`, Job field 21) and at the next one (`next`), both read locked in the
+/// publication transaction (`None` when absent). A binding keeps one live row, so:
+/// - `at` present: the job's generation is the binding's live one; admitted unless it is disabled with cancel;
+/// - `at` absent, `next` disabled with drain: the drain transition that moved it permits recorded old-generation work
+///   (SEAM-16 §3.7.3 "Drain permits only recorded old-generation work");
+/// - anything else (a cancel, a re-enable, any later generation, a removed binding): refused, so once a cancel has
+///   committed no output of an earlier generation can commit.
+///
+/// # Errors
+/// [`JobRowRefusal::Fenced`].
+pub fn admit_binding_rows(
+    at: Option<&nv_stx_metadata::records::plugin_binding::PluginBinding>,
+    next: Option<&nv_stx_metadata::records::plugin_binding::PluginBinding>,
+) -> Result<(), JobRowRefusal> {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode};
+    let disabled_with = |b: &nv_stx_metadata::records::plugin_binding::PluginBinding,
+                         mode: DisableMode| {
+        b.desired_state == DesiredState::Disabled as i32 && b.disable_mode == mode as i32
+    };
+    match (at, next) {
+        (Some(b), _) if !disabled_with(b, DisableMode::Cancel) => Ok(()),
+        (None, Some(n)) if disabled_with(n, DisableMode::Drain) => Ok(()),
+        _ => Err(JobRowRefusal::Fenced),
+    }
+}
+
+/// (S3.9, CT-EXT-38) The binding rows [`admit_binding_rows`] judges `job` on, read in `txn` (locked when `lock`, as a
+/// publication reads them) in `bucket`: `None` when the job names no binding (Job field 20 empty or field 21 zero: a
+/// feed without PluginBinding records), which is not rechecked.
+///
+/// # Errors
+/// The store's failure; `MD_KEY_MALFORMED` for a job row whose binding ID is not a `BindingId`.
+pub async fn job_binding_rows<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+    job: &nv_stx_metadata::records::job::Job,
+    lock: bool,
+) -> Result<Option<BindingRows>, NvStxError> {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    if job.binding_id.is_empty() || job.binding_generation == 0 {
+        return Ok(None);
+    }
+    let binding = <[u8; 16]>::try_from(job.binding_id.as_slice())
+        .ok()
+        .and_then(|b| nv_stx_types::id::BindingId::from_bytes(b).ok())
+        .ok_or_else(|| NvStxError::builder(md::MD_KEY_MALFORMED).build())?;
+    let at_key = PluginBindingKey::binding(bucket, binding, job.binding_generation)?;
+    let at = if lock {
+        txn.get_for_update::<PluginBinding>(&at_key).await?
+    } else {
+        txn.get::<PluginBinding>(&at_key).await?
+    };
+    // the next generation is read only when the job's is gone (the drain case); an exhausted generation has none
+    let next = match (&at, job.binding_generation.checked_add(1)) {
+        (None, Some(g)) => {
+            let k = PluginBindingKey::binding(bucket, binding, g)?;
+            if lock {
+                txn.get_for_update::<PluginBinding>(&k).await?
+            } else {
+                txn.get::<PluginBinding>(&k).await?
+            }
+        }
+        _ => None,
+    };
+    Ok(Some(BindingRows {
+        at: at.map(|v| v.record),
+        next: next.map(|v| v.record),
+    }))
+}
+
+/// (S3.9) A job's binding rows as [`job_binding_rows`] read them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BindingRows {
+    /// The binding's row at the job's generation.
+    pub at: Option<nv_stx_metadata::records::plugin_binding::PluginBinding>,
+    /// Its row at the next generation, read only when `at` is absent.
+    pub next: Option<nv_stx_metadata::records::plugin_binding::PluginBinding>,
+}
+
+impl BindingRows {
+    /// [`admit_binding_rows`] over these rows.
+    ///
+    /// # Errors
+    /// [`JobRowRefusal::Fenced`].
+    pub fn admit(&self) -> Result<(), JobRowRefusal> {
+        admit_binding_rows(self.at.as_ref(), self.next.as_ref())
+    }
 }
 
 /// (S4.18 T2-1c-1; SEAM-05 ruling of 16 November 2026, nv-stx, conditions 1-9) The rows a backup writer's repository
@@ -2509,6 +2614,19 @@ async fn attempt<T: GuardedTxn + Send>(
                 .await?;
             job.admit_grantee(mirror.as_ref().map(|r| &r.record))
                 .map_err(gate_refused)?;
+        }
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the binding's generation is rechecked on its rows read locked in this
+        // transaction, against the locked job row's field 21: a cancel committed before the read refuses the attempt
+        // and one racing it conflicts, so no output of the old generation commits once the cancel has
+        if let (Some(bb), Some(r)) = (job.binding_bucket(), row.as_ref())
+            && let Some(rows) = job_binding_rows(&mut *txn, bb, &r.record, true).await?
+            && rows.admit().is_err()
+        {
+            tracing::warn!(
+                binding_generation = r.record.binding_generation,
+                "derived publication refused: the job's binding moved past its generation (cancelled)"
+            );
+            return Err(gate_refused(job.binding_fenced()));
         }
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
     }

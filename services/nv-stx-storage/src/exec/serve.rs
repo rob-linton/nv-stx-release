@@ -1025,6 +1025,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
+    /// q193 (b) (`object_meta_group_delete`): concurrent key DELETEs of one bucket deleted several per metadata
+    /// transaction; off by default.
+    delete_group: Arc<super::delete_group::DeleteGrouper>,
     /// S6.27 (q116, `idle_trim_after_s`): the activity the idle-trim watcher reads, fed by every `Dispatch`; `None`
     /// (the default) keeps no counter and starts no watcher.
     idle: Option<Arc<super::idle_trim::Activity>>,
@@ -1505,6 +1508,7 @@ impl<S: ExecSource> ExecHost<S> {
             descriptor_auth: None,
             fingerprinter: None,
             put_zero_copy: false,
+            delete_group: Arc::default(),
             idle: None,
             scrub_bytes_per_s: 0,
             rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
@@ -3270,6 +3274,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// q193 (b) (`object_meta_group_delete`): key DELETEs of one bucket that arrive while another of its DELETEs is in
+    /// flight are deleted several per metadata transaction (`delete_group::DeleteGrouper`, one WARN when on); off (the
+    /// default) every DELETE takes its own transaction as before.
+    pub(crate) fn with_delete_group(self, on: bool) -> Self {
+        self.delete_group.set_on(on);
+        self
+    }
+
     /// S6.27 (operator decision q116, `idle_trim_after_s`): after `after_s` seconds with no `Dispatch`, storage calls
     /// `malloc_trim(0)` once per idle period (`idle_trim::start`); 0 changes nothing (the builder's own default; the
     /// config's is 60 s, q118).
@@ -3825,16 +3837,19 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
 ) {
-    delete_steps_ordered(meta, req, fp, OrderStamp::None).await
+    delete_steps_ordered(meta, req, fp, OrderStamp::None, None).await
 }
 
 /// S6.23 (the md.cleared_at gate): [`delete_steps`] whose DELETE writes its order stamp under `stamp`
-/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`).
+/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`). q193 (b): with `group`
+/// (the host's grouper, `object_meta_group_delete`) and no failpoint armed, the DELETE may commit in a group
+/// transaction with other key DELETEs of its bucket (`delete_group::DeleteGrouper::delete`); its answer is its own.
 pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::MetadataAuthority>(
     meta: &M,
     req: &DeleteRequest<'_>,
     fp: Option<W6>,
     stamp: OrderStamp,
+    group: Option<&super::delete_group::DeleteGrouper>,
 ) -> (
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
@@ -3857,7 +3872,10 @@ pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::Metadata
         Some(p @ W6::AfterCommitBeforeReply) => delete_current_ordered(meta, req, stamp)
             .await
             .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
-        None => delete_current_ordered(meta, req, stamp).await,
+        None => match group {
+            Some(g) => g.delete(meta, req, stamp).await,
+            None => delete_current_ordered(meta, req, stamp).await,
+        },
     };
     t.end("cp019.delete", deleted.is_ok());
     (root_before, deleted)
@@ -7793,6 +7811,8 @@ impl<S: ExecSource> SessionExec<S> {
             cap,
             &req,
             stamp,
+            // q193 (b): with `object_meta_group_delete` on, in a group transaction with other DELETEs of the bucket
+            Some(&self.host.delete_group),
         );
         match done {
             Ok((deleted, _root, marker)) => {
@@ -8904,7 +8924,17 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
 ) -> Result<DeleteCommitted, NvStxError> {
-    delete_commit_ordered(meta, rt, fp, reclaim, sealer, cap, req, OrderStamp::None)
+    delete_commit_ordered(
+        meta,
+        rt,
+        fp,
+        reclaim,
+        sealer,
+        cap,
+        req,
+        OrderStamp::None,
+        None,
+    )
 }
 
 /// What [`delete_commit`] answers: the removed generation, the version's root and the delete marker written.
@@ -8915,7 +8945,8 @@ pub(crate) type DeleteCommitted = (
 );
 
 /// S6.23 (the md.cleared_at gate): [`delete_commit`] whose DELETE writes its order stamp under `stamp`
-/// ([`delete_steps_ordered`]).
+/// ([`delete_steps_ordered`]); q193 (b): in a group transaction when `group` takes it (an undetermined group commit is
+/// settled below by this DELETE's own CommitId, as an undetermined per-key one).
 ///
 /// # Errors
 /// As [`delete_commit`].
@@ -8929,12 +8960,13 @@ pub(crate) fn delete_commit_ordered<Md: nv_stx_metadata::authority::MetadataAuth
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
     stamp: OrderStamp,
+    group: Option<&super::delete_group::DeleteGrouper>,
 ) -> Result<DeleteCommitted, NvStxError> {
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
         // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
-        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp).await;
+        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp, group).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {

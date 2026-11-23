@@ -86,7 +86,7 @@ struct GetBody {
 
 /// A read's request, checked before anything is read (module docs step 1).
 #[derive(Clone, Debug)]
-pub(super) struct GetInput {
+pub(crate) struct GetInput {
     scope: NamespaceScope,
     principal: PrincipalContext,
     principal_state_generation: u64,
@@ -101,7 +101,9 @@ impl GetInput {
     /// verify's read: the policy's own Destination and repository (CP-019's owner-checked read, never the request's;
     /// the SEAM-14 condition (1)), a key the planner built from `nv_stx_backup::verify`'s table, and the restore
     /// dispatch's request ID, which the minted context carries (nv-stx's ruling R5b: the read is the restore's).
-    pub(super) fn for_restore(
+    /// (S4.18 T4-3d) Also one restore part read (`crate::recovery_methods::stage::product`): the restore record's
+    /// Destination and repository, its requester, and a request ID the kernel drew for the read.
+    pub(crate) fn for_restore(
         scope: NamespaceScope,
         principal: PrincipalContext,
         principal_state_generation: u64,
@@ -218,25 +220,25 @@ impl LiveAuthority for BackupLive {
 }
 
 /// What the authorization steps (2-4) give the read.
-pub(super) struct Authorized {
+pub(crate) struct Authorized {
     pub(super) ctx: Arc<RequestContext>,
     pub(super) bucket: BucketId,
     pub(super) key: ObjectKey,
 }
 
 /// The inputs of [`authorize`] beside the request.
-pub(super) struct Deps<'a, S, G> {
-    pub(super) store: &'a S,
-    pub(super) stand_ins: &'a G,
-    pub(super) providers: Option<&'a AuthzProviders>,
-    pub(super) local: &'a LocalService,
+pub(crate) struct Deps<'a, S, G> {
+    pub(crate) store: &'a S,
+    pub(crate) stand_ins: &'a G,
+    pub(crate) providers: Option<&'a AuthzProviders>,
+    pub(crate) local: &'a LocalService,
     /// This instance's admission as verified now (`None`: refused).
-    pub(super) admission: Option<AdmissionRef>,
-    pub(super) development: bool,
+    pub(crate) admission: Option<AdmissionRef>,
+    pub(crate) development: bool,
 }
 
 /// The CP-019 failure as this route answers it (R3).
-pub(super) fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
+pub(crate) fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
     let c = e.code();
     if c == md::MD_QUORUM_UNAVAILABLE || c == auz::AUZ_DEPENDENCY_UNAVAILABLE {
         return c;
@@ -268,11 +270,12 @@ fn loopback_target(
 }
 
 /// Steps 2-4 of the module docs for an already parsed request. (S4.18 T4-1c) Also the restore planner's one path to a
-/// repository object (`super::restores`): the backup read mint's call site stays here alone (check-layers).
+/// repository object (`super::restores`): the backup read mint's call site stays here alone (check-layers). (S4.18
+/// T4-3d) And the restore part read's (`crate::recovery_methods::stage::product`).
 ///
 /// # Errors
 /// The registered code to answer.
-pub(super) async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
+pub(crate) async fn authorize<S: PolicyStateStore, G: GuardStandIns>(
     deps: &Deps<'_, S, G>,
     input: &GetInput,
     deadline: Deadline,
@@ -394,12 +397,20 @@ pub(super) async fn serve<S: PolicyStateStore, G: GuardStandIns>(
 /// # Errors
 /// The reader's code.
 pub(super) fn read(reader: &dyn RepositoryRead, a: Authorized) -> Result<Vec<u8>, ErrorCode> {
-    reader.read(
-        a.ctx,
-        a.bucket,
-        a.key,
-        dispatch::REPOSITORY_GET_MAX_REPLY_BYTES,
-    )
+    read_at_most(reader, a, dispatch::REPOSITORY_GET_MAX_REPLY_BYTES)
+}
+
+/// Reads the authorized object through `reader`, at most `max` bytes: this route's bound for [`read`], (S4.18 T4-3d) a
+/// restore part read's own cap (`nv_stx_backup::restore_stage::PART_READ_MAX`) for the restore read path.
+///
+/// # Errors
+/// The reader's code (`ERR_LIMIT_EXCEEDED` over `max`, from the head).
+pub(crate) fn read_at_most(
+    reader: &dyn RepositoryRead,
+    a: Authorized,
+    max: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    reader.read(a.ctx, a.bucket, a.key, max)
 }
 
 /// The dispatch answer: `200` with the bytes, or the problem document of the code.

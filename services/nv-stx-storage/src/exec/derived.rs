@@ -265,6 +265,9 @@ pub(crate) struct StorageJob {
     /// still be an active member; a recheck that cannot be evaluated defers. `None`: the source's own bucket, checked as
     /// before (a named source must be that bucket).
     second_bucket: Option<SecondBucket>,
+    /// (S3.9, CT-EXT-38) The bucket of the PluginBinding the job runs under (the source event's), whose generation the
+    /// publication rechecks against the locked job row's field 21; `None`: not rechecked.
+    binding_bucket: Option<BucketId>,
 }
 
 impl StorageJob {
@@ -277,6 +280,12 @@ impl StorageJob {
     /// (CT-AUZ-34) Publishing into a second bucket of the namespace under its grant's claim (`None`: the source's own).
     pub(super) fn with_second_bucket(mut self, second: Option<SecondBucket>) -> Self {
         self.second_bucket = second;
+        self
+    }
+
+    /// (S3.9, CT-EXT-38) With the bucket of the job's binding, so the publication rechecks its generation.
+    pub(crate) fn with_binding_bucket(mut self, bucket: BucketId) -> Self {
+        self.binding_bucket = Some(bucket);
         self
     }
 
@@ -300,6 +309,7 @@ impl StorageJob {
             lineage,
             guards: None,
             second_bucket: None,
+            binding_bucket: None,
         }
     }
 
@@ -445,6 +455,16 @@ impl PublishJob for StorageJob {
     // refuses the publication in its own transaction; `None` with the key off (nothing declared, as before)
     fn policy_guards(&self) -> Option<(PolicyGuardSet, [u8; 16])> {
         self.guards.clone()
+    }
+
+    // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the job's binding generation is rechecked in the publication transaction
+    fn binding_bucket(&self) -> Option<BucketId> {
+        self.binding_bucket
+    }
+
+    // a job whose binding moved past its generation (cancelled) is a fenced job: EXT_LEASE_FENCED, as a moved fence is
+    fn binding_fenced(&self) -> NvStxError {
+        self.refuse(JobSeen::Fenced)
     }
 }
 
@@ -1812,7 +1832,9 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             lineage,
         )
         .with_guards(guards)
-        .with_second_bucket(second_bucket);
+        .with_second_bucket(second_bucket)
+        // S3.9 (CT-EXT-38): the job's binding lives in the source event's bucket
+        .with_binding_bucket(p.bucket);
         let ids4 = (
             ids::mint::<Storage, AuditEventKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),

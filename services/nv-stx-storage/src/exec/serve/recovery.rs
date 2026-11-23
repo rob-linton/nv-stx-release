@@ -18,7 +18,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// leaf's seal signer (`None`: every proposal is refused, never sealed unsigned). (S4.18 T2-1d-3b) `attempts` are
     /// the process's one set, shared with `POST N/backups`, which records the tickets the kernel opens into it.
     /// (S4.18 T4-3d) `clock` is storage's synced kernel clock for restore handles (SEAM-06 OD-LK-25, restore-handle
-    /// issuance and expiry only); `None` where none exists (a bed), and every stage method is then refused.
+    /// issuance and expiry only); `None` where none exists (a bed), and every stage method is then refused. (A
+    /// `backup-loopback` build) `authz` are the host's admitted authorization providers the restore read path decides
+    /// with, through this server's repository read.
     pub(crate) fn recovery_methods(
         &self,
         development: crate::scc_metadata::backup_policy::BackupDevelopment,
@@ -26,6 +28,9 @@ impl<S: ExecSource> ExecHost<S> {
         sealer: Option<BackupSealer>,
         attempts: Arc<OpenAttempts>,
         clock: Option<Arc<dyn crate::recovery_methods::stage::StageClock>>,
+        #[cfg(feature = "backup-loopback")] authz: Option<
+            nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders,
+        >,
     ) -> Arc<dyn RecoveryMethods> {
         let writer = Arc::new(RepositoryWriter {
             meta: self.meta.clone(),
@@ -65,6 +70,12 @@ impl<S: ExecSource> ExecHost<S> {
                     writer: Arc::clone(&writer),
                 },
                 source: self.source.clone(),
+                // SEAM-14 INV-AUZ-62: the restore read path decides with the admitted release only, as repository.get
+                #[cfg(feature = "backup-loopback")]
+                reads: crate::recovery_methods::stage::product::RestoreReads {
+                    reader: self.repository_reader(),
+                    authz,
+                },
             },
             clock,
             stages: crate::recovery_methods::stage::open_stages(),
