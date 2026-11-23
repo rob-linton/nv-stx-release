@@ -7,7 +7,9 @@
 //!    refused with exit 75 (restartable, XO ruling of 10 November 2026, so a boot that beats NTP recovers), never
 //!    READY. It serves the certificate chain, the admission decision, the ring envelopes and the bootstrap statement's
 //!    validity windows: start-up ADMITS a product identity when those check against it. Retention, leases, locks and
-//!    publication never read it.
+//!    publication never read it. (S4.18 T4-3d; OD-LK-25 widened by the XO on 23 November 2026) The same gate, read as
+//!    one reading's interval, also issues SEAM-24 restore handles and judges their expiry ([`RestoreHandleClock`]),
+//!    refuse-only, and nothing else.
 //! 2. The product identity (`Identity::load_product_with_source`, P3a).
 //! 3. Ring delivery: both cluster rings (`s3-credential-seal`, `cp019-token-root`) installed from `identity.store.
 //!    secret_rings` with the ring-recipient key (`nv_stx_identity::service_identity::install_ring_file`: the envelope
@@ -80,6 +82,17 @@ pub(crate) fn upper_bound_ms(r: io::Result<KernelClockReading>) -> Option<u64> {
 
 /// The upper bound, `ms + ceil(maxerror) + 1`, from one reading; `None` unless synchronised within the bound.
 fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
+    let (_, upper) = interval_ms(r)?;
+    Some((
+        upper,
+        UnixTime::since_unix_epoch(core::time::Duration::from_millis(upper)),
+    ))
+}
+
+/// The interval `[ms - ceil(maxerror), ms + ceil(maxerror) + 1]` in Unix milliseconds, both bounds from ONE reading
+/// (`ms` the reading's realtime, floored); `None` unless synchronised within the bound. [`gate`] reads its upper bound;
+/// [`RestoreHandleClock`] (S4.18 T4-3d) reads both.
+fn interval_ms(r: io::Result<KernelClockReading>) -> Option<(u64, u64)> {
     // SEAM-06 OD-LK-25: unauthenticated time, gated on the kernel's own sync state and bound (widened, storage start)
     let r = r.ok()?;
     if !synced(&r) {
@@ -88,10 +101,70 @@ fn gate(r: io::Result<KernelClockReading>) -> Option<(u64, UnixTime)> {
     let ms = u64::try_from(r.realtime_ns.div_euclid(1_000_000)).ok()?;
     let err_ms = u64::try_from(r.max_error_us).ok()?.div_ceil(1000);
     let upper = ms.checked_add(err_ms)?.checked_add(1)?;
-    Some((
-        upper,
-        UnixTime::since_unix_epoch(core::time::Duration::from_millis(upper)),
-    ))
+    let lower = ms.checked_sub(err_ms)?;
+    Some((lower, upper))
+}
+
+/// (S4.18 T4-3d) The restore-handle clock: [`interval_ms`] of one kernel reading as a `QualifiedNow`, for exactly two
+/// uses, the ISSUANCE of a SEAM-24 kind-4 restore handle (its expiry is the lower bound plus the handle TTL) and the
+/// EXPIRY check of a presented one (refused once the upper bound reaches that expiry). It only refuses: no reading, an
+/// unsynchronised clock or an error over [`SYNC_MAX_ERROR_US`] issues no handle and opens none
+/// (`LK_TIME_UNQUALIFIED`), and a handle's expiry never drives a discard or GC of staged data. It decides no lease,
+/// retention, Object Lock, writer lock or publication guard.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    any(not(feature = "data-path"), feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "only a product data-path start serves the restore stage methods"
+    )
+)]
+pub(crate) struct RestoreHandleClock {
+    node: nv_stx_types::id::NodeId,
+    read: fn() -> io::Result<KernelClockReading>,
+}
+
+impl core::fmt::Debug for RestoreHandleClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RestoreHandleClock")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg_attr(
+    any(not(feature = "data-path"), feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "only a product data-path start serves the restore stage methods"
+    )
+)]
+impl RestoreHandleClock {
+    /// The clock of storage node `node` on `read` (the product start's `nv_stx_kernel_clock::read`; tests feed
+    /// readings).
+    pub(crate) fn with_source(
+        node: nv_stx_types::id::NodeId,
+        read: fn() -> io::Result<KernelClockReading>,
+    ) -> Self {
+        Self { node, read }
+    }
+
+    /// `[lower, upper]` from one kernel reading, `None` unless synchronised within [`SYNC_MAX_ERROR_US`].
+    pub(crate) fn now(&self) -> Option<nv_stx_locks::time::QualifiedNow> {
+        use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
+        // SEAM-06 OD-LK-25: widened to restore-handle issuance and expiry only (XO, 23 Nov 2026), refuse-only
+        let (lower, upper) = interval_ms((self.read)())?;
+        // generation 1 and evidence 1, as nv-stx-lb's synced producer (the policy and evidence records arrive later,
+        // with the SEAM-26 time source)
+        QualifiedNow::new(
+            UnixMillis::from_millis(i64::try_from(lower).ok()?),
+            UnixMillis::from_millis(i64::try_from(upper).ok()?),
+            nv_stx_types::generation::TimePolicyGeneration::new(1)?,
+            TimeEvidenceId::new(1)?,
+            self.node,
+        )
+        .ok()
+    }
 }
 
 /// What a product start verified, held for the process's life.
@@ -360,5 +433,46 @@ mod tests {
         assert_eq!(ms, 1_800_000_000_000 + 2 + 1);
         let (ms, _) = gate(reading(0, 0, SYNC_MAX_ERROR_US)).unwrap();
         assert_eq!(ms, 1_800_000_000_000 + 5000 + 1);
+    }
+
+    fn synced_1500() -> io::Result<KernelClockReading> {
+        reading(0, 0, 1500)
+    }
+    fn unsynced() -> io::Result<KernelClockReading> {
+        reading(0, nv_stx_kernel_clock::STA_UNSYNC, 1000)
+    }
+
+    /// (S4.18 T4-3d, the XO's OD-LK-25 ruling (c)) The restore-handle clock: both bounds from one reading, the upper
+    /// bound the start gate's own, the lower `ms - ceil(err)`; unsynchronised or over the bound gives nothing.
+    #[test]
+    fn t43d_restore_handle_clock_is_one_readings_interval_only_while_synchronised() {
+        assert_eq!(
+            interval_ms(reading(0, 0, 1500)),
+            Some((1_800_000_000_000 - 2, 1_800_000_000_000 + 2 + 1))
+        );
+        assert_eq!(
+            interval_ms(reading(0, 0, 1500)).map(|(_, u)| u),
+            gate(reading(0, 0, 1500)).map(|(u, _)| u)
+        );
+        for r in [
+            reading(nv_stx_kernel_clock::TIME_ERROR, 0, 1000),
+            reading(0, nv_stx_kernel_clock::STA_UNSYNC, 1000),
+            reading(0, 0, SYNC_MAX_ERROR_US + 1),
+            reading(0, 0, -1),
+            Err(io::Error::other("no")),
+        ] {
+            assert!(interval_ms(r).is_none());
+        }
+        let node = nv_stx_types::id::NodeId::from_bytes([0x4E; 16]).unwrap();
+        let now = RestoreHandleClock::with_source(node, synced_1500)
+            .now()
+            .unwrap();
+        assert_eq!(now.lower().as_millis(), 1_800_000_000_000 - 2);
+        assert_eq!(now.upper().as_millis(), 1_800_000_000_000 + 3);
+        assert!(
+            RestoreHandleClock::with_source(node, unsynced)
+                .now()
+                .is_none()
+        );
     }
 }

@@ -23,6 +23,11 @@ use shim_fixture::{FILES, PINS, SHIM, build, install, keys, manifest, policy, ve
 /// manifest and staged tree, and, when `upgrade` is given, a service upgrade of it in that state; before the test's
 /// host opens.
 fn stage_shim(d: &Path, v: &Verified, upgrade: Option<OperationState>) {
+    stage_as(d, v, upgrade, 0x5);
+}
+
+/// [`stage_shim`] under the service upgrade operation ID `[op; 16]` (one per release a test stages).
+fn stage_as(d: &Path, v: &Verified, upgrade: Option<OperationState>, op: u8) {
     let h = host(d, card_facts());
     let p = h.packages.as_ref().unwrap();
     let rec = record_of_ids(
@@ -40,13 +45,13 @@ fn stage_shim(d: &Path, v: &Verified, upgrade: Option<OperationState>) {
     if let Some(state) = upgrade {
         let terminal = matches!(state, OperationState::Succeeded | OperationState::Failed);
         let op = OperationRecord {
-            operation_id: OperationId::from_bytes([0x5u8; 16]).unwrap(),
+            operation_id: OperationId::from_bytes([op; 16]).unwrap(),
             kind: OperationKind::ServiceUpgrade,
             state,
             target: service_upgrades::staged_target(&v.artifact_digest),
             initiated_by: PrincipalId::from_bytes([2; 16]).unwrap(),
             origin: Origin::HttpNode,
-            idempotency_key: Some("ik_s413_shim_upgrade_01".to_owned()),
+            idempotency_key: Some(format!("ik_s413_shim_upgrade_{op:02x}")),
             development_epoch: DevelopmentEpoch::new(1).unwrap(),
             accepted_unix_ms: NOW_MS,
             finished_unix_ms: terminal.then_some(NOW_MS + 1),
@@ -270,4 +275,150 @@ fn s413_a_development_release_on_a_production_node_leaves_no_document() {
     let (_h, w) = writer(&d.0);
     assert!(matches!(w.at_launch(), Outcome::Unresolved(why) if why.contains("not eligible")));
     assert!(!doc_path(&d.0).exists());
+}
+
+/// A real signed `cp-012-ec` native-dependency release `rid` whose library is `lib` (the shim fixture's chain, CP-012's
+/// name and library), verified in production by the verifier.
+fn ec_release(rid: &str, lib: &'static [u8]) -> (Verified, [(&'static str, &'static [u8]); 1]) {
+    use nv_stx_package::admitted_native::{EC_PROVIDER_LIBRARY, EC_PROVIDER_NAME};
+    let k = keys();
+    let mut m = manifest(EC_PROVIDER_NAME, "native-dependency");
+    m.release_id = rid.to_owned();
+    let files = [(EC_PROVIDER_LIBRARY, lib)];
+    let v = verify(&build(m, &files, Some(&k)), Some(&policy(&k)));
+    (v, files)
+}
+
+/// A storage release's kept manifest (only `dependencies[]`, the member `kept_dependencies` reads) pinning `pins`, kept
+/// under its own digest; the digest.
+fn storage_pinning(d: &Path, pins: &[(&str, &ArtifactDigest)]) -> ArtifactDigest {
+    let deps: Vec<serde_json::Value> = pins
+        .iter()
+        .map(|(n, a)| {
+            serde_json::json!({"name": n, "artifact_kind": "native-dependency", "artifact_digest": a.to_string()})
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({ "dependencies": deps })).unwrap();
+    let digest = ArtifactDigest(sha256(&bytes));
+    let staged = d.join("packages/staged");
+    fs::create_dir_all(staged.join(digest.to_string())).unwrap();
+    staged_manifest::write(&staged, &digest, &bytes, "t").unwrap();
+    digest
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// CP-012 PR 3 (the SEAM-19 owner's ruling P3; conditions 1 and 3). ALLOW: a storage release pinning an installed
+/// `cp-012-ec` renders `ec_provider` with the installed library's canonical path and the library FILE's digest (an
+/// independent oracle: the bytes hashed here), never the pin's artifact digest. Rollback: storage v2 pins another
+/// release, then v1 again renders v1's library (both stay installed). PRESERVE: a release pinning nothing, only another
+/// name, or whose kept manifest is missing renders nothing. A tampered installed file still renders the manifest's
+/// digest, so storage's fd check refuses it (`ec::cabi` tests).
+#[test]
+fn cp012_a_pinned_ec_provider_renders_the_installed_library_and_follows_a_rollback() {
+    let d = tmp("cp012-render");
+    let root = d.0.join("releases/native-deps");
+    let (v1, f1) = ec_release("cp-012-ec-0.1.0", b"ec library v1 (never loaded)\n");
+    let (v2, f2) = ec_release("cp-012-ec-0.2.0", b"ec library v2 (never loaded)\n");
+    stage_as(&d.0, &v1, Some(OperationState::Succeeded), 0x31);
+    stage_as(&d.0, &v2, Some(OperationState::Succeeded), 0x32);
+    let r1 = install(&root, &v1, &f1);
+    let r2 = install(&root, &v2, &f2);
+    // opened first: its start sweeps a kept manifest no 0x8030 record names, and these storage manifests have none
+    let (_h, w) = writer(&d.0);
+    let s1 = storage_pinning(&d.0, &[("cp-012-ec", &v1.artifact_digest)]);
+    let s2 = storage_pinning(&d.0, &[("cp-012-ec", &v2.artifact_digest)]);
+    let none = storage_pinning(&d.0, &[]);
+    let shim_only = storage_pinning(&d.0, &[(SHIM_NAME, &v1.artifact_digest)]);
+    let ec = |s: &ArtifactDigest| w.storage_agent_values(s).unwrap();
+    let lib = |r: &Path| {
+        r.canonicalize()
+            .unwrap()
+            .join("lib/libnv_stx_cp_012_ec.so")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let one = ec(&s1);
+    assert_eq!(one["ec_provider"]["library"], lib(&r1).as_str());
+    assert_eq!(one["ec_provider"]["sha256"], hex(&sha256(f1[0].1)).as_str());
+    assert_ne!(
+        one["ec_provider"]["sha256"],
+        hex(&v1.artifact_digest.0).as_str(),
+        "the file digest, not the pin"
+    );
+    let two = ec(&s2);
+    assert_eq!(two["ec_provider"]["library"], lib(&r2).as_str());
+    assert_eq!(two["ec_provider"]["sha256"], hex(&sha256(f2[0].1)).as_str());
+    assert_eq!(ec(&s1), one, "a rollback to v1 renders v1's library");
+    assert!(ec(&none).is_empty());
+    assert!(ec(&shim_only).is_empty());
+    assert!(
+        ec(&ArtifactDigest([0x77; 32])).is_empty(),
+        "never staged (adopted): no manifest, nothing rendered"
+    );
+    fs::write(r1.join("lib/libnv_stx_cp_012_ec.so"), b"tampered").unwrap();
+    assert_eq!(
+        ec(&s1)["ec_provider"]["sha256"],
+        hex(&sha256(f1[0].1)).as_str()
+    );
+}
+
+/// CP-012 PR 3 (condition 2, launch side). DENY: a storage release pinning a `cp-012-ec` that is not staged, whose
+/// service upgrade failed, or that is staged and upgraded but not on disk is refused (the launch is not sent), naming
+/// the pin; so is a staged storage release whose kept manifest is gone (PR 3c, M1). Without a packages store nothing is rendered (no pins can be read).
+#[test]
+fn cp012_an_unresolved_pin_refuses() {
+    let d = tmp("cp012-unresolved");
+    let (failed, _) = ec_release("cp-012-ec-0.3.0", b"ec library v3 (never loaded)\n");
+    let (absent, _) = ec_release("cp-012-ec-0.4.0", b"ec library v4 (never loaded)\n");
+    stage_as(&d.0, &failed, Some(OperationState::Failed), 0x33);
+    stage_as(&d.0, &absent, Some(OperationState::Succeeded), 0x34);
+    // CP-012 PR 3c (the XO's ruling on 3b's M1): a storage release a 0x8030 record names whose kept manifest is gone
+    let lost = ArtifactDigest([0x66; 32]);
+    {
+        let h = host(&d.0, card_facts());
+        let mut rec = record_of_ids(
+            &absent,
+            PackageUploadId::from_bytes([3; 16]).unwrap(),
+            PrincipalId::from_bytes([2; 16]).unwrap(),
+            1,
+        )
+        .unwrap();
+        rec.artifact = lost.0;
+        h.packages
+            .as_ref()
+            .unwrap()
+            .journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(
+                nv_stx_config::staged_artifact::RECORD_TYPE,
+                nv_stx_config::staged_artifact::PAYLOAD_VERSION,
+                nv_stx_config::staged_artifact::encode(&rec).unwrap(),
+            )])
+            .unwrap();
+    }
+    let (_h, mut w) = writer(&d.0);
+    let e = w.storage_agent_values(&lost).unwrap_err();
+    assert!(
+        e.contains("was staged but its kept manifest is missing"),
+        "{e}"
+    );
+    let cases = [
+        storage_pinning(&d.0, &[("cp-012-ec", &ArtifactDigest([0xab; 32]))]),
+        storage_pinning(&d.0, &[("cp-012-ec", &failed.artifact_digest)]),
+        storage_pinning(&d.0, &[("cp-012-ec", &absent.artifact_digest)]),
+    ];
+    for s in &cases {
+        let e = w.storage_agent_values(s).unwrap_err();
+        assert!(
+            e.contains("the pinned cp-012-ec") && e.contains("does not resolve"),
+            "{e}"
+        );
+    }
+    w.packages = None;
+    assert!(w.storage_agent_values(&cases[0]).unwrap().is_empty());
 }

@@ -816,6 +816,7 @@ async fn open_pool(mount: &Path) -> Result<OpenPool, String> {
             pool_id: POOL,
             fs_uuid,
             attachment: Attachment::Unknown,
+            pool_generation: None,
         },
     )
     .await

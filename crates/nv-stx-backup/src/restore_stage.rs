@@ -2,10 +2,14 @@
 //!
 //! - [`check_batch`] judges one staging batch: the SnapshotPart rows (§3.10.3 kind 4 frames, [`crate::snapshot`]) a
 //!   staging writer copies verbatim under `0x31 ‖ tenant ‖ namespace ‖ restore_id`. A family §3.7.4 excludes or holds,
-//!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row are
-//!   `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
+//!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row its [`AclParse`]
+//!   refuses (every one, without a parse: [`check_batch`]; S4.18 T4-3f's [`check_batch_with`] takes CP-019's CP-018
+//!   parse) are `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
 //!   over [`MAX_BATCH_ROWS`] or [`MAX_BATCH_BYTES`], rows not strictly ascending and a value that is not an MD value of
-//!   its frame's family are `BAK_REPOSITORY_INTEGRITY`.
+//!   its frame's family are `BAK_REPOSITORY_INTEGRITY`. (S4.18 T4-3f) A row under an ObjectGroup `0xE7` key (every
+//!   ObjectVersion, order, writer-lock and release row on main) is judged by the family it groups, which SEAM-03's key
+//!   validation reads from its tuple (a group tuple it refuses is `BAK_REPOSITORY_INTEGRITY`); its value names that
+//!   family.
 //! - [`batch_digest`] is the batch's content digest (no generation in it, so a resume at `g + 1` re-sends the same
 //!   batch under the same digest); [`next_chain`] folds it into the restore's stage chain.
 //! - [`StageCursor`] is the restore record's staging progress (fields 25-28): [`StageCursor::admit`] makes a batch
@@ -14,6 +18,8 @@
 //!
 //! No I/O. SHA-256 is the workspace provider's (aws-lc-rs, already this crate's edge for the export codec).
 
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf};
 use nv_stx_types::id::{NamespaceId, TenantId};
 
 use crate::families::{self, Coverage};
@@ -38,8 +44,47 @@ const PROTECTION_NONE: u8 = 0x01;
 const PROTECTION_SEALED: u8 = 0x02;
 /// The §3.5 fixed bytes a staged value must carry before its ownership stamp ends (magic .. `owner_namespace`).
 const OWNER_END: usize = 44;
-/// Namespace families §3.7.4 backs up but staging refuses until CP-018's parse lands (ruling Q10, T4-3f).
-const UNPARSED_FAMILIES: [u8; 2] = [0x40, 0x41];
+/// FolderSecurity `0x40` and SecurityDescriptor `0x41`: staged only once an [`AclParse`] passes them (ruling Q10).
+pub const ACL_FAMILIES: [u8; 2] = [0x40, 0x41];
+
+/// (S4.18 T4-3f, ruling Q10) The CP-018 parse a staged ACL row passes before it is staged and again when it is
+/// verified (§3.14.3 "ACL descriptor parse"). This crate cannot parse a descriptor (no edge to SEAM-14's codec); its
+/// caller, CP-019, implements it with `nv_stx_auth::windows`. The row's coverage, order and owner are checked first,
+/// so a row of another owner is never parsed.
+pub trait AclParse: Send + Sync + core::fmt::Debug {
+    /// Whether the staged row of `family` (one of [`ACL_FAMILIES`]) with key `tuple` and §3.5 `value`, of the
+    /// restore of `tenant`/`namespace`, parses.
+    ///
+    /// # Errors
+    /// [`StageCode::SchemaUnsupported`] for a descriptor the parse refuses; [`StageCode::Integrity`] for a body or key
+    /// that is not a well-formed row of its family.
+    fn check(
+        &self,
+        family: u8,
+        tuple: &[u8],
+        value: &[u8],
+        tenant: &TenantId,
+        namespace: &NamespaceId,
+    ) -> Result<(), StageCode>;
+}
+
+/// The parse a caller without one gets: every ACL row is refused, as ruling Q10 had it before T4-3f.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefuseAcl;
+
+impl AclParse for RefuseAcl {
+    fn check(
+        &self,
+        _: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &TenantId,
+        _: &NamespaceId,
+    ) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-12: (ruling Q10) without a CP-018 parse, an ACL row is never staged
+        Err(StageCode::SchemaUnsupported)
+    }
+}
 
 /// Why a batch is refused; nothing of it is staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,13 +109,10 @@ impl StageCode {
     }
 }
 
-/// Whether a row of `family` (its tuple `tuple`) is one staging carries: §3.7.4's table, without the unparsed ACL
-/// families (ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
+/// Whether a row holding a record of `family` (its [`record_family`]: under an ObjectGroup `0xE7` key the grouped
+/// family, S4.18 T4-3f) with tuple `tuple` is one staging carries: §3.7.4's table (an ACL row also needs its
+/// [`AclParse`], ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
 pub(crate) fn check_carried(family: u8, tuple: &[u8]) -> Result<(), StageCode> {
-    // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
-    if UNPARSED_FAMILIES.contains(&family) {
-        return Err(StageCode::SchemaUnsupported);
-    }
     // SEAM-24 INV-BAK-07: only what §3.7.4 backs up is restored (CT-BAK-46's table)
     let carried = match families::coverage(family) {
         Coverage::Included | Coverage::MetadataOnly => true,
@@ -112,7 +154,8 @@ pub(crate) fn check_value(
     }
 }
 
-/// Whether `rows` may be staged as one batch for `tenant`/`namespace` (module docs).
+/// Whether `rows` may be staged as one batch for `tenant`/`namespace` (module docs), with no ACL parse: an ACL row is
+/// refused ([`RefuseAcl`]).
 ///
 /// # Errors
 /// The first [`StageCode`] a row breaks; nothing of the batch is staged.
@@ -120,6 +163,19 @@ pub fn check_batch(
     rows: &[Row<'_>],
     tenant: &TenantId,
     namespace: &NamespaceId,
+) -> Result<(), StageCode> {
+    check_batch_with(rows, tenant, namespace, &RefuseAcl)
+}
+
+/// [`check_batch`] with `acl`, the CP-018 parse every ACL row must pass (S4.18 T4-3f, ruling Q10).
+///
+/// # Errors
+/// The first [`StageCode`] a row breaks, or `acl`'s; nothing of the batch is staged.
+pub fn check_batch_with(
+    rows: &[Row<'_>],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+    acl: &dyn AclParse,
 ) -> Result<(), StageCode> {
     if rows.is_empty() || rows.len() > MAX_BATCH_ROWS {
         return Err(StageCode::Integrity);
@@ -132,15 +188,45 @@ pub fn check_batch(
     }
     let mut prev: Option<(u8, &[u8])> = None;
     for &(family, tuple, value) in rows {
-        check_carried(family, tuple)?;
+        let record = record_family(family, tuple, tenant, namespace)?;
+        check_carried(record, tuple)?;
         // the 0x31 key order is the (family, tuple) order: strictly ascending, so no row is staged twice
         if prev.is_some_and(|p| p >= (family, tuple)) {
             return Err(StageCode::Integrity);
         }
         prev = Some((family, tuple));
-        check_value(family, value, tenant, namespace)?;
+        check_value(record, value, tenant, namespace)?;
+        // SEAM-24 INV-BAK-12: (ruling Q10, S4.18 T4-3f) an ACL row is staged only once the CP-018 parse passes it
+        if ACL_FAMILIES.contains(&record) {
+            acl.check(record, tuple, value, tenant, namespace)?;
+        }
     }
     Ok(())
+}
+
+/// The family of the record a staged row of physical `family` (its key `tuple` after the family byte) holds: `family`
+/// itself, except under an ObjectGroup `0xE7` key, where it is the grouped family after `bucket_id ‖ esc(key)` (SEAM-03
+/// D37 K-6), read by SEAM-03's own key validation, never an ad-hoc parse.
+///
+/// # Errors
+/// [`StageCode::Integrity`] for a group tuple SEAM-03's registry refuses (truncated, a family not grouped, a malformed
+/// tail).
+pub(crate) fn record_family(
+    family: u8,
+    tuple: &[u8],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+) -> Result<u8, StageCode> {
+    if family != FAMILY_OBJECT_GROUP {
+        return Ok(family);
+    }
+    // SEAM-03 INV-MD-06: the group tuple is parsed by SEAM-03's registry, under this restore's own namespace header
+    let mut key = KeyBuf::namespace(tenant.as_bytes(), namespace.as_bytes(), family)
+        .and_then(KeyBuf::finish)
+        .map_err(|_| StageCode::Integrity)?;
+    key.extend_from_slice(tuple);
+    let (header, _) = validate_key(&key).map_err(|_| StageCode::Integrity)?;
+    Ok(header.record_family)
 }
 
 pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -241,6 +327,77 @@ impl CompleteReport {
         // SEAM-24 INV-BAK-12: a restore is Staged only with what its record counted, never a writer's claim alone
         c.batches >= 1 && self.batches == c.batches && self.rows == c.rows && self.chain == c.chain
     }
+}
+
+/// (S4.18 T4-3d) The largest snapshot part the kernel reads for staging: the repository object bound (960 KiB, the
+/// writer's `OBJECT_MAX`), on the restore read path's own cap (nv-stx7's Q-6; the management route's 256 KiB
+/// `repository.get` cap is another path's and stays).
+pub const PART_READ_MAX: usize = 960 * 1024;
+
+/// (S4.18 T4-3d) One snapshot part a verified manifest lists ([`crate::restore::check_stage_plan`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagePart {
+    /// Its index, `0..` in manifest order.
+    pub index: u32,
+    /// Its key under the repository root ([`crate::verify::snapshot_part_key`]).
+    pub key: String,
+    /// The stored object's size.
+    pub size: u64,
+    /// The stored object's SHA-256.
+    pub sha256: [u8; 32],
+}
+
+/// (S4.18 T4-3d) The frames of snapshot part `part` read as `bytes` (ruling Q-1 (B)): the size and SHA-256 the verified
+/// manifest lists, then an unencrypted kind-4 container of `scope` at the part key's sequence.
+///
+/// # Errors
+/// [`StageCode::ScopeMismatch`] for a container of another tenant, namespace or repository; [`StageCode::Integrity`]
+/// for every other difference. Nothing is staged.
+pub fn part_frames(
+    part: &StagePart,
+    bytes: &[u8],
+    scope: &crate::verify::RepositoryScope,
+    anchor: &crate::verify::TrustAnchor,
+    crypto: &dyn crate::verify::TrailerCrypto,
+) -> Result<Vec<u8>, StageCode> {
+    // SEAM-24 INV-BAK-07: (nv-stx7's Q-6) size and SHA-256 against the verified manifest before anything is decoded
+    if u64::try_from(bytes.len()).ok() != Some(part.size) || crypto.sha256(bytes) != part.sha256 {
+        return Err(StageCode::Integrity);
+    }
+    crate::verify::snapshot_part(&part.key, bytes, scope, anchor, crypto).map_err(|r| match r {
+        crate::verify::ObjectRefused::ForeignScope => StageCode::ScopeMismatch,
+        _ => StageCode::Integrity,
+    })
+}
+
+/// (S4.18 T4-3d) The batches of one part's `frames`, deterministic: each a byte range of whole frames, in order, of at
+/// most [`MAX_BATCH_ROWS`] rows and [`MAX_BATCH_BYTES`] row bytes (tuple and value, as [`check_batch`] counts them); a
+/// frame is never split. `None` for frames that are empty, are not whole `0x10` frames, or hold one row over the byte
+/// bound.
+#[must_use]
+pub fn plan_batches(frames: &[u8]) -> Option<Vec<core::ops::Range<usize>>> {
+    let rows = crate::snapshot::rows(frames)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut start, mut at, mut n, mut bytes) = (0usize, 0usize, 0usize, 0usize);
+    for (_, tuple, value) in rows {
+        let row = tuple.len().checked_add(value.len())?;
+        if row > MAX_BATCH_BYTES {
+            return None;
+        }
+        // SEAM-24 INV-BAK-12: a batch is bounded so one transaction stages it (SEAM-03 INV-MD-08)
+        if n == MAX_BATCH_ROWS || bytes + row > MAX_BATCH_BYTES {
+            out.push(start..at);
+            (start, n, bytes) = (at, 0, 0);
+        }
+        at = at.checked_add(8)?.checked_add(row)?;
+        n += 1;
+        bytes += row;
+    }
+    out.push(start..at);
+    Some(out)
 }
 
 #[cfg(test)]

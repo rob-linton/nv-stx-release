@@ -5,8 +5,8 @@
 //! 1. the request: `target_chain` is exactly `[tenant, namespace, bucket]`, the agent filled fields 4, 9 and 14
 //!    (`ERR_MALFORMED_MESSAGE` otherwise); an `If-Match` is `ERR_REVISION_CONFLICT` (a create has no revision); the
 //!    body is the route's JSON (`PluginBindingCreate`, unknown members refused), every subscription passes R22's rules
-//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is 32 lower-case hex digits, not all
-//!    zero (`MGT_FIELD_INVALID`, 422);
+//!    and names each hook once, and (S3.5 (b)) an `output.destination_grant` is the grant's canonical `gt_…` text form
+//!    or 32 lower-case hex digits, not all zero (`MGT_FIELD_INVALID`, 422);
 //! 2. a staged release on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree of the body's
 //!    release, `releases/<hex>/`, whose subscriptions must all be hooks the binding resolver runs): none is
 //!    `EXT_PROVIDER_MISSING` (503), a refused tree `EXT_PROVIDER_UNAVAILABLE`, so no binding is ever created that this
@@ -142,7 +142,8 @@ struct CreateBody {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputBody {
-    /// 32 lower-case hex digits, not all zero (the `[dev_worker] output_grant` form).
+    /// The grant's canonical text form `gt_…` (as `nv-stxctl grant create` prints it) or 32 lower-case hex digits
+    /// (the `[dev_worker] output_grant` form), not all zero.
     destination_grant: String,
 }
 
@@ -172,6 +173,16 @@ pub(super) struct CreateInput {
     pub(super) settings: Option<serde_json::Value>,
     /// (S3.5 (b)) The output grant as sent, not yet read: CP-019 reads and checks it in the create transaction.
     pub(super) output: Option<DestinationGrantId>,
+}
+
+/// (S3.5 (b)) A DestinationGrant ID from its canonical SEAM-02 text form `gt_…` (what `nv-stxctl grant create`
+/// prints) or from 32 lower-case hex digits; `None` for anything else, or all zeros. The text form goes through the
+/// SEAM-02 decoder only, so another kind's prefix, uppercase or a non-canonical spelling is refused there.
+fn destination_grant_of(text: &str) -> Option<DestinationGrantId> {
+    if text.starts_with("gt_") {
+        return DestinationGrantId::parse_text(text).ok();
+    }
+    grant_hex(text)
 }
 
 /// (S3.5 (b)) A DestinationGrant ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
@@ -267,7 +278,7 @@ pub(super) fn create_input(request: &DispatchRequest) -> Result<CreateInput, Err
     let release_digest = sha256_text(&body.release_digest).ok_or(invalid)?;
     let subscriptions = subscriptions_of(body.subscriptions).ok_or(invalid)?;
     let output = match body.output {
-        Some(o) => Some(grant_hex(&o.destination_grant).ok_or(invalid)?),
+        Some(o) => Some(destination_grant_of(&o.destination_grant).ok_or(invalid)?),
         None => None,
     };
     Ok(CreateInput {

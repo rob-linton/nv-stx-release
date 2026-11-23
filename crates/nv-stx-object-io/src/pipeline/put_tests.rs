@@ -2879,6 +2879,126 @@ fn record_pools(log: &DriveLog) -> Vec<DriveId> {
     by_record.into_iter().map(|(_, p)| p).collect()
 }
 
+/// S4.32 S5k (debug only): a single-node 4+2 one-stripe PUT logs exactly one `io.put: an erasure-coded member is
+/// durable` line per member at DEBUG: members 0..5 once each, all naming the one PUT (`ec.put`) and its stripe
+/// (`ec.stripe`, the ID the minter drew), `ec.k = 4`, `ec.m = 2`, the local node, and each `ec.put_us` within the PUT's
+/// own elapsed time (the oracle: the test's clock, started before `set_ec` and read after `finish`).
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn s5k_ec_put_single_node_logs_one_durable_line_per_member() {
+    use crate::pipeline::ec::{CoderBufs, EcMember, EcPlan, ParityCoder};
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+    };
+    use nv_stx_types::id::EcGroupId;
+
+    /// The provisional scheme's code with zero parity: the durable lines are under test, not the arithmetic.
+    struct ZeroParity;
+    impl ParityCoder for ZeroParity {
+        fn scheme(&self) -> (u16, u16) {
+            (
+                CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+                CODING_MATRIX_VERSION_1,
+            )
+        }
+        fn encode(&self, _: u8, _: u8, bufs: CoderBufs) -> Result<CoderBufs, NvStxError> {
+            Ok(bufs)
+        }
+        fn reconstruct(&self, _: u8, _: u8, _: u64, _: CoderBufs) -> Result<CoderBufs, NvStxError> {
+            Err(refuse(err::ERR_UNSUPPORTED))
+        }
+    }
+    /// [`Counter`]'s record IDs, and one stripe ID.
+    struct StripeIds(Counter);
+    impl RecordIds for StripeIds {
+        fn record_id(&mut self) -> Result<RecordId, NvStxError> {
+            self.0.record_id()
+        }
+        fn ec_group_id(&mut self) -> Result<EcGroupId, NvStxError> {
+            Ok(EcGroupId::from_bytes([0xEC; 16]).unwrap())
+        }
+    }
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    const POOLS: [DriveId; 6] = [
+        [0xC0; 16], [0xC1; 16], [0xC2; 16], [0xC3; 16], [0xC4; 16], [0xC5; 16],
+    ];
+    const DURABLE: &str = "io.put: an erasure-coded member is durable";
+
+    let (capture, _logs) = crate::pipeline::capture::Capture::install();
+    let st = MemStore::default();
+    let drives = FakeDrives {
+        pools: POOLS.to_vec(),
+        ..FakeDrives::new(4)
+    };
+    // four records of 4096 (the last short): one stripe of k = 4
+    let b = body(3 * 4096 + 100);
+    let ctx = context();
+    let begun = std::time::Instant::now();
+    let mut s = PutSession::begin_with(
+        &ctx,
+        &st,
+        scope(2),
+        &put_req(b.len() as u64),
+        &LIMITS,
+        lease(),
+        &BUDGET,
+    )
+    .unwrap();
+    let plan = EcPlan {
+        k: 4,
+        m: 2,
+        coder: Arc::new(ZeroParity),
+        drives: &drives,
+        members: POOLS
+            .iter()
+            .map(|p| EcMember::Local {
+                pool: *p,
+                scope: scope(2),
+            })
+            .collect(),
+        peers: None,
+        topology_generation: 1,
+    };
+    assert!(s.set_ec(&ctx, plan).unwrap(), "erasure-coded");
+    let mut ids = StripeIds(Counter(0));
+    block_on(s.write(&b, &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let elapsed_us = u64::try_from(begun.elapsed().as_micros()).unwrap();
+    assert_eq!(ready.receipts().len(), 4, "the stripe's 4 data receipts");
+    assert_eq!(drives.log().jobs.len(), 6, "one job per member");
+
+    let lines = capture.matching(&[("message", DURABLE)]);
+    assert_eq!(lines.len(), 6, "one line per member: {lines:?}");
+    let field = |l: &crate::pipeline::capture::Fields, k: &str| {
+        l.get(k)
+            .unwrap_or_else(|| panic!("{k} missing: {l:?}"))
+            .clone()
+    };
+    let mut members: Vec<u64> = lines
+        .iter()
+        .map(|l| field(l, "ec.member").parse().unwrap())
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, vec![0, 1, 2, 3, 4, 5], "members 0..5 once each");
+    let put = field(&lines[0], "ec.put");
+    let stripe = EcGroupId::from_bytes([0xEC; 16]).unwrap().to_string();
+    let node = format!("{:?}", NodeId::from_bytes([8; 16]).unwrap());
+    for l in &lines {
+        assert_eq!(field(l, "level"), "DEBUG", "{l:?}");
+        assert_eq!(field(l, "ec.put"), put, "one PUT: {l:?}");
+        assert_eq!(field(l, "ec.stripe"), stripe, "its stripe: {l:?}");
+        assert_eq!(field(l, "ec.stripes"), "1", "{l:?}");
+        assert_eq!(field(l, "ec.k"), "4", "{l:?}");
+        assert_eq!(field(l, "ec.m"), "2", "{l:?}");
+        assert_eq!(field(l, "ec.node"), node, "the local node: {l:?}");
+        let put_us: u64 = field(l, "ec.put_us").parse().unwrap();
+        assert!(
+            put_us <= elapsed_us,
+            "durable at {put_us} us, after the PUT's {elapsed_us} us: {l:?}"
+        );
+    }
+}
+
 /// PRESERVE, variant (i) (S6.27 design §3, record-level): record k of a ten-record PUT goes alone to pool
 /// `(h + k) mod 2`, for h = 0 and h = 1; nothing reaches the session's own store; the stored bytes in record order are
 /// the body; the receipts are one per record in object order, each naming its pool; the four jobs of a gathered batch

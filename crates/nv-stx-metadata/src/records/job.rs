@@ -23,6 +23,8 @@ pub const MAX_JOB_PROGRESS_LEN: usize = 4096;
 pub const MAX_JOB_HOOK_LEN: usize = 64;
 /// `job.v1.proto`: an outcome code is at most 64 bytes.
 pub const MAX_JOB_OUTCOME_LEN: usize = 64;
+/// `job.v1.proto`: (S4.25 sweep) a delete cursor is at most 1024 bytes, an S3 object key's bound.
+pub const MAX_JOB_DELETE_CURSOR_LEN: usize = 1024;
 /// `job.v1.proto` `kind` 1: HookDelivery (SEAM-16 §3.18.1 `JobKind`), the only kind v1 holds.
 pub const JOB_KIND_HOOK_DELIVERY: u32 = 1;
 
@@ -144,6 +146,11 @@ pub struct Job {
     /// (Slice 4) The binding generation the job runs under, at least 1; 0 exactly when `binding_id` is empty.
     #[prost(uint64, tag = "21")]
     pub binding_generation: u64,
+    /// (S4.25 sweep) The highest object key this job deleted, at most [`MAX_JOB_DELETE_CURSOR_LEN`] bytes, written in
+    /// the delete's own transaction on the locked row at the lease's fence; kept on takeover; empty = none. A proposal
+    /// for a key at or below it (raw byte order) deletes nothing.
+    #[prost(bytes = "vec", tag = "22")]
+    pub delete_cursor: Vec<u8>,
 }
 
 impl Job {
@@ -213,6 +220,11 @@ impl Body for Job {
         if self.binding_id.is_empty() != (self.binding_generation == 0) {
             return Err(bad("job binding_id and binding_generation disagree"));
         }
+        at_most(
+            &self.delete_cursor,
+            MAX_JOB_DELETE_CURSOR_LEN,
+            "job delete_cursor exceeds 1024 bytes",
+        )?;
         opt_id(
             &self.input_commit_id,
             "job input_commit_id is not a 16-byte non-zero id",
@@ -281,7 +293,25 @@ mod tests {
             output_generation: Vec::new(),
             binding_id: Vec::new(),
             binding_generation: 0,
+            delete_cursor: Vec::new(),
         }
+    }
+
+    /// (S4.25 sweep) Job field 22 `delete_cursor`. ALLOW: a cursor of up to 1024 bytes round-trips. DENY: a body whose
+    /// cursor exceeds 1024 bytes does not decode (`MD_VALUE_MALFORMED`) and is never encoded.
+    #[test]
+    fn s425_a_delete_cursor_round_trips_and_one_over_1024_bytes_is_refused() {
+        use prost::Message as _;
+        for len in [1, MAX_JOB_DELETE_CURSOR_LEN] {
+            let mut j = leased();
+            j.delete_cursor = vec![b'k'; len];
+            assert_eq!(decode_body::<Job>(&encode_body(&j).unwrap()).unwrap(), j);
+        }
+        let mut over = leased();
+        over.delete_cursor = vec![b'k'; MAX_JOB_DELETE_CURSOR_LEN + 1];
+        let e = decode_body::<Job>(&over.encode_to_vec()).unwrap_err();
+        assert_eq!(e.code(), "MD_VALUE_MALFORMED");
+        assert_eq!(encode_body(&over).unwrap_err().code(), "MD_VALUE_MALFORMED");
     }
 
     /// ALLOW: a leased job round-trips; DENY: each rule break is refused `MD_VALUE_MALFORMED`.

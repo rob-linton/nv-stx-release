@@ -411,7 +411,7 @@ impl Deps {
             g,
             commit_id(),
             consumer,
-            &families_of(super::super::CP_023),
+            &families_of(super::super::CP_023, Caller::Tick),
         )
         .unwrap()
     }
@@ -558,6 +558,9 @@ impl ProviderOpsDeps for Deps {
     }
     fn development(&self) -> bool {
         self.development
+    }
+    fn boot_epoch(&self) -> Option<u32> {
+        Some(1)
     }
 }
 
@@ -789,6 +792,18 @@ fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
             Ok(())
         }
     }
+    // a process-wide default that wants WARN (writing nowhere), so no callsite is ever cached as never enabled by a
+    // test thread that reaches it with no subscriber of its own: the rebuild below alone still raced with the other
+    // threads of this module (S4.20 P3's tests widened that window: the WARN count read 0 in parallel, 1 alone)
+    static WARN_INTEREST: std::sync::Once = std::sync::Once::new();
+    WARN_INTEREST.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+    });
     let log = Log::default();
     let w = log.clone();
     let sub = tracing_subscriber::fmt()
@@ -1291,7 +1306,10 @@ fn p1b1_deny_a_family_outside_the_table() {
             (0x18, "cp-023", 0x1906),
             (0x1A, "cp-023", 0x1904),
             // (S4.20 P2-5, nv-stx5's Q4) the insert-only UsageCorrection
-            (0x1B, "cp-023", 0x1907)
+            (0x1B, "cp-023", 0x1907),
+            // (S4.20 P3 prerequisite) the route's Invoice and BillingSystem
+            (0x1C, "cp-023", 0x1908),
+            (0x1F, "cp-023", 0x1909)
         ]
     );
     // (S4.20 P2-2) only the closure rows' values name their namespace, and (P2-5) the correction's
@@ -1312,9 +1330,38 @@ fn p1b1_deny_a_family_outside_the_table() {
             &[WriteKind::Insert, WriteKind::Replace]
         };
         assert_eq!(r.kinds, want, "{:#04x}", r.family);
-        assert_eq!(r.body_key.is_some(), r.family == 0x1B, "{:#04x}", r.family);
+        // (S4.20 P3 prerequisite) and the invoice families' values name their keys too; only Invoice and (XO tenancy
+        // ruling of 23 November 2026) BillingSystem name their tenant, and only BillingSystem's system-scope key names
+        // one beyond its header (its prefix's first 16 bytes)
+        assert_eq!(
+            r.body_key.is_some(),
+            matches!(r.family, 0x1B | 0x1C | 0x1F),
+            "{:#04x}",
+            r.family
+        );
+        assert_eq!(
+            r.body_tenant.is_some(),
+            matches!(r.family, 0x1C | 0x1F),
+            "{:#04x}",
+            r.family
+        );
+        assert_eq!(
+            r.key_tenant.is_some(),
+            r.family == 0x1F,
+            "{:#04x}",
+            r.family
+        );
+        // (S4.20 P3 prerequisite) the route writes exactly the invoice families, the tick every other
+        let route = matches!(r.family, 0x1C | 0x1F);
+        assert_eq!(r.writer == Caller::Route, route, "{:#04x}", r.family);
     }
-    assert_eq!(families_of("cp-005"), Vec::<u8>::new());
+    assert_eq!(families_of("cp-005", Caller::Tick), Vec::<u8>::new());
+    assert_eq!(families_of("cp-005", Caller::Route), Vec::<u8>::new());
+    assert_eq!(
+        families_of("cp-023", Caller::Tick),
+        [0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B]
+    );
+    assert_eq!(families_of("cp-023", Caller::Route), [0x1C, 0x1F]);
     let r = call(
         &d,
         &cp023(),
@@ -1677,12 +1724,14 @@ fn p1b1_two_commits_racing_on_one_cursor_revision_exactly_one_wins() {
     };
     let ca = check_commit(
         "cp-023",
+        Caller::Tick,
         &ns(),
         &serde_json::to_vec(&commit_body(vec![gap(&ka)], Some(ack_body(CONSUMER, 4)))).unwrap(),
     )
     .unwrap();
     let cb = check_commit(
         "cp-023",
+        Caller::Tick,
         &ns(),
         &serde_json::to_vec(&commit_body(vec![gap(&kb)], Some(ack_body(CONSUMER, 5)))).unwrap(),
     )
@@ -1723,3 +1772,11 @@ mod p2_2;
 // (S4.20 P2-5) the insert-only UsageCorrection 0x1B and its exact-prefix reads, over this same store
 #[path = "tests_p2_5.rs"]
 mod p2_5;
+
+// (S4.20 P3 prerequisite) route-origin records.commit of Invoice 0x1C and BillingSystem 0x1F, and their route reads
+#[path = "tests_p3.rs"]
+mod p3;
+
+// (S4.20 P3) a route commit's T1 audit event, its Idempotency 0x0B record, the replay and the probe, over this same store
+#[path = "tests_p3_audit.rs"]
+mod p3_audit;

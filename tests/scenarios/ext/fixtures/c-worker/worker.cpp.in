@@ -1,0 +1,16 @@
+// WP-D2-10 task 2 (S3.10 slice 2), CT-FFI-24: a plugin-owned worker written in C++. It exists only to be refused
+// (README.md); it is never deployable and never lives under plugins/. The CT-FFI-24 harness copies it to a scratch
+// directory as worker.cpp and compiles it there with the host's C++ compiler; no build of this repository compiles it.
+//
+// What it would do if it ran: read one request from stdin and answer "continue", the shape of a put.admit gate. The
+// standard library streams and std::string make the binary need the C++ runtime (libstdc++ or libc++), which is what
+// SEAM-16 §3.6.1 rule b reads.
+#include <iostream>
+#include <iterator>
+#include <string>
+
+int main() {
+    std::string request((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+    std::cout << "{\"verdict\":\"continue\",\"bytes\":" << request.size() << "}" << std::endl;
+    return 0;
+}

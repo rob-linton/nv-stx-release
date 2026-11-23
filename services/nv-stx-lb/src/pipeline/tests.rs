@@ -6826,6 +6826,22 @@ fn put_script(
                         .get(n)
                         .copied()
                         .unwrap_or((nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED));
+                    if d.put_retry_after_ms > 0 {
+                        // S4.32 S5: storage's refusal carrying a retry hint (a lone server's R1)
+                        return proto::ResponseEnvelope {
+                            status: status.to_wire(),
+                            error: Some(
+                                NvStxError::builder(code)
+                                    .retry_after(d.put_retry_after_ms)
+                                    .build()
+                                    .to_status()
+                                    .into(),
+                            ),
+                            required: None,
+                            body: None,
+                        }
+                        .encode_to_vec();
+                    }
                     refuse(status, code)
                 }
                 _ => refuse(nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED),
@@ -7090,6 +7106,54 @@ fn a_changed_policy_is_refused_on_the_next_put_across_a_cached_lb_a_second_lb_an
         written.is_empty(),
         "no 100 Continue: {:?}",
         String::from_utf8_lossy(&written)
+    );
+}
+
+/// S4.32 S5 (the S5 row, DESIGN §3.6 R1), the lb half of "lone server ⇒ 503 with `Retry-After: 5` in the S3
+/// response, end to end from storage through the lb (EXEC path), before any byte": storage refuses the PutObject
+/// `Dispatch` before `Accepted` with FAILED `IO_ADMISSION_REJECTED` and `retry_after_ms` 5000 (its W1 pin's R1, as
+/// `nv-stx-storage` `s432_s5_a_lone_server_refuses_503_retry_after_5_before_any_byte` answers it); the S3 response is 503
+/// SlowDown with `Retry-After: 5`, and nothing was written on the connection (no `100 Continue`, so no body byte).
+/// PRESERVE: the same refusal without a hint renders 503 SlowDown with the lb's own `Retry-After: 1` (as before S5).
+#[test]
+fn s432_s5_a_lone_server_put_is_503_slowdown_with_retry_after_5_through_the_lb() {
+    let retry_after = |a: &Answer| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+    };
+    let refused = (
+        nv_stx_rpc::status::RpcStatus::Failed,
+        nv_stx_errors::io::IO_ADMISSION_REJECTED,
+    );
+    let mut d = world();
+    d.put_retry_after_ms = 5_000;
+    let (a, seen, written, _) =
+        put_through_storage("p-s432-r1", d, vec![refused], 1, vec![(0, expect_put("k"))]);
+    assert_eq!(seen.len(), 1, "the PUT was dispatched once: {seen:?}");
+    assert_refused(&a[0], 503, "SlowDown", "a lone server's R1");
+    assert_eq!(a[0].code, nv_stx_errors::io::IO_ADMISSION_REJECTED);
+    assert_eq!(retry_after(&a[0]).as_deref(), Some("5"), "Retry-After: 5");
+    assert!(
+        written.is_empty(),
+        "before any byte: no 100 Continue: {:?}",
+        String::from_utf8_lossy(&written)
+    );
+    // PRESERVE: no hint from storage keeps the lb's own hint
+    let (a, _, _, _) = put_through_storage(
+        "p-s432-r1-nohint",
+        world(),
+        vec![refused],
+        1,
+        vec![(0, expect_put("k"))],
+    );
+    assert_refused(&a[0], 503, "SlowDown", "no hint");
+    assert_eq!(
+        retry_after(&a[0]).as_deref(),
+        Some("1"),
+        "PRESERVE: no hint from storage keeps the lb's own 1 s, as before S5"
     );
 }
 

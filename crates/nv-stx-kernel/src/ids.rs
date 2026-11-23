@@ -672,7 +672,9 @@ impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 /// and lends to it in the tick body (bounded by the agent's static tick ceiling row, 16 of each per tick; never used by
 /// the agent itself, never re-lent). SEAM-02 §3.2's BIL range row says "Kernel allocation on behalf of CP-023"; the
 /// single-kind rows naming the agent's kernel are owed in the docs PR. 0x009B and 0x009C only; no other BIL kind
-/// (0x0090-0x009F).
+/// (0x0090-0x009F). (S4.20 P3 prerequisite; XO ruling of 23 November 2026) And 0x0095 `InvoiceId`, which the agent's
+/// kernel is to draw for a CP-023 management ROUTE that creates a draft invoice and lend to it (the route-side lend,
+/// with its static ceiling and relay check, is not built yet: no route draws it today).
 ///
 /// DENY: the agent marker still refuses another BIL kind, here 0x0090 `BillingAccountId`:
 ///
@@ -712,15 +714,31 @@ impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 /// }
 /// assert!(ids::mint::<Agent, UsageCorrectionKind>(&mut E).is_ok());
 /// ```
+///
+/// ALLOW (S4.20 P3 prerequisite, XO ruling of 23 November 2026), the twin for the invoice kind:
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Agent};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, InvoiceKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Agent, InvoiceKind>(&mut E).is_ok());
+/// ```
 pub const AGENT_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::GapRecordKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::UsageCorrectionKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::InvoiceKind as IdKind>::KIND_CODE,
 ];
 
 impl sealed::IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
 impl IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
 impl sealed::IssuedBy<Agent> for nv_stx_types::id::UsageCorrectionKind {}
 impl IssuedBy<Agent> for nv_stx_types::id::UsageCorrectionKind {}
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::InvoiceKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::InvoiceKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -949,12 +967,21 @@ mod tests {
         let d = mint::<Agent, nv_stx_types::id::UsageCorrectionKind>(&mut e).unwrap();
         assert_ne!(c.as_bytes(), d.as_bytes());
         assert!(c.to_text().starts_with("uc_"), "{}", c.to_text());
-        assert_eq!(AGENT_PILOT_ISSUED, &[0x009B, 0x009C]);
+        // (S4.20 P3 prerequisite) and the InvoiceIds: `ix`, distinct
+        let e1 = mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut e).unwrap();
+        let e2 = mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut e).unwrap();
+        assert_ne!(e1.as_bytes(), e2.as_bytes());
+        assert!(e1.to_text().starts_with("ix_"), "{}", e1.to_text());
+        assert_eq!(
+            mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+        assert_eq!(AGENT_PILOT_ISSUED, &[0x009B, 0x009C, 0x0095]);
         let agent = ISSUED_BY
             .iter()
             .find(|(p, _)| *p == "nv-stx-agent")
             .unwrap();
-        for k in [0x009B, 0x009C] {
+        for k in [0x009B, 0x009C, 0x0095] {
             assert!(!KERNEL_ISSUED.contains(&k));
             assert!(!agent.1.contains(&k));
         }

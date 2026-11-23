@@ -314,6 +314,62 @@ pub(crate) fn range_in_assignment_families(start: &[u8], end: &[u8]) -> bool {
     })
 }
 
+/// One optimistic transaction of `authority` on one raw infrastructure `key`: reads it, hands its stored value
+/// (`None` when absent) to `decide`, writes the value `decide` answers (`None`: nothing, rolled back) and commits.
+/// `decide`'s error rolls back with nothing written; a concurrent writer of `key` fails the commit (`MD_CONFLICT`).
+/// The caller has already confined `key` to the families its port may reach (this function checks no family): the
+/// assignment store ([`AssignmentStore`]) and (q192 G5) the Pool record store (`pool_record::PoolRecordStore`).
+pub(crate) async fn infra_read_write<T, F>(
+    authority: &TikvAuthority,
+    key: Vec<u8>,
+    decide: F,
+) -> Result<T, MdError>
+where
+    T: Send,
+    F: FnOnce(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), MdError> + Send,
+{
+    let active = authority.gc_enter()?;
+    let mut txn = authority
+        .client()
+        .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    if let Some(a) = &active {
+        a.started(txn.start_timestamp().version());
+    }
+    let stored = match txn.get(key.clone()).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    };
+    let (write, answer) = match decide(stored.as_deref()) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let Some(value) = write else {
+        let _ = txn.rollback().await;
+        return Ok(answer);
+    };
+    if let Err(e) = txn.put(key, value).await {
+        let _ = txn.rollback().await;
+        return Err(map_client_error(&e, None));
+    }
+    // a concurrent writer of the key surfaces here as MD_CONFLICT; an undetermined commit is the store's
+    // unavailable class, and the caller re-reads before writing again
+    match txn.commit().await {
+        Ok(_) => Ok(answer),
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(map_client_error(&e, None))
+        }
+    }
+}
+
 impl AssignmentStore for TikvAuthority {
     async fn read_write<T, F>(&self, key: Vec<u8>, decide: F) -> Result<T, MdError>
     where
@@ -325,46 +381,7 @@ impl AssignmentStore for TikvAuthority {
         if !key_in_assignment_families(&key) {
             return Err(scope_violation());
         }
-        let active = self.gc_enter()?;
-        let mut txn = self
-            .client()
-            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
-        if let Some(a) = &active {
-            a.started(txn.start_timestamp().version());
-        }
-        let stored = match txn.get(key.clone()).await {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(map_client_error(&e, None));
-            }
-        };
-        let (write, answer) = match decide(stored.as_deref()) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(e);
-            }
-        };
-        let Some(value) = write else {
-            let _ = txn.rollback().await;
-            return Ok(answer);
-        };
-        if let Err(e) = txn.put(key, value).await {
-            let _ = txn.rollback().await;
-            return Err(map_client_error(&e, None));
-        }
-        // a concurrent writer of the key surfaces here as MD_CONFLICT; an undetermined commit is the store's
-        // unavailable class, and the caller re-reads before writing again
-        match txn.commit().await {
-            Ok(_) => Ok(answer),
-            Err(e) => {
-                let _ = txn.rollback().await;
-                Err(map_client_error(&e, None))
-            }
-        }
+        infra_read_write(self, key, decide).await
     }
 
     async fn scan(&self, start: Vec<u8>, end: Vec<u8>, limit: u32) -> Result<ScanPairs, MdError> {

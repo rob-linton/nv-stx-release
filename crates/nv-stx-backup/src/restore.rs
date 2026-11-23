@@ -260,6 +260,9 @@ pub struct Plan {
     pub profile_version: u64,
     /// (T4-2) How many key dependencies the manifest lists (0: V4 refuses any; V5 checks it again).
     pub key_dependencies: u32,
+    /// (T4-3f, V7) The manifest's `inventory.stored_bytes` (0 when it has no inventory): the estimate the restore's start
+    /// reserves (RestoreRecord field 31). The manifest digest, which the plan digest binds, commits to it.
+    pub stored_bytes: u64,
 }
 
 /// The V4 item an unknown container field is, or `None` when the error is corruption or a broken rule (V1).
@@ -342,6 +345,48 @@ pub fn read_seal(
 /// [`PlanRefusal`] with [`PlanCode::RepositoryIntegrity`], [`PlanCode::ScopeMismatch`] or
 /// [`PlanCode::SchemaUnsupported`].
 pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
+    checked_plan(input).map(|(plan, _)| plan)
+}
+
+/// (S4.18 T4-3d) [`check_plan`], then the snapshot parts the verified manifest lists, which staging reads and stages
+/// (ruling Q-1 (B)): part `i` must sit at exactly [`verify::snapshot_part_key`]`(seq, checkpoint, i)`, with a 32-byte
+/// SHA-256 and a size of 1 to [`crate::restore_stage::PART_READ_MAX`] bytes.
+///
+/// # Errors
+/// [`check_plan`]'s refusals, then [`PlanCode::RepositoryIntegrity`] for a part entry that breaks a rule above.
+pub fn check_stage_plan(
+    input: PlanInput<'_>,
+) -> Result<(Plan, Vec<crate::restore_stage::StagePart>), PlanRefusal> {
+    let (plan, m) = checked_plan(input)?;
+    let bad = || {
+        PlanRefusal::integrity(
+            "the manifest lists a snapshot part staging cannot read",
+            Some(RepositoryObject::Manifest),
+        )
+    };
+    let mut parts = Vec::with_capacity(m.snapshot_parts.len());
+    for (i, r) in m.snapshot_parts.iter().enumerate() {
+        let index = u32::try_from(i).map_err(|_| bad())?;
+        // SEAM-24 INV-BAK-07: only the parts the sealed manifest lists, each by its exact key (nv-stx7's Q-6)
+        if r.key != verify::snapshot_part_key(plan.seq, &plan.checkpoint_id, index)
+            || r.size == 0
+            || r.size > crate::restore_stage::PART_READ_MAX as u64
+        {
+            return Err(bad());
+        }
+        let sha256 = <[u8; 32]>::try_from(r.sha256.as_slice()).map_err(|_| bad())?;
+        parts.push(crate::restore_stage::StagePart {
+            index,
+            key: r.key.clone(),
+            size: r.size,
+            sha256,
+        });
+    }
+    Ok((plan, parts))
+}
+
+/// [`check_plan`] with the verified manifest body.
+fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), PlanRefusal> {
     let PlanInput {
         seq,
         seal,
@@ -396,6 +441,20 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
             Some(RepositoryObject::Manifest),
         ));
     }
+    // (S4.18 T4-3f, the SEAM-24 owner's Q-3) `stored_bytes` is the sum of the listed records' stored lengths (A13), so
+    // an inventory whose records and stored bytes disagree is not one an accepted checkpoint signed; the start reserves
+    // `stored_bytes` (RestoreRecord field 31), so an explicit 0 there always means no records
+    // SEAM-24 INV-BAK-01: a manifest whose inventory contradicts itself is refused, never planned or reserved from
+    let (records, stored_bytes) = m
+        .inventory
+        .as_ref()
+        .map_or((0, 0), |i| (i.records, i.stored_bytes));
+    if (records == 0) != (stored_bytes == 0) {
+        return Err(PlanRefusal::integrity(
+            "the inventory's records and stored bytes disagree",
+            Some(RepositoryObject::Manifest),
+        ));
+    }
 
     // V4: every unsupported item is listed (§3.14.2 dependencies.unsupported_schemas)
     let mut unsupported = Vec::new();
@@ -419,7 +478,7 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
-    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f's record staging, so
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f-2's record staging, so
     // a checkpoint whose inventory lists any is refused before anything is staged, never staged without them
     if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
         unsupported.push(format!("inventory records ({records})"));
@@ -433,14 +492,16 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !unsupported.is_empty() {
         return Err(PlanRefusal::unsupported(None, unsupported));
     }
-    Ok(Plan {
+    let plan = Plan {
         seq,
         checkpoint_id: sealed.checkpoint,
         manifest_digest: sealed.manifest_digest,
         base_seq: m.base_seq,
         profile_version: m.profile_version,
         key_dependencies: u32::try_from(m.key_dependencies.len()).unwrap_or(u32::MAX),
-    })
+        stored_bytes,
+    };
+    Ok((plan, m))
 }
 
 /// The §6.1 code a validation refusal raises (S4.18 T4-2; §3.14.3 V3, V5 and V6).

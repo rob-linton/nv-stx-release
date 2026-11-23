@@ -6,8 +6,9 @@
 //!
 //! **Stage a batch** ([`stage_batch`]), one pessimistic transaction, in this order (nothing is written on any refusal):
 //! 1. The batch is checked with no I/O ([`nv_stx_backup::restore_stage::check_batch`]: families §3.7.4 carries, the
-//!    restore's own tenant and namespace in every value's ownership stamp, explicit-none values, no `0x40`/`0x41` row
-//!    (ruling Q10), at most 255 rows, keys strictly ascending), and its content digest computed.
+//!    restore's own tenant and namespace in every value's ownership stamp, explicit-none values, a `0x40`/`0x41` row
+//!    only once CP-018's parse passes it ([`crate::restore_verify::Cp018Acl`], ruling Q10, S4.18 T4-3f), at most 255
+//!    rows, keys strictly ascending), and its content digest computed.
 //! 2. [`check_stage`] locks the record: `Staging` at the fence's generation and plan digest, else
 //!    `BAK_RESTORE_STATE_CONFLICT`.
 //! 3. The record's cursor admits the batch index ([`StageCursor::admit`]): the next index applies; the last index again
@@ -25,7 +26,8 @@
 //! in partition 0. A replay on `Staged` with an equal report answers and writes nothing.
 //!
 //! **Fail** ([`fail_staging`]): the fence; `Staging → Failed{code}` by compare-and-set with the caller's audit row; a
-//! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it.
+//! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it. (S4.18 T4-3e)
+//! Its quota reservation is released in the same transaction ([`crate::restore_quota::release`]).
 //!
 //! **Discard** ([`discard_step`]), idempotent and resumable: on a `Failed` or `Aborted` restore with `discard_pending`,
 //! one transaction deletes up to [`DISCARD_PAGE`] of its `0x31` rows (the gate's one range, never `0x30` or another
@@ -37,7 +39,7 @@ use core::num::NonZeroU64;
 
 use nv_stx_backup::restore::StageFence;
 use nv_stx_backup::restore_stage::{
-    Admit, CompleteReport, StageCode, StageCursor, batch_digest, check_batch,
+    Admit, CompleteReport, StageCode, StageCursor, batch_digest, check_batch_with,
 };
 use nv_stx_backup::snapshot;
 use nv_stx_errors::{NvStxError, bak, md};
@@ -51,6 +53,7 @@ use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 
 use crate::count_versions::within;
 use crate::restore::{check_stage, conflict, emit_one, fenced, free_head, malformed, policy_of};
+use crate::restore_verify::Cp018Acl;
 
 /// The most `0x31` rows one discard step deletes: with the record and the head, one transaction's 256 mutations.
 pub const DISCARD_PAGE: u32 = 254;
@@ -170,6 +173,8 @@ pub struct StagingFailedFacts {
     pub code: String,
     /// Whether `0x31` rows are left to discard (the head is then kept).
     pub discard_pending: bool,
+    /// (S4.18 T4-3d) The batches the restore had staged when it failed (the record's cursor).
+    pub batches_staged: u64,
 }
 
 /// The caller's `bak.restore.staged` row (partition 0).
@@ -311,8 +316,9 @@ where
 {
     let (t, n, rd) = stage_scope(scope, Some(fence))?;
     let rows = snapshot::rows(frames).ok_or_else(|| stage_error(StageCode::Integrity))?;
-    // SEAM-24 INV-BAK-07: the batch is judged before anything is read or written
-    check_batch(&rows, &t, &n).map_err(stage_error)?;
+    // SEAM-24 INV-BAK-07: the batch is judged before anything is read or written; (S4.18 T4-3f) an ACL row passes
+    // CP-018's parse first
+    check_batch_with(&rows, &t, &n, &Cp018Acl).map_err(stage_error)?;
     let digest = batch_digest(frames);
     let mut staged = Vec::with_capacity(rows.len());
     for (family, tuple, value) in &rows {
@@ -490,6 +496,8 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
     code.clone_into(&mut record.failure_code);
     // SEAM-24 INV-BAK-12: (ruling Q5) staged rows are owed a discard; the head stays held until it completes
     record.discard_pending = record.staged_batches > 0;
+    // (S4.18 T4-3e) the restore's quota reservation is released with its terminal state
+    crate::restore_quota::release(txn, n, fence.restore, &mut record).await?;
     // SEAM-03 INV-MD-12: by compare-and-set at the revision the fence read
     txn.put_if_revision(
         &RestoreRecordKey {
@@ -508,6 +516,7 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
         stage_generation: fence.generation,
         code: code.to_owned(),
         discard_pending: record.discard_pending,
+        batches_staged: u64::from(record.staged_batches),
     })?;
     let at = emit_one(txn, draft).await?;
     written(fence.restore, &record, Some(at), false)
@@ -625,7 +634,82 @@ async fn pending_of<T: GuardedTxn>(
     Ok(held.record.discard_pending.then_some(open))
 }
 
+/// (S4.18 T4-3d) The scope's restore record now, read in one read-only transaction under its `RestoreStage` scope:
+/// what the storage kernel checks a presented stage fence against before any staging call (`None`: no such record).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `MD_DEADLINE`; the store's class.
+pub async fn staging_record<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+) -> Result<Option<RestoreRecord>, MdError> {
+    let (_, _, rd) = stage_scope(scope, None)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let answer = txn
+        .get::<RestoreRecord>(&RestoreRecordKey { restore: rd })
+        .await
+        .map(|r| r.map(|r| r.record));
+    let _ = txn.rollback().await;
+    answer
+}
+
 impl crate::authority::TikvAuthority {
+    /// (S4.18 T4-3d) The scope's restore record ([`staging_record`]).
+    ///
+    /// # Errors
+    /// As [`staging_record`].
+    pub async fn restore_staging_record(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<Option<RestoreRecord>, MdError> {
+        staging_record(self, scope).await
+    }
+
+    /// (S4.18 T4-3d) Stages one batch ([`stage_batch`]).
+    ///
+    /// # Errors
+    /// As [`stage_batch`].
+    pub async fn restore_stage_batch(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        index: u32,
+        frames: &[u8],
+    ) -> Result<StageWritten, MdError> {
+        stage_batch(self, scope, fence, index, frames).await
+    }
+
+    /// (S4.18 T4-3d) Completes the staging ([`complete_stage`]).
+    ///
+    /// # Errors
+    /// As [`complete_stage`].
+    pub async fn restore_complete_stage<F: StagedAudit>(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        report: &CompleteReport,
+        audit: F,
+    ) -> Result<StageWritten, MdError> {
+        complete_stage(self, scope, fence, report, audit).await
+    }
+
+    /// (S4.18 T4-3d) Fails the staging ([`fail_staging`]).
+    ///
+    /// # Errors
+    /// As [`fail_staging`].
+    pub async fn restore_fail_staging<F: StagingFailedAudit>(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        code: &str,
+        audit: F,
+    ) -> Result<StageWritten, MdError> {
+        fail_staging(self, scope, fence, code, audit).await
+    }
+
     /// One bounded discard step of the scope's restore ([`discard_step`]).
     ///
     /// # Errors

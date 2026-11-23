@@ -107,6 +107,9 @@ pub mod import_admit;
 /// S4.21 5a: the writers of the infrastructure ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records
 /// (revision and generation compare-and-set, one transaction each) and the store port they run over.
 pub mod infra_assign;
+/// q192 G5 PR3 (part A): the record-backed registration source: every record of a list of infrastructure families,
+/// read in one snapshot and handed to consumers as checked, typed rows (Pool `0x08` first).
+pub mod infra_registry;
 /// S3.9 slice 5b B2: one `job.requested` job's source-context mint transaction (purpose 45): its pinned reads, its
 /// T1 audit row and its dedupe marker.
 pub mod job_mint;
@@ -141,6 +144,9 @@ pub mod own_producer;
 pub mod owner_transfer;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.
 pub mod plugin_binding;
+/// q192 G5 PR3 (part A): the infrastructure Pool `0x08` record's writer (insert-if-absent, own node, storage only) and
+/// its store port; [`pool_record::PoolFamily`] is the registration source's Pool family.
+pub mod pool_record;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
 /// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.
@@ -153,6 +159,9 @@ pub mod record_value;
 /// `0x0D`) and aborted, each in one transaction under the kernel-minted RestoreAdmin grant scope; T4-2 adds validate
 /// (Planned to Validated or Failed), start (to Staging at the next stage generation) and the stage-fence check.
 pub mod restore;
+/// S4.18 T4-3e (V7): a restore's kind-12 namespace quota reservation, taken at start, trued up at verify, released with
+/// the restore's terminal state (and by the start backstop), inside the restore's own transactions.
+pub mod restore_quota;
 /// S4.18 T4-3a: a restore's staging writes into the NamespaceStaging `0x31` domain under the RestoreStage scope (stage
 /// a batch at the fence, complete to Staged, fail) and the bounded, resumable discard of an aborted or failed restore.
 pub mod restore_stage;
