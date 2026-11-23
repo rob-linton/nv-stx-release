@@ -2643,6 +2643,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -2707,6 +2708,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -3386,6 +3388,85 @@ mod bed_rerun {
             assert_eq!(publisher.count(), 1);
         }
 
+        /// S4.10d (SEAM-05 INV-IO-09; SEAM-15 INV-KEY-03; nv-stx5's SEAM-05 condition of 22 November 2026), DENY +
+        /// ALLOW, `provider-cp-011` builds: the REAL `route_put_with` against a real `nv-stx-kms serve` (`cp011_e2e`'s
+        /// bed, pinned to namespace A). A CopyObject into an encrypted bucket writes its destination as this PutObject
+        /// (the lb's `copy_write` sends the same `PutTarget` and windows a client PutObject sends), so the copy's
+        /// sealing is this arm's: `cp011::sealer_for` on the bucket context admission re-derived.
+        /// DENY: a destination bucket whose BEP the KMS does not grant to this namespace (namespace B's) gets a sealer,
+        /// then `IssueDekBatch` is refused at the first record: the PUT fails with the explicit, non-retryable
+        /// `ERR_CONCEALED_DENIED` (S3 403; S4.10e, #3956: a KMS policy deny is never a retryable 503), nothing is
+        /// published and no record reaches the store, sealed or raw.
+        /// ALLOW: the same PUT into a bucket under the namespace's own BEP is committed once and its one record is
+        /// sealed (its stored payload is not the plaintext).
+        #[cfg(feature = "provider-cp-011")]
+        #[test]
+        fn s410d_a_refused_dek_batch_writes_nothing_and_a_granted_one_seals() {
+            use crate::exec::serve::drive_tests::cp011_e2e::start_bed_tagged;
+            let (kms, f) = start_bed_tagged("s410d-route", &[], Some(ns(A)));
+            let bucket = |bep| {
+                let mut b = bucket_ctx(BUCKET);
+                b.encryption = nv_stx_types::context::BucketEncryptionSummary {
+                    id: bep,
+                    mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+                    security_domain: f.security_domain,
+                };
+                b
+            };
+            let run = |bep| {
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let publisher = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let (r, _) = serve_keyed(
+                    &mut s,
+                    &publisher,
+                    Some(bucket(bep)),
+                    &PutMeters::default(),
+                    None,
+                    crate::stamp::tests::ANY,
+                    None,
+                    &f.keys,
+                    &store,
+                );
+                let written = store.written.lock().unwrap().clone();
+                (r, publisher.count(), written)
+            };
+            // DENY: the KMS refuses the batch; explicit, nothing published, nothing written
+            let (r, published, written) = run(f.other_bep);
+            let failure = r.unwrap_err();
+            assert_eq!(failure.status, RpcStatus::Failed);
+            assert_eq!(
+                failure.error.code(),
+                err::ERR_CONCEALED_DENIED,
+                "{:?}",
+                failure.error
+            );
+            assert_eq!(
+                failure.error.retry(),
+                nv_stx_errors::RetryClass::No,
+                "a policy deny is never retried"
+            );
+            let s3 = nv_stx_errors::map::s3::to_s3(
+                &failure.error,
+                nv_stx_errors::map::s3::S3Resource::Object,
+            );
+            assert_eq!(
+                s3.http, 403,
+                "a concealed deny, never a success or a retryable 503"
+            );
+            assert_eq!(published, 0, "no version published");
+            assert!(written.is_empty(), "a record was written: {written:?}");
+            // ALLOW: the namespace's own BEP is granted; committed once, its record sealed
+            let (r, published, written) = run(f.bep);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(published, 1);
+            assert_eq!(written.len(), 1, "{written:?}");
+            assert_eq!(written[0].1.len(), 3, "AES-256-GCM keeps the length");
+            assert_ne!(written[0].1, b"abc", "the record is stored sealed");
+            drop(kms);
+        }
+
         /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
         /// `validate_accepted` takes; two inline windows ("ab", "c") are written, each released and re-granted at
         /// `seq + CREDITS`; the permit's re-run over a fresh bed view (`PilotView`) passes and the PUT publishes once,
@@ -3450,6 +3531,71 @@ mod bed_rerun {
             );
             assert_eq!(s.sent.len(), 1, "only Accepted: {:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+        }
+
+        /// S5.10 task 2, local IPC half (SEAM-09 CT-TR-14 and the local half of CT-TR-21): the completion of a relayed
+        /// PUT on the local IPC payload path is the lb's `FinalValidationPermit`, posted on the `Dispatch` stream after
+        /// the inline windows and `StreamEnd`. DENY: through the stream arm itself (`route_put`), a permit naming another
+        /// namespace is refused with 5 + `DM_OWNERSHIP`, and one bound to the worker's earlier instance generation (a
+        /// stale completion from before a restart) with 15; the window was received and released, and nothing is
+        /// published. ALLOW: the same stream with the current, same-namespace permit publishes once.
+        #[test]
+        fn deny_route_put_refuses_a_foreign_or_stale_permit_and_the_current_one_publishes() {
+            type Edit = fn(&mut px::FinalValidationPermit);
+            let deny: [(&str, Edit, RpcStatus, ErrorCode); 2] = [
+                // SEAM-09 INV-TR-28: the stream's namespace is the admitted one; a completion naming another is refused
+                (
+                    "another namespace",
+                    |p| p.namespace = raw(B).to_vec(),
+                    RpcStatus::NamespaceMismatch,
+                    dm::DM_OWNERSHIP,
+                ),
+                // SEAM-09 INV-TR-14: the binding carries the worker and its generations; an earlier incarnation's
+                // completion is stale
+                (
+                    "a stale instance generation",
+                    |p| {
+                        let e = p.exec.as_mut().unwrap();
+                        e.instance_generation = e.instance_generation.checked_sub(1).unwrap();
+                        assert_ne!(e.instance_generation, 0, "still a well-formed generation");
+                    },
+                    RpcStatus::PermitMismatch,
+                    PERMIT_MISMATCH_INTERIM,
+                ),
+            ];
+            for (what, edit, status, code) in deny {
+                let mut p = permit_abc();
+                edit(&mut p);
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(b"abc", crc32c(b"abc")),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                let f = r.expect_err(what);
+                assert_eq!((f.status, f.error.code()), (status, code), "{what}");
+                assert!(
+                    s.inbox.is_empty(),
+                    "{what}: the permit was read from the stream"
+                );
+                assert!(
+                    s.sent
+                        .iter()
+                        .any(|e| matches!(e.event, Some(Event::WindowReleased(_)))),
+                    "{what}: the window was received before the permit: {:?}",
+                    s.sent
+                );
+                assert_eq!(publisher.count(), 0, "{what}: published");
+            }
+            // ALLOW: the same stream shape with the current permit of the admitted namespace
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
         }
 
         /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
@@ -3784,6 +3930,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        dedup: Default::default(),
                     },
                     script,
                     // S6.24: the session's ID entropy (its first draw is the PUT's CommitId)
@@ -4262,6 +4409,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        dedup: Default::default(),
                     },
                     script,
                     Seq(0xC1),
@@ -8296,6 +8444,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),
@@ -9525,6 +9674,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),

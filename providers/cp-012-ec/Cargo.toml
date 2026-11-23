@@ -15,15 +15,21 @@ nv-stx-nvidia = { workspace = true, optional = true }
 nv-stx-provider-abi = { workspace = true, optional = true }
 
 [features]
-doca = ["dep:nv-stx-nvidia"]
+default = ["simd-active"]
+doca =["dep:nv-stx-nvidia"]
 # The `nv-stx.ec.v1` export (`src/cabi_export.rs`, the crate's one allowlisted unsafe module). Built as its own cdylib,
 # never linked by a core crate: `cargo rustc -p nv-stx-cp-012-ec --release --lib --features cabi-export --crate-type
-# cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) only when `ec_layout` is set.
+# cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) when `[ec_provider]` names it:
+# the write coder with `ec_layout`, else the read/repair-only decoder (S4.32 S4e-3, SEAM-04 OD-PF-14 (b)).
 cabi-export = ["dep:nv-stx-provider-abi"]
 # The SIMD kernels (`src/simd/`) are always compiled and selected at run time; this feature makes the best available
-# one the engine's ACTIVE kernel. Default off: the XO's gate of 17 November 2026 (a C7 A/B win, main vs SIMD, MinIO
-# paired) comes before it is turned on.
+# one the engine's ACTIVE kernel. On by default since the paired x86 + aarch64 A/B (23 November 2026: B, simd-active,
+# faster than A, scalar, at every cell on both arches). `--no-default-features` builds the scalar-only engine (the
+# A/B's A arm); the A/B kit's B build names this feature explicitly, so keep the name.
 simd-active = []
+# SEAM-01 §3.22 (XO ruling R-H): the named feature set of a `generic-host` build (`dist --no-default-features
+# --features generic`): the defaults (`simd-active`), never `doca`. The x86_64 `dist --cdylib` of the shipped library.
+generic = ["simd-active"]
 
 [lints]
 workspace = true
@@ -39,3 +45,6 @@ targets        = ["card"]
 owner          = "codecs"
 cp             = "CP-012"
 link-mode      = "cdylib"
+# The features `cargo xtask dist --cdylib` adds to the defaults (`simd-active`) for the shipped library: the export
+# shim only, never `doca` (OD-PF-14 (c)) and never `--no-default-features` (the scalar A arm). nv-stx7, 23 Nov 2026.
+cdylib-features = ["cabi-export"]

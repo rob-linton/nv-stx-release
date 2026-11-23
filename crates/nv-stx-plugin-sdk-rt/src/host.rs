@@ -670,6 +670,59 @@ pub fn catalog_close(job_handle: &[u8], snapshot_handle: &[u8]) -> Result<(), Ho
     catalog_call(job_handle, 3, snapshot_handle, 0).map(|_| ())
 }
 
+/// Host method 0x000E `propose_mutation` (SEAM-16 §3.12.4, `mutation.propose:<kind>`, job context; S4.25 task 2).
+pub const METHOD_PROPOSE: u16 = 0x000E;
+/// The longest key a proposal may name.
+pub const PROPOSAL_KEY_MAX: usize = 1024;
+
+/// What the host made of a delete proposal (status OK).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    /// The version is deleted.
+    Applied,
+    /// Nothing to delete: the key had no current object at the snapshot, or that version is gone.
+    Absent,
+    /// Refused for good, nothing deleted, with the refusal's code name (a version written since the snapshot, a legal
+    /// hold, retention, no grant or right).
+    Refused(String),
+}
+
+/// Host method 0x000E `propose_mutation`, kind delete (S4.25 task 2): proposes deleting `key` of this job's own
+/// bucket as the open catalog snapshot `snapshot_handle` sees it. The host deletes the version the key had at the
+/// snapshot only while it is still current and after its own rechecks; a recheck it cannot evaluate now answers
+/// `EXT_DEPENDENCY_UNAVAILABLE` and the delivery is redelivered. A key outside 1..=1024 bytes is refused before sending.
+pub fn propose_delete(
+    job_handle: &[u8],
+    snapshot_handle: &[u8],
+    key: &[u8],
+) -> Result<Proposal, HostError> {
+    if job_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no job handle",
+        ));
+    }
+    if key.is_empty() || key.len() > PROPOSAL_KEY_MAX {
+        return Err(HostError::Refused("a proposal's key is 1..=1024 bytes"));
+    }
+    let args = proto::ProposeMutationArgs {
+        job_handle: job_handle.to_vec(),
+        kind: 2,
+        snapshot_handle: snapshot_handle.to_vec(),
+        key: key.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::ProposeMutationValue = call_decoded(METHOD_PROPOSE, &args)?;
+    match v.outcome {
+        1 => Ok(Proposal::Applied),
+        2 => Ok(Proposal::Absent),
+        3 => Ok(Proposal::Refused(v.refusal)),
+        _ => Err(HostError::Refused(
+            "the host answered an unknown proposal outcome",
+        )),
+    }
+}
+
 /// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key
 /// outside 1..=256 bytes is refused before sending.
 pub fn state_get(key: &[u8]) -> Result<Option<(u64, Vec<u8>)>, HostError> {

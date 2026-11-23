@@ -48,6 +48,11 @@
 //! orphans for the reclaimer under the coordinator's expired staging lease (SEAM-05 §3.25; the reclaimer's handling of
 //! a foreign coordinator's lease is S4's test).
 //!
+//! **Fetches (S4.32 S2f).** `FetchSource` (PEER 2) is served by this node as a HOLDER in [`fetch`]: a `PeerFetch`
+//! (kind 7) token verified against this node's own facts, each record read as stored from this node's own allocation
+//! (no decode), a per-purpose fetch budget, the non-terminal `FetchAccepted`, then the stored bytes in windows the
+//! coordinator grants ([`PeerTarget::on_fetch_event`]).
+//!
 //! Its first product caller is the acceptor's C4 arm (the Storage-role HELLO admission, a follow-up of S2); until then
 //! only its tests reach it.
 #![cfg_attr(
@@ -98,6 +103,9 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 use crate::acceptor::session_budget::RoleCharge;
+
+// S4.32 S2f: the holder side of PEER 2 `FetchSource`
+pub(crate) mod fetch;
 
 /// The most stages one target remembers (Reserved, Durable or Abandoned); a full table first forgets its terminal
 /// entries and then refuses a new stage (`DECLINED_OVERLOAD`), never a live one.
@@ -260,6 +268,35 @@ pub(crate) enum StageStep {
     Done(Box<proto::ResponseEnvelope>),
 }
 
+/// S2f r2 (5): what the target answers one coordinator `StreamEvent` on a C4 stream, whichever windowed operation (a
+/// stage or a fetch) that stream of the session is bound to; the acceptor sends it on that stream.
+#[derive(Debug)]
+pub(crate) enum PeerStep {
+    /// Send these EVENTs on the stream, in order; with `end` the last one carries END_STREAM and the operation is over.
+    Events {
+        /// The EVENTs (a stage's release and next grant; a fetch's posts, or its final `StreamEnd`); may be empty.
+        events: Vec<px::StreamEvent>,
+        /// The operation is over (a fetch's `StreamEnd`).
+        end: bool,
+    },
+    /// Send this terminal RESPONSE (END_STREAM): a stage's receipt, or a refusal with no body.
+    Done(Box<proto::ResponseEnvelope>),
+}
+
+/// S2f r2 (5): whether `r` is one of the two NON-terminal PEER answers, after which the stream stays open for its
+/// windows: a windowed stage's `StageAccepted` (S2b) and a fetch's `FetchAccepted` (S2f), each only with status OK.
+/// Every other answer of every PEER method is terminal (END_STREAM), as before.
+pub(crate) fn opens_windows(r: &proto::ResponseEnvelope) -> bool {
+    r.status == RpcStatus::Ok.to_wire()
+        && matches!(
+            r.body,
+            Some(
+                proto::response_envelope::Body::StageAccepted(_)
+                    | proto::response_envelope::Body::FetchAccepted(_)
+            )
+        )
+}
+
 /// What a peer stage needs of this node's data path.
 pub(crate) trait StageHost: Send + Sync {
     /// This node's pool holding `allocation`, which must be an allocation of `scope`'s namespace that takes writes
@@ -274,6 +311,28 @@ pub(crate) trait StageHost: Send + Sync {
     fn placement_generation(&self) -> Option<PlacementGeneration>;
     /// This node's drives.
     fn drives(&self) -> &dyn DynDriveIo;
+    /// S2f: this node's kernel READ store scope of `allocation` on pool `pool`, which must be an allocation of
+    /// `scope`'s namespace on that pool, under `capability`; `None` otherwise (the record is not held here). The
+    /// default holds nothing.
+    fn read_scope(
+        &self,
+        scope: &NamespaceScope,
+        pool: DriveId,
+        allocation: AllocationId,
+        capability: ScopedCapabilityId,
+    ) -> Option<StoreScope> {
+        let _ = (scope, pool, allocation, capability);
+        None
+    }
+    /// S2f: this node's record reader; `None` serves no fetch (every fetch is refused). The default has none.
+    fn reader(&self) -> Option<&dyn fetch::StoredReader> {
+        None
+    }
+    /// S2f: this node's record owner source (the object generation each record was written under); `None` serves no
+    /// fetch. The default has none.
+    fn owners(&self) -> Option<&dyn fetch::RecordOwners> {
+        None
+    }
 }
 
 /// One C4 session's state at the target: the verified peer, the session capability key, the first-seen and
@@ -289,6 +348,8 @@ pub(crate) struct PeerSession {
     started: Instant,
     /// S2b: the session's one windowed stage in flight, holding the session's window credits.
     windowed: Option<WindowedStage>,
+    /// S2f: the session's one fetch in flight, holding its read bytes and budget reservation.
+    fetching: Option<fetch::FetchInFlight>,
     /// (S4.32 S5) The stall bound of `windowed`, shared with the acceptor's receive loop.
     stall: Arc<StageStall>,
     /// S5.6-3a-R1: the session's charge to the acceptor's C4 peer budget. [`PeerTarget::end_session`] takes and
@@ -312,6 +373,7 @@ impl PeerSession {
             seen: SeenTable::new(SEEN_PER_SESSION),
             started: Instant::now(),
             windowed: None,
+            fetching: None,
             stall: Arc::new(StageStall::new(u64::from(PEER_STAGE_STALL_MS))),
             charge: None,
         }
@@ -327,6 +389,12 @@ impl PeerSession {
     pub(crate) fn with_charge(mut self, charge: RoleCharge) -> Self {
         self.charge = Some(charge);
         self
+    }
+
+    /// S2f: no fetch is in flight on the session (its bytes and reservation are freed).
+    #[cfg(test)]
+    pub(crate) fn fetching_is_none(&self) -> bool {
+        self.fetching.is_none()
     }
 
     fn now_ns(&self) -> u64 {
@@ -364,6 +432,8 @@ pub(crate) struct PeerTarget<H> {
     stages: Mutex<Stages>,
     /// S2b: the node's windowed peer-stage budget.
     budget: Arc<StageBudget>,
+    /// S2f: the node's peer-fetch budgets, one per class (a client GET's Read never waits behind Repair).
+    fetch_budgets: fetch::FetchBudgets,
 }
 
 /// A refusal: its status and code.
@@ -403,7 +473,7 @@ fn capability_refusal(r: Refusal) -> Refused {
     if r.security_event {
         // SEAM-14 INV-AUZ-32: step 3a, a token for another holder or device; the caller audits every refusal
         tracing::warn!(
-            "SEAM-14 ReplicaWrite token presented to another holder or device (security event)"
+            "SEAM-14 peer token (ReplicaWrite or PeerFetch) presented to another holder or device (security event)"
         );
     }
     match r.error {
@@ -416,7 +486,7 @@ fn capability_refusal(r: Refusal) -> Refused {
     }
 }
 
-fn id16(b: &[u8]) -> Option<[u8; 16]> {
+pub(crate) fn id16(b: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(b).ok()
 }
 
@@ -431,7 +501,7 @@ fn u16_of(v: u32) -> Option<u16> {
     u16::try_from(v).ok()
 }
 
-fn representation_of(r: &pp::Representation) -> Option<Representation> {
+pub(crate) fn representation_of(r: &pp::Representation) -> Option<Representation> {
     Some(Representation {
         representation_version: u16_of(r.representation_version)?,
         chunking: ReprTag {
@@ -450,7 +520,7 @@ fn representation_of(r: &pp::Representation) -> Option<Representation> {
     })
 }
 
-fn representation_wire(r: &Representation) -> pp::Representation {
+pub(crate) fn representation_wire(r: &Representation) -> pp::Representation {
     pp::Representation {
         representation_version: u32::from(r.representation_version),
         chunking_code: u32::from(r.chunking.code),
@@ -565,6 +635,7 @@ impl<H: StageHost> PeerTarget<H> {
                 cap: NODE_STAGED_BYTES,
                 used: Mutex::new(0),
             }),
+            fetch_budgets: fetch::FetchBudgets::new(),
         }
     }
 
@@ -596,7 +667,8 @@ impl<H: StageHost> PeerTarget<H> {
 
     /// Answers one PEER `REQUEST` that opened `stream` on `session`. Every refusal carries its SEAM-20 code and no body.
     /// Every answer is terminal (END_STREAM) except a windowed stage's `StageAccepted` (S2b): that stage's EVENTs on
-    /// `stream` then go to [`PeerTarget::on_event`].
+    /// `stream` then go to [`PeerTarget::on_event`]; and a fetch's `FetchAccepted` (S2f): that fetch's EVENTs on
+    /// `stream` then go to [`PeerTarget::on_fetch_event`].
     pub(crate) async fn serve_on(
         &self,
         session: &mut PeerSession,
@@ -636,6 +708,7 @@ impl<H: StageHost> PeerTarget<H> {
                 stage_id,
             } => Ok(self.abandon(session, commit_id, stage_id)),
             PeerRequest::StageStatus { commit_id } => Ok(self.status(session, commit_id)),
+            PeerRequest::FetchSource { body } => self.fetch(session, stream, &scope, body).await,
         }
     }
 
@@ -972,6 +1045,29 @@ impl<H: StageHost> PeerTarget<H> {
         }
     }
 
+    /// S2f r2 (5): one `StreamEvent` the coordinator sent on `stream` of `session`, routed to the windowed operation
+    /// that stream of THIS session opened: the session's fetch when it is on `stream` ([`PeerTarget::on_fetch_event`]),
+    /// else its windowed stage ([`PeerTarget::on_event`]). An event on a stream with neither, or of another session, is
+    /// refused by `on_event` and touches nothing (SEAM-09 INV-TR-28); each operation frees its own buffers and
+    /// reservation on its own paths (one release place each; `end_session` at the session's end).
+    pub(crate) async fn on_stream_event(
+        &self,
+        session: &mut PeerSession,
+        stream: u64,
+        ev: &px::StreamEvent,
+    ) -> PeerStep {
+        if session.fetching.as_ref().is_some_and(|f| f.is_on(stream)) {
+            return match self.on_fetch_event(session, stream, ev) {
+                fetch::FetchStep::Events { events, end } => PeerStep::Events { events, end },
+                fetch::FetchStep::Done(r) => PeerStep::Done(r),
+            };
+        }
+        match self.on_event(session, stream, ev).await {
+            StageStep::Events(events) => PeerStep::Events { events, end: false },
+            StageStep::Done(r) => PeerStep::Done(r),
+        }
+    }
+
     /// One event of a stage in flight: `Some(events)` to send after a window, `None` at a complete `StreamEnd`.
     fn step(
         &self,
@@ -1099,6 +1195,9 @@ impl<H: StageHost> PeerTarget<H> {
     /// session releases nothing); a second call is a no-op.
     pub(crate) fn end_session(&self, session: &mut PeerSession) {
         self.release_windowed(session, None, "session end");
+        // S2f: a fetch in flight frees its read bytes and its budget reservation (session end only; its stall and
+        // CANCEL release is S5's)
+        drop(session.fetching.take());
         drop(session.charge.take());
     }
 

@@ -41,25 +41,42 @@
 //!   host links statically ([`admit_compression`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED`
 //!   for another codec of it), and a version selecting both compression and encryption is refused `ERR_UNSUPPORTED`;
 //!   both before anything is written.
+//! - **Dedup default** (S4.9 slice 1; owner ruling of nv-stx, SEAM-02/SEAM-03, 22 November 2026). The same rules for
+//!   NamespaceDefaults field 3: named, written explicitly; not named, the stored one kept (SEAM-17 INV-MGT-20); a
+//!   named selection admitted only as the built-in CP-009 with fixed-size v1 ([`admit_dedup`]); a version selecting
+//!   dedup together with compression or encryption refused `ERR_UNSUPPORTED` (slice 1). S4.8 R1-R3 old-writer rule: a
+//!   binary that does not know field 3 cannot turn dedup on, and a bucket keeps the selection it was created with.
+//! - **Encryption default** (S4.10b; the owners' M2 met by S4.10a's `0xC1` row). A selected encryption default is
+//!   admitted only if it is the release of CP-011 the host links statically, with AES-256-GCM v1 and no settings
+//!   ([`admit_encryption`]: `EXT_PROVIDER_MISSING` for any other provider, `ERR_UNSUPPORTED` for another suite or
+//!   settings), before anything is written. Registering its security domain with the KMS is not done here.
+//! - **Registration binding** (S4.10b2-2; design §3). A selected default is bound to its security domain's
+//!   SecurityDomainRegistration `0xC3` ([`bind_registration`]), read by exact key in the update's own transaction: no
+//!   row is `ERR_FAILED_PREREQUISITE`; a body key authority or suite other than the row's is `MGT_FIELD_INVALID`
+//!   naming the field; an absent key authority is filled from the row. The stored `0xC0` body always carries the
+//!   registration's key authority, so its decoder stays strict.
 
-use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, ext, md, mgt};
 use nv_stx_metadata::authority::{
     GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority, MetadataScope,
     NamespaceSecurityProfileKey, OutboxEventDraft, OutboxPosition, PrincipalKey, ScopePurpose,
-    TenantRecordKey, TxnOptions,
+    SecurityDomainRegistrationKey, TenantRecordKey, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::namespace_security_profile::{
-    DefaultsUpdate, NamespaceSecurityProfile,
+    DefaultsUpdate, NamespaceSecurityProfile, RequestedEncryption,
 };
+use nv_stx_metadata::records::security_domain_registration::SecurityDomainRegistration;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::id::PrincipalId;
 use nv_stx_types::profile::{
-    BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER, CodecSelection, EncryptionDefault,
-    MetadataValueProtection, Selection, TrustClass,
+    BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER,
+    BUILTIN_CP011_PROVIDER, BUILTIN_CP011_SETTINGS_DIGEST, CodecSelection, DedupSelection,
+    EncryptionDefault, MetadataValueProtection, Selection, TrustClass,
 };
+use nv_stx_types::repr::ENCRYPTION_AES_256_GCM;
 
 /// (S4.8 task 3) Whether a namespace may name `selection` as its compression default: `none` always; a selected codec
 /// only if it is the release of CP-010 the host links statically, writing the codec it writes.
@@ -93,6 +110,178 @@ pub fn admit_compression(selection: &Selection<CodecSelection>) -> Result<(), Md
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }
     Ok(())
+}
+
+/// (S4.9 slice 1) Whether a namespace may name `selection` as its dedup default: `none` always; a selected pipeline
+/// only if it is the release of CP-009 the host links statically, applying the chunking it applies (fixed-size v1).
+///
+/// [DESIGN] interim, as [`admit_compression`]: until the admission set (0xC0 field 11) is written the allowlist is
+/// this one built-in reference. Storage also refuses it in a build that does not link CP-009 (`scc_metadata`), and its
+/// write path checks the bucket's selection against the same constants again before fingerprinting a record.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for any other provider release; `ERR_UNSUPPORTED` for the built-in release with another
+/// chunking.
+pub fn admit_dedup(selection: &Selection<DedupSelection>) -> Result<(), MdError> {
+    let Selection::Selected(d) = selection else {
+        return Ok(());
+    };
+    // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
+    if d.provider() != &BUILTIN_CP009_PROVIDER {
+        tracing::info!("namespace profile write refused: the dedup provider is not installed");
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    if d.chunking() != BUILTIN_CP009_CHUNKING {
+        tracing::info!(
+            chunking = d.chunking().code,
+            version = d.chunking().version,
+            "namespace profile write refused: the built-in dedup provider does not apply this chunking"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(())
+}
+
+/// (S4.10b) Whether a namespace may name `default` as its encryption default: `none` always; a selected profile only if
+/// its provider is the release of CP-011 the host links statically, with the suite it seals (AES-256-GCM v1) and its
+/// settings (none: empty, with their digest). The interim of [`admit_compression`], for the same reason: no admission
+/// set (0xC0 field 11) is written yet. Storage also refuses it in a build that does not link CP-011 (`scc_metadata`).
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for any other provider release; `ERR_UNSUPPORTED` for the built-in release with another suite
+/// or with settings.
+pub fn admit_encryption(default: &EncryptionDefault) -> Result<(), MdError> {
+    let EncryptionDefault::Selected(p) = default else {
+        return Ok(());
+    };
+    admit_selected(&p.provider, p.suite, &p.settings, &p.settings_digest)
+}
+
+/// (S4.10b2-2) [`admit_encryption`] for a forwarded selected default, whose key authority may still be unbound: the
+/// same rules over the same fields.
+///
+/// # Errors
+/// As [`admit_encryption`].
+pub fn admit_requested(r: &RequestedEncryption) -> Result<(), MdError> {
+    admit_selected(&r.provider, r.suite, &r.settings, &r.settings_digest)
+}
+
+fn admit_selected(
+    provider: &nv_stx_types::ProviderRef,
+    suite: nv_stx_types::PayloadSuite,
+    settings: &nv_stx_types::profile::CanonicalSettings,
+    settings_digest: &[u8; 32],
+) -> Result<(), MdError> {
+    // SEAM-02 INV-DM-16: a selected provider that is not installed is refused, never written as if it were
+    if *provider != BUILTIN_CP011_PROVIDER {
+        tracing::info!("namespace profile write refused: the encryption provider is not installed");
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    let suite = suite.tag();
+    if suite.code != ENCRYPTION_AES_256_GCM
+        || suite.version != 1
+        || !settings.as_bytes().is_empty()
+        || *settings_digest != BUILTIN_CP011_SETTINGS_DIGEST
+    {
+        tracing::info!(
+            code = suite.code,
+            version = suite.version,
+            "namespace profile write refused: the built-in encryption provider does not take this suite or settings"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(())
+}
+
+/// (S4.10b2-2) The `params.field` of a binding refusal: the body field that differs from the namespace's
+/// SecurityDomainRegistration `0xC3`.
+pub const FIELD_KEY_AUTHORITY: &str = "encryption_default.key_authority";
+/// (S4.10b2-2) The `params.field` of a suite that differs from the registration's.
+pub const FIELD_SUITE: &str = "encryption_default.suite";
+
+/// (S4.10b2-2; nv-stx3's SEAM-17 ruling Q5 (a)) The field a `MGT_FIELD_INVALID` binding refusal names, carried as the
+/// error's in-process source ([`field_of`]) so the dispatch answer can name it in `params.field`; never a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldInvalid(pub &'static str);
+
+impl core::fmt::Display for FieldInvalid {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the field {} differs from the registration", self.0)
+    }
+}
+
+impl std::error::Error for FieldInvalid {}
+
+/// (S4.10b2-2) The field `e` names, when it is a binding refusal ([`FieldInvalid`]).
+#[must_use]
+pub fn field_of(e: &MdError) -> Option<&'static str> {
+    std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<FieldInvalid>())
+        .map(|f| f.0)
+}
+
+fn field_invalid(field: &'static str) -> MdError {
+    NvStxError::builder(mgt::MGT_FIELD_INVALID)
+        .source(FieldInvalid(field))
+        .build()
+}
+
+/// (S4.10b2-2; design §3, nv-stx3's SEAM-17 rulings Q5 (a) and (c)) Binds a selected encryption default to the
+/// namespace's SecurityDomainRegistration `0xC3` of its security domain, read in the update's own transaction by exact
+/// key: the stored default always carries the registration's key authority, never a caller-chosen one. A `none` default
+/// reads nothing and is returned as it is. The admission ([`admit_requested`]) runs first, so an uninstalled provider
+/// is `EXT_PROVIDER_MISSING` whatever is registered.
+///
+/// # Errors
+/// [`admit_requested`]'s; `ERR_FAILED_PREREQUISITE` when the security domain has no registration; `MGT_FIELD_INVALID`
+/// ([`FIELD_SUITE`]) for a suite other than the registration's and ([`FIELD_KEY_AUTHORITY`]) for a body key authority
+/// other than the registration's; `MD_VALUE_MALFORMED` for a body or a stored row its codec refuses; the store's. The
+/// caller writes nothing on any of them.
+pub async fn bind_registration<T: GuardedTxn>(
+    txn: &mut T,
+    defaults: DefaultsUpdate,
+) -> Result<DefaultsUpdate, MdError> {
+    let Some(asked) = defaults.encryption.requested().map_err(MdError::from)? else {
+        return Ok(defaults);
+    };
+    admit_requested(&asked)?;
+    // SEAM-03 INV-MD-02: the scope's own namespace's row by exact key (the gate pins both); a get, never a range read
+    let Some(row) = txn
+        .get::<SecurityDomainRegistration>(&SecurityDomainRegistrationKey {
+            security_domain: asked.security_domain,
+        })
+        .await?
+    else {
+        tracing::info!(
+            "namespace profile write refused: the selected security domain has no registration"
+        );
+        return Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build());
+    };
+    let registered = row.record;
+    let authority = registered.key_authority_ref().map_err(MdError::from)?;
+    // SEAM-15 INV-KEY-03: the domain's keys are the registered suite's; a default naming another is refused, never
+    // stored beside a registration it does not match
+    if registered.suite().map_err(MdError::from)? != asked.suite.tag() {
+        tracing::info!("namespace profile write refused: the suite is not the registration's");
+        return Err(field_invalid(FIELD_SUITE));
+    }
+    // SEAM-15 INV-KEY-10: a caller-named key authority is checked against the registration (storage's own KMS
+    // client's) before use; the stored one is always the registration's
+    if asked
+        .key_authority
+        .as_ref()
+        .is_some_and(|k| *k != authority)
+    {
+        tracing::info!(
+            "namespace profile write refused: the key authority is not the registration's"
+        );
+        return Err(field_invalid(FIELD_KEY_AUTHORITY));
+    }
+    Ok(DefaultsUpdate {
+        encryption: defaults.encryption.with_key_authority(&authority),
+        compression: defaults.compression,
+        dedup: defaults.dedup,
+    })
 }
 
 use crate::bucket_admin::BucketAdminTxn;
@@ -231,6 +420,13 @@ impl<F: FnOnce(u64, u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> + Send
 /// - `MD_VALUE_MALFORMED`: `defaults` fails the record's checks, or a stored row fails its read; nothing is written.
 /// - (S4.8 task 3, [`admit_compression`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for a compression selection the
 ///   host does not link; `ERR_UNSUPPORTED` for a version selecting compression and encryption; nothing is written.
+/// - (S4.9 slice 1, [`admit_dedup`]) the same for a dedup selection; `ERR_UNSUPPORTED` for a version selecting dedup
+///   with compression or encryption; nothing is written.
+/// - (S4.10b, [`admit_encryption`]) `EXT_PROVIDER_MISSING` / `ERR_UNSUPPORTED` for an encryption selection the host does
+///   not link; nothing is written.
+/// - (S4.10b2-2, [`bind_registration`]) `ERR_FAILED_PREREQUISITE` for a selected default whose security domain has no
+///   SecurityDomainRegistration `0xC3`; `MGT_FIELD_INVALID` (its [`field_of`]) for a key authority or suite other than
+///   the registration's; nothing is written. An absent key authority is filled from the registration.
 /// - (S4.15 MV-b, [`next_protection`]) `DM_IMMUTABLE` for a `protection` selection that changes the stored one;
 ///   `DM_PROFILE_UNSUPPORTED` for sealing under the confidential class; nothing is written.
 /// - the audit closure's refusal; `emit`'s (`MD_KEY_MALFORMED` for a partition outside the scope's); nothing written.
@@ -588,12 +784,15 @@ struct NextProfile {
 }
 
 /// (S4.8 task 3) The next version's body: `defaults`' encryption, its compression or (`None`) the stored profile's, and
-/// `protection`. A named compression selection must pass [`admit_compression`]; a body selecting both compression and
-/// encryption is refused; the body passes the record's own rules. All before anything is written.
+/// `protection`. A named compression selection must pass [`admit_compression`], the encryption default
+/// [`admit_encryption`] (S4.10b); a body selecting both compression and encryption is refused; the body passes the
+/// record's own rules. All before anything is written. (S4.9 slice 1) Likewise its dedup default or (`None`) the stored
+/// profile's: a named selection must pass [`admit_dedup`], and a body selecting dedup together with compression or with
+/// encryption is refused.
 ///
 /// # Errors
-/// [`admit_compression`]'s; `ERR_UNSUPPORTED` for compression with encryption; `MD_VALUE_MALFORMED` for a body the
-/// record's rules refuse.
+/// [`admit_compression`]'s, [`admit_encryption`]'s and [`admit_dedup`]'s; `ERR_UNSUPPORTED` for compression with
+/// encryption, or dedup with either; `MD_VALUE_MALFORMED` for a body the record's rules refuse.
 pub fn next_profile(
     stored: Option<&NamespaceSecurityProfile>,
     version: u64,
@@ -603,9 +802,13 @@ pub fn next_profile(
     let DefaultsUpdate {
         encryption,
         compression,
+        dedup,
     } = defaults;
     if let Some(c) = &compression {
         admit_compression(&c.selection().map_err(MdError::from)?)?;
+    }
+    if let Some(d) = &dedup {
+        admit_dedup(&d.selection().map_err(MdError::from)?)?;
     }
     // SEAM-17 INV-MGT-20: a PATCH keeps what it omits; a profile written before the field keeps it absent (none)
     let compression = compression.or_else(|| {
@@ -613,17 +816,38 @@ pub fn next_profile(
             .and_then(|p| p.defaults.as_ref())
             .and_then(|d| d.compression.clone())
     });
+    // SEAM-17 INV-MGT-20: (S4.9 slice 1) the same for the dedup default
+    let dedup = dedup.or_else(|| {
+        stored
+            .and_then(|p| p.defaults.as_ref())
+            .and_then(|d| d.dedup.clone())
+    });
     let row = NamespaceSecurityProfile::new(version, Some(encryption), protection)
-        .with_compression(compression);
+        .with_compression(compression)
+        .with_dedup(dedup);
     // fail closed before any write: the defaults must decode as the record's reader will (nv-stx5 condition 7)
     let (encryption, _) = row.encryption_default().map_err(MdError::from)?;
+    // (S4.10b) the default named is always this update's own (no keep): admitted like a compression selection
+    admit_encryption(&encryption)?;
     let compression = row.compression_default().map_err(MdError::from)?;
+    let dedup = row.dedup_default().map_err(MdError::from)?;
     // SEAM-05 INV-IO-09: no write path compresses an encrypted bucket's records yet, so no default selects both
     if matches!(compression, Selection::Selected(_))
         && !matches!(encryption, EncryptionDefault::None)
     {
         tracing::info!(
             "namespace profile write refused: compression and encryption are selected together"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    // SEAM-05 INV-IO-09: (S4.9 slice 1) no write path deduplicates a compressed or an encrypted bucket's records yet
+    // (slices 3), so no default selects dedup with either; kept defaults count as much as named ones
+    if matches!(dedup, Selection::Selected(_))
+        && (matches!(compression, Selection::Selected(_))
+            || !matches!(encryption, EncryptionDefault::None))
+    {
+        tracing::info!(
+            "namespace profile write refused: dedup is selected together with compression or encryption"
         );
         return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
     }
@@ -682,6 +906,8 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
         .ok_or_else(|| malformed("the namespace profile version is exhausted"))?;
     // SEAM-02 INV-DM-12: (S4.15 MV-b) the protection is written explicitly and never changes (next_protection)
     let protection = next_protection(stored.as_ref(), protection)?;
+    // (S4.10b2-2) a selected default is bound to its security domain's registration, read in this transaction
+    let defaults = bind_registration(txn, defaults).await?;
     // fail closed before any write: the admission, the combination and the record's own rules (next_profile)
     let row = next_profile(stored.as_ref(), next, defaults, protection)?;
     // SEAM-03 INV-MD-12: insert-if-absent; a profile version is appended, never overwritten (§3.6 L688)

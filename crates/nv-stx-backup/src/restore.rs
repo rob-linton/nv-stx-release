@@ -260,6 +260,9 @@ pub struct Plan {
     pub profile_version: u64,
     /// (T4-2) How many key dependencies the manifest lists (0: V4 refuses any; V5 checks it again).
     pub key_dependencies: u32,
+    /// (T4-3f, V7) The manifest's `inventory.stored_bytes` (0 when it has no inventory): the estimate the restore's start
+    /// reserves (RestoreRecord field 31). The manifest digest, which the plan digest binds, commits to it.
+    pub stored_bytes: u64,
 }
 
 /// The V4 item an unknown container field is, or `None` when the error is corruption or a broken rule (V1).
@@ -438,6 +441,20 @@ fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), P
             Some(RepositoryObject::Manifest),
         ));
     }
+    // (S4.18 T4-3f, the SEAM-24 owner's Q-3) `stored_bytes` is the sum of the listed records' stored lengths (A13), so
+    // an inventory whose records and stored bytes disagree is not one an accepted checkpoint signed; the start reserves
+    // `stored_bytes` (RestoreRecord field 31), so an explicit 0 there always means no records
+    // SEAM-24 INV-BAK-01: a manifest whose inventory contradicts itself is refused, never planned or reserved from
+    let (records, stored_bytes) = m
+        .inventory
+        .as_ref()
+        .map_or((0, 0), |i| (i.records, i.stored_bytes));
+    if (records == 0) != (stored_bytes == 0) {
+        return Err(PlanRefusal::integrity(
+            "the inventory's records and stored bytes disagree",
+            Some(RepositoryObject::Manifest),
+        ));
+    }
 
     // V4: every unsupported item is listed (§3.14.2 dependencies.unsupported_schemas)
     let mut unsupported = Vec::new();
@@ -461,6 +478,11 @@ fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), P
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f-2's record staging, so
+    // a checkpoint whose inventory lists any is refused before anything is staged, never staged without them
+    if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
+        unsupported.push(format!("inventory records ({records})"));
+    }
     // SEAM-24 INV-BAK-09: a family outside the §3.7.4 table is unsupported, never restored (CT-BAK-46)
     for f in &m.families {
         if !u8::try_from(*f).is_ok_and(families::in_snapshot) {
@@ -477,6 +499,7 @@ fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), P
         base_seq: m.base_seq,
         profile_version: m.profile_version,
         key_dependencies: u32::try_from(m.key_dependencies.len()).unwrap_or(u32::MAX),
+        stored_bytes,
     };
     Ok((plan, m))
 }

@@ -5,14 +5,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, PasswordHasher, Version};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{
-    CredentialState, LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore,
-    LoginName, PasswordPolicy, PhcString, PolicyError, Recorded, SecretBytes, StoreError, Verified,
-    argon2_computations_on_this_thread,
+    AccountKey, Attempt, AttemptLimiter, CredentialState, HashPermitPool,
+    LocalAccountAuthenticator, LocalCredentialRecord, LocalCredentialStore, LoginChannel,
+    LoginName, MECHANISM_LOCAL, PERMIT_DEADLINE_MARGIN, PasswordPolicy, PhcString, PolicyError,
+    Recorded, SecretBytes, StoreError, Verified, argon2_computations_on_this_thread,
+    permit_deadline,
 };
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RealmId};
@@ -509,6 +511,20 @@ impl LocalCredentialStore for MemStore {
     }
 }
 
+/// A [`MemStore`] over `records` with every failure switch off.
+fn mem_store(records: Vec<(LoginName, LocalCredentialRecord)>) -> MemStore {
+    MemStore {
+        records,
+        verified: Mutex::new(Vec::new()),
+        fail_record: AtomicBool::new(false),
+        reset_during_hash: AtomicBool::new(false),
+        fail_rehash_write: AtomicBool::new(false),
+        reset_after_check: AtomicBool::new(false),
+        check_outcome_unknown: AtomicBool::new(false),
+        rehash_write_unavailable: AtomicBool::new(false),
+    }
+}
+
 fn record(
     n: u8,
     realm: RealmId,
@@ -570,9 +586,23 @@ fn fixture() -> (LocalAccountAuthenticator<MemStore>, RealmId, SecretBytes) {
         check_outcome_unknown: AtomicBool::new(false),
         rehash_write_unavailable: AtomicBool::new(false),
     };
-    // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale
-    let auth =
-        LocalAccountAuthenticator::new(store, PasswordPolicy::new(19_456, 3, 1).unwrap()).unwrap();
+    // the authenticator's policy is one step above the floor in t, so erin's floor verifier is stale.
+    // Its hash permits come from a pool of its own (`HashPermitPool::new()`, the same HASH_PERMITS rule as the
+    // process's pool), not from `HashPermitPool::process()`, which every `LocalAccountAuthenticator::new` in this test
+    // binary shares. The timing tests (the malformed-verifier ratio, the unknown-login ratio and its not-blind check)
+    // time whole `verify` calls, permit wait included; on the shared pool other tests verifying concurrently put their
+    // own hashes into that wait (a red 0.424 on aarch64; with three threads looping verify on the shared pool the
+    // ratio swung 0.78-1.89, and 0.993-1.003 on an own pool), while the product's work ratio measured 0.995-1.009
+    // (frank's dummy and alice's wrong password both ~37.6 ms on aarch64). With its own pool each fixture's timed span is its own verify only, and
+    // `ct_auz_04_at_most_two_hashes_in_flight` counts its own four threads' peak. The process pool's sharing is
+    // CT-AUZ-59's to prove (`ct_auz_59_login_throttle.rs`), and the malformed-stored-verifier test below still
+    // builds with `LocalAccountAuthenticator::new`.
+    let auth = LocalAccountAuthenticator::with_hash_pool(
+        store,
+        PasswordPolicy::new(19_456, 3, 1).unwrap(),
+        Arc::new(HashPermitPool::new()),
+    )
+    .unwrap();
     (auth, realm, pw)
 }
 
@@ -1003,6 +1033,390 @@ fn ct_auz_04_at_most_two_hashes_in_flight() {
     assert_eq!(stats.computed, 4);
     // never a third computation in flight (the scheduler decides whether both permits were ever used at once)
     assert!((1..=2).contains(&stats.peak_in_flight), "{stats:?}");
+}
+
+/// The most verify callers the production configuration lets into one `nv-stx-agent` process's hash-permit pool at
+/// once. Every product caller of the agent's authenticators (the node realm's `NodeLogin::login`,
+/// `services/nv-stx-agent/src/mgmt/session.rs:175`, and the cluster realm's `ProductLogin`,
+/// `services/nv-stx-agent/src/mgmt/cluster_login.rs:427`) runs inside the login route's `tokio::task::spawn_blocking`
+/// (`session.rs:2745`), and the agent's runtime caps the blocking pool at `MAX_BLOCKING_THREADS` = 4
+/// (`services/nv-stx-agent/src/lifecycle/serve.rs:64`, applied at `:312` through
+/// `crates/nv-stx-runtime/src/service.rs:72`). No tighter gate exists: SEAM-12's `PreAuthGate` is not built
+/// (`services/nv-stx-lb/src/serve/gate.rs:2`) and the agent's SEAM-21 budget is owed (`mgmt/listener.rs:19`); the
+/// interim connection caps admit more (`agent.mgmt` and `agent.mgmt.cluster` 32 each, `mgmt/listener.rs:42`;
+/// `agent.mgmt.local` 16, `mgmt/local.rs:74`; cluster logins 8, `mgmt/cluster_login.rs:80`), and a connection dropped
+/// at its 10 s deadline does not cancel the blocking task, so under a flood all 4 blocking threads stay in `verify`,
+/// each taking the next queued login as soon as it answers one.
+const AGENT_VERIFY_CALLERS: usize = 4;
+
+/// The login request's deadline: `agent.mgmt`'s request deadline covers the whole request and its answer
+/// (`HEAD_TIMEOUT` = 10 s, `services/nv-stx-agent/src/mgmt/listener.rs:47`; the SEAM-12 §3.7 `mgmt` class row's 10 s,
+/// and SEAM-17 §3.10.5 / INV-MGT-57's 10 s for `agent.mgmt.local`). A login not answered within it is never answered.
+const LOGIN_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the callers loop.
+const STARVATION_RUN: Duration = Duration::from_secs(30);
+
+/// SEAM-14 §3.4 step 4 and §3.5.1 "Hash permits": the permit wait has no deadline of its own because the pre-auth
+/// budget "bounds the queue and the wait". The queue is bounded at [`AGENT_VERIFY_CALLERS`]; this checks the wait.
+/// That many threads loop `verify` (a wrong password for a known account, at `PasswordPolicy::DEFAULT`, the agent's
+/// policy, `mgmt/local.rs:377`) for [`STARVATION_RUN`] on a fresh `HashPermitPool::new()` (production size and rule,
+/// no other test's permits), timing every answer. An answer's time is its permit wait plus its one Argon2id
+/// computation, so it bounds the wait from above; the bound is [`LOGIN_REQUEST_DEADLINE`], a contract number, never the
+/// measurement. SEAM-14 §8's "≤ 1 s p99 at 2 concurrent" is the hash budget at the permit count, not a per-caller wait
+/// bound at 4 callers, so it is not the bound here. `verify` takes its permit exactly as `login` does for a remote
+/// attempt (`LoginChannel::Remote`); the throttle `login` checks first keys on the submitted name, so a flood over
+/// distinct names never reaches it.
+#[test]
+#[allow(clippy::print_stderr)] // reports each run's longest answer and per-caller counts in the run log
+fn ct_auz_04_no_permit_wait_outlasts_the_login_deadline_at_the_agents_concurrency() {
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let policy = PasswordPolicy::DEFAULT;
+    let store = mem_store(vec![(
+        LoginName::new("alice").unwrap(),
+        record(1, realm, policy.hash(&pw).unwrap(), CredentialState::Active),
+    )]);
+    let auth = Arc::new(
+        LocalAccountAuthenticator::with_hash_pool(store, policy, Arc::new(HashPermitPool::new()))
+            .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(std::sync::Barrier::new(AGENT_VERIFY_CALLERS + 1));
+    let callers: Vec<_> = (0..AGENT_VERIFY_CALLERS)
+        .map(|_| {
+            let (auth, stop, go) = (Arc::clone(&auth), Arc::clone(&stop), Arc::clone(&go));
+            std::thread::spawn(move || {
+                let alice = LoginName::new("alice").unwrap();
+                let wrong = SecretBytes::submitted(b"not the password at all");
+                let mut answers = Vec::new();
+                go.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let r = auth.verify(realm, &alice, &wrong);
+                    answers.push(asked.elapsed());
+                    assert_eq!(r, Err(AuthError::LoginFailed));
+                }
+                answers
+            })
+        })
+        .collect();
+    go.wait();
+    std::thread::sleep(STARVATION_RUN);
+    stop.store(true, Ordering::Relaxed);
+    let per_caller: Vec<Vec<Duration>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+    // one uncontended answer, so the log can show the wait estimate (longest answer minus one computation)
+    let asked = Instant::now();
+    let _ = auth.verify(
+        realm,
+        &LoginName::new("alice").unwrap(),
+        &SecretBytes::submitted(b"x"),
+    );
+    let one = asked.elapsed();
+    let longest = per_caller
+        .iter()
+        .flatten()
+        .max()
+        .copied()
+        .unwrap_or_default();
+    let summary: Vec<String> = per_caller
+        .iter()
+        .map(|a| {
+            format!(
+                "{} answers, longest {:.3} s",
+                a.len(),
+                a.iter().max().copied().unwrap_or_default().as_secs_f64()
+            )
+        })
+        .collect();
+    eprintln!(
+        "CT-AUZ-04 permit starvation: {AGENT_VERIFY_CALLERS} callers for {} s; longest answer {:.3} s (wait ~{:.3} s), \
+         one uncontended answer {:.3} s; per caller: {summary:?}",
+        STARVATION_RUN.as_secs(),
+        longest.as_secs_f64(),
+        longest.saturating_sub(one).as_secs_f64(),
+        one.as_secs_f64()
+    );
+    // PRESERVE: every caller was answered, every answer the one failure
+    assert!(per_caller.iter().all(|a| !a.is_empty()), "{summary:?}");
+    // DENY: no caller waits past the login deadline
+    assert!(
+        longest <= LOGIN_REQUEST_DEADLINE,
+        "a verify caller waited {:.3} s for its answer, past the {} s login deadline, with {AGENT_VERIFY_CALLERS} \
+         callers on 2 permits; per caller: {summary:?}",
+        longest.as_secs_f64(),
+        LOGIN_REQUEST_DEADLINE.as_secs()
+    );
+}
+
+/// The most verify callers the production configuration lets into one `nv-stx-console` process's hash-permit pool at
+/// once. The console's one authenticator takes the process pool (`LocalAccountAuthenticator::new`,
+/// `services/nv-stx-console/src/api.rs:240`), and both its verify callers run on the blocking pool: sign-in in
+/// `tokio::task::spawn_blocking` (`api.rs:1419`, `login` at `:1420`) and the own password change in
+/// `audit::blocking`, itself `spawn_blocking` (`api.rs:1529`, `login` at `:1535`; `api/audit.rs:174-178`). The console
+/// builds its runtime with `RuntimeSpec::new("nv-stx-console")` and no blocking cap of its own
+/// (`services/nv-stx-console/src/main.rs:829`), so it gets `DEFAULT_MAX_BLOCKING_THREADS` = 64
+/// (`crates/nv-stx-runtime/src/service.rs:34`, applied at `:72`). No console gate caps it lower: it serves
+/// `MAX_CONNECTIONS` = 128 connections at once (`api.rs:93`), and the throttle keys on the submitted name, so a flood
+/// over distinct names never reaches it.
+const CONSOLE_VERIFY_CALLERS: usize = 64;
+
+/// The console's request deadline: one connection's handshake, request and answer (`REQUEST_DEADLINE` = 10 s,
+/// `services/nv-stx-console/src/api.rs:91`). A login not answered within it is never answered.
+const CONSOLE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long the console-scale callers loop.
+const CONSOLE_STARVATION_RUN: Duration = Duration::from_secs(20);
+
+/// SEAM-14 §3.4 step 4 and §3.5.1 "Hash permits" at the console's concurrency: [`CONSOLE_VERIFY_CALLERS`] threads loop
+/// `verify_by` (a wrong password for a known account, at `PasswordPolicy::DEFAULT`, the console's policy,
+/// `services/nv-stx-console/src/main.rs:822`) for [`CONSOLE_STARVATION_RUN`] on a fresh `HashPermitPool::new()`
+/// (production size and rule, no other test's permits), timing every answer.
+///
+/// What the product promises, and what this measures: every attempt is ANSWERED within [`CONSOLE_REQUEST_DEADLINE`] of
+/// its start, either with its verify result or with the deadline refusal. Each attempt's permit deadline is the
+/// console's, `permit_deadline(start + CONSOLE_REQUEST_DEADLINE)` (`PERMIT_DEADLINE_MARGIN` before it, the console's
+/// `login`/`change_password` at `services/nv-stx-console/src/api.rs`). With first-come-first-served permits a caller
+/// waits behind at most the other callers' one computation each on 2 permits, about (N/2) × one computation, which on a
+/// contended builder outgrew 10 s (a hash at ~0.35 s: 11.276 s in the merge queue, u2570); a wait that would outlast
+/// the permit deadline now ends there with the refusal, so the bound holds whatever the load. The bound is a contract
+/// number, never the measurement; the refusals are exactly the deadline refusal and nothing else.
+#[test]
+#[allow(clippy::print_stderr)] // reports the run's longest answer and per-caller counts in the run log
+fn ct_auz_04_no_permit_wait_outlasts_the_request_deadline_at_the_consoles_concurrency() {
+    let realm = RealmId::from_bytes(id16(1)).unwrap();
+    let pw = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+    let policy = PasswordPolicy::DEFAULT;
+    let store = mem_store(vec![(
+        LoginName::new("alice").unwrap(),
+        record(1, realm, policy.hash(&pw).unwrap(), CredentialState::Active),
+    )]);
+    let auth = Arc::new(
+        LocalAccountAuthenticator::with_hash_pool(store, policy, Arc::new(HashPermitPool::new()))
+            .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(std::sync::Barrier::new(CONSOLE_VERIFY_CALLERS + 1));
+    let callers: Vec<_> = (0..CONSOLE_VERIFY_CALLERS)
+        .map(|_| {
+            let (auth, stop, go) = (Arc::clone(&auth), Arc::clone(&stop), Arc::clone(&go));
+            std::thread::spawn(move || {
+                let alice = LoginName::new("alice").unwrap();
+                let wrong = SecretBytes::submitted(b"not the password at all");
+                // (time to answer, verified rather than refused at the permit deadline)
+                let mut answers = Vec::new();
+                go.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let by = permit_deadline(asked + CONSOLE_REQUEST_DEADLINE);
+                    let r = auth.verify_by(realm, &alice, &wrong, by);
+                    answers.push((
+                        asked.elapsed(),
+                        r.is_ok() || r == Err(AuthError::LoginFailed),
+                    ));
+                    // a verify result is the one failure; the only other answer is the deadline refusal
+                    assert!(
+                        r == Err(AuthError::LoginFailed)
+                            || r == Err(LocalAccountAuthenticator::<MemStore>::deadline_refusal()),
+                        "{r:?}"
+                    );
+                }
+                answers
+            })
+        })
+        .collect();
+    go.wait();
+    std::thread::sleep(CONSOLE_STARVATION_RUN);
+    stop.store(true, Ordering::Relaxed);
+    let per_caller: Vec<Vec<(Duration, bool)>> =
+        callers.into_iter().map(|c| c.join().unwrap()).collect();
+    let asked = Instant::now();
+    let _ = auth.verify(
+        realm,
+        &LoginName::new("alice").unwrap(),
+        &SecretBytes::submitted(b"x"),
+    );
+    let one = asked.elapsed();
+    let longest = per_caller
+        .iter()
+        .flatten()
+        .map(|(d, _)| *d)
+        .max()
+        .unwrap_or_default();
+    let verified = per_caller.iter().flatten().filter(|(_, v)| *v).count();
+    let refused = per_caller.iter().flatten().filter(|(_, v)| !*v).count();
+    let counts: Vec<usize> = per_caller.iter().map(Vec::len).collect();
+    let longest_ms: Vec<u128> = per_caller
+        .iter()
+        .map(|a| {
+            a.iter()
+                .map(|(d, _)| *d)
+                .max()
+                .unwrap_or_default()
+                .as_millis()
+        })
+        .collect();
+    let stats = auth.hash_pool().stats();
+    eprintln!(
+        "CT-AUZ-04 console-scale permits: {CONSOLE_VERIFY_CALLERS} callers for {} s; longest answer {:.3} s, one \
+         uncontended answer {:.3} s; {verified} verify results, {refused} deadline refusals (permit deadline {} s \
+         before the {} s request deadline); pool {stats:?}; answers per caller {counts:?}; longest answer per caller \
+         (ms) {longest_ms:?}",
+        CONSOLE_STARVATION_RUN.as_secs(),
+        longest.as_secs_f64(),
+        one.as_secs_f64(),
+        PERMIT_DEADLINE_MARGIN.as_secs(),
+        CONSOLE_REQUEST_DEADLINE.as_secs()
+    );
+    // PRESERVE: every caller was answered, and the queue kept serving (verify results, not only refusals)
+    assert!(per_caller.iter().all(|a| !a.is_empty()), "{counts:?}");
+    assert!(verified > 0, "no verify result at all: {refused} refusals");
+    // every permit taken was an attempt served (its verify result) plus the one uncontended verify: a refused attempt
+    // took none, and the pool ends with both permits free
+    assert_eq!(stats.taken, verified as u64 + 1, "{stats:?}");
+    assert_eq!((stats.in_flight, stats.waiting), (0, 0), "{stats:?}");
+    // DENY: no attempt goes unanswered past the console's request deadline
+    assert!(
+        longest <= CONSOLE_REQUEST_DEADLINE,
+        "a verify caller waited {:.3} s for its answer, past the {} s console request deadline, with \
+         {CONSOLE_VERIFY_CALLERS} callers on 2 permits; {verified} verify results, {refused} refusals; answers per \
+         caller {counts:?}",
+        longest.as_secs_f64(),
+        CONSOLE_REQUEST_DEADLINE.as_secs()
+    );
+}
+
+/// The throttle key of `login` in [`fixture`]'s store and realm.
+fn fixture_key(realm: RealmId, login: &str) -> AccountKey<'_> {
+    AccountKey {
+        authority: AuthorityScope::Cluster(ClusterId::from_bytes(id16(9)).unwrap()),
+        realm,
+        mechanism: MECHANISM_LOCAL,
+        login,
+    }
+}
+
+/// CT-AUZ-04 deadline follow-up (XO; nv-stx7 items 2 and 3, DENY). A login or verify whose permit deadline has passed
+/// is ONE refusal, whatever the account and password: the right password, a wrong one, an unknown login, a disabled,
+/// a revoked and an other-realm credential, and a name the throttle has in backoff (the "locked" case: there is no
+/// hard lockout, §3.5.1) all get the same `deadline_refusal()` value, and with it no Argon2id computation (the
+/// computation-site count and `HashStats` both unchanged), no `record_verified`, no throttle event, and nothing counted
+/// or reset in the throttle: after 4 failures and the refusals, the 5th failure still verifies and only the 6th is
+/// throttled (a refusal counted as a failure would throttle the 5th; one counted as a success would reset the pair
+/// window and let the 6th through). A malformed login never reaches the authenticator (`LoginName` cannot hold one);
+/// its refusal at the console is rendered in the console's own test.
+#[test]
+fn ct_auz_04_a_login_past_its_permit_deadline_is_one_refusal_for_every_account() {
+    let (auth, realm, pw) = fixture();
+    let lim = AttemptLimiter::new().unwrap();
+    let t = Instant::now();
+    let now = || t;
+    let src: &[u8] = b"src-S";
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    let right = SecretBytes::submitted(pw_bytes(&pw));
+    // "locked": zed's pair window is in backoff
+    for _ in 0..5 {
+        let a = Attempt::account(fixture_key(realm, "zed"), src, LoginChannel::Remote).unwrap();
+        let _ = lim.record_failure(&a, t);
+    }
+    // 4 failures for alice from src-S, one short of the pair window's 5
+    for _ in 0..4 {
+        let a = Attempt::account(fixture_key(realm, "alice"), src, LoginChannel::Remote).unwrap();
+        let o = auth.login(
+            &lim,
+            &a,
+            realm,
+            &LoginName::new("alice").unwrap(),
+            &wrong,
+            &now,
+        );
+        assert_eq!(o.result, Err(AuthError::LoginFailed));
+    }
+    let past = Instant::now();
+    let refusal = LocalAccountAuthenticator::<MemStore>::deadline_refusal();
+    let before = counts(&auth);
+    let recorded = auth.store().verified.lock().unwrap().len();
+    let cases: [(&str, &SecretBytes); 8] = [
+        ("alice", &right),
+        ("alice", &wrong),
+        ("nobody", &right),
+        ("bob", &right),
+        ("dave", &right),
+        ("carol", &right),
+        ("zed", &right),
+        ("zed", &wrong),
+    ];
+    for (login, secret) in cases {
+        let name = LoginName::new(login).unwrap();
+        let a = Attempt::account(fixture_key(realm, login), src, LoginChannel::Remote).unwrap();
+        let o = auth.login_by(&lim, &a, realm, &name, secret, &now, past);
+        assert_eq!(o.result.as_ref().err(), Some(&refusal), "login_by {login}");
+        assert!(o.audit.is_empty(), "login_by {login}");
+        let v = auth.verify_by(realm, &name, secret, past);
+        assert_eq!(v.err(), Some(refusal), "verify_by {login}");
+    }
+    assert_eq!(spent(&auth, before), (0, 0), "a refused attempt computed");
+    assert_eq!(auth.store().verified.lock().unwrap().len(), recorded);
+    assert_eq!(
+        auth.hash_pool().stats().taken,
+        4,
+        "only the 4 failures took a permit"
+    );
+    // the throttle saw nothing: the 5th failure verifies, the 6th is the first throttled
+    let a = Attempt::account(fixture_key(realm, "alice"), src, LoginChannel::Remote).unwrap();
+    let alice = LoginName::new("alice").unwrap();
+    let o = auth.login(&lim, &a, realm, &alice, &wrong, &now);
+    assert_eq!(o.result, Err(AuthError::LoginFailed), "the 5th failure");
+    let o = auth.login(&lim, &a, realm, &alice, &right, &now);
+    assert_eq!(
+        o.result,
+        Err(AuthError::RateLimited { retry_after_s: 1 }),
+        "the 6th attempt"
+    );
+    // the refusal is the retryable 503 of SEAM-14 §6, not the throttle's 429 nor a login failure
+    assert_eq!(refusal.code(), Some("AUZ_DEPENDENCY_UNAVAILABLE"));
+}
+
+/// CT-AUZ-04 deadline follow-up (nv-stx7 item 3, ALLOW). Within its permit deadline an attempt gets the normal verify
+/// result, exactly as with no deadline: an uncontended `login_by` and `verify_by` with the console's permit deadline
+/// succeed with alice's credential after one computation each, a wrong password is still `AUZ_LOGIN_FAILED` and
+/// counted in the throttle, and the margin is the documented 2 s.
+#[test]
+fn ct_auz_04_a_login_within_its_permit_deadline_verifies_as_before() {
+    let (auth, realm, pw) = fixture();
+    let lim = AttemptLimiter::new().unwrap();
+    let t = Instant::now();
+    let now = || t;
+    let alice = LoginName::new("alice").unwrap();
+    let a = Attempt::account(fixture_key(realm, "alice"), b"src-S", LoginChannel::Remote).unwrap();
+    let by = permit_deadline(Instant::now() + CONSOLE_REQUEST_DEADLINE);
+    let before = counts(&auth);
+    let o = auth.login_by(&lim, &a, realm, &alice, &pw, &now, by);
+    let v = o.result.unwrap();
+    assert_eq!(v.credential_id, CredentialId::from_bytes(id16(1)).unwrap());
+    assert_eq!(spent(&auth, before), (1, 1));
+    let before = counts(&auth);
+    assert_eq!(
+        auth.verify_by(realm, &alice, &pw, by).unwrap().principal_id,
+        v.principal_id
+    );
+    assert_eq!(spent(&auth, before), (1, 1));
+    // a wrong password within the deadline is the one failure, and it counts: 5 of them back the pair off
+    for _ in 0..5 {
+        let o = auth.login_by(
+            &lim,
+            &a,
+            realm,
+            &alice,
+            &SecretBytes::submitted(b"not the password at all"),
+            &now,
+            by,
+        );
+        assert_eq!(o.result, Err(AuthError::LoginFailed));
+    }
+    let o = auth.login_by(&lim, &a, realm, &alice, &pw, &now, by);
+    assert_eq!(o.result, Err(AuthError::RateLimited { retry_after_s: 1 }));
+    assert_eq!(PERMIT_DEADLINE_MARGIN, Duration::from_secs(2));
 }
 
 fn pw_bytes(_: &SecretBytes) -> &'static [u8] {

@@ -442,6 +442,29 @@ pub(crate) struct PageBound {
     pub(crate) until: std::time::Instant,
 }
 
+/// (S4.25 sweep) The current version a catalog page read for one of its rows: its InternalGenerationId and whether it
+/// is the key's null version. Host-side only (SEAM-03 owner's condition C6): never in a [`CatalogPage`] row, never sent
+/// to the worker, logged or persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowVersion {
+    pub(crate) generation: [u8; 16],
+    pub(crate) null_version: bool,
+}
+
+/// (S4.25 sweep) A catalog page as the host reads it: the page the worker is answered, and `versions`, the current
+/// version of each of its rows, in row order (one per row), which the feed's snapshot keeps for the job's delete
+/// proposals and never answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostPage {
+    pub(crate) page: CatalogPage,
+    pub(crate) versions: Vec<RowVersion>,
+}
+
+/// (S4.25 sweep) The most served rows a snapshot keeps the versions of (16 full pages of `MAX_CATALOG_ROWS`); past it
+/// the lowest keys go first (a snapshot's pages ascend), and a proposal for a key no longer kept is absent: nothing
+/// deleted.
+const MAX_SERVED_ROWS: usize = 4096;
+
 /// (S4.24 slice 1) Where a job's `catalog_snapshot` reads (SEAM-16 §3.12.4 0x0010; SEAM-03 owner's conditions C1-C6 of
 /// 19 November 2026): one page of the current objects of the job's own bucket `bucket` (the event's), as a context
 /// the host mints for this job from `source` (only its tenant, namespace and epoch carry over), at `at` (`None` on the
@@ -453,7 +476,8 @@ pub(crate) struct PageBound {
 /// long as the snapshot the worker was told of (min(SEAM-03's hold, the job's lease)); a page scans at most
 /// `MAX_SCAN_READ` heads and names [`CatalogPage::resume`] when it ended past its last row.
 pub(crate) trait CatalogRead: Send + Sync {
-    /// The page, the timestamp it read at and whether it is the last.
+    /// The page (with, host-side only, each row's current version), the timestamp it read at and whether it is the
+    /// last.
     #[allow(clippy::type_complexity)]
     fn page<'a>(
         &'a self,
@@ -466,13 +490,35 @@ pub(crate) trait CatalogRead: Send + Sync {
         Box<
             dyn core::future::Future<
                     Output = Result<
-                        (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                        (nv_stx_metadata::authority::ReadTs, HostPage),
                         CatalogReadError,
                     >,
                 > + Send
                 + 'a,
         >,
     >;
+
+    /// (S4.25 task 2) The current version of `key` in `bucket` at the snapshot timestamp `at`, under the same job
+    /// context and scope a page reads under: its generation and whether it is the key's null version, or `None` when
+    /// the key has no current object there (no head, a delete marker, a cleared head). The default reads nothing and
+    /// refuses.
+    #[allow(clippy::type_complexity)]
+    fn current_at<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        bucket: BucketId,
+        at: nv_stx_metadata::authority::ReadTs,
+        key: &'a [u8],
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = Result<Option<([u8; 16], bool)>, CatalogReadError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let _ = (source, bucket, at, key);
+        Box::pin(async { Err(CatalogReadError::Refused) })
+    }
 }
 
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
@@ -496,6 +542,8 @@ enum LeaseStep {
     },
     /// (S4.24 slice 1) The catalog snapshot's close ([`JobLease::catalog_close`]).
     CatalogClose,
+    /// (S4.25 task 2) A delete proposal against the open snapshot ([`JobLease::propose_delete`]).
+    ProposeDelete(Vec<u8>),
 }
 
 /// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
@@ -507,6 +555,8 @@ enum StepAnswer {
     Ttl(std::time::Duration),
     /// (S4.24 slice 1) A catalog page.
     Page(CatalogPage),
+    /// (S4.25 task 2) A decided proposal.
+    Proposal(nv_stx_extension::broker::job::ProposalAnswer),
 }
 
 /// (S3.4) A step and where its answer goes.
@@ -575,6 +625,16 @@ impl JobLease for ChannelLease {
     fn catalog_close(&self) {
         let _ = self.ask(LeaseStep::CatalogClose);
     }
+
+    fn propose_delete(
+        &self,
+        key: &[u8],
+    ) -> Result<nv_stx_extension::broker::job::ProposalAnswer, ExtError> {
+        match self.ask(LeaseStep::ProposeDelete(key.to_vec()))? {
+            StepAnswer::Proposal(a) => Ok(a),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
+    }
 }
 
 impl FeedLease for ChannelLease {
@@ -611,9 +671,23 @@ struct Snapshot {
     expires: std::time::Instant,
     at: Option<nv_stx_metadata::authority::ReadTs>,
     last: Option<Vec<u8>>,
+    /// (S4.25 sweep) The current version of each row this snapshot's pages served, by key (at most
+    /// [`MAX_SERVED_ROWS`]): what a delete proposal for a served key targets. Dropped with the snapshot; never
+    /// persisted, logged or sent to the worker.
+    served: BTreeMap<Vec<u8>, RowVersion>,
 }
 
 impl Snapshot {
+    /// (S4.25 sweep) Keeps the versions of `page`'s rows, served now; past [`MAX_SERVED_ROWS`] the lowest keys go.
+    fn serve(&mut self, page: &HostPage) {
+        for (row, v) in page.page.rows.iter().zip(&page.versions) {
+            self.served.insert(row.key.clone(), *v);
+        }
+        while self.served.len() > MAX_SERVED_ROWS {
+            self.served.pop_first();
+        }
+    }
+
     /// Whether a scan naming the cursor `after` may read at `now`: the cursor must be the last key this snapshot
     /// answered (SEAM-03 owner's condition C2: never a worker's, or a broker's, choice; else `EXT_HANDLE_INVALID`), and
     /// the snapshot's lease must not have ended (`ERR_SNAPSHOT_EXPIRED`).
@@ -1510,6 +1584,10 @@ impl CommittedFeed {
                             snapshot = None;
                             Ok(StepAnswer::Done)
                         }
+                        // S4.25 task 2: a delete proposal, resolved at the open snapshot and rechecked by the sink
+                        LeaseStep::ProposeDelete(key) => {
+                            self.propose_delete(&job, ev, snapshot.as_ref(), key).await
+                        }
                         LeaseStep::Read { offset, len } => match self.source.as_ref() {
                             None => Err(ExtError::Unsupported),
                             Some(source) => match source.read(job.ctx, ev, offset, len).await {
@@ -1547,6 +1625,118 @@ impl CommittedFeed {
         }
     }
 
+    /// (S4.25 task 2; SEAM-16 §3.12.4 0x000E, §3.15 `MutationProposal::Delete`) A job's proposal to delete `key` of its
+    /// own bucket as its open catalog snapshot sees it. The snapshot must have read a page and be within its lease
+    /// (else `ERR_SNAPSHOT_EXPIRED`), and the job's lease is checked (and renewed) through the coordinator first. The
+    /// version is the event's own for the event's key, or (S4.25 sweep) for another key the one this snapshot's page
+    /// served it at (a key not served: absent; that version no longer current at the delete: absent); the sink
+    /// rechecks and applies the delete of exactly that version. A refusal is answered to the worker; a deferral (the sink's `Retry`, or no
+    /// source context to apply under) is `EXT_DEPENDENCY_UNAVAILABLE`, nothing deleted; no catalog or no sink:
+    /// `EXT_UNSUPPORTED`.
+    async fn propose_delete<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        ev: &CommittedEvent,
+        snapshot: Option<&Snapshot>,
+        key: Vec<u8>,
+    ) -> Result<StepAnswer, ExtError> {
+        use nv_stx_extension::broker::job::ProposalAnswer;
+        use nv_stx_extension_api::publication::{
+            MutationOutcome, MutationProposal, MutationRequest,
+        };
+        let (true, Some(sink)) = (self.catalog.is_some(), self.sink.as_ref()) else {
+            return Err(ExtError::Unsupported);
+        };
+        let Some(snap) = snapshot else {
+            return Err(ExtError::HandleInvalid);
+        };
+        if snap.at.is_none() {
+            return Err(ExtError::SnapshotExpired);
+        }
+        if std::time::Instant::now() >= snap.expires {
+            return Err(ExtError::SnapshotExpired);
+        }
+        // as publish_output: a namespace delivered under an outbox grant has no source context to apply under
+        let Some(ctx) = job.ctx else {
+            tracing::warn!(
+                "object.committed feed: a delete proposal under an outbox grant (no source context); deferred"
+            );
+            return Err(ExtError::DependencyUnavailable);
+        };
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
+            return Err(step_refused(&e));
+        }
+        // HARD RULE (XO, 23 Nov 2026): the target is the event's own version, fixed across redeliveries, never one
+        // resolved afresh at a redelivery's snapshot (that would find a client's later write, or the next version)
+        let sweep = key != ev.key;
+        let (generation, null_version) = if sweep {
+            // (S4.25 sweep, SEAM-03 owner's conditions) another key: only one this snapshot's pages served, at the
+            // version that page read (the delete's transaction requires it still current); a key never served is
+            // absent, nothing deleted, never resolved at the live head
+            match snap.served.get(&key) {
+                Some(v) => (v.generation, v.null_version),
+                None => {
+                    tracing::info!(
+                        "object.committed feed: a job's delete proposal names a key its snapshot did not serve; absent"
+                    );
+                    return Ok(StepAnswer::Proposal(ProposalAnswer::Absent));
+                }
+            }
+        } else {
+            // the version row was absent when the event was read: nothing of it to delete
+            if ev.version_kind == 0 {
+                return Ok(StepAnswer::Proposal(ProposalAnswer::Absent));
+            }
+            (ev.generation, ev.version_kind == 1)
+        };
+        let req = MutationRequest {
+            proposal: MutationProposal::Delete {
+                bucket: ev.bucket_id,
+                key,
+                generation,
+                null_version,
+            },
+            job: JobFence {
+                job: *job.lease.job.as_bytes(),
+                fence: job.lease.fence,
+            },
+            invoker: ev.invoker,
+            grant: output_grant(ev.binding.as_deref()),
+        };
+        match sink.apply_mutation(ctx, &req).await {
+            Ok(MutationOutcome::Applied) => {
+                tracing::info!("object.committed feed: a job's delete proposal applied");
+                Ok(StepAnswer::Proposal(ProposalAnswer::Applied))
+            }
+            Ok(MutationOutcome::Absent) => Ok(StepAnswer::Proposal(ProposalAnswer::Absent)),
+            // (S4.25 sweep) the served version is no longer the key's current one (a client's write since the page):
+            // nothing deleted, and the proposal is absent, never a delete of the newer version
+            Err(PublishFailure::Refused(code))
+                if sweep && code == nv_stx_errors::io::IO_PRECONDITION_FAILED =>
+            {
+                tracing::info!(
+                    "object.committed feed: a job's delete proposal names a version no longer current; absent"
+                );
+                Ok(StepAnswer::Proposal(ProposalAnswer::Absent))
+            }
+            Err(PublishFailure::Fenced) => Err(ExtError::LeaseFenced),
+            Err(PublishFailure::Refused(code)) => {
+                tracing::info!(code = %code, "object.committed feed: a job's delete proposal refused; nothing deleted");
+                Ok(StepAnswer::Proposal(ProposalAnswer::Refused(code_name(
+                    code,
+                ))))
+            }
+            Err(PublishFailure::Retry(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: a job's delete proposal deferred; nothing deleted");
+                Err(ExtError::DependencyUnavailable)
+            }
+        }
+    }
+
     /// (S4.24 slice 1) Opens the job's catalog snapshot: the job's lease is checked (and renewed) through the
     /// coordinator first, then the snapshot's lease is the earlier of SEAM-03's hold (`MAX_SNAPSHOT_HOLD`) and what a
     /// renewal guarantees of the job's lease (`LEASE_MS - RENEW_MIN_MS`), so it never outlives the job's lease. Its
@@ -1572,6 +1762,7 @@ impl CommittedFeed {
             expires: std::time::Instant::now() + ttl,
             at: None,
             last: None,
+            served: BTreeMap::new(),
         });
         Ok(StepAnswer::Ttl(ttl))
     }
@@ -1623,7 +1814,17 @@ impl CommittedFeed {
             )
             .await;
         match page {
-            Ok((at, page)) => {
+            Ok((at, host)) => {
+                // (S4.25 sweep) one version per row, or the page is not served (fail closed: nothing deletable)
+                if host.versions.len() != host.page.rows.len() {
+                    tracing::warn!(
+                        "object.committed feed: a catalog page without one version per row; refused"
+                    );
+                    *snapshot = None;
+                    return Err(ExtError::HandleInvalid);
+                }
+                snap.serve(&host);
+                let page = host.page;
                 snap.at = Some(at);
                 // (S4.24 slice 2) the next page's cursor: the host's resume key when the page ended past its last row
                 // (the broker checks it is after that row), else the last row
@@ -4193,6 +4394,7 @@ mod catalog_step_tests {
             expires: now + Duration::from_secs(10),
             at: None,
             last: Some(b"obj-1".to_vec()),
+            served: BTreeMap::new(),
         };
         // ALLOW
         assert_eq!(snap.check(Some(b"obj-1"), now), Ok(()));
@@ -4207,6 +4409,7 @@ mod catalog_step_tests {
             expires: now + Duration::from_secs(10),
             at: None,
             last: None,
+            served: BTreeMap::new(),
         };
         assert_eq!(fresh.check(None, now), Ok(()));
         assert_eq!(fresh.check(Some(b"a"), now), Err(ExtError::HandleInvalid));

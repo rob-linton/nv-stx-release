@@ -123,6 +123,9 @@ mod cp011;
 // S4.8 task 3: CP-010 compression and decoding of a compressed bucket's records (in default and generic)
 #[cfg(feature = "provider-cp-010")]
 mod cp010;
+// S4.9 slice 1: the keyed CP-009 dedup fingerprint over the data-KMS fingerprint working-key lease (default, generic)
+#[cfg(feature = "provider-cp-009")]
+mod fingerprint_key;
 // S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
 #[cfg(feature = "provider-cp-011")]
@@ -132,6 +135,8 @@ mod stripe_auth;
 #[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
+// S5.10 task 3 (SEAM-09 §3.17): the payload pool bytes gauge, one log line per change
+mod registered_bytes;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;

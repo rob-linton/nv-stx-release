@@ -548,3 +548,7 @@ fn ct_bak_20_t43d_staging_record_reads_only_the_scopes_own_restore() {
     let e = block_on(crate::restore_stage::staging_record(&mem, &s)).unwrap_err();
     assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
 }
+
+// S4.18 T4-3b: Staged → Verified, reusing this module's staging fixtures
+#[path = "restore_verify_tests.rs"]
+mod verify;

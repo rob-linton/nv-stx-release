@@ -557,7 +557,8 @@ with_extensions!(
     proto::BeginOutputValue,
     proto::WriteOutputValue,
     proto::FinishOutputValue,
-    proto::EgressRequestValue
+    proto::EgressRequestValue,
+    proto::ProposeMutationValue
 );
 
 // (S4.24 slice 1) a catalog page: its own map and every entry's

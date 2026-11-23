@@ -23,6 +23,7 @@ pub mod recovery_family;
 pub mod restore;
 pub mod restore_handle;
 pub mod restore_stage;
+pub mod restore_verify;
 pub mod snapshot;
 pub mod verify;
 pub mod wire;

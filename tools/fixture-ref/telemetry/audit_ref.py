@@ -634,6 +634,25 @@ def validate_member(name, m):
         loaded = m.get("loaded_digest", b"")
         need(len(loaded) == 32 or (len(loaded) == 0 and m.get("state") == 12
                                    and m.get("from_digest", b"") == bytes(32)), "details.loaded_digest")
+    elif name == "dep_storage_webhook_file_installed":
+        # CP-001 / S4.23 T2 (b) P1: the destination name, the kind (1 key, 2 trust_anchor), the content's 32-byte digest
+        # and its length (1-65536); never the content
+        common_ok(m.get("common"))
+        nm = m.get("name", "")
+        need(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", nm) is not None, "details.name")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(len(m.get("sha256", b"")) == 32, "details.sha256")
+        need(1 <= m.get("content_len", 0) <= 65536, "details.content_len")
+    elif name == "dep_storage_relaunched":
+        # CP-001 / S4.23 T2 (b) P2: the reason (1 config_applied, 2 launch_failing), the effective generations (to never
+        # below from; equal for 2) and the new storage values' 32-byte digest, empty when not read back and always for
+        # 2; never a value
+        common_ok(m.get("common"))
+        failing = m.get("reason", 0) == 2
+        need(m.get("reason", 0) in (1, 2), "details.reason")
+        fg, tg = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(tg == fg if failing else tg >= fg, "details.to_generation")
+        need(len(m.get("values_sha256", b"")) in ((0,) if failing else (0, 32)), "details.values_sha256")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -840,6 +859,15 @@ def validate_member(name, m):
         need(m.get("staged_batches", 0) >= 1, "details.staged_batches")
         need(len(m.get("stage_chain", b"")) == 32, "details.stage_chain")
         need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+    elif name == "bak_restore_verified":
+        # S4.18 T4-3b: Verified at a stage generation >= 1 over at least one staged row, at most 1,024 buckets; a
+        # system action (no MgtCommon)
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
+        need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+        need(m.get("rows", 0) >= 1, "details.rows")
+        need(m.get("buckets", 0) <= 1024, "details.buckets")
     elif name == "bak_restore_stage_failed":
         # S4.18 T4-3d (nv-stx3's SEAM-18 ruling): a registered generic code, a step of 1 stage, 2 complete, 3 verify
         common_ok(m.get("common"))
@@ -1365,6 +1393,11 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
         need(id16(m.get("node_id", b"")), "details.node_id")
+    elif name == "con_enrollment_key_conflict":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        need(len(m.get("key_spki_sha256", b"")) == 32, "details.key_spki_sha256")
+        s = m.get("source_key", b"")
+        need((len(s), s[:1]) in ((5, b"\x04"), (9, b"\x06")), "details.source_key")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")
@@ -1566,6 +1599,9 @@ RESTORES_VALIDATE, RESTORES_START = 158, 159
 # S4.18 T4-3a: CP-019's completion of a restore's staging (Staging to Staged) under its RestoreStage scope, a T1 record
 # in the completion's own transaction; a system action of the staging writer, action 161
 K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 161
+# S4.18 T4-3b: CP-019's verification of a staged restore (Staged to Verified), a T1 record in the verification's own
+# transaction; a system action of the same staging operation, action 161 reused
+K_BAK_RESTORE_VERIFIED = 0x00090010
 K_BAK_RESTORE_STAGE_FAILED = 0x00090011
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
@@ -1721,6 +1757,14 @@ SYSTEM_UPGRADES_CREATE, SYSTEM_UPGRADES_START = 82, 78
 # action 160 = agent.upgrade.settle (SEAM-17 MGT audit_code, not a route-registry row) from the XO register, 23 Nov 2026
 K_UPGRADE_SETTLED = 0x000A000D
 AGENT_UPGRADE_SETTLE = 160
+# CP-001 / S4.23 T2 (b) P1: a node administrator delivers a storage webhook file; kind 0x000A000E and action 162 =
+# system.config.webhook_files.put from the XO number register, 23 Nov 2026
+K_WEBHOOK_FILE_INSTALLED = 0x000A000E
+SYSTEM_CONFIG_WEBHOOK_FILES_PUT = 162
+# CP-001 / S4.23 T2 (b) P2: the agent relaunches storage after an applied configuration changed its values; kind
+# 0x000A000F and action 163 = agent.storage.relaunch (not a route-registry row) from the XO number register, 23 Nov 2026
+K_STORAGE_RELAUNCHED = 0x000A000F
+AGENT_STORAGE_RELAUNCH = 163
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -1778,6 +1822,7 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+K_ENROLLMENT_KEY_CONFLICT = 0x000B0024  # S5.16: con.enrollment.key_conflict (nv-stx3's grant, 23 November 2026)
 # S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
 K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
@@ -2729,6 +2774,20 @@ def goldens():
         "restore_id": restore_id, "policy_id": policy_id, "stage_generation": 2, "staged_batches": 3,
         "staged_rows": 600, "stage_chain": bytes(range(0xC0, 0xE0)), "plan_digest": bytes(range(0xA0, 0xC0))}}
     g["kind-bak-restore-staged"] = ev
+    # S4.18 T4-3b: CP-019 verifies that staged restore at generation 2 (600 rows; two buckets, 41 versions, 1 MiB): one
+    # T1 record in the verification's own transaction, outbox partition 0; actor the storage kernel (a system action),
+    # target the restore, action 161
+    ev = base(198, K_BAK_RESTORE_VERIFIED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": restore_id},
+              action=RESTORES_STAGE, outcome={"succeeded": {}}, request_id=b"", trace_id=REQ)
+    ev["details"] = {"bak_restore_verified": {
+        "restore_id": restore_id, "policy_id": policy_id, "stage_generation": 2,
+        "plan_digest": bytes(range(0xA0, 0xC0)), "rows": 600, "buckets": 2, "versions": 41,
+        "logical_total_bytes": 1048576}}
+    g["kind-bak-restore-verified"] = ev
     # S4.18 T4-3d (nv-stx3's SEAM-18 ruling, 23 November 2026; case 198 is T4-3b's): the storage kernel read a snapshot
     # part whose SHA-256 is not the verified manifest's at generation 2, after two batches: CP-019 fails the staging in
     # the Failed record's own transaction, one T1 record, outbox partition 0; actor the storage kernel (a system action),
@@ -3189,6 +3248,39 @@ def goldens():
     ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=12)
     ev["details"]["dep_upgrade_settled"].pop("loaded_digest")
     g["dep-upgrade-settled-reverted-bootstrap"] = ev
+    # CP-001 / S4.23 T2 (b) P1: a node.admin session delivers destination hooks' signing key (kind 1, 32 bytes) over
+    # agent.mgmt, in the batch of its host-journal type 0x0045 record; the node as the target, the digest and length
+    # only; then the same destination's trust anchors (kind 2, 1,234 bytes)
+    ev = base(190, K_WEBHOOK_FILE_INSTALLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_CONFIG_WEBHOOK_FILES_PUT, request_id=REQ, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "webhook_file"})
+    ev["details"] = {"dep_storage_webhook_file_installed": {
+        "common": common("system.config.webhook_files.put", origin=1), "name": "hooks", "kind": 1,
+        "sha256": bytes(range(0x20, 0x40)), "content_len": 32}}
+    g["kind-dep-storage-webhook-file-installed"] = ev
+    ev = _copy(g["kind-dep-storage-webhook-file-installed"])
+    ev.update(event_id=eid(191), occurred_unix_ns=T0 + 191)
+    ev["details"]["dep_storage_webhook_file_installed"].update(kind=2, content_len=1234)
+    g["dep-storage-webhook-file-installed-anchor"] = ev
+    # CP-001 / S4.23 T2 (b) P2: the agent itself (the system agent, no request) relaunched storage after an applied
+    # document changed its values: effective generation 3 to 4 and the new values' digest; then (reason 2, q134
+    # self-recovery) the one record of a launch that keeps failing: outcome failed with the DEP code, generation 4 as
+    # both, no digest
+    ev = base(200, K_STORAGE_RELAUNCHED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=AGENT_STORAGE_RELAUNCH,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "storage_launch"})
+    ev["details"] = {"dep_storage_relaunched": {
+        "common": common("agent.storage.relaunch"), "reason": 1, "from_generation": 3, "to_generation": 4,
+        "values_sha256": bytes(range(0x40, 0x60))}}
+    g["kind-dep-storage-relaunched"] = ev
+    ev = _copy(g["kind-dep-storage-relaunched"])
+    ev.update(event_id=eid(201), occurred_unix_ns=T0 + 201,
+              outcome={"failed": {"error_code": "DEP_HELPER_REFUSED"}})
+    ev["details"]["dep_storage_relaunched"].update(reason=2, from_generation=4)
+    ev["details"]["dep_storage_relaunched"].pop("values_sha256")
+    g["dep-storage-relaunched-failing"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3395,6 +3487,19 @@ def goldens():
                   details={"con_dev_session_fault": {"session_id": DEV_SESSION, "op": op, "seq": 3,
                                                      "failpoint": "mgt.journal.after_persist_before_reply",
                                                      "node_id": NODE}})
+        g[name] = ev
+    # S5.16: a pre-authentication create refused because its (node, source) already holds 3 pending requests under
+    # other keys (SEAM-23 §3.4.6; nv-stx3's grant, 23 November 2026): anonymous, the card as target, denied
+    # CON_ENROLLMENT_BUDGET_EXHAUSTED; the source an IPv4 address, then an IPv6 /64
+    for n, name, source_key in (
+            (198, "kind-con-enrollment-key-conflict", SOURCE_V4),
+            (199, "con-enrollment-key-conflict-v6", bytes([6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7]))):
+        ev = base(n, K_ENROLLMENT_KEY_CONFLICT)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}},
+                  action=DEVICE_AUTHORIZATIONS_CREATE, request_id=REQ, claim_class=3, target=dict(device),
+                  outcome={"denied": {"reason": "CON_ENROLLMENT_BUDGET_EXHAUSTED"}},
+                  details={"con_enrollment_key_conflict": {"node_id": NODE, "key_spki_sha256": FINGERPRINT_OTHER,
+                                                           "source_key": source_key}})
         g[name] = ev
     # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
     # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
@@ -3799,7 +3904,8 @@ def refusals(g):
     # stream's a node (exactly one of node_id and console_id)
     mutate("refuse-kind-on-stream-outside-its-set", "kind-mgt-session-created", "Invalid(stream.stream_kind)",
            lambda e: e["stream"].update(stream_kind=5))
-    mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
+    # (S5.16 task 5: con.binding.revoked is also a node kind, so the console-only con.binding.admin_removed is used)
+    mutate("refuse-console-kind-on-j1", "kind-con-binding-admin-removed", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
     mutate("refuse-dev-session-invalidated-mode-5", "kind-con-dev-session-invalidated",
@@ -3918,6 +4024,41 @@ def refusals(g):
            settled_without_loaded(12, ARTIFACT))
     mutate("refuse-upgrade-settled-superseded-loaded-missing-zero-from", settled, "Invalid(details.loaded_digest)",
            settled_without_loaded(13, bytes(32)))
+    # CP-001 / S4.23 T2 (b) P1: the webhook file's name grammar, kind, 32-byte digest and 1-65536 length
+    wh, wm = "kind-dep-storage-webhook-file-installed", "dep_storage_webhook_file_installed"
+    mutate("refuse-webhook-file-no-common", wh, "Missing(details.common)",
+           lambda e: e["details"][wm].pop("common"))
+    mutate("refuse-webhook-file-name-slash", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].update(name="a/b"))
+    mutate("refuse-webhook-file-name-dotdot", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].update(name=".."))
+    mutate("refuse-webhook-file-name-missing", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].pop("name"))
+    mutate("refuse-webhook-file-kind-3", wh, "Invalid(details.kind)",
+           lambda e: e["details"][wm].update(kind=3))
+    mutate("refuse-webhook-file-sha-31", wh, "Invalid(details.sha256)",
+           lambda e: e["details"][wm].update(sha256=bytes(31)))
+    mutate("refuse-webhook-file-len-0", wh, "Invalid(details.content_len)",
+           lambda e: e["details"][wm].pop("content_len"))
+    mutate("refuse-webhook-file-len-65537", wh, "Invalid(details.content_len)",
+           lambda e: e["details"][wm].update(content_len=65537))
+    # CP-001 / S4.23 T2 (b) P2: the relaunch's reason, generations and digest length
+    rl, rm = "kind-dep-storage-relaunched", "dep_storage_relaunched"
+    mutate("refuse-storage-relaunched-no-common", rl, "Missing(details.common)",
+           lambda e: e["details"][rm].pop("common"))
+    mutate("refuse-storage-relaunched-reason-0", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].pop("reason"))
+    mutate("refuse-storage-relaunched-reason-3", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].update(reason=3))
+    mutate("refuse-storage-relaunched-generation-back", rl, "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(from_generation=5))
+    mutate("refuse-storage-relaunched-sha-31", rl, "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(31)))
+    # a failing launch (reason 2) installed nothing: one generation, no digest
+    mutate("refuse-storage-relaunched-failing-moved", "dep-storage-relaunched-failing", "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(to_generation=5))
+    mutate("refuse-storage-relaunched-failing-sha", "dep-storage-relaunched-failing", "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(32)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
@@ -4120,6 +4261,20 @@ def refusals(g):
             ("fault-failpoint-long", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
              "a" * 64 + "." + "b" * 62 + ".c"),
             ("fault-node-zero", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "node_id",
+             bytes(16)),
+            ("key-conflict-spki-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b"\x01" * 31),
+            ("key-conflict-spki-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b""),
+            ("key-conflict-source-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 192, 0, 2])),
+            ("key-conflict-source-v4-tag-on-v6-length", "con-enrollment-key-conflict-v6", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7])),
+            ("key-conflict-source-v6-tag-on-v4-length", "kind-con-enrollment-key-conflict",
+             "con_enrollment_key_conflict", "source_key", bytes([6, 192, 0, 2, 7])),
+            ("key-conflict-source-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", b""),
+            ("key-conflict-node-zero", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict", "node_id",
              bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))

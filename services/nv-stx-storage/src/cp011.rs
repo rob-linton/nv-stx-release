@@ -25,10 +25,12 @@
 //!
 //! Not claimed here: SEAM-15 OD-KEY-23 (the AES key schedule aws-lc-rs builds lives in its own heap, outside the locked
 //! arena); the KMS calls block the PUT's ingest thread and the GET's verify worker (one `IssueDekBatch` per up to 256
-//! records, one `UnwrapDeks` per record). Multipart and COPY of an encrypted bucket never reach this module: the lb
-//! refuses CreateMultipartUpload on an encrypted bucket (`nv-stx-lb` `pipeline/mod.rs`) and every CopyObject and
-//! UploadPartCopy with an encrypted source or destination (`pipeline/copy.rs` `refuse_encrypted`, interim until a
-//! re-seal copy exists), each `ERR_UNSUPPORTED`; storage refuses an UploadPart into one ([`sealer_for`]).
+//! records, one `UnwrapDeks` per record). Multipart of an encrypted bucket never reaches this module: the lb refuses
+//! CreateMultipartUpload on an encrypted bucket (`nv-stx-lb` `pipeline/mod.rs`) and every UploadPartCopy with an
+//! encrypted source or destination (`pipeline/copy.rs` `refuse_encrypted`), each `ERR_UNSUPPORTED`; storage refuses an
+//! UploadPart into one ([`sealer_for`]). (S4.10d) A CopyObject into an encrypted bucket is a plain PUT here: its write
+//! arrives as any PutObject's and is sealed by [`sealer_for`] under the destination bucket's BEP; the lb still refuses
+//! an encrypted source into an unencrypted destination.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -255,6 +257,22 @@ impl KeyImportSink for UnboundSink {
     }
 }
 
+/// (S4.10b2-2; nv-stx7's SEAM-15 ruling Q2 (c)) The KMS's refusal of one PUT's `IssueDekBatch`: the security domain the
+/// batch asked for, the `KeyStatus` and the SEAM-20 code the KMS answered. Never key material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IssueRefusal {
+    /// The bucket's key domain (its SecurityDomainId).
+    pub(crate) security_domain: nv_stx_types::id::SecurityDomainId,
+    /// The KMS's `KeyStatus`.
+    pub(crate) status: KeyStatus,
+    /// The KMS's `ErrorStatus` code (0: none).
+    pub(crate) error_code: u32,
+}
+
+/// (S4.10b2-2) Where a sealer leaves its [`IssueRefusal`] for the PUT's caller, which reads the registration after the
+/// PUT failed ([`report_issue_refusal`]): the sealer holds no metadata store.
+pub(crate) type IssueRefusalNote = std::sync::Arc<std::sync::Mutex<Option<IssueRefusal>>>;
+
 /// Seals one PUT's records (module doc, PUT). One per session; its batch serves the session's records in order.
 pub(crate) struct Cp011Sealer {
     keys: KeyProviderHandle,
@@ -265,6 +283,8 @@ pub(crate) struct Cp011Sealer {
     batch: Option<DekBatch>,
     rng: SystemRandom,
     aad: Vec<u8>,
+    /// (S4.10b2-2) The KMS's refusal of this PUT's `IssueDekBatch`, if it refused one.
+    refused: IssueRefusalNote,
 }
 
 impl core::fmt::Debug for Cp011Sealer {
@@ -297,7 +317,13 @@ impl Cp011Sealer {
             batch: None,
             rng: SystemRandom::new(),
             aad: Vec::with_capacity(256),
+            refused: IssueRefusalNote::default(),
         })
+    }
+
+    /// (S4.10b2-2) The note this sealer leaves a refused `IssueDekBatch` in, for the PUT's caller.
+    pub(crate) fn refusal_note(&self) -> IssueRefusalNote {
+        std::sync::Arc::clone(&self.refused)
     }
 
     /// The next record's DEK and envelope, from the current batch or a new one.
@@ -329,6 +355,18 @@ impl Cp011Sealer {
             .map_err(|e| {
                 let refusal = key_refusal(&e);
                 note_refusal(self.domain.scope(), "IssueDekBatch", &e, &refusal);
+                // (S4.10b2-2) a KMS refusal (never a transport failure) is left for the caller's registration check
+                if let ClientError::Refused {
+                    status, error_code, ..
+                } = &e
+                    && let Ok(mut n) = self.refused.lock()
+                {
+                    *n = Some(IssueRefusal {
+                        security_domain: self.enc.security_domain,
+                        status: *status,
+                        error_code: *error_code,
+                    });
+                }
                 refusal
             })?;
         let b = self.batch.insert(batch);
@@ -642,6 +680,79 @@ pub(crate) fn sealer_for(
     }
     let records = declared_len.div_ceil(record_size.max(1)).max(1);
     Cp011Sealer::new(keys.clone(), ctx, records).map(Some)
+}
+
+/// (S4.10b2-2) The revision of `ctx`'s namespace's SecurityDomainRegistration `0xC3` row for `security_domain` (its
+/// body's `revision`), `None` when there is none: one point get under the request's own object-io scope, which the
+/// gate admits (an unrestricted purpose keeps its `0xC3` point get) and which never writes.
+///
+/// # Errors
+/// The scope's or the store's refusal.
+pub(crate) async fn registration_revision<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    security_domain: nv_stx_types::id::SecurityDomainId,
+) -> Result<Option<u64>, NvStxError> {
+    use nv_stx_metadata::authority::{GuardedTxn, SecurityDomainRegistrationKey, TxnOptions};
+    use nv_stx_metadata::records::security_domain_registration::SecurityDomainRegistration;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = txn
+        .get::<SecurityDomainRegistration>(&SecurityDomainRegistrationKey { security_domain })
+        .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    Ok(read?.map(|v| v.record.revision))
+}
+
+/// (S4.10b2-2; nv-stx7's SEAM-15 ruling Q2 (c)) After a PUT failed on the KMS's refusal `r` of its `IssueDekBatch`:
+/// an ERROR when the refused security domain HAS a registration (`revision`, [`registration_revision`]), since the
+/// namespace recorded a key domain the KMS does not honour (a forged or stale record shows here). Nothing for an
+/// unregistered domain (the expected refusal) and a WARN when the record could not be read. Rate-bounded per process
+/// ([`crate::exec::WarnGate`]); names the namespace, the security domain, the record's revision, the KMS status and the
+/// PUT's answer status, never key material (SEAM-15 INV-KEY-27).
+pub(crate) fn report_issue_refusal(
+    r: &IssueRefusal,
+    scope: &nv_stx_types::scope::NamespaceScope,
+    revision: Result<Option<u64>, ErrorCode>,
+    status: nv_stx_rpc::status::RpcStatus,
+) {
+    static GATE: crate::exec::WarnGate = crate::exec::WarnGate::new();
+    match revision {
+        Ok(None) => {}
+        Ok(Some(revision)) => {
+            if let Some((total, suppressed)) = GATE.tick() {
+                // SEAM-15 INV-KEY-27: ids, revision and statuses only, never a key byte
+                tracing::error!(
+                    site = "cp011.issue_dek_batch",
+                    namespace = %scope.namespace.to_text(),
+                    security_domain = %r.security_domain.to_text(),
+                    record_revision = revision,
+                    kms_status = r.status.name(),
+                    kms_error_code = r.error_code,
+                    status = status.name(),
+                    refused_total = total,
+                    suppressed,
+                    "storage: CP-011: the KMS refused IssueDekBatch for a security domain this namespace registered"
+                );
+            }
+        }
+        Err(code) => {
+            if let Some((total, suppressed)) = GATE.tick() {
+                tracing::warn!(
+                    site = "cp011.issue_dek_batch",
+                    err.code = %code,
+                    security_domain = %r.security_domain.to_text(),
+                    kms_status = r.status.name(),
+                    refused_total = total,
+                    suppressed,
+                    "storage: CP-011: IssueDekBatch refused; the domain's registration could not be read"
+                );
+            }
+        }
+    }
 }
 
 /// What one [`rewrap_object`] did, by count (key material is never counted, logged or returned).

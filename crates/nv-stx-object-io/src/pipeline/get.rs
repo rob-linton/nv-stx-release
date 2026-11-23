@@ -77,12 +77,14 @@ use nv_stx_kernel::resources::buffers::{
 };
 use nv_stx_metadata::authority::{
     ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ObjectTagsKey, ReadSnapshot,
-    RecordDirectoryKey, ScopePurpose, ScopedRange, VersionReleaseRowKey,
+    RecordDirectoryKey, RecordOwnerKey, RecordPinKey, ScopePurpose, ScopedRange,
+    VersionReleaseRowKey, Versioned,
 };
+use nv_stx_metadata::record_pins::record_entry_key;
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, RecordDirectoryEntry, SupersedingEnvelope,
+    ManifestPageBody, PinKind, RecordDirectoryEntry, RecordOwner, RecordPin, SupersedingEnvelope,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
@@ -500,6 +502,75 @@ fn md(e: NvStxError) -> GetError {
     } else {
         GetError::Metadata(e)
     }
+}
+
+/// (S4.9 slice 1) Fills each `None` of `entries` (the directory misses of `records`, in order, under the reader's own
+/// object) whose record a dedup PUT of another key in the same bucket owns: its RecordOwner `0x2B` row names that
+/// key, and the owner's entry is used only when this version holds its version pin on the record (RecordPin `0x23`
+/// `(record, Version, generation)`). Every read is of this GET's snapshot. Any other miss stays `None`, the normal
+/// directory-miss answer.
+async fn reused_entries<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    req: &GetRequest,
+    records: &[RecordId],
+    generation: &InternalGenerationId,
+    entries: &mut [Option<Versioned<RecordDirectoryEntry>>],
+) -> Result<(), GetError> {
+    let missing: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].is_none())
+        .collect();
+    let mut owner_keys = Vec::with_capacity(missing.len());
+    for &i in &missing {
+        let record = *records.get(i).ok_or(GetError::Internal)?;
+        owner_keys.push(RecordOwnerKey { record });
+    }
+    // SEAM-05 INV-IO-28: the owner rows, entries and pins are read in the snapshot the version was resolved in
+    let owners = snap
+        .get_many::<RecordOwner>(&owner_keys)
+        .await
+        .map_err(md)?;
+    if owners.len() != missing.len() {
+        return Err(GetError::Internal);
+    }
+    let mut found = Vec::new();
+    for ((&i, owner_key), owner) in missing.iter().zip(&owner_keys).zip(owners) {
+        let Some(owner) = owner else { continue };
+        let key = record_entry_key(&owner.record, owner_key.record).map_err(md)?;
+        // SEAM-05 INV-IO-14: slice 1 reuses within one bucket only, so an owner in another bucket is never followed
+        // (the snapshot's scope already confines every read to the reader's namespace)
+        if key.bucket != req.bucket || key.key == req.key {
+            continue;
+        }
+        let pin = RecordPinKey {
+            record: owner_key.record,
+            kind: PinKind::Version,
+            holder: *generation.as_bytes(),
+        };
+        found.push((i, key, pin));
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let dir_keys: Vec<RecordDirectoryKey> = found.iter().map(|(_, k, _)| k.clone()).collect();
+    let pin_keys: Vec<RecordPinKey> = found.iter().map(|&(_, _, p)| p).collect();
+    let owned = snap
+        .get_many::<RecordDirectoryEntry>(&dir_keys)
+        .await
+        .map_err(md)?;
+    let pins = snap.get_many::<RecordPin>(&pin_keys).await.map_err(md)?;
+    if owned.len() != found.len() || pins.len() != found.len() {
+        return Err(GetError::Internal);
+    }
+    for ((i, _, _), (entry, pin)) in found.into_iter().zip(owned.into_iter().zip(pins)) {
+        // SEAM-05 INV-IO-14: another key's record is read only by a version that holds its pin on it; without the pin
+        // the answer is the normal directory miss, never the owner's bytes
+        if let (Some(entry), Some(_)) = (entry, pin)
+            && let Some(slot) = entries.get_mut(i)
+        {
+            *slot = Some(entry);
+        }
+    }
+    Ok(())
 }
 
 /// What a record read must match, taken from the committed RecordDirectoryEntry only. Its fields are private and
@@ -1732,10 +1803,18 @@ pub struct GetEngine<M> {
     /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
     /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
     coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the erasure-coded records this engine planned with no parity coder
+    /// ([`GetEngine::uncoded_stripe_records`]); the first is logged at ERROR, so a node that holds stripes and loaded no
+    /// decoder is never silent.
+    uncoded: AtomicU64,
     /// S4.12b R1a: the host's repair queue ([`GetEngine::set_repair_queue`]); a degraded GET whose data member's own
     /// read failed offers the rebuilt member to it. Without one nothing is offered.
     #[cfg(feature = "ec-provisional")]
     repair: std::sync::OnceLock<Arc<super::repair::RepairQueue>>,
+    /// S4.32 S4f: the host's C4 `FetchSource` client ([`GetEngine::set_member_fetcher`]); a stripe member placed on a
+    /// peer node is fetched through it. Without one such a member is unavailable here, as before.
+    #[cfg(feature = "ec-provisional")]
+    fetcher: std::sync::OnceLock<Arc<dyn super::ec_fetch::MemberFetcher>>,
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
@@ -1970,13 +2049,23 @@ impl<M: SnapshotSource> GetEngine<M> {
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
+            uncoded: AtomicU64::new(0),
             #[cfg(feature = "ec-provisional")]
             repair: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            fetcher: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
             codec: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
             descriptor_auth: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.32 S4f: injects the host's C4 `FetchSource` client, through which a GET fetches a stripe member placed on a
+    /// peer node (and decodes from the stripe when no placement of it answers). Set once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_member_fetcher(&self, fetcher: Arc<dyn super::ec_fetch::MemberFetcher>) -> bool {
+        self.fetcher.set(fetcher).is_ok()
     }
 
     /// S4.12b R1a: injects the queue a degraded GET offers a lost data member's rebuilt bytes to (the host drains it in
@@ -1990,6 +2079,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the erasure-coded records this engine has planned a read of with no parity
+    /// coder injected. Such a record is read as a plain one when its own read succeeds; a lost one fails its read, never
+    /// rebuilt and never wrong bytes.
+    pub fn uncoded_stripe_records(&self) -> u64 {
+        self.uncoded.load(Ordering::Relaxed)
     }
 
     /// S4.12b C2: injects the manifest-auth authenticator every GET checks a sealed stripe's descriptor tag with. Set
@@ -2305,6 +2401,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             &plan.reads,
             &degraded,
             &plan.meta.generation,
+            self.fetcher.get(),
         )?;
         let mut session = GetSession {
             meta: plan.meta,
@@ -2933,12 +3030,17 @@ impl<M: SnapshotSource> GetEngine<M> {
                 record,
             })
             .collect();
-        let entries = snap
+        let mut entries = snap
             .get_many::<RecordDirectoryEntry>(&keys)
             .await
             .map_err(md)?;
         if entries.len() != touched.len() {
             return Err(GetError::Internal);
+        }
+        // S4.9 slice 1: only a miss reads further (a version whose every entry is under its own key reads nothing more)
+        if entries.iter().any(Option::is_none) {
+            let records: Vec<RecordId> = touched.iter().map(|&(_, _, _, r)| r).collect();
+            reused_entries(snap, req, &records, generation, &mut entries).await?;
         }
         #[cfg(feature = "ec-provisional")]
         // S4.12b C3: borrowed from the engine, so a plan clones no authenticator
@@ -2963,6 +3065,18 @@ impl<M: SnapshotSource> GetEngine<M> {
             };
             self.plan_record(leaf, record, &entry, superseding, a, b, reads)
                 .map_err(at_leaf)?;
+            // SEAM-04 OD-PF-14: ruling (b), an erasure-coded member read with no decoder is never silent (ERROR once
+            // per engine); its read goes on as a plain record's, and a lost one fails as before
+            if entry.stripe.is_some()
+                && self.coder.get().is_none()
+                && self.uncoded.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                tracing::error!(
+                    record = ?record,
+                    "io.get: an erasure-coded record is read with no parity coder: a lost member of its stripe cannot \
+                     be rebuilt (the host loaded no decoder; SEAM-04 OD-PF-14 (b))"
+                );
+            }
             // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
             // S4.12b C1: a sealed record's stripe is a sealed stripe (sealed data members, kind-3 parity with escrow)
             #[cfg(feature = "ec-provisional")]

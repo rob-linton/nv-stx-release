@@ -1029,6 +1029,14 @@ pub(crate) struct DerivedSink<G> {
     /// invoking principal's product decision uses them; `None` admits none, so an output in a namespace that selects a
     /// provider is refused (never decided owner-only).
     pub(crate) authz: Option<AuthzProviders>,
+    /// (S4.25 task 2) The node's metering switch: a job's version delete frees the removed bytes from the metered
+    /// counter as this host's DELETE does (`DeleteRequest::metered`).
+    pub(crate) metered: bool,
+    /// (S4.25 task 2; SEAM-06, OD-LK-25) The qualified time a job's version delete judges a retention at:
+    /// [`product_retention_time`] (`None`, unqualified) in every product build, so a version with a retention is never
+    /// deleted by a job until storage's retention time is decided; tests inject one.
+    pub(crate) retention_time:
+        fn() -> Option<nv_stx_object_io::pipeline::versioning::QualifiedTime>,
     /// (S3.5 key-on item 7) Test seam: awaited after the owner read and its decision, before the publication
     /// transaction begins (the revoke-between e2e); `None` in every other build and test.
     #[cfg(test)]
@@ -1074,7 +1082,15 @@ pub(super) fn job_extension(
     host: &ExtensionRef,
     p: &DerivedOutputProposal,
 ) -> Result<ExtensionRef, PublishFailure> {
-    match p.grant {
+    job_extension_of(host, p.grant)
+}
+
+/// [`job_extension`] of a job whose grant pointer comes from `grant` (S4.25 task 2: a proposal's, as an output's).
+pub(super) fn job_extension_of(
+    host: &ExtensionRef,
+    grant: OutputGrant,
+) -> Result<ExtensionRef, PublishFailure> {
+    match grant {
         OutputGrant::Binding {
             binding,
             release_digest,
@@ -1533,6 +1549,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             metering_event_id: None,
             release: None,
             held_marker: false,
+            dedup: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),
@@ -1579,7 +1596,25 @@ impl<G: GuardStandIns + Send + Sync + 'static> PublicationSink for DerivedSink<G
     ) -> PublishFuture<'a> {
         Box::pin(self.publish(ctx, p))
     }
+
+    // SEAM-16 INV-EXT-26: (S4.25 task 2) a job's mutation proposal is rechecked and applied here only
+    fn apply_mutation<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        m: &'a nv_stx_extension_api::publication::MutationRequest,
+    ) -> nv_stx_extension_api::publication::MutationFuture<'a> {
+        Box::pin(self.apply_delete(ctx, m))
+    }
 }
+
+/// (S4.25 task 2; SEAM-06, OD-LK-25) A product build's retention time for a job's version delete: storage's retention
+/// time is not decided yet, so always unqualified (as `product_retention_now`), never the system clock.
+pub(crate) fn product_retention_time()
+-> Option<nv_stx_object_io::pipeline::versioning::QualifiedTime> {
+    None
+}
+
+mod job_delete;
 
 #[cfg(test)]
 pub(crate) mod tests;

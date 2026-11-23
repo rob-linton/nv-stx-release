@@ -48,6 +48,9 @@ fn planned() -> RestoreRecord {
         stage_chain: Vec::new(),
         last_batch_digest: Vec::new(),
         discard_pending: false,
+        restored_levels: Vec::new(),
+        reservation_id: Vec::new(),
+        reserve_estimate: None,
     }
 }
 
@@ -234,7 +237,7 @@ fn t41_restore_record_v1_rules_are_refused() {
             },
         ),
         (
-            "Verified (a later slice's)",
+            "Verified with nothing staged",
             RestoreRecord {
                 state: RestoreRecordState::Verified as i32,
                 stage_generation: 1,
@@ -372,13 +375,10 @@ fn t42_validated_and_staging_are_stored() {
     }
     assert!(RestoreRecordState::Validated.stored_in_v1());
     assert!(RestoreRecordState::Staging.stored_in_v1());
-    // (S4.18 T4-3a) Staged is stored; Verified, Promoting and Completed still arrive with their slices
+    // (S4.18 T4-3a) Staged is stored, (T4-3b) and Verified; Promoting and Completed still arrive with their slices
     assert!(RestoreRecordState::Staged.stored_in_v1());
-    for later in [
-        RestoreRecordState::Verified,
-        RestoreRecordState::Promoting,
-        RestoreRecordState::Completed,
-    ] {
+    assert!(RestoreRecordState::Verified.stored_in_v1());
+    for later in [RestoreRecordState::Promoting, RestoreRecordState::Completed] {
         assert!(!later.stored_in_v1(), "{later:?}");
         assert!(
             encode_body(&RestoreRecord {
@@ -520,6 +520,141 @@ fn t43a_cursor_rules_are_enforced() {
     }
 }
 
+fn level(b: u8, bytes: u64, versions: u64) -> RestoredLevelBody {
+    RestoredLevelBody {
+        bucket_id: vec![b; 16],
+        logical_total_bytes: bytes,
+        versions,
+    }
+}
+
+fn verified_with(levels: Vec<RestoredLevelBody>) -> RestoreRecord {
+    RestoreRecord {
+        state: RestoreRecordState::Verified as i32,
+        restored_levels: levels,
+        ..staged_with(2)
+    }
+}
+
+/// S4.18 T4-3b ALLOW: Verified round-trips with no, one and 1,024 levels; the levels survive an abort or a failure.
+#[test]
+fn t43b_verified_and_levels_stored() {
+    round_trip(&verified_with(Vec::new()));
+    round_trip(&verified_with(vec![level(1, 123, 3), level(2, 0, 0)]));
+    let full: Vec<RestoredLevelBody> = (0..MAX_RESTORED_LEVELS)
+        .map(|i| {
+            let mut b = vec![0xB0; 16];
+            b[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+            RestoredLevelBody {
+                bucket_id: b,
+                logical_total_bytes: u64::MAX,
+                versions: u64::MAX,
+            }
+        })
+        .collect();
+    let big = verified_with(full);
+    round_trip(&big);
+    assert!(encode_body(&big).unwrap().len() < crate::value::MAX_VALUE_LEN - 4096);
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        discard_pending: true,
+        ..verified_with(vec![level(1, 5, 1)])
+    });
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Failed as i32,
+        failure_code: "BAK_REPOSITORY_INTEGRITY".to_owned(),
+        discard_pending: true,
+        ..verified_with(vec![level(1, 5, 1)])
+    });
+}
+
+/// S4.18 T4-3b DENY: levels before Verified, unsorted, duplicate, zero or short bucket IDs, more than 1,024 levels,
+/// and a Verified record at generation 0, without a cursor or owing a discard are refused.
+#[test]
+fn t43b_levels_rules_refused() {
+    let over: Vec<RestoredLevelBody> = (0..=MAX_RESTORED_LEVELS)
+        .map(|i| {
+            let mut b = vec![0xB0; 16];
+            b[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+            RestoredLevelBody {
+                bucket_id: b,
+                ..RestoredLevelBody::default()
+            }
+        })
+        .collect();
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "levels while staged",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..staged_with(1)
+            },
+        ),
+        (
+            "levels while staging",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..staging_with(1)
+            },
+        ),
+        (
+            "levels while planned",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..planned()
+            },
+        ),
+        (
+            "unsorted",
+            verified_with(vec![level(2, 0, 0), level(1, 0, 0)]),
+        ),
+        (
+            "duplicate",
+            verified_with(vec![level(1, 0, 0), level(1, 0, 0)]),
+        ),
+        ("zero bucket", verified_with(vec![level(0, 0, 0)])),
+        (
+            "short bucket",
+            verified_with(vec![RestoredLevelBody {
+                bucket_id: vec![1; 15],
+                ..RestoredLevelBody::default()
+            }]),
+        ),
+        ("over 1,024", verified_with(over)),
+        (
+            "verified at generation 0",
+            RestoreRecord {
+                stage_generation: 0,
+                ..verified_with(Vec::new())
+            },
+        ),
+        (
+            "verified with nothing staged",
+            RestoreRecord {
+                state: RestoreRecordState::Verified as i32,
+                ..staged_with(0)
+            },
+        ),
+        (
+            "verified owing a discard",
+            RestoreRecord {
+                discard_pending: true,
+                ..verified_with(Vec::new())
+            },
+        ),
+        (
+            "verified without its plan digest",
+            RestoreRecord {
+                plan_digest: Vec::new(),
+                ..verified_with(Vec::new())
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
 /// S4.18 T4-2 DENY: Staging at generation 0, Validated or Planned at a non-zero generation, and Validated or Staging
 /// without the plan's checkpoint, manifest digest or plan digest are refused.
 #[test]
@@ -587,4 +722,134 @@ fn t42_stage_generation_and_planned_fields_are_enforced() {
     for (what, r) in cases {
         assert!(encode_body(&r).is_err(), "{what}");
     }
+}
+
+/// S4.18 T4-3e ALLOW: field 30 round-trips on every state from Staging on (held, or kept after a fail or abort), and its
+/// absence still decodes (a restore that reserved nothing, or one written before field 30).
+#[test]
+fn t43e_reservation_id_stored_from_staging_on() {
+    let held = |r: RestoreRecord| RestoreRecord {
+        reservation_id: vec![0x12; 16],
+        ..r
+    };
+    round_trip(&held(staging_with(0)));
+    round_trip(&held(staged_with(1)));
+    round_trip(&held(verified_with(vec![level(1, 5, 1)])));
+    round_trip(&held(RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        ..staging_with(0)
+    }));
+    round_trip(&staging_with(0));
+    // a v1 body with no field 30 decodes as empty: the field is additive (the wire tag 30 is simply absent)
+    let mut body = Vec::new();
+    staging_with(0).encode_body(&mut body).unwrap();
+    assert!(!body.windows(2).any(|w| w == [0xF2, 0x01]), "no tag 30");
+    assert!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reservation_id
+            .is_empty()
+    );
+}
+
+/// S4.18 T4-3e DENY: field 30 before Staging, short, long or all zero is refused.
+#[test]
+fn t43e_reservation_id_rules_refused() {
+    let validated = RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "planned",
+            RestoreRecord {
+                reservation_id: vec![0x12; 16],
+                ..planned()
+            },
+        ),
+        (
+            "validated",
+            RestoreRecord {
+                reservation_id: vec![0x12; 16],
+                ..validated
+            },
+        ),
+        (
+            "short",
+            RestoreRecord {
+                reservation_id: vec![0x12; 15],
+                ..staging_with(0)
+            },
+        ),
+        (
+            "long",
+            RestoreRecord {
+                reservation_id: vec![0x12; 17],
+                ..staging_with(0)
+            },
+        ),
+        (
+            "all zero",
+            RestoreRecord {
+                reservation_id: vec![0; 16],
+                ..staging_with(0)
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
+/// S4.18 T4-3f ALLOW: field 31 round-trips with the plan on every planned state, an explicit 0 (a plan whose inventory
+/// lists no records) stays present, and a body written before field 31 decodes as absent (its start is refused).
+#[test]
+fn t43f_reserve_estimate_stored() {
+    let with = |e: u64, r: RestoreRecord| RestoreRecord {
+        reserve_estimate: Some(e),
+        ..r
+    };
+    round_trip(&with(4096, planned()));
+    round_trip(&with(
+        4096,
+        RestoreRecord {
+            state: RestoreRecordState::Validated as i32,
+            ..planned()
+        },
+    ));
+    round_trip(&with(60, staging_with(0)));
+    round_trip(&with(60, staged_with(1)));
+    round_trip(&with(60, verified_with(vec![level(1, 5, 1)])));
+    // an explicit 0 is kept present, distinct from absent (the empty restore vs the old shape)
+    let zero = with(0, planned());
+    round_trip(&zero);
+    let mut body = Vec::new();
+    zero.encode_body(&mut body).unwrap();
+    assert_eq!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        Some(0)
+    );
+    // a v1 body with no field 31 decodes as absent: the field is additive
+    let mut old = Vec::new();
+    planned().encode_body(&mut old).unwrap();
+    assert!(!old.windows(2).any(|w| w == [0xF8, 0x01]), "no tag 31");
+    assert_eq!(
+        RestoreRecord::decode_body(&old, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        None
+    );
+}
+
+/// S4.18 T4-3f DENY: field 31 on a record that recorded no plan (a planning failure) is refused.
+#[test]
+fn t43f_reserve_estimate_without_a_plan_refused() {
+    let r = RestoreRecord {
+        reserve_estimate: Some(0),
+        ..failed()
+    };
+    assert!(encode_body(&r).is_err());
+    assert!(encode_body(&failed()).is_ok());
 }
