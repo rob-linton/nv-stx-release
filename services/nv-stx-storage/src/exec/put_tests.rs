@@ -3449,7 +3449,10 @@ mod bed_rerun {
                 &failure.error,
                 nv_stx_errors::map::s3::S3Resource::Object,
             );
-            assert_eq!(s3.http, 403, "a concealed deny, never a success or a retryable 503");
+            assert_eq!(
+                s3.http, 403,
+                "a concealed deny, never a success or a retryable 503"
+            );
             assert_eq!(published, 0, "no version published");
             assert!(written.is_empty(), "a record was written: {written:?}");
             // ALLOW: the namespace's own BEP is granted; committed once, its record sealed
