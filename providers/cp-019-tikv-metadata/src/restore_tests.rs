@@ -159,6 +159,8 @@ fn planned(r: u8) -> RestoreRecord {
         discard_pending: false,
         restored_levels: Vec::new(),
         reservation_id: Vec::new(),
+        // (S4.18 T4-3f) the plan's estimate, recorded with it
+        reserve_estimate: Some(4096),
     }
 }
 
@@ -171,6 +173,7 @@ fn failed(r: u8) -> RestoreRecord {
         manifest_digest: Vec::new(),
         plan_digest: Vec::new(),
         base_seq: 0,
+        reserve_estimate: None,
         dependencies: Some(RestoreDependenciesBody {
             unsupported_schemas: vec!["checkpoint kind incremental".into()],
             ..RestoreDependenciesBody::default()
@@ -612,13 +615,12 @@ fn started(
     fp: u64,
     seen: &Mutex<Vec<StartedFacts>>,
 ) -> Result<RestoreWritten, MdError> {
-    started_with(mem, s, r, fp, &reserve(4096), seen)
+    started_with(mem, s, r, fp, &reserve(), seen)
 }
 
-/// (S4.18 T4-3e) What a start reserves: `estimate` under the fresh reservation ID `0x5E…`.
-fn reserve(estimate: u64) -> crate::restore_quota::RestoreReserve {
+/// (S4.18 T4-3e) The fresh reservation ID `0x5E…` a start reserves under; (T4-3f) the estimate is the record's.
+fn reserve() -> crate::restore_quota::RestoreReserve {
     crate::restore_quota::RestoreReserve {
-        estimate,
         reservation: nv_stx_types::id::ReservationId::from_bytes([0x5E; 16]).unwrap(),
     }
 }
@@ -665,9 +667,18 @@ fn fence_check(mem: &Mem, s: &MetadataScope, r: u8, g: u64) -> Result<(), MdErro
 
 /// A created and validated restore `r` in namespace [`A`].
 fn validated_restore(r: u8) -> (Mem, MetadataScope) {
+    validated_restore_with(r, Some(4096))
+}
+
+/// (S4.18 T4-3f) As [`validated_restore`], its plan recording `estimate` (field 31; `None`: a record written before it).
+fn validated_restore_with(r: u8, estimate: Option<u64>) -> (Mem, MetadataScope) {
     let mem = seeded(A);
     let s = rscope(A);
-    created(&mem, &s, planned(r), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let record = RestoreRecord {
+        reserve_estimate: estimate,
+        ..planned(r)
+    };
+    created(&mem, &s, record, 1, 0x11, &Mutex::new(Vec::new())).unwrap();
     validated(&mem, &s, r, 2, &Mutex::new(Vec::new())).unwrap();
     (mem, s)
 }

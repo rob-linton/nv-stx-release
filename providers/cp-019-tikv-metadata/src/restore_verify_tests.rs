@@ -6,7 +6,7 @@
 //!   the staged rows byte-identical and no live object row written; a replay writes nothing.
 //! - DENY, nothing written: a restore that is not `Staged` at the fence (Validated, Staging, Aborted, another generation
 //!   or plan) and a scope of another purpose or restore.
-//! - Refusals: a foreign owner, a `0x41` row, an orphan version and a row count that is not the record's each fail the
+//! - Refusals: a foreign owner, a `0x41` row CP-018's parse refuses, an orphan version and a row count that is not the record's each fail the
 //!   restore with its code, `discard_pending` and the head kept, with the failure's row.
 //! - Condition (5): no live read serves a staged row; the `0x31` range is refused to every other scope.
 //! - The T4-3e hook runs once inside the transaction; its refusal, like a failed commit, writes nothing.
@@ -19,6 +19,7 @@ use nv_stx_backup::restore_stage::StageCode;
 use nv_stx_backup::restore_verify::RestoredLevel;
 use nv_stx_errors::NvStxError;
 use nv_stx_metadata::authority::{GuardedTxn, ObjectHeadKey};
+use nv_stx_metadata::records::folder_security::{FolderSecurity, SecurityDescriptorBody};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, Versioning,
 };
@@ -449,7 +450,10 @@ type RefusalCase = (&'static str, Box<dyn Fn(&Mem)>, StageCode);
 fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
     let foreign = version_row(B, BKT, b"a", G1, 1, Kind::Object);
     let orphan = version_row(A, [0x77; 16], b"k", G1, 1, Kind::Object);
-    let acl = (0x41u8, [0x41u8; 16].to_vec(), bucket_row().2);
+    // (S4.18 T4-3f) a well-formed descriptor row whose descriptor CP-018's parse refuses (revision 2)
+    let mut unsupported = hex(OWNER_GROUP_DACL);
+    unsupported[0] = 2;
+    let acl = descriptor_row(A, [0x41; 16], [0x41; 16], unsupported);
     let gone = name_row();
     let cases: Vec<RefusalCase> = vec![
         (
@@ -460,7 +464,7 @@ fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
             StageCode::ScopeMismatch,
         ),
         (
-            "an ACL row (ruling Q10)",
+            "an ACL row CP-018's parse refuses (ruling Q10)",
             Box::new(move |m: &Mem| m.insert_value(staged_at(acl.0, &acl.1), acl.2.clone())),
             StageCode::SchemaUnsupported,
         ),
@@ -635,6 +639,334 @@ fn t43b_true_up_hook_runs_once_and_its_refusal_writes_nothing() {
     // a replay does not run the hook again
     verify_with(&mem, &sscope(A, R), &fence(R, 1), &passing, &seen).unwrap();
     assert_eq!(passing.calls.load(Ordering::SeqCst), 1);
+}
+
+/// (S4.18 T4-3f) The row the product writer stores at the full key `key`, framed as storage frames a snapshot row (its
+/// PHYSICAL family byte and the rest of the key, `recovery_methods.rs` `push_row(h.family, tuple.remaining(), v)`),
+/// its value encoded under `key` by SEAM-03's own codec (a grouped value names the family it groups).
+fn product_row<B: Body>(key: &[u8], body: &B) -> SourceRow {
+    let (kh, _) = nv_stx_metadata::families::validate_key(key).unwrap();
+    let header = nv_stx_metadata::value::ValueHeader {
+        domain: DomainClass::Namespace,
+        family: kh.record_family,
+        protection: nv_stx_metadata::value::ValueProtection::None,
+        schema_id: B::SCHEMA_ID,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [A; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let value =
+        nv_stx_metadata::value::encode_value(&kh, &header, &encode_body(body).unwrap()).unwrap();
+    let (h, r) = nv_stx_metadata::key::read_header(key).unwrap();
+    (h.family, r.remaining().to_vec(), value)
+}
+
+/// The namespace of [`namespace_rows`] in main's layout: each version, order row and release row at the key the
+/// publication transaction writes it (`nv_stx_metadata::authority::publication_keys`, D37 K1: under the object's
+/// ObjectGroup `0xE7` key), buckets and heads top-level (layout 3); sorted in `0x31` key order.
+fn product_rows() -> Vec<SourceRow> {
+    use nv_stx_metadata::authority::{PublicationTarget, publication_keys};
+    use nv_stx_metadata::records::publication::{ReleaseStateCode, VersionReleaseRow};
+    let mut rows = vec![
+        name_row(),
+        bucket_row(),
+        head_row(b"k", G2, Kind::Object, 2),
+        head_row(b"d", G3, Kind::DeleteMarker, 1),
+    ];
+    for (key, g, seq, kind, len) in [
+        (&b"k"[..], G1, 1, Kind::Object, 5),
+        (b"k", G2, 2, Kind::Object, 3),
+        (b"d", G3, 1, Kind::DeleteMarker, 0),
+    ] {
+        let keys = publication_keys(
+            &PublicationTarget {
+                tenant: &[1; 16],
+                namespace: &[A; 16],
+                bucket: &BKT,
+                key,
+                generation: &g,
+                version_seq: seq,
+            },
+            0,
+        )
+        .unwrap();
+        // the product's head key is the top-level one this fixture stages (layout 3)
+        assert!(
+            rows.iter()
+                .any(|r| r.0 == 0x10 && r.1.as_slice() == &keys.head[35..])
+        );
+        rows.push(product_row(&keys.version, &version_body(g, seq, kind, len)));
+        rows.push(product_row(
+            &keys.order,
+            &ObjectVersionOrder {
+                generation: g.to_vec(),
+                kind: kind as i32,
+            },
+        ));
+        rows.push(product_row(
+            &keys.release_row,
+            &VersionReleaseRow {
+                release_state: ReleaseStateCode::Released as i32,
+                ..VersionReleaseRow::default()
+            },
+        ));
+    }
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows
+}
+
+/// CT-BAK-20 ALLOW (S4.18 T4-3f; the independent oracle of the 0xE7 layout): rows at the keys the product publication
+/// writes, framed as storage frames a snapshot, stage, complete and verify to the levels the top-level fixture gives;
+/// the grouped rows are staged under the restore's own `0x31` header, still grouped, and no live read finds them
+/// (nv-stx2's condition (5)).
+#[test]
+fn ct_bak_20_t43f_real_layout_round_trip() {
+    let rows = product_rows();
+    assert_eq!(rows.iter().filter(|r| r.0 == 0xE7).count(), 9);
+    let (mem, s) = staging_restore();
+    let batch = frames_of(&rows);
+    staged(&mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    // every row is staged at 0x31 ‖ t ‖ n ‖ rd ‖ its physical family ‖ its tuple, the grouped ones under 0xE7
+    let staged_now = staged_snapshot(&mem);
+    for (f, t, v) in &rows {
+        assert_eq!(staged_now.get(&staged_at(*f, t)), Some(v));
+    }
+    let seen = Seen::default();
+    let w = verify(&mem, &seen).unwrap();
+    assert_eq!(
+        (w.written.state, w.refused),
+        (RestoreRecordState::Verified, None)
+    );
+    assert_eq!(w.levels, vec![expected_level()]);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().restored_levels,
+        vec![expected_level()]
+    );
+    // SEAM-03 INV-MD-05: (nv-stx2's condition (5)) the namespace's own live read of a staged grouped version finds
+    // nothing; the staged rows are unchanged
+    let live = crate::bucket_admin::tests::scope(A, 6, None);
+    for (key, g) in [(&b"k"[..], G1), (b"k", G2), (b"d", G3)] {
+        let v = mem.get::<ObjectVersion>(
+            &live,
+            &nv_stx_metadata::authority::ObjectVersionKey {
+                bucket: BucketId::from_bytes(BKT).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
+                generation: nv_stx_types::id::InternalGenerationId::from_bytes(g).unwrap(),
+            },
+        );
+        assert!(v.is_none());
+    }
+    assert_eq!(staged_snapshot(&mem), staged_now);
+}
+
+/// CT-BAK-28 DENY (S4.18 T4-3f): in main's layout, a grouped order row whose version is not staged fails the restore
+/// (`BAK_REPOSITORY_INTEGRITY`, `discard_pending`, the head kept); a grouped row owned by another namespace is refused
+/// at staging (`BAK_SCOPE_MISMATCH`), nothing staged.
+#[test]
+fn ct_bak_28_t43f_deny_grouped_orphan_fails_and_foreign_grouped_row_refused() {
+    use nv_stx_metadata::authority::{PublicationTarget, publication_keys};
+    let orphan = publication_keys(
+        &PublicationTarget {
+            tenant: &[1; 16],
+            namespace: &[A; 16],
+            bucket: &BKT,
+            key: b"k",
+            generation: &[0x6F; 16],
+            version_seq: 9,
+        },
+        0,
+    )
+    .unwrap();
+    let mut rows = product_rows();
+    rows.push(product_row(
+        &orphan.order,
+        &ObjectVersionOrder {
+            generation: vec![0x6F; 16],
+            kind: Kind::Object as i32,
+        },
+    ));
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let (mem, s) = staging_restore();
+    let batch = frames_of(&rows);
+    staged(&mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.refused, Some(StageCode::Integrity));
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(
+        (r.state(), r.failure_code.as_str(), r.discard_pending),
+        (RestoreRecordState::Failed, "BAK_REPOSITORY_INTEGRITY", true)
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
+
+    // a grouped version stamped for another namespace: refused before anything is staged
+    let (mem, _) = staging_restore();
+    let mut foreign = product_rows();
+    // the first grouped row is a version (0x11 sorts first in its group); its value's owner namespace becomes another's
+    let at = foreign.iter().position(|r| r.0 == 0xE7).unwrap();
+    assert_eq!(foreign[at].2[4], 0x11, "the value names the grouped family");
+    foreign[at].2[28..44].copy_from_slice(&[0x5B; 16]);
+    let before = staged_snapshot(&mem);
+    let e = staged(&mem, A, R, 1, 0, &frames_of(&foreign)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::bak::BAK_SCOPE_MISMATCH);
+    assert_eq!(staged_snapshot(&mem), before);
+}
+
+/// `nv-stx-auth`'s vector `accept owner-group-dacl` (crates/nv-stx-auth/tests/vectors/windows-sd-v1.txt): a canonical
+/// descriptor CP-018 accepts.
+const OWNER_GROUP_DACL: &str = "01000480540000007000000000000000140000000200400002000000000014008900120001010000000000010000000001002400020000000105000000000005150000006f000000de0000004d010000eb0300000105000000000005150000006f000000de0000004d010000e90300000105000000000005150000006f000000de0000004d010000ea030000";
+/// The same file's `reject dacl-protected-without-present` (`FlagWithoutPresent`).
+const DACL_PROTECTED_WITHOUT_PRESENT: &str = "01000090140000003000000000000000000000000105000000000005150000006f000000de0000004d010000e90300000105000000000005150000006f000000de0000004d010000ea030000";
+const DSC: [u8; 16] = [0xD5; 16];
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// A SecurityDescriptor `0x41` row of namespace `owner`, keyed `key_id`, its body naming `body_id`.
+fn descriptor_row(owner: u8, key_id: [u8; 16], body_id: [u8; 16], canonical: Vec<u8>) -> SourceRow {
+    row_of(
+        owner,
+        0x41,
+        |k| {
+            k.id(&key_id).unwrap();
+        },
+        &SecurityDescriptorBody {
+            descriptor_id: body_id.to_vec(),
+            generation: 1,
+            canonical,
+        },
+    )
+}
+
+/// A FolderSecurity `0x40` row of bucket [`BKT`] at prefix `a/`, naming descriptor `d` at generation 1.
+fn folder_row(d: [u8; 16]) -> SourceRow {
+    row_of(
+        A,
+        0x40,
+        |k| {
+            k.id(&BKT).unwrap().esc(b"a/");
+        },
+        &FolderSecurity {
+            descriptor_id: d.to_vec(),
+            descriptor_generation: 1,
+            guard_generation: 1,
+        },
+    )
+}
+
+/// Stages `rows` (sorted) as restore `R`'s one batch and completes it.
+fn stage_and_complete(mem: &Mem, mut rows: Vec<SourceRow>) {
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let batch = frames_of(&rows);
+    staged(mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+}
+
+/// CT-BAK-20 ALLOW (S4.18 T4-3f, ruling Q10): a folder ACL and the canonical descriptor it names (CP-018 accepts it)
+/// stage byte-identical beside the namespace rows and verify; the levels are the namespace's.
+#[test]
+fn ct_bak_20_t43f_allow_acl_pair_stages_and_verifies() {
+    let mut rows = namespace_rows();
+    rows.push(folder_row(DSC));
+    rows.push(descriptor_row(A, DSC, DSC, hex(OWNER_GROUP_DACL)));
+    let (mem, s) = staging_restore();
+    stage_and_complete(&mem, rows.clone());
+    let staged_now = staged_snapshot(&mem);
+    for (f, t, v) in &rows {
+        assert_eq!(staged_now.get(&staged_at(*f, t)), Some(v));
+    }
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(
+        (w.written.state, w.refused),
+        (RestoreRecordState::Verified, None)
+    );
+    assert_eq!(w.levels, vec![expected_level()]);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().state(),
+        RestoreRecordState::Verified
+    );
+    assert_eq!(staged_snapshot(&mem), staged_now);
+}
+
+/// CT-BAK-20 DENY (S4.18 T4-3f, ruling Q10; SEAM-14 INV-AUZ-25), nothing staged: a descriptor CP-018's parse refuses
+/// (revision 2, a protected flag without its ACL) is `BAK_SCHEMA_UNSUPPORTED`, refused as it is and never repaired; a
+/// key naming another descriptor than its body is `BAK_REPOSITORY_INTEGRITY`; a descriptor of another namespace is
+/// `BAK_SCOPE_MISMATCH`.
+#[test]
+fn ct_bak_20_t43f_deny_acl_rows_at_staging() {
+    let mut revision2 = hex(OWNER_GROUP_DACL);
+    revision2[0] = 2;
+    let cases = [
+        (
+            "revision 2",
+            descriptor_row(A, DSC, DSC, revision2),
+            nv_stx_errors::bak::BAK_SCHEMA_UNSUPPORTED,
+        ),
+        (
+            "protected without present",
+            descriptor_row(A, DSC, DSC, hex(DACL_PROTECTED_WITHOUT_PRESENT)),
+            nv_stx_errors::bak::BAK_SCHEMA_UNSUPPORTED,
+        ),
+        (
+            "key and body ids differ",
+            descriptor_row(A, DSC, [0xD6; 16], hex(OWNER_GROUP_DACL)),
+            nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY,
+        ),
+        (
+            "another namespace's descriptor",
+            descriptor_row(B, DSC, DSC, hex(OWNER_GROUP_DACL)),
+            nv_stx_errors::bak::BAK_SCOPE_MISMATCH,
+        ),
+    ];
+    for (what, row, code) in cases {
+        let (mem, _) = staging_restore();
+        let before = staged_snapshot(&mem);
+        let e = staged(&mem, A, R, 1, 0, &frames_of(&[row])).unwrap_err();
+        assert_eq!(e.code(), code, "{what}");
+        assert_eq!(staged_snapshot(&mem), before, "{what}");
+    }
+}
+
+/// CT-BAK-28 DENY (S4.18 T4-3f): a folder ACL whose descriptor is not staged stages (pairs are checked at
+/// verification) and then fails the restore `BAK_REPOSITORY_INTEGRITY`, `discard_pending`, the head kept.
+#[test]
+fn ct_bak_28_t43f_deny_folder_without_its_descriptor_fails() {
+    let mut rows = namespace_rows();
+    rows.push(folder_row(DSC));
+    let (mem, s) = staging_restore();
+    stage_and_complete(&mem, rows);
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.refused, Some(StageCode::Integrity));
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(
+        (r.state(), r.failure_code.as_str(), r.discard_pending),
+        (RestoreRecordState::Failed, "BAK_REPOSITORY_INTEGRITY", true)
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
 }
 
 // S4.18 T4-3e: the V7 restore reservation, reusing the staging and verify fixtures

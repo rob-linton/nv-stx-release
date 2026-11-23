@@ -70,7 +70,8 @@
 //! then CP-019's `start_restore` (`Validated` → `Staging` at stage generation 1, `Staging(g)` → `Staging(g + 1)`, the
 //! `bak.restore.started` T1 row and the 0x0B record; another state 409), answered `202` with the restore's view and no
 //! operation (ruling R-h). Nothing is staged before T4-3. (S4.18 T4-3e) The start passes the kernel's fresh
-//! `ReservationId` and the manifest estimate for CP-019's V7 quota reservation (`restore_quota`).
+//! `ReservationId` for CP-019's V7 quota reservation (`restore_quota`); (S4.18 T4-3f) the estimate is the record's
+//! `reserve_estimate`, which the create recorded with the plan.
 
 use nv_stx_backup::restore::{
     self as plan, Plan, PlanInput, PlanRefusal, RepositoryObject, Selector, TargetMode,
@@ -1006,6 +1007,9 @@ fn record_of(
             r.manifest_digest = p.manifest_digest.to_vec();
             r.base_seq = p.base_seq;
             r.plan_digest = digest.to_vec();
+            // SEAM-21 INV-ADM-01: (S4.18 T4-3f, V7) the verified manifest's stored bytes, recorded with the plan (an
+            // explicit 0 for an inventory with no records): the estimate CP-019's start reserves from this record
+            r.reserve_estimate = Some(p.stored_bytes);
             r.state = RestoreRecordState::Planned as i32;
             (r, Some(p.checkpoint_id), Some(digest))
         }
@@ -1769,14 +1773,10 @@ pub(crate) fn start<O: RestoreOps>(
         tracing::error!("SCC restore start: the kernel drew no reservation ID");
         return refusal(err::ERR_INTERNAL, id);
     };
-    // The estimate is the verified manifest's `inventory.stored_bytes`, which this route cannot see. `check_plan`
-    // (nv-stx-backup, run at create and again at validate) refuses every plan whose inventory has stored bytes (its
-    // V7 interim), so every restore that reaches a start has 0: the start reserves nothing and the verify true-up
-    // reserves the restored levels against the grant. T4-3f carries the manifest's figure here and lifts that refusal.
-    let reserve = RestoreReserve {
-        estimate: 0,
-        reservation,
-    };
+    // (S4.18 T4-3f) The estimate is not this route's: CP-019's start reads the record's `reserve_estimate` (field 31,
+    // the verified manifest's `inventory.stored_bytes` that create recorded with the plan) in the transaction that
+    // reserves, and refuses a record written without it. Only the fresh ID goes from here.
+    let reserve = RestoreReserve { reservation };
     let event = k.event(ops.node(), id, occurred_unix_ns, ids);
     let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
     match ops.start(

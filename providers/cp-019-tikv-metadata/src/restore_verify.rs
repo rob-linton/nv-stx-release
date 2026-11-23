@@ -10,7 +10,10 @@
 //!    transaction's start timestamp, never locked): each row is decoded under its `0x31` key with SEAM-03's own value
 //!    decode (nv-stx2's conditions (1), (2)) and its body with the MD body codecs, and folded by
 //!    [`nv_stx_backup::restore_verify::VerifyFold`] (owner fields, §3.7.4 coverage, ruling Q10, key order, the record's
-//!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels).
+//!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels). (S4.18 T4-3f) A row under an
+//!    ObjectGroup `0xE7` key, as main writes every version, order, writer-lock and release row, is decoded by the family
+//!    it groups. An ACL row passes CP-018's parse again ([`Cp018Acl`]), every folder names a staged descriptor at its
+//!    generation and every staged descriptor is named by a folder.
 //! 4. **Pass.** The caller's T4-3e hook ([`VerifyTrueUp`]: the V7 [`crate::restore_quota::RestoreTrueUp`], or
 //!    [`NoTrueUp`] in tests) runs inside the transaction with the levels; the
 //!    record takes `restored_levels` and moves `Staged → Verified` by compare-and-set at the revision read, with the
@@ -31,15 +34,19 @@
 use core::future::Future;
 use core::num::NonZeroU64;
 
+use nv_stx_auth::windows::SecurityDescriptor;
 use nv_stx_backup::restore::StageFence;
-use nv_stx_backup::restore_stage::StageCode;
+use nv_stx_backup::restore_stage::{AclParse, StageCode};
 use nv_stx_backup::restore_verify::{EntryKind, Fact, RestoredLevel, Verified, VerifyFold};
 use nv_stx_errors::{Deadline, adm, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
     OutboxPosition, RestoreRecordKey, TxnOptions,
 };
-use nv_stx_metadata::key::{KeyReader, read_header};
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, KeyReader, read_header};
+use nv_stx_metadata::records::folder_security::{
+    FolderSecurity, SecurityDescriptorBody, is_exact_prefix,
+};
 use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord};
 use nv_stx_metadata::records::publication::{
     self as publication, Body as _, ObjectHead, ObjectVersion, ObjectVersionOrder, decode_body,
@@ -176,6 +183,9 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
     let v = check_staged_value(key, value).map_err(|e| decode_verdict(&e))?;
     let (h, mut r) = read_header(key).map_err(|_| StageCode::Integrity)?;
     let id = |r: &mut KeyReader<'a>| r.id().map_err(|_| StageCode::Integrity);
+    if h.family == FAMILY_OBJECT_GROUP {
+        return grouped_fact(h.record_family, &v, r);
+    }
     let fact = match h.family {
         0x02 => {
             let b: BucketNameEntry = body(&v)?;
@@ -249,7 +259,129 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
                 generation,
             }
         }
+        // (S4.18 T4-3f) ACL rows reach here only after Cp018Acl passed them (the descriptor parses, key = body id)
+        0x40 => {
+            let bucket = id(&mut r)?;
+            let f: FolderSecurity = body(&v)?;
+            Fact::Folder {
+                bucket,
+                descriptor_id: id16(&f.descriptor_id)?,
+                descriptor_generation: f.descriptor_generation,
+            }
+        }
+        0x41 => {
+            let d: SecurityDescriptorBody = body(&v)?;
+            Fact::Descriptor {
+                descriptor_id: id16(&d.descriptor_id)?,
+                generation: d.generation,
+            }
+        }
         _ => Fact::Plain,
+    };
+    Ok(fact)
+}
+
+/// (S4.18 T4-3f, ruling Q10) CP-018's parse of a staged FolderSecurity `0x40` or SecurityDescriptor `0x41` row, at
+/// staging ([`crate::restore_stage::stage_batch`]) and again at verification: the value decodes under its namespace
+/// key as an explicit-none body of its family; a `0x40` key names an exact prefix; a `0x41` key's `descriptor_id` is
+/// its body's, and its canonical bytes pass `nv_stx_auth::windows::SecurityDescriptor::from_self_relative`. A
+/// descriptor the parse refuses is `BAK_SCHEMA_UNSUPPORTED`; nothing is re-serialised (the accepted input is the
+/// canonical form, byte for byte).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cp018Acl;
+
+impl AclParse for Cp018Acl {
+    fn check(
+        &self,
+        family: u8,
+        tuple: &[u8],
+        value: &[u8],
+        tenant: &TenantId,
+        namespace: &NamespaceId,
+    ) -> Result<(), StageCode> {
+        let mut key = KeyBuf::namespace(tenant.as_bytes(), namespace.as_bytes(), family)
+            .and_then(KeyBuf::finish)
+            .map_err(|_| StageCode::Integrity)?;
+        key.extend_from_slice(tuple);
+        // SEAM-03 INV-MD-05: the value decodes under the key it is restored to, its ownership stamp that key's
+        let v = check_staged_value(&key, value).map_err(|e| decode_verdict(&e))?;
+        let (_, mut r) = read_header(&key).map_err(|_| StageCode::Integrity)?;
+        match family {
+            0x40 => {
+                r.id().map_err(|_| StageCode::Integrity)?;
+                let prefix = r.esc().map_err(|_| StageCode::Integrity)?;
+                if !is_exact_prefix(&prefix) {
+                    return Err(StageCode::Integrity);
+                }
+                let _: FolderSecurity = body(&v)?;
+            }
+            0x41 => {
+                let id = r.id().map_err(|_| StageCode::Integrity)?;
+                let d: SecurityDescriptorBody = body(&v)?;
+                if d.descriptor_id.as_slice() != id.as_slice() {
+                    return Err(StageCode::Integrity);
+                }
+                // SEAM-14 INV-AUZ-25: a restored descriptor is the one CP-018 accepts, refused if not, never repaired
+                if let Err(e) = SecurityDescriptor::from_self_relative(&d.canonical) {
+                    tracing::debug!(reason = ?e, "cp-019: a staged security descriptor refused by CP-018's parse");
+                    return Err(StageCode::SchemaUnsupported);
+                }
+            }
+            _ => return Err(StageCode::Integrity),
+        }
+        Ok(())
+    }
+}
+
+/// (S4.18 T4-3f) The fact of a staged row under an ObjectGroup `0xE7` key (D37 K-6): `r` stands at `bucket_id`, then
+/// `esc(key)`, the grouped `family` byte and its tail without bucket and key (SEAM-03 `families::validate_key`).
+fn grouped_fact<'a>(
+    family: u8,
+    v: &nv_stx_metadata::value::Value,
+    mut r: KeyReader<'a>,
+) -> Result<Fact<'a>, StageCode> {
+    let bucket = r.id().map_err(|_| StageCode::Integrity)?;
+    let key = esc_span(&mut r)?;
+    // the grouped family byte the key header already read
+    if r.byte().map_err(|_| StageCode::Integrity)? != family {
+        return Err(StageCode::Integrity);
+    }
+    let fact = match family {
+        0x11 => {
+            let generation = r.id().map_err(|_| StageCode::Integrity)?;
+            let ver: ObjectVersion = body(v)?;
+            Fact::Version {
+                bucket,
+                key,
+                generation,
+                body_generation: id16(&ver.generation)?,
+                kind: kind_of(ver.kind)?,
+                version_seq: ver.version_seq,
+                logical_length: ver.logical_length,
+                inline: !ver.inline_payload.is_empty(),
+            }
+        }
+        0x19 => {
+            let o: ObjectVersionOrder = body(v)?;
+            Fact::Order {
+                bucket,
+                key,
+                generation: id16(&o.generation)?,
+                kind: kind_of(o.kind)?,
+            }
+        }
+        0x81 => {
+            // binding_id (or zero), binding_gen, then the version's generation
+            r.id_or_zero().map_err(|_| StageCode::Integrity)?;
+            r.u64().map_err(|_| StageCode::Integrity)?;
+            let generation = r.id().map_err(|_| StageCode::Integrity)?;
+            Fact::Release {
+                bucket,
+                key,
+                generation,
+            }
+        }
+        _ => Fact::Grouped { bucket },
     };
     Ok(fact)
 }
@@ -262,7 +394,7 @@ async fn scan<T: StagingTxn>(
     expected: u64,
     deadline: Deadline,
 ) -> Result<Result<Verified, StageCode>, MdError> {
-    let mut fold = match VerifyFold::new(t, n, expected) {
+    let mut fold = match VerifyFold::with_acl(t, n, expected, &Cp018Acl) {
         Ok(f) => f,
         Err(c) => return Ok(Err(c)),
     };

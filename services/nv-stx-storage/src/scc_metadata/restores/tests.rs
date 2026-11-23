@@ -862,9 +862,12 @@ fn s418_t41_allow_the_owners_create_plans_reading_exactly_the_three_objects() {
         base_seq: SEQ,
         profile_version: PROFILE_VERSION,
         key_dependencies: 0,
+        stored_bytes: 0,
     };
     let want = plan::plan_digest(&rd, &p, TargetMode::Replace, &anchor_sha, &sha);
     assert_eq!(rec.plan_digest, want.to_vec());
+    // (S4.18 T4-3f) the plan's estimate is recorded explicitly, 0 for this manifest with no inventory records
+    assert_eq!(rec.reserve_estimate, Some(0));
     assert_eq!(*f.head.borrow(), Some(*rd.as_bytes()));
     // the T1 row: the restore's, in its namespace, the three reads
     let audits = f.audits.borrow();
