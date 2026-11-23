@@ -61,7 +61,9 @@ use nv_stx_metadata::value::FLAG_EXTERNAL_BODY;
 use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 
 use crate::count_versions::within;
-use crate::restore::{conflict, fenced, free_head, malformed, policy_of};
+use crate::restore::{
+    check_driver, conflict, fenced, free_head, malformed, policy_of, stage_driver,
+};
 use crate::restore_quota::release;
 use crate::restore_stage::{
     StageWritten, StagingFailedAudit, StagingFailedFacts, StagingTxn, check_staged_value,
@@ -559,6 +561,7 @@ where
     G: StagingFailedAudit,
 {
     let (t, n, _) = stage_scope(scope, Some(fence))?;
+    let driver = stage_driver(scope)?;
     within(scope.deadline())?;
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -567,7 +570,7 @@ where
     // SEAM-18 INV-TEL-02: (commit C) the resume's row commits with the verification that writes, or not at all
     let out = stage_verify(
         &mut txn,
-        (t, n),
+        (t, n, &driver),
         fence,
         scope.deadline(),
         true_up,
@@ -592,7 +595,7 @@ where
             // nothing released, for a retry
             match failed_audit {
                 Some(g) if e.code() == adm::ADM_QUOTA_EXCEEDED => {
-                    fail_quota(store, scope, n, fence, g, resumed).await
+                    fail_quota(store, scope, (n, &driver), fence, g, resumed).await
                 }
                 _ => Err(e),
             }
@@ -605,7 +608,7 @@ where
 async fn fail_quota<A, G>(
     store: &A,
     scope: &MetadataScope,
-    n: NamespaceId,
+    (n, driver): (NamespaceId, &[u8; 16]),
     fence: &StageFence,
     failed_audit: G,
     resumed: Option<OutboxEventDraft>,
@@ -618,7 +621,8 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let failed = stage_quota_failed(&mut txn, n, fence, failed_audit, resumed.as_ref()).await;
+    let failed =
+        stage_quota_failed(&mut txn, (n, driver), fence, failed_audit, resumed.as_ref()).await;
     match failed {
         Ok(w) => txn.commit(None).await.map(|_| w).inspect_err(|e| {
             tracing::warn!(step = "commit", op = "verify_quota_failed", code = %e.code(), err = ?e, "cp-019: a restore's quota failure was not written");
@@ -633,7 +637,7 @@ where
 
 async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
     txn: &mut T,
-    n: NamespaceId,
+    (n, driver): (NamespaceId, &[u8; 16]),
     fence: &StageFence,
     failed_audit: G,
     resumed: Option<&OutboxEventDraft>,
@@ -646,6 +650,8 @@ async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
     let Some(row) = row.filter(|r| fenced(&r.record, fence, RestoreRecordState::Staged)) else {
         return Err(conflict());
     };
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) only the node that drives the restore fails it
+    check_driver(&row.record, fence, driver)?;
     let mut record = row.record;
     let policy = policy_of(&record)?;
     tracing::warn!(
@@ -696,7 +702,7 @@ fn level_body(l: &RestoredLevel) -> RestoredLevelBody {
 
 async fn stage_verify<T, H, F, G>(
     txn: &mut T,
-    (t, n): (TenantId, NamespaceId),
+    (t, n, driver): (TenantId, NamespaceId, &[u8; 16]),
     fence: &StageFence,
     deadline: Deadline,
     true_up: &H,
@@ -713,6 +719,10 @@ where
         restore: fence.restore,
     };
     let row = txn.get_for_update::<RestoreRecord>(&key).await?;
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) only the node that drives the restore verifies it (a replay included)
+    if let Some(r) = &row {
+        check_driver(&r.record, fence, driver)?;
+    }
     // SEAM-24 INV-BAK-12: a verification already committed at this fence answers and writes nothing
     if let Some(r) = &row
         && fenced(&r.record, fence, RestoreRecordState::Verified)

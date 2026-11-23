@@ -83,6 +83,8 @@ fn record(state: RestoreRecordState) -> RestoreRecord {
         discard_pending: terminal,
         reserve_estimate: Some(0),
         record_lease: LEASE.to_vec(),
+        // (S4.18 T4-3f-2b) a started restore names its driver
+        driver_node: vec![0xA1; 16],
         ..Default::default()
     }
 }

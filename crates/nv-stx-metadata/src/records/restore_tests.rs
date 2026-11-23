@@ -52,6 +52,7 @@ fn planned() -> RestoreRecord {
         reservation_id: Vec::new(),
         reserve_estimate: None,
         record_lease: Vec::new(),
+        driver_node: Vec::new(),
     }
 }
 
@@ -402,6 +403,7 @@ fn staging_with(n: u32) -> RestoreRecord {
         staged_rows: u64::from(n) * 3,
         stage_chain: if n > 0 { vec![0xC7; 32] } else { Vec::new() },
         last_batch_digest: if n > 0 { vec![0xD7; 32] } else { Vec::new() },
+        driver_node: vec![0xA7; 16],
         ..planned()
     }
 }
@@ -447,6 +449,7 @@ fn t43a_cursor_rules_are_enforced() {
             RestoreRecord {
                 state: RestoreRecordState::Planned as i32,
                 stage_generation: 0,
+                driver_node: Vec::new(),
                 ..staging_with(1)
             },
         ),
@@ -455,6 +458,7 @@ fn t43a_cursor_rules_are_enforced() {
             RestoreRecord {
                 state: RestoreRecordState::Validated as i32,
                 stage_generation: 0,
+                driver_node: Vec::new(),
                 ..staging_with(1)
             },
         ),
@@ -852,6 +856,68 @@ fn t43f2_record_lease_rules_refused() {
         )
     }) {
         assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
+/// S4.18 T4-3f-2b ALLOW: field 33 `driver_node` round-trips from Staging on (kept after a fail or abort), `driven_by`
+/// names only that node, and a body without it decodes as empty (unowned: driven by no node).
+#[test]
+fn t43f2b_driver_node_stored_from_staging_on() {
+    round_trip(&staging_with(0));
+    round_trip(&staged_with(1));
+    round_trip(&RestoreRecord {
+        driver_node: vec![0xA7; 16],
+        ..verified_with(vec![level(1, 5, 1)])
+    });
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Failed as i32,
+        failure_code: "BAK_RESTORE_STATE_CONFLICT".into(),
+        ..staging_with(0)
+    });
+    let r = staging_with(0);
+    assert!(r.driven_by(&[0xA7; 16]));
+    assert!(!r.driven_by(&[0xB7; 16]), "another node");
+    let mut body = Vec::new();
+    r.encode_body(&mut body).unwrap();
+    assert!(body.windows(2).any(|w| w == [0x8A, 0x02]), "tag 33 written");
+    let unowned = RestoreRecord {
+        driver_node: Vec::new(),
+        ..staging_with(0)
+    };
+    let mut body = Vec::new();
+    unowned.encode_body(&mut body).unwrap();
+    assert!(!body.windows(2).any(|w| w == [0x8A, 0x02]), "no tag 33");
+    let back = RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION).unwrap();
+    assert!(back.driver_node.is_empty());
+    assert!(!back.driven_by(&[0; 16]), "an unowned restore is no node's");
+    assert!(!back.driven_by(&[0xA7; 16]));
+}
+
+/// S4.18 T4-3f-2b DENY: field 33 before Staging, short, long or all zero is refused.
+#[test]
+fn t43f2b_driver_node_rules_refused() {
+    let validated = RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    for (what, r, d) in [
+        ("planned", planned(), vec![0xA7; 16]),
+        ("validated", validated, vec![0xA7; 16]),
+        ("short", staging_with(0), vec![0xA7; 15]),
+        ("long", staging_with(0), vec![0xA7; 17]),
+        ("all zero", staging_with(0), vec![0; 16]),
+    ] {
+        let r = RestoreRecord {
+            driver_node: d,
+            ..r
+        };
+        assert!(encode_body(&r).is_err(), "{what}");
+        // the decoder refuses the same bytes (written around the encoder's check)
+        let raw = prost::Message::encode_to_vec(&r);
+        assert!(
+            decode_body::<RestoreRecord>(&raw).is_err(),
+            "{what} decoded"
+        );
     }
 }
 

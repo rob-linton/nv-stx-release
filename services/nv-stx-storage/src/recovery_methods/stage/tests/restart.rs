@@ -10,6 +10,8 @@
 //! - Past TTL (ruling (A)): a restore not resumed one `RESTORE_LEASE_TTL` after the pass first saw it is failed closed
 //!   under storage's own authority, with no resume (no context minted) and no RestoreStage read.
 //! - A namespace whose open restore does not read is skipped and counted.
+//! - (S4.18 T4-3f-2b) Two nodes: only the restore's `driver_node` resumes or fails it; another node's or an unowned
+//!   restore is skipped (no resume, no TTL failure, no write), counted in `foreign_skipped` and warned of once.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use nv_stx_errors::auz;
@@ -236,4 +238,138 @@ fn ct_bak_20_t43f2b_c_an_unreadable_namespace_is_skipped_and_counted() {
     assert_eq!(state(&e), RestoreRecordState::Staging);
     *e.script.rec.record_fault.lock().unwrap() = None;
     assert_eq!(e.methods.redrive_pass(Some(&starts)).redispatched, 1);
+}
+
+/// What a pass may have written or driven for the restore: its record, the staged batches, the CP-019 calls, the
+/// failures (live and restart), the resumes and resumed rows.
+type Footprint = (
+    RestoreRecord,
+    Vec<u32>,
+    Vec<&'static str>,
+    usize,
+    usize,
+    u32,
+);
+
+fn footprint(e: &Env) -> Footprint {
+    (
+        e.script.record.lock().unwrap().clone(),
+        staged(e),
+        e.script.calls.lock().unwrap().clone(),
+        e.script.fails.lock().unwrap().len() + restart_fails(e).len(),
+        resumed_rows(e).len(),
+        resumes(e),
+    )
+}
+
+/// S4.18 T4-3f-2b DENY (two storage nodes, XO MAJOR): node A started the restore (its `driver_node`) and was
+/// interrupted mid-Staging; node B's restart pass over the same CP-019 world leaves it alone: no resume (no context
+/// minted), no dispatch, no write, no TTL failure even long past `RESTORE_LEASE_TTL`, and no sighting kept; each pass
+/// counts it in `foreign_skipped`, warned of once. ALLOW: node A's own restart pass then resumes it to Verified.
+#[test]
+fn ct_bak_20_t43f2b_d_deny_node_b_skips_node_as_interrupted_restore() {
+    let mut e = env(&[300, 300, 10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    restart(&mut e);
+    *e.script.rec.node.lock().unwrap() = Some(NODE_B);
+    let before = footprint(&e);
+    let starts = Starts::default();
+    let run = e.methods.redrive_pass(Some(&starts));
+    assert_eq!(
+        run,
+        RedriveRun {
+            foreign_skipped: 1,
+            ..RedriveRun::default()
+        }
+    );
+    // long past its TTL: still no failure, no resume, no write
+    let now = Instant::now();
+    for at in [now, now + RESTORE_LEASE_TTL, now + RESTORE_LEASE_TTL * 3] {
+        let mut run = RedriveRun::default();
+        e.methods.restart_pass(Some(&starts), at, &mut run);
+        assert_eq!(
+            run,
+            RedriveRun {
+                foreign_skipped: 1,
+                ..RedriveRun::default()
+            }
+        );
+    }
+    assert_eq!(footprint(&e), before, "nothing written, resumed or failed");
+    assert_eq!(state(&e), RestoreRecordState::Staging);
+    assert!(dispatched(&starts).is_empty());
+    assert!(e.methods.stages.get(&rd()).is_none(), "no lease recorded");
+    assert!(
+        e.methods.restart.lock().unwrap().is_empty(),
+        "no TTL sighting kept"
+    );
+    assert_eq!(
+        e.methods.foreign.lock().unwrap().len(),
+        1,
+        "warned of once per process"
+    );
+    // ALLOW: node A's own restart pass resumes it, at its cursor, to Verified
+    *e.script.rec.node.lock().unwrap() = None;
+    let run = e.methods.redrive_pass(Some(&starts));
+    assert_eq!((run.redispatched, run.foreign_skipped), (1, 0));
+    let t2 = begin(&e);
+    stage(&e, &t2, 1, 0).unwrap();
+    stage(&e, &t2, 2, 1).unwrap();
+    stage(&e, &t2, 3, 1).unwrap();
+    stage(&e, &t2, 4, 2).unwrap();
+    assert_eq!(staged(&e), vec![0, 1, 2, 3, 4], "no batch staged twice");
+    complete(&e, &t2, cursor(&e)).unwrap();
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert_eq!(resumed_rows(&e), vec![4]);
+}
+
+/// S4.18 T4-3f-2b DENY: a Staged restore driven by another node, past its TTL, is not verified or failed by this
+/// node's restart pass either.
+#[test]
+fn ct_bak_20_t43f2b_d_deny_another_nodes_staged_restore_is_not_verified_or_failed() {
+    let mut e = env(&[10]);
+    {
+        let mut r = e.script.record.lock().unwrap();
+        r.state = RestoreRecordState::Staged as i32;
+        r.driver_node = NODE_B.to_vec();
+    }
+    restart(&mut e);
+    let before = footprint(&e);
+    let now = Instant::now();
+    e.methods.restart.lock().unwrap().insert(RD, now);
+    let mut run = RedriveRun::default();
+    e.methods
+        .restart_pass(None, now + RESTORE_LEASE_TTL * 2, &mut run);
+    assert_eq!((run.foreign_skipped, run.failed, run.verified), (1, 0, 0));
+    assert_eq!(footprint(&e), before);
+    assert!(e.script.calls.lock().unwrap().is_empty(), "no verify");
+    assert!(
+        e.methods.restart.lock().unwrap().is_empty(),
+        "an old sighting is dropped"
+    );
+}
+
+/// S4.18 T4-3f-2b DENY: an unowned Staging restore (no `driver_node`: a record written before field 33) is driven by
+/// no node: skipped and counted, never resumed or failed, even past its TTL.
+#[test]
+fn ct_bak_20_t43f2b_d_deny_an_unowned_restore_is_skipped() {
+    let mut e = env(&[10]);
+    e.script.record.lock().unwrap().driver_node = Vec::new();
+    restart(&mut e);
+    let before = footprint(&e);
+    let starts = Starts::default();
+    let now = Instant::now();
+    for at in [now, now + RESTORE_LEASE_TTL * 2] {
+        let mut run = RedriveRun::default();
+        e.methods.restart_pass(Some(&starts), at, &mut run);
+        assert_eq!(
+            (run.foreign_skipped, run.failed, run.redispatched),
+            (1, 0, 0)
+        );
+    }
+    assert_eq!(footprint(&e), before);
+    assert!(dispatched(&starts).is_empty());
+    assert_eq!(state(&e), RestoreRecordState::Staging);
+    assert_eq!(e.methods.foreign.lock().unwrap().len(), 1);
 }

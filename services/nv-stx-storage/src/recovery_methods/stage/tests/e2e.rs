@@ -196,6 +196,7 @@ fn session(e: &Env, tag: &str) -> Session {
             stages: Arc::clone(&stages),
             redrive: std::sync::Mutex::default(),
             restart: std::sync::Mutex::default(),
+            foreign: std::sync::Mutex::default(),
         }),
     });
     let dir = std::env::temp_dir().join(format!("rhs-{tag}-{}", std::process::id()));

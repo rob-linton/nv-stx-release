@@ -760,6 +760,13 @@ where
         })
     }
 
+    fn node(&self) -> Option<[u8; 16]> {
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) this node's admitted NodeId (the exec host's ServiceIdentity issuer, the
+        // node its kernel mints the restore grants as), never config text or a record
+        let node = self.writer.writer.node;
+        (node != [0; 16]).then_some(node)
+    }
+
     fn restart_namespaces(&self) -> Vec<NamespaceScope> {
         self.writer
             .writer

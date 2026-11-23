@@ -920,6 +920,11 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
     if record.record_lease.is_empty() {
         record.record_lease = reserve.record_lease.as_bytes().to_vec();
     }
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) every start names its own node as the driver, from the scope's grant
+    // (never a request field), in the same transaction as the new generation: a start on another node takes the
+    // restore over through the generation fence
+    let driver = scope.restore_driver().ok_or_else(violation)?;
+    record.driver_node = driver.to_vec();
     record.state = RestoreRecordState::Staging as i32;
     record.stage_generation = generation.get();
     // SEAM-03 INV-MD-12: by compare-and-set at the revision read: two concurrent starts never both commit
@@ -981,6 +986,37 @@ pub async fn check_stage<T: GuardedTxn>(
             Err(conflict())
         }
     }
+}
+
+/// (S4.18 T4-3f-2b) The node a `RestoreStage` scope writes as: its grant minter's NodeId (never a request field).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope that names none.
+pub(crate) fn stage_driver(scope: &MetadataScope) -> Result<[u8; 16], MdError> {
+    scope.restore_driver().copied().ok_or_else(violation)
+}
+
+/// (S4.18 T4-3f-2b) The staging writers' driver fence, inside the writer's transaction on the record it locked: only
+/// the node the record names as its driver writes the restore's staging.
+///
+/// # Errors
+/// `BAK_RESTORE_STATE_CONFLICT` for another node, or a record that names none (unowned); nothing is written.
+pub(crate) fn check_driver(
+    record: &RestoreRecord,
+    fence: &StageFence,
+    driver: &[u8; 16],
+) -> Result<(), MdError> {
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) one node drives a restore: a stale or foreign writer stops in-txn
+    if record.driven_by(driver) {
+        return Ok(());
+    }
+    tracing::warn!(
+        restore = %fence.restore.to_text(),
+        generation = fence.generation.get(),
+        owned = !record.driver_node.is_empty(),
+        "cp-019: a staging write by a node that does not drive the restore was refused"
+    );
+    Err(conflict())
 }
 
 /// Whether `record` is in `state` at `fence`'s generation and bound to its plan digest.

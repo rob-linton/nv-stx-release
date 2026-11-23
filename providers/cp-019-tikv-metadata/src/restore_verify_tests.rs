@@ -328,6 +328,27 @@ fn expected_level() -> RestoredLevelBody {
     }
 }
 
+/// S4.18 T4-3f-2b DENY: node B's verification of node A's Staged restore (a restart resume's step) is refused in-txn
+/// with `BAK_RESTORE_STATE_CONFLICT`, nothing written and no audit drafted; node A's verifies (ALLOW), and B's replay
+/// after it is refused too.
+#[test]
+fn ct_bak_20_t43f2b_d_deny_another_nodes_verify_allow_the_drivers() {
+    let (mem, _) = staged_restore();
+    let seen = Seen::default();
+    let before = mem.snapshot();
+    let as_b = || verify_with(&mem, &sscope_on(NODE_B), &fence(R, 1), &NoTrueUp, &seen);
+    let e = as_b().unwrap_err();
+    assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before, "nothing written");
+    assert!(seen.verified.lock().unwrap().is_empty());
+    assert!(seen.failed.lock().unwrap().is_empty());
+    let w = verify(&mem, &seen).unwrap();
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    let before = mem.snapshot();
+    assert_eq!(as_b().unwrap_err().code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    assert_eq!(mem.snapshot(), before);
+}
+
 #[test]
 fn ct_bak_20_t43b_allow_staged_verifies_one_cas_and_audit() {
     let (mem, s) = staged_restore();

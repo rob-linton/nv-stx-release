@@ -460,6 +460,9 @@ impl StagePort for ProductPort {
     ) -> Result<Vec<u8>, ErrorCode> {
         self.script.read_restored(lease, row)
     }
+    fn node(&self) -> Option<[u8; 16]> {
+        self.script.node()
+    }
     fn restart_namespaces(&self) -> Vec<NamespaceScope> {
         self.script.restart_namespaces()
     }
@@ -525,6 +528,7 @@ fn product(rows: &[usize]) -> Product {
         stages,
         redrive: Mutex::default(),
         restart: Mutex::default(),
+        foreign: Mutex::default(),
     };
     Product {
         script: e.script,
@@ -980,6 +984,7 @@ fn ct_auz_68_t43f2b_c_deny_the_resume_context_on_another_restores_lease() {
             &RestoreRecord {
                 state: RestoreRecordState::Staging as i32,
                 stage_generation: 1,
+                driver_node: super::NODE_A.to_vec(),
                 ..record()
             },
             Arc::new(std::sync::atomic::AtomicBool::new(true)),

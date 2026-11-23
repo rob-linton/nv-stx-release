@@ -18,7 +18,9 @@
 //! [`MAX_RESTORED_LEVELS`]. S4.18 T4-3e adds field 30 `reservation_id` (V7), still `schema_version` 1: empty or a
 //! 16-byte non-zero id, never set before `Staging`. S4.18 T4-3f adds field 31 `reserve_estimate` (V7), still
 //! `schema_version` 1: present only with a plan. S4.18 T4-3f-2a adds field 32 `record_lease`, still `schema_version` 1:
-//! empty or a 16-byte non-zero id, never set before `Staging`. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! empty or a 16-byte non-zero id, never set before `Staging`. S4.18 T4-3f-2b adds field 33 `driver_node`, still
+//! `schema_version` 1: empty or a 16-byte non-zero NodeId, never set before `Staging` ([`RestoreRecord::driven_by`]);
+//! CP-019's start always writes it, and a `Staging` or `Staged` record without it is unowned. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
 //! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
 //! transactions write either row (`ScopePurpose::RestoreAdmin`), and (S4.18 T4-3a) its staging transactions
 //! (`ScopePurpose::RestoreStage`).
@@ -236,6 +238,12 @@ pub struct RestoreRecord {
     /// this restore and the restore's driver holds it (SEAM-05 INV-IO-23, nv-stx's condition (a)).
     #[prost(bytes = "vec", tag = "32")]
     pub record_lease: Vec<u8>,
+    /// (S4.18 T4-3f-2b) The `NodeId` (16 B, never all zero) of the storage node that drives the restore's staging:
+    /// written by every start (`Validated → Staging` and `g → g + 1`) from the starting node's admitted identity (its
+    /// scope's grant), carried unchanged by every later write; empty before `Staging`. A `Staging` or `Staged` record
+    /// with it empty (written before this field) is unowned: CP-019 writes none without it, and no node resumes it.
+    #[prost(bytes = "vec", tag = "33")]
+    pub driver_node: Vec<u8>,
 }
 
 /// RestoreHead v1 (`0x0350`), family `0xB0` kind `0x0D`, keyed `(kind 0x0D, id = the namespace's own NamespaceId)`.
@@ -299,6 +307,13 @@ impl RestoreDependenciesBody {
 }
 
 impl RestoreRecord {
+    /// (S4.18 T4-3f-2b) Whether `node` (16 B) is the node this restore's staging is driven by: false for an unowned
+    /// record (`driver_node` empty) and for every other node.
+    #[must_use]
+    pub fn driven_by(&self, node: &[u8; 16]) -> bool {
+        self.driver_node.as_slice() == node.as_slice()
+    }
+
     /// (S4.18 T4-3a) The staging cursor's rules for a record in `state` (module docs).
     fn check_cursor(&self, state: RestoreRecordState) -> Result<(), MdCodecError> {
         let staged = self.staged_batches >= 1;
@@ -506,6 +521,19 @@ impl Body for RestoreRecord {
                 RestoreRecordState::Planned | RestoreRecordState::Validated
             ) {
                 return Err(bad("restore record_lease set before Staging"));
+            }
+        }
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) the driving node is named by a start, never before Staging
+        if !self.driver_node.is_empty() {
+            id(
+                &self.driver_node,
+                "restore driver_node is not a 16-byte non-zero id",
+            )?;
+            if matches!(
+                state,
+                RestoreRecordState::Planned | RestoreRecordState::Validated
+            ) {
+                return Err(bad("restore driver_node set before Staging"));
             }
         }
         let failed = state == RestoreRecordState::Failed;

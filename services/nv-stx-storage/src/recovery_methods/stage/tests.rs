@@ -347,7 +347,14 @@ pub(super) struct RecordScript {
     /// (commit C) The state of each `bak.restore.resumed` cause-1 row a resumed step carried (the product's
     /// `owed_resumed`), in order.
     pub(super) resumed_rows: Mutex<Vec<u32>>,
+    /// (S4.18 T4-3f-2b) This storage's admitted node when not [`NODE_A`] (a second node over the same CP-019 world).
+    pub(super) node: Mutex<Option<[u8; 16]>>,
 }
+
+/// (S4.18 T4-3f-2b) The node `env`'s restore was started on (its `driver_node`) and the scripted port's own by default.
+pub(super) const NODE_A: [u8; 16] = [0xA1; 16];
+/// (S4.18 T4-3f-2b) A second storage node of the same cluster.
+pub(super) const NODE_B: [u8; 16] = [0xB2; 16];
 
 impl RecordScript {
     /// (commit C) The product's rule, scripted: a step that writes carries the resume's owed row, once.
@@ -584,6 +591,9 @@ impl StagePort for Arc<Script> {
     ) -> Result<Vec<u8>, ErrorCode> {
         Script::read_restored(self, lease, row)
     }
+    fn node(&self) -> Option<[u8; 16]> {
+        Some(self.rec.node.lock().unwrap().unwrap_or(NODE_A))
+    }
     fn restart_namespaces(&self) -> Vec<NamespaceScope> {
         if *self.rec.restart_on.lock().unwrap() {
             vec![home()]
@@ -632,6 +642,10 @@ impl StagePort for Arc<Script> {
             fenced(&r, fence, RestoreRecordState::Staging)
                 || fenced(&r, fence, RestoreRecordState::Staged)
         );
+        // (S4.18 T4-3f-2b) CP-019's driver fence, scripted: only the restore's driver fails it
+        if !r.driven_by(&StagePort::node(self).unwrap()) {
+            return Err(bak::BAK_RESTORE_STATE_CONFLICT);
+        }
         r.state = RestoreRecordState::Failed as i32;
         r.failure_code = match why {
             RestartFail::PastTtl(_) => "BAK_RESTORE_STATE_CONFLICT".to_owned(),
@@ -728,6 +742,8 @@ fn env_of(op: &EcdsaKeyPair, (objects, digest): (HashMap<String, Vec<u8>>, [u8; 
         plan_digest: PLAN.to_vec(),
         stage_generation: 1,
         state: RestoreRecordState::Staging as i32,
+        // (S4.18 T4-3f-2b) started by this node
+        driver_node: NODE_A.to_vec(),
         ..RestoreRecord::default()
     };
     let script = Arc::new(Script {
@@ -760,6 +776,7 @@ fn env_of(op: &EcdsaKeyPair, (objects, digest): (HashMap<String, Vec<u8>>, [u8; 
             stages,
             redrive: Mutex::default(),
             restart: Mutex::default(),
+            foreign: Mutex::default(),
         },
         script,
         clock,

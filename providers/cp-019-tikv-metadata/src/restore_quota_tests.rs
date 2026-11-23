@@ -506,6 +506,7 @@ fn t43e_backstop_keeps_a_live_restores_reservation_and_stops_at_16() {
         &RestoreRecord {
             state: RestoreRecordState::Staging as i32,
             stage_generation: 1,
+            driver_node: nv_stx_metadata::authority::TEST_RESTORE_DRIVER.to_vec(),
             ..planned(0xE1)
         },
     );

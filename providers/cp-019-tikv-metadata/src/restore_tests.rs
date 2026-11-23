@@ -162,6 +162,7 @@ fn planned(r: u8) -> RestoreRecord {
         // (S4.18 T4-3f) the plan's estimate, recorded with it
         reserve_estimate: Some(4096),
         record_lease: Vec::new(),
+        driver_node: Vec::new(),
     }
 }
 

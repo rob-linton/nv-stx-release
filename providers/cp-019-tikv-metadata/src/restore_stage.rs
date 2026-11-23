@@ -64,7 +64,10 @@ use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::count_versions::within;
-use crate::restore::{check_stage, conflict, emit_one, fenced, free_head, malformed, policy_of};
+use crate::restore::{
+    check_driver, check_stage, conflict, emit_one, fenced, free_head, malformed, policy_of,
+    stage_driver,
+};
 use crate::restore_verify::Cp018Acl;
 
 /// The most `0x31` rows one discard step deletes: with the record and the head, one transaction's 256 mutations.
@@ -505,6 +508,7 @@ where
     for<'t> A::Txn<'t>: StagingTxn,
 {
     let (t, n, rd) = stage_scope(scope, Some(fence))?;
+    let driver = stage_driver(scope)?;
     let rows = snapshot::rows(frames).ok_or_else(|| stage_error(StageCode::Integrity))?;
     // SEAM-24 INV-BAK-07: the batch is judged before anything is read or written; (S4.18 T4-3f) an ACL row passes
     // CP-018's parse first
@@ -526,20 +530,22 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = stage_rows(&mut txn, fence, index, digest, count, staged).await;
+    let out = stage_rows(&mut txn, (fence, &driver), index, digest, count, staged).await;
     finish_with(txn, out, "stage_batch", resumed).await
 }
 
 async fn stage_rows<T: StagingTxn>(
     txn: &mut T,
-    fence: &StageFence,
+    (fence, driver): (&StageFence, &[u8; 16]),
     index: u32,
     digest: [u8; 32],
     count: u32,
     rows: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<StageWritten, MdError> {
-    // SEAM-24 INV-BAK-12: (ruling R-c) a stale writer stops before it writes anything
+    // SEAM-24 INV-BAK-12: (ruling R-c) a stale writer stops before it writes anything; (T4-3f-2b) so does a node
+    // that does not drive the restore
     let row = check_stage(txn, fence).await?;
+    check_driver(&row.record, fence, driver)?;
     let mut record = row.record;
     let cursor = cursor_of(&record)?;
     match cursor.admit(index, &digest) {
@@ -608,17 +614,18 @@ where
     F: StagedAudit,
 {
     stage_scope(scope, Some(fence))?;
+    let driver = stage_driver(scope)?;
     within(scope.deadline())?;
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = stage_complete(&mut txn, fence, report, audit, resumed.as_ref()).await;
+    let out = stage_complete(&mut txn, (fence, &driver), report, audit, resumed.as_ref()).await;
     finish(txn, out, "complete_stage").await
 }
 
 async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
     txn: &mut T,
-    fence: &StageFence,
+    (fence, driver): (&StageFence, &[u8; 16]),
     report: &CompleteReport,
     audit: F,
     resumed: Option<&OutboxEventDraft>,
@@ -626,9 +633,14 @@ async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
     let key = RestoreRecordKey {
         restore: fence.restore,
     };
+    let prior = txn.get_for_update::<RestoreRecord>(&key).await?;
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) only the node that drives the restore completes it (a replay included)
+    if let Some(r) = &prior {
+        check_driver(&r.record, fence, driver)?;
+    }
     // SEAM-24 INV-BAK-12: a completion already committed at this fence, for this report, answers and writes nothing;
     // (S4.18 T4-3d, ruling M2) also once the kernel's verify moved it on to Verified at the same generation and plan
-    if let Some(r) = txn.get_for_update::<RestoreRecord>(&key).await?
+    if let Some(r) = prior
         && (fenced(&r.record, fence, RestoreRecordState::Staged)
             || fenced(&r.record, fence, RestoreRecordState::Verified))
         && report.matches(&cursor_of(&r.record)?)
@@ -703,6 +715,7 @@ where
     F: StagingFailedAudit,
 {
     let (_, n, _) = stage_scope(scope, Some(fence))?;
+    let driver = stage_driver(scope)?;
     let b = code.as_bytes();
     if !(b.first().is_some_and(u8::is_ascii_uppercase)
         && b.len() <= 64
@@ -715,14 +728,14 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = stage_fail(&mut txn, n, fence, code, audit, resumed.as_ref()).await;
+    let out = stage_fail(&mut txn, n, (fence, &driver), code, audit, resumed.as_ref()).await;
     finish(txn, out, "fail_staging").await
 }
 
 async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
     txn: &mut T,
     n: NamespaceId,
-    fence: &StageFence,
+    (fence, driver): (&StageFence, &[u8; 16]),
     code: &str,
     audit: F,
     resumed: Option<&OutboxEventDraft>,
@@ -750,6 +763,9 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
             return Err(conflict());
         }
     };
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) only the node that drives the restore fails it (a restart's past-TTL
+    // failure included)
+    check_driver(&row.record, fence, driver)?;
     let mut record = row.record;
     let policy = policy_of(&record)?;
     record.state = RestoreRecordState::Failed as i32;

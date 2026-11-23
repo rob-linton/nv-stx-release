@@ -87,6 +87,7 @@ impl<S: ExecSource> ExecHost<S> {
             stages: crate::recovery_methods::stage::open_stages(),
             redrive: std::sync::Mutex::default(),
             restart: std::sync::Mutex::default(),
+            foreign: std::sync::Mutex::default(),
         };
         // S4.18 T4-3f-2b (operator q134): the automatic re-drive of this process's stalled restores, for as long as
         // the session's host methods live

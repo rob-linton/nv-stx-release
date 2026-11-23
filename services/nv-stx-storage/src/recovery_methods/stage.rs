@@ -48,7 +48,7 @@
 //! The restore read path's own authorization (the restore's `requested_by` under the RestoreStage grant, nv-stx7's
 //! Q-6) is the product [`StagePort::read_object`]'s; this module reads only through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
@@ -582,6 +582,12 @@ pub(crate) trait StagePort: Send + Sync {
         code: ErrorCode,
         step: FailStep,
     ) -> Result<(), ErrorCode>;
+    /// (S4.18 T4-3f-2b) This storage node's admitted NodeId (its `ServiceIdentity`'s, never config text or a record):
+    /// the restart pass resumes or fails only the restores whose `driver_node` it is. `None` by default (and for an
+    /// all-zero id): the restart pass then drives nothing.
+    fn node(&self) -> Option<[u8; 16]> {
+        None
+    }
     /// (S4.18 T4-3f-2b commit C) Every namespace with an allocation on this node: whose RestoreHead a restart's
     /// re-drive reads, once per pass each (none by default).
     fn restart_namespaces(&self) -> Vec<NamespaceScope> {
@@ -643,6 +649,9 @@ pub(crate) struct StageMethods<P> {
     /// (S4.18 T4-3f-2b commit C) Each restore a restart pass found with no lease here, and when it first saw it (the
     /// TTL anchor, the SEAM-24 owner's ruling (A)).
     pub(crate) restart: Mutex<HashMap<[u8; 16], Instant>>,
+    /// (S4.18 T4-3f-2b) Each restore a restart pass found driven by another node (or by none) and warned of once in
+    /// this process.
+    pub(crate) foreign: Mutex<HashSet<[u8; 16]>>,
 }
 
 impl<P> core::fmt::Debug for StageMethods<P> {
@@ -753,6 +762,16 @@ const RECORD_DIRECTORY_FAMILY: u8 = nv_stx_metadata::authority::FAMILY_RECORD_DI
 fn rid_text(b: &[u8; 16]) -> String {
     nv_stx_types::id::RecordId::from_bytes(*b)
         .map_or_else(|_| "invalid".to_owned(), |r| r.to_text())
+}
+
+/// (S4.18 T4-3f-2b) A NodeId (16 B) as text for a log line; `none` for an unowned record's empty `driver_node`.
+fn node_text(b: &[u8]) -> String {
+    match <[u8; 16]>::try_from(b) {
+        Ok(b) => nv_stx_types::id::NodeId::from_bytes(b)
+            .map_or_else(|_| "invalid".to_owned(), |n| n.to_text()),
+        Err(_) if b.is_empty() => "none".to_owned(),
+        Err(_) => "invalid".to_owned(),
+    }
 }
 
 /// The record's record lease (field 32), when it holds a valid one.
@@ -1774,6 +1793,9 @@ pub(crate) struct RedriveRun {
     pub(crate) retried: u32,
     /// Namespaces whose restore record could not be read this pass (none of their restores driven).
     pub(crate) read_errors: u32,
+    /// (S4.18 T4-3f-2b) `Staging` or `Staged` restores the restart pass left alone because another node drives them,
+    /// or none does (an unowned record): never resumed, failed or written here.
+    pub(crate) foreign_skipped: u32,
 }
 
 impl<P: StagePort> StageMethods<P> {
@@ -1848,13 +1870,19 @@ impl<P: StagePort> StageMethods<P> {
         }
         // (S4.18 T4-3f-2b commit C) the restores a restart left with no lease here
         self.restart_pass(starter, now, &mut run);
-        if run != RedriveRun::default() {
+        // another node's restores are skipped every pass (each warned of once): no line of their own
+        let acted = RedriveRun {
+            foreign_skipped: 0,
+            ..run
+        };
+        if acted != RedriveRun::default() {
             tracing::info!(
                 redispatched = run.redispatched,
                 verified = run.verified,
                 failed = run.failed,
                 retried = run.retried,
                 read_errors = run.read_errors,
+                foreign_skipped = run.foreign_skipped,
                 "recovery: the restore re-drive pass ran"
             );
         }
@@ -2017,7 +2045,9 @@ impl<P: StagePort> StageMethods<P> {
     /// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2, the SEAM-24 owner's ruling (A)) The restart pass: each
     /// namespace with an allocation here, its open restore read once (storage's own `RestoreAdmin` scope; a read error
     /// skips that namespace only, counted), and a `Staging` or `Staged` restore this process holds no lease of (after a
-    /// restart: every one; a running restore always has one):
+    /// restart: every one; a running restore always has one) and (S4.18 T4-3f-2b) whose `driver_node` is this node's
+    /// ([`StagePort::node`]; another node's or an unowned restore is only counted and warned of once,
+    /// `RedriveRun::foreign_skipped`):
     /// - one [`RESTORE_LEASE_TTL`] or more after this pass first saw it: failed closed under storage's own maintenance
     ///   authority (`bak.restore.resumed` cause 2), with no resume context minted and no RestoreStage read;
     /// - else, when its backoff has passed: resumed ([`StagePort::resume`]: the guard read at current generations, the
@@ -2031,6 +2061,10 @@ impl<P: StagePort> StageMethods<P> {
         now: Instant,
         run: &mut RedriveRun,
     ) {
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) a node with no admitted NodeId drives no restore after a restart
+        let Some(node) = self.port.node() else {
+            return;
+        };
         let mut found: Vec<[u8; 16]> = Vec::new();
         for scope in self.port.restart_namespaces() {
             let record = match self.port.open_staging(scope) {
@@ -2051,6 +2085,12 @@ impl<P: StagePort> StageMethods<P> {
             let Ok(restore) = restore_of(&record.restore_id) else {
                 continue;
             };
+            // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) only the node the record names as its driver resumes or fails it:
+            // another node's (or an unowned) restore is left alone, with no resume, no TTL failure and no write
+            if !record.driven_by(&node) {
+                self.foreign_skip(&restore, &record, &node, run);
+                continue;
+            }
             found.push(*restore.as_bytes());
             // a restore this process drives is the idle re-drive's
             if self.stages.get(&restore).is_some() {
@@ -2126,6 +2166,31 @@ impl<P: StagePort> StageMethods<P> {
         // a restore no longer found open (finished, failed or aborted elsewhere) keeps no sighting
         if let Ok(mut m) = self.restart.lock() {
             m.retain(|k, _| found.contains(k));
+        }
+    }
+
+    /// (S4.18 T4-3f-2b) A restore the restart pass found driven by another node than `node`, or by none: counted, and
+    /// warned of once per process (its id and both node ids, no values); nothing is resumed, failed or written.
+    fn foreign_skip(
+        &self,
+        restore: &RestoreId,
+        record: &RestoreRecord,
+        node: &[u8; 16],
+        run: &mut RedriveRun,
+    ) {
+        run.foreign_skipped += 1;
+        let first = self
+            .foreign
+            .lock()
+            .map(|mut m| m.insert(*restore.as_bytes()))
+            .unwrap_or(true);
+        if first {
+            tracing::warn!(
+                restore = %restore.to_text(),
+                driver_node = %node_text(&record.driver_node),
+                this_node = %node_text(node),
+                "recovery: a restore found after a restart is driven by another node (or by none); this node leaves it alone"
+            );
         }
     }
 

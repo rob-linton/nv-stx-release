@@ -663,6 +663,173 @@ fn ct_bak_21_t43f2b_c_the_resumed_row_commits_with_the_step_that_writes() {
     assert_eq!(live_rows(&done).len(), live_rows(&done_plain).len() + 1);
 }
 
+/// (S4.18 T4-3f-2b) The node the test restore scopes name (their grant's minter): node A.
+const NODE_A: [u8; 16] = nv_stx_metadata::authority::TEST_RESTORE_DRIVER;
+/// (S4.18 T4-3f-2b) A second storage node of the same cluster.
+const NODE_B: [u8; 16] = [0xB7; 16];
+
+/// The RestoreStage scope of restore [`R`] in namespace [`A`] as node `node`'s kernel mints it.
+fn sscope_on(node: [u8; 16]) -> MetadataScope {
+    sscope(A, R).with_test_restore_driver(node)
+}
+
+/// S4.18 T4-3f-2b: every start names its own node (its scope's grant minter) as the driver in the generation's
+/// transaction; a start on another node (`g → g + 1`, a live re-dispatch) takes the restore over, and the old driver's
+/// writes at the old generation stop at the generation fence.
+#[test]
+fn ct_bak_20_t43f2b_d_a_start_names_its_node_as_the_driver() {
+    let (mem, s) = staging_restore();
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(
+        (r.stage_generation, r.driver_node.clone()),
+        (1, NODE_A.to_vec())
+    );
+    started(
+        &mem,
+        &s.clone().with_test_restore_driver(NODE_B),
+        R,
+        4,
+        &Mutex::new(Vec::new()),
+    )
+    .unwrap();
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!((r.stage_generation, r.driver_node), (2, NODE_B.to_vec()));
+    let e = block_on(stage_batch(
+        &mem,
+        &sscope_on(NODE_A),
+        &fence(R, 2),
+        0,
+        &frames(A, 0, 3),
+    ))
+    .unwrap_err();
+    assert_eq!(
+        e.code(),
+        bak::BAK_RESTORE_STATE_CONFLICT,
+        "A no longer drives it"
+    );
+    block_on(stage_batch(
+        &mem,
+        &sscope_on(NODE_B),
+        &fence(R, 2),
+        0,
+        &frames(A, 0, 3),
+    ))
+    .unwrap();
+}
+
+/// S4.18 T4-3f-2b DENY (XO MAJOR, store-side fence): node B's resumed writes on node A's restore (a batch, the
+/// completion and its replay, the failure a restart's past-TTL path writes) are refused in-txn with
+/// `BAK_RESTORE_STATE_CONFLICT` and write nothing, the resumed row included; so is every write on an unowned restore
+/// (no `driver_node`). ALLOW: the same writes under node A's scope commit.
+#[test]
+fn ct_bak_20_t43f2b_d_deny_a_resumed_write_by_another_node_allow_the_drivers() {
+    use crate::restore_stage::{complete_stage_resumed, fail_staging_resumed, stage_batch_resumed};
+    let conflict = bak::BAK_RESTORE_STATE_CONFLICT;
+    let batch = frames(A, 0, 3);
+    let (mem, s) = staging_restore();
+    let before = mem.snapshot();
+    let e = block_on(stage_batch_resumed(
+        &mem,
+        &sscope_on(NODE_B),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        Some(draft(0x71)),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), conflict);
+    let e = block_on(fail_staging_resumed(
+        &mem,
+        &sscope_on(NODE_B),
+        &fence(R, 1),
+        "BAK_RESTORE_STATE_CONFLICT",
+        |_: &StagingFailedFacts| Ok(draft(0x73)),
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), conflict);
+    assert_eq!(mem.snapshot(), before, "nothing written");
+    // ALLOW: node A's batch commits
+    let w = block_on(stage_batch_resumed(
+        &mem,
+        &sscope_on(NODE_A),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        Some(draft(0x71)),
+    ))
+    .unwrap();
+    assert_eq!((w.replayed, w.cursor.batches), (false, 1));
+    let report = CompleteReport {
+        batches: 1,
+        rows: 3,
+        chain: w.cursor.chain,
+    };
+    let complete_as = |node: [u8; 16]| {
+        block_on(complete_stage_resumed(
+            &mem,
+            &sscope_on(node),
+            &fence(R, 1),
+            &report,
+            |_: &StagedFacts| Ok(draft(0x75)),
+            Some(draft(0x76)),
+        ))
+    };
+    let before = mem.snapshot();
+    assert_eq!(complete_as(NODE_B).unwrap_err().code(), conflict);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        complete_as(NODE_A).unwrap().state,
+        RestoreRecordState::Staged
+    );
+    // a replay of the completion answers its driver only
+    assert!(complete_as(NODE_A).unwrap().replayed);
+    let before = mem.snapshot();
+    assert_eq!(complete_as(NODE_B).unwrap_err().code(), conflict);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().driver_node,
+        NODE_A.to_vec(),
+        "carried unchanged by every write"
+    );
+    // ALLOW: node A's failure commits (a restart's past-TTL failure)
+    let (failed, _) = staging_restore();
+    block_on(fail_staging_resumed(
+        &failed,
+        &sscope_on(NODE_A),
+        &fence(R, 1),
+        "BAK_RESTORE_STATE_CONFLICT",
+        |_: &StagingFailedFacts| Ok(draft(0x73)),
+        None,
+    ))
+    .unwrap();
+    // DENY: an unowned restore (written before field 33) is driven by no node
+    let (unowned, s) = staging_restore();
+    let mut r = record_of(&unowned, &s, R).unwrap();
+    r.driver_node = Vec::new();
+    plant(
+        &unowned,
+        &s,
+        RestoreRecordKey { restore: rd(R) }.encode(&s).unwrap(),
+        &r,
+    );
+    let before = unowned.snapshot();
+    let e = block_on(stage_batch_resumed(
+        &unowned,
+        &sscope_on(NODE_A),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), conflict);
+    assert_eq!(unowned.snapshot(), before);
+}
+
 // S4.18 T4-3b: Staged → Verified, reusing this module's staging fixtures
 #[path = "restore_verify_tests.rs"]
 mod verify;

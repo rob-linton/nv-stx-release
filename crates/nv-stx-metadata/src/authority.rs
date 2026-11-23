@@ -931,9 +931,17 @@ enum PurposeFacts {
     /// BucketRecord `0x03`, BucketNameCatalog `0x02` entry and bucket policy stripes it may reach.
     BucketOwnership(BucketId),
     /// (S4.18 T4-3a) A `RestoreStage` scope's one restore ([`MetadataScope::stage_restore`]): the only RestoreRecord
-    /// `0x06` and `0x31` header it reaches.
-    RestoreStage(nv_stx_types::id::RestoreId),
+    /// `0x06` and `0x31` header it reaches; (S4.18 T4-3f-2b) and its grant minter's NodeId
+    /// ([`MetadataScope::restore_driver`]).
+    RestoreStage(nv_stx_types::id::RestoreId, [u8; 16]),
+    /// (S4.18 T4-3f-2b) A `RestoreAdmin` scope's grant minter's NodeId ([`MetadataScope::restore_driver`]): the node a
+    /// restore start names as the driver.
+    RestoreAdmin([u8; 16]),
 }
+
+/// (S4.18 T4-3f-2b) The NodeId the test `RestoreAdmin` and `RestoreStage` constructors name as their grant's minter.
+#[cfg(any(test, feature = "test-doubles"))]
+pub const TEST_RESTORE_DRIVER: [u8; 16] = [0xA7; 16];
 
 /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
 /// from the event the requested feed's page revalidated (never a caller's choice): the event's own outbox key, the job
@@ -2239,8 +2247,11 @@ impl MetadataScope {
         commit: CommitId,
         actor: Option<PrincipalId>,
     ) -> Self {
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) the node a start names as the restore's driver is the grant's minter
+        let driver = *grant.minted_by().node.as_bytes();
         let mut scope = Self::for_backup_ticket(grant, commit, actor);
         scope.purpose = ScopePurpose::RestoreAdmin;
+        scope.facts = PurposeFacts::RestoreAdmin(driver);
         scope
     }
 
@@ -2257,7 +2268,21 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::RestoreAdmin;
+        s.facts = PurposeFacts::RestoreAdmin(TEST_RESTORE_DRIVER);
         s
+    }
+
+    /// (S4.18 T4-3f-2b) This test `RestoreAdmin` or `RestoreStage` scope as if node `driver` had minted its grant (the
+    /// test constructors name [`TEST_RESTORE_DRIVER`]). `test-doubles` only; any other scope is returned unchanged.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    #[must_use]
+    pub fn with_test_restore_driver(mut self, driver: [u8; 16]) -> Self {
+        match &mut self.facts {
+            PurposeFacts::RestoreAdmin(d) | PurposeFacts::RestoreStage(_, d) => *d = driver,
+            _ => {}
+        }
+        self
     }
 
     /// (S4.18 T4-3a; ruling Q2) The `RestoreStage` scope (purpose 60) of ONE restore, from a kernel-minted
@@ -2270,9 +2295,11 @@ impl MetadataScope {
         restore: nv_stx_types::id::RestoreId,
         commit: CommitId,
     ) -> Self {
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b) the node the staging writers fence on is the grant's minter
+        let driver = *grant.minted_by().node.as_bytes();
         let mut scope = Self::for_backup_ticket(grant, commit, None);
         scope.purpose = ScopePurpose::RestoreStage;
-        scope.facts = PurposeFacts::RestoreStage(restore);
+        scope.facts = PurposeFacts::RestoreStage(restore, driver);
         scope
     }
 
@@ -2289,7 +2316,7 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, None);
         s.purpose = ScopePurpose::RestoreStage;
-        s.facts = PurposeFacts::RestoreStage(restore);
+        s.facts = PurposeFacts::RestoreStage(restore, TEST_RESTORE_DRIVER);
         s
     }
 
@@ -3452,7 +3479,20 @@ impl MetadataScope {
     /// (S4.18 T4-3a) A `RestoreStage` scope's one restore; `None` for every other scope.
     pub fn stage_restore(&self) -> Option<&nv_stx_types::id::RestoreId> {
         match &self.facts {
-            PurposeFacts::RestoreStage(r) if self.purpose == ScopePurpose::RestoreStage => Some(r),
+            PurposeFacts::RestoreStage(r, _) if self.purpose == ScopePurpose::RestoreStage => {
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+    /// (S4.18 T4-3f-2b) A `RestoreAdmin` or `RestoreStage` scope's node (16 B): the storage node whose kernel minted its
+    /// grant, which a restore start names as the driver and the staging writers fence on; `None` for every other scope.
+    pub fn restore_driver(&self) -> Option<&[u8; 16]> {
+        match &self.facts {
+            PurposeFacts::RestoreAdmin(d) if self.purpose == ScopePurpose::RestoreAdmin => Some(d),
+            PurposeFacts::RestoreStage(_, d) if self.purpose == ScopePurpose::RestoreStage => {
+                Some(d)
+            }
             _ => None,
         }
     }
