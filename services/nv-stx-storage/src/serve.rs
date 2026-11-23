@@ -1156,6 +1156,8 @@ pub(crate) async fn product_prestart(
                     ack.set_multipart_parts(cfg.object_meta_one_sync_multipart_parts);
                     // S6.21 gap 3e: conditional one-sync, off unless the key turns it on
                     ack.set_conditional(cfg.object_meta_one_sync_conditional);
+                    // S6.21 gap 3f(i) A: dedup all-miss one-sync, off unless the key turns it on
+                    ack.set_dedup_miss(cfg.object_meta_one_sync_dedup_miss);
                 }
                 // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
                 // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
@@ -1651,6 +1653,7 @@ async fn start_and_serve(
         ack.set_chained(cfg.object_meta_one_sync_chained);
         ack.set_multipart_parts(cfg.object_meta_one_sync_multipart_parts);
         ack.set_conditional(cfg.object_meta_one_sync_conditional);
+        ack.set_dedup_miss(cfg.object_meta_one_sync_dedup_miss);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;

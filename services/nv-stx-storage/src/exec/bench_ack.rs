@@ -410,6 +410,12 @@ pub(crate) struct BenchAck {
     /// S6.21 gap 3e: whether a whole PutObject with `If-None-Match: *` is answered one-sync on a single node
     /// (`object_meta_one_sync_conditional`, set at start; off by default).
     conditional: std::sync::atomic::AtomicBool,
+    /// S6.21 gap 3f(i) A: whether a whole PutObject into a dedup bucket whose records all missed is answered one-sync on
+    /// a single node (`object_meta_one_sync_dedup_miss`, set at start; off by default).
+    dedup_miss: std::sync::atomic::AtomicBool,
+    /// S6.21 gap 3f(i) A (SEAM-05 owner condition 1): dedup PUTs held for the all-miss decision that took two-sync (a
+    /// hit, a lookup error, a timeout, or a body that could not carry the decision), one per PUT.
+    dedup_two_sync: AtomicU64,
     /// S4.32 S9: the cluster's `protection.ack_mode` (0 `two-sync`, the default; 1 `one-sync-holders`), set by the
     /// start from the bed source or the signed catalog ([`Self::set_ack_mode`]) and read by every PUT at its W1 pin
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
@@ -583,6 +589,9 @@ impl Grouper {
             && job.chunks.is_empty()
             // S6.21 gap 3e: a conditional job publishes alone, so its guard's refusal reaches its own settle
             && !job.conditional()
+            // S6.21 gap 3f(i) A: a dedup job publishes alone, so its fresh records are indexed after its own commit
+            // (condition 4, `settle_held`)
+            && job.ready.dedup().is_none()
     }
 
     /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
@@ -956,6 +965,54 @@ impl BenchAck {
     /// answered writes.
     pub(crate) fn conditional_one_sync(&self) -> bool {
         self.conditional() && self.single_holder.load(Ordering::Acquire)
+    }
+
+    /// S6.21 gap 3f(i) A: turns dedup all-miss one-sync on or off (`object_meta_one_sync_dedup_miss`, read at start; off
+    /// by default); one WARN when on.
+    pub(crate) fn set_dedup_miss(&self, on: bool) {
+        self.dedup_miss.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_DEDUP_MISS_KEY,
+                "S6.21 gap 3f(i) A: a whole PutObject into a dedup bucket is answered one-sync on a single node when \
+                 every record, the carrier included, missed the reuse index before the carrier's flush; its carrier \
+                 holds the DEDUP_FINGERPRINT and the key version, and its publication and replay index the records only \
+                 after the commit. Any hit, lookup error or timeout keeps the PUT two-sync; a cluster keeps every dedup \
+                 PUT two-sync"
+            );
+        }
+    }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner ruling): whether the start turned dedup all-miss one-sync on (with one-sync).
+    pub(crate) fn dedup_miss(&self) -> bool {
+        self.one_sync() && self.dedup_miss.load(Ordering::Relaxed)
+    }
+
+    /// S6.21 gap 3f(i) A: a dedup PUT may be held for the all-miss decision only with [`Self::dedup_miss`] on a
+    /// single-holder start ([`OneSyncFallback::apply`]; cleared by [`Self::demote_lifted`]); a cluster keeps every dedup
+    /// PUT two-sync per `ack_mode`.
+    pub(crate) fn dedup_miss_one_sync(&self) -> bool {
+        self.dedup_miss() && self.single_holder.load(Ordering::Acquire)
+    }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner condition 1): a dedup PUT held for the all-miss decision took two-sync (counted,
+    /// one DEBUG line).
+    pub(crate) fn dedup_two_sync(&self) {
+        let n = self
+            .dedup_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "S6.21 gap 3f(i) A: a dedup PUT did not miss on every record (a hit, a lookup error or timeout, or no \
+             carrier); it takes two-sync"
+        );
+    }
+
+    /// The count of [`Self::dedup_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn dedup_two_sync_count(&self) -> u64 {
+        self.dedup_two_sync.load(Ordering::Relaxed)
     }
 }
 
@@ -2331,6 +2388,7 @@ impl BenchAck {
                 CONDITIONAL_PUBLICATIONS_REFUSED.load(Ordering::Relaxed),
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             unlisted_two_sync = self.unlisted_two_sync.load(Ordering::Relaxed),
+            dedup_two_sync = self.dedup_two_sync.load(Ordering::Relaxed),
             ack_mode_two_sync = self.ack_mode_two_sync_count(),
             too_few_holders_two_sync = self.too_few_holders_two_sync_count(),
             versioned_holders_two_sync = self.versioned_holders_two_sync_count(),
@@ -3754,6 +3812,18 @@ pub(crate) trait BgPublish: Send + Sync {
         commit_id: CommitId,
         deadline: nv_stx_errors::Deadline,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
+
+    /// S6.21 gap 3f(i) A: [`Publish::index_fresh`], run to its end on `rt` (best effort: answers how many entries it
+    /// wrote).
+    fn index_fresh_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        fresh: &[(
+            nv_stx_types::id::RecordId,
+            nv_stx_object_io::pipeline::dedup::Fingerprint,
+        )],
+    ) -> usize;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
@@ -3842,6 +3912,18 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         deadline: nv_stx_errors::Deadline,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
         rt.block_on(self.marker_until(ctx, put, commit_id, deadline))
+    }
+
+    fn index_fresh_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        fresh: &[(
+            nv_stx_types::id::RecordId,
+            nv_stx_object_io::pipeline::dedup::Fingerprint,
+        )],
+    ) -> usize {
+        rt.block_on(self.index_fresh(ctx, fresh))
     }
 }
 
@@ -4232,8 +4314,45 @@ fn settle_with(
 }
 
 /// [`settle_with`]; `held_marker`: the publication also deletes the key's HeldKeyMarker `0x1D` (S6.23 MAJOR-B, a
-/// restart replay's publication: `PublishRequest::held_marker`).
+/// restart replay's publication: `PublishRequest::held_marker`). S6.21 gap 3f(i) A: a dedup job's fresh records join
+/// the FingerprintIndex once it settled [`Settled::Committed`] ([`index_after_commit`]), never before.
 fn settle_held(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    budget: Duration,
+    pause: impl Fn(u32) -> Duration,
+    alarm: bool,
+    held_marker: bool,
+) -> Result<Settled, NvStxError> {
+    let settled = settle_held_once(publisher, rt, job, budget, pause, alarm, held_marker)?;
+    if settled == Settled::Committed {
+        index_after_commit(publisher, rt, job);
+    }
+    Ok(settled)
+}
+
+/// S6.21 gap 3f(i) A (SEAM-05 owner condition 4: the index runs only after the publication commits, in replay too):
+/// called only once `job`'s own commit landed (or its marker says it did). Its fresh records join their fingerprints'
+/// FingerprintIndex entries under the job's context (condition 3: the carrier's namespace; the bucket's security
+/// domain), best effort as on the synchronous path: a miss costs a future dedup only. Nothing for a job without dedup
+/// rows.
+fn index_after_commit(publisher: &dyn BgPublish, rt: &tokio::runtime::Handle, job: &Job) {
+    if let Some(rows) = job.ready.dedup()
+        && !rows.fresh.is_empty()
+    {
+        let indexed = publisher.index_fresh_on(rt, &job.ctx, &rows.fresh);
+        tracing::debug!(
+            commit_id = ?job.commit_id,
+            fresh = rows.fresh.len(),
+            indexed,
+            "S6.21 gap 3f(i) A: an answered dedup PUT's fresh records indexed after its commit"
+        );
+    }
+}
+
+/// [`settle_held`]'s publication, without the index step.
+fn settle_held_once(
     publisher: &dyn BgPublish,
     rt: &tokio::runtime::Handle,
     job: &Job,
@@ -4655,6 +4774,18 @@ pub(crate) fn publish_job(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<(), NvStxError> {
+    publish_job_once(publisher, rt, job)?;
+    // S6.21 gap 3f(i) A (condition 4): indexed only once this job's own commit is known
+    index_after_commit(publisher, rt, job);
+    Ok(())
+}
+
+/// [`publish_job`]'s publication, without the index step.
+fn publish_job_once(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+) -> Result<(), NvStxError> {
     if let Some(c) = &job.complete {
         return complete_job(publisher, rt, job, c);
     }
@@ -4856,8 +4987,10 @@ pub(crate) fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishR
         release: None,
         // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
         held_marker: false,
-        // S4.9 slice 1: a dedup bucket's PUT is never answered early (`one_sync_transforms`), so none is published here
-        dedup: None,
+        // S6.21 gap 3f(i) A: an all-miss dedup PUT's rows (every record fresh, the carrier's included): its directory
+        // entries are fingerprinted and self-pinned in the version transaction (`publish_pins`); `None` for every other
+        // job (S4.9 slice 1: no other dedup PUT is answered early)
+        dedup: job.ready.dedup(),
     }
 }
 

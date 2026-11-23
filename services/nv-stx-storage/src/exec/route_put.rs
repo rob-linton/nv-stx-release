@@ -935,6 +935,13 @@ impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     ) -> publication::GroupOutcome {
         self.port().publish_group_within(reqs, deadline).await
     }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner conditions 3 and 4): an answered all-miss dedup PUT's fresh records join the
+    /// FingerprintIndex after its background publication (or its replay) committed, in the carrier's namespace and
+    /// security domain (`ctx`, the job's verified or recovered context), exactly as the synchronous path does.
+    async fn index_fresh(&self, ctx: &RequestContext, fresh: &[(RecordId, Fingerprint)]) -> usize {
+        self.port().index_fresh(ctx, fresh).await
+    }
 }
 
 /// What one PUT needs from the session and the node.
@@ -1436,6 +1443,15 @@ where
             a.bench
                 .as_ref()
                 .filter(|b| b.ack.conditional_one_sync())
+                .map(|b| Arc::clone(&b.ack)),
+        );
+        // S6.21 gap 3f(i) A: a whole PutObject into a dedup bucket is held for the all-miss decision only with
+        // `object_meta_one_sync_dedup_miss` on a single-holder start (off by default); a cluster, a cross-server copied
+        // PUT (`cross`) and a PUT `ack_mode` sends to two-sync never reach this block
+        put.set_dedup_one_sync(
+            a.bench
+                .as_ref()
+                .filter(|b| b.ack.dedup_miss_one_sync())
                 .map(|b| Arc::clone(&b.ack)),
         );
         put.defer_for_bench(
@@ -1971,6 +1987,11 @@ where
     E: IdEntropy + Send,
 {
     use super::put::Early;
+    // S6.21 gap 3f(i) A (SEAM-05 owner condition 1, "counted"): a dedup PUT held for the all-miss decision that is not
+    // eligible now (a hit, a failed lookup, a key change) takes two-sync
+    if !put.early_eligible() {
+        put.count_dedup_two_sync();
+    }
     let (scope, bucket) = put.read_scope();
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)

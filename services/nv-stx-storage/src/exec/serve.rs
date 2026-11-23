@@ -3107,6 +3107,9 @@ impl<S: ExecSource> ExecHost<S> {
             carriers: self.read_carriers(store, read, &metas),
             earlier: Box::new(move |earlier, carrier| read_earlier(node, cap, earlier, carrier)),
             link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
+            fingerprint: Box::new(move |record, carrier| {
+                read_fingerprint(node, cap, record, carrier)
+            }),
             given_up: Arc::clone(&self.given_up),
             left: Arc::clone(&self.left_unpublished),
             reconcile,
@@ -4455,6 +4458,65 @@ fn read_link(
     )?;
     buf.truncate(n);
     Ok((r, buf, link))
+}
+
+/// S6.21 gap 3f(i) A (SEAM-05 owner condition 2): the DEDUP_FINGERPRINT value of `record`, a record of the body of the
+/// all-miss dedup carrier `carrier`, read whole from whichever of the node's pools (`node`) its locator names, under that
+/// pool's allocation's READ scope, as [`read_earlier`] reads one, with the TLV taken from the header the record's
+/// `prefix_crc32c` verified ([`nv_stx_cp_014_xfs_store::store::XfsStore::read_with_tlv_blocking`]). The record read back
+/// must be the one its receipt names (record, locator, lengths, CRCs). `None` when its header carries no such TLV.
+///
+/// # Errors
+/// `ERR_NOT_AVAILABLE` when the record is on no pool of this node in the carrier's namespace; `IO_INTEGRITY_FAILURE`
+/// when the record read back is not the receipt's; the store's read error.
+fn read_fingerprint(
+    node: &[(&nv_stx_cp_014_xfs_store::store::XfsStore, &[Allocation])],
+    cap: [u8; 16],
+    record: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+    carrier: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+) -> Result<Option<Vec<u8>>, NvStxError> {
+    use nv_stx_encoded_store::store::ReadRequest;
+    let unreadable = || NvStxError::builder(err::ERR_NOT_AVAILABLE).build();
+    // SEAM-04 INV-PF-09: the pool the locator names, under the allocation it names, of the carrier's namespace
+    let (st, a) = node
+        .iter()
+        .filter(|(st, _)| st.config().pool_id == record.locator.pool_id)
+        .find_map(|(st, allocs)| {
+            allocs
+                .iter()
+                .find(|a| {
+                    a.id == record.locator.allocation_id
+                        && a.tenant == *carrier.tenant.as_bytes()
+                        && a.namespace == *carrier.namespace.as_bytes()
+                })
+                .map(|a| (*st, a))
+        })
+        .ok_or_else(unreadable)?;
+    let read = replay_read_scope(a, cap)?;
+    let len = usize::try_from(record.locator.span_len).map_err(|_| unreadable())?;
+    let mut buf = vec![0u8; len];
+    let (r, _, tlv) = st.read_with_tlv_blocking(
+        &read,
+        ReadRequest {
+            record_id: record.record_id,
+            security_domain: record.security_domain,
+            locator: record.locator,
+            range: None,
+        },
+        &mut buf,
+        nv_stx_format::record::TLV_DEDUP_FINGERPRINT,
+    )?;
+    // SEAM-04 INV-PF-13: the record read back is exactly the one the body publishes
+    if r.record_id != record.record_id
+        || r.locator != record.locator
+        || r.logical_length != record.logical_length
+        || r.stored_length != record.stored_length
+        || r.payload_crc32c != record.payload_crc32c
+        || r.prefix_crc32c != record.prefix_crc32c
+    {
+        return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+    }
+    Ok(tlv)
 }
 
 /// The READ scope of the crash replay's scan of allocation `a` (and of its replay floor), under capability `cap`.

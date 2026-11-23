@@ -230,6 +230,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         earlier: Vec::new(),
         chain: None,
         condition: None,
+        dedup_key_version: None,
         carrier_is_object: true,
     }
 }
@@ -964,9 +965,10 @@ fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not(
 /// S6.21 3e, the SEAM-05 owner's condition 4 (downgrade): a reader refuses a carrier whose condition section it
 /// cannot read; it never replays it as an unconditional PUT. ALLOW: a conditional carrier (sections bit 4,
 /// expect-absent) round-trips through the store, and the start's scan returns it with its condition. DENY: the same
-/// carrier with a sections bit this reader does not define (bit 5, which is to this reader what bit 4 is to a pre-3e
-/// one, whose mask 0x0F the format crate pins in `s621_3e_bit_4_is_outside_the_pre_3e_sections_mask`), its prefix CRC
-/// resealed, stops the start `PF_FORMAT_UNSUPPORTED` with its report, and the scan cuts nothing.
+/// carrier with a sections bit this reader does not define (bit 6 since S6.21 3f(i) defined bit 5; it is to this reader
+/// what bit 4 is to a pre-3e one, whose mask 0x0F the format crate pins in
+/// `s621_3e_bit_4_is_outside_the_pre_3e_sections_mask`), its prefix CRC resealed, stops the start
+/// `PF_FORMAT_UNSUPPORTED` with its report, and the scan cuts nothing.
 #[test]
 fn s621_3e_a_carrier_whose_condition_its_reader_cannot_read_stops_the_start() {
     use nv_stx_format::object_meta::{FIXED, MetaCondition};
@@ -1022,7 +1024,8 @@ fn s621_3e_a_carrier_whose_condition_its_reader_cannot_read_stops_the_start() {
         SECTION_CONDITION,
         "its sections byte"
     );
-    p[at] |= 0x20;
+    // bit 6: undefined (bit 5 is S6.21 3f(i)'s dedup section)
+    p[at] |= 0x40;
     p[184..188].fill(0);
     let crc = crc32c_table(0, &p);
     p[184..188].copy_from_slice(&crc.to_le_bytes());
@@ -1060,6 +1063,164 @@ fn s621_3e_a_carrier_whose_condition_its_reader_cannot_read_stops_the_start() {
             .unwrap_err()
             .code(),
         pf::PF_FORMAT_UNSUPPORTED
+    );
+}
+
+/// S6.21 3f(i), the SEAM-05 owner's condition 2 (fingerprint integrity) at the store. Three one-sync carriers; the
+/// middle one is a dedup bucket's: PROFILE_CONTEXT, a non-critical `DEDUP_FINGERPRINT` (CP-009's 34-byte value) and an
+/// OBJECT_META with the dedup section (key version 5).
+/// - ALLOW: the start's scan returns all three, the middle with its key version, and `read_with_tlv_blocking` returns
+///   its fingerprint value byte for byte from the verified header (with the record's own receipt).
+/// - DENY: one byte of that fingerprint value flipped on disk (no CRC resealed, as any corruption leaves it): the
+///   record's prefix no longer verifies (`prefix_crc32c` covers the TLV area, SEAM-04 §3.8), so the scan never lists the
+///   carrier (nothing to replay or index) and never settles its segment, and the TLV read refuses it.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s621_3f_a_dedup_carriers_fingerprint_is_read_verified_and_a_flipped_one_is_never_replayed() {
+    use nv_stx_encoded_store::store::ReadRequest;
+    use nv_stx_format::record::TLV_DEDUP_FINGERPRINT;
+    let mut fp = vec![0x01, 0x06];
+    fp.extend((0u8..32).map(|i| i ^ 0x5C));
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0xC1, TARGET);
+        let v = (0..3)
+            .map(|n| {
+                let mut m = meta(n, 6000);
+                let mut tlvs = vec![profile_context()];
+                if n == 1 {
+                    m.dedup_key_version = Some(5);
+                    tlvs.push(Tlv {
+                        typ: TLV_DEDUP_FINGERPRINT,
+                        flags: 0,
+                        value: fp.clone(),
+                    });
+                }
+                tlvs.push(Tlv {
+                    typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+                    flags: TLV_CRITICAL | TLV_IN_AAD,
+                    value: m.encode().unwrap(),
+                });
+                let payload = pattern(n, 6000);
+                let rec = [RecordWrite {
+                    record_id: RecordId::from_bytes(test_id(0xA7, n)).unwrap(),
+                    kind: RecordKind::DataChunk,
+                    security_domain: SecurityDomainId::from_bytes(OWNER.security_domain_id)
+                        .unwrap(),
+                    representation: raw_rep(),
+                    logical_length: payload.len() as u64,
+                    payload: &payload,
+                    tlvs: &tlvs,
+                    staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+                }];
+                let batch = WriteBatch {
+                    lane: LaneClass::SmallActiveIngest,
+                    media: MediaClass::Nvme,
+                    records: &rec,
+                    stream: None,
+                    io: nv_stx_encoded_store::store::WriteIo::Pool,
+                };
+                let r = block_on(st.write_records(&sc, batch)).unwrap().remove(0);
+                (r, m)
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    // ALLOW: the scan lists all three, the middle with its dedup key version
+    let scan = restart_scan(&pool, 0xC2);
+    assert_eq!(
+        scan.metas
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect::<Vec<_>>(),
+        w.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(scan.metas[1].0.dedup_key_version, Some(5));
+    let r = &w[1].0;
+    let req = || ReadRequest {
+        record_id: r.record_id,
+        security_domain: r.security_domain,
+        locator: r.locator,
+        range: None,
+    };
+    let st = store(&pool, 0xC3, TARGET);
+    let mut buf = vec![0u8; r.stored_length as usize];
+    let (got, n, value) = st
+        .read_with_tlv_blocking(&sc, req(), &mut buf, TLV_DEDUP_FINGERPRINT)
+        .unwrap();
+    assert_eq!(value.as_deref(), Some(fp.as_slice()), "the verified value");
+    assert_eq!(
+        (got.record_id, got.locator, n),
+        (r.record_id, r.locator, 6000)
+    );
+    assert_eq!(buf, pattern(1, 6000));
+    // PRESERVE: a carrier without the TLV answers none
+    let r0 = &w[0].0;
+    let mut b0 = vec![0u8; r0.stored_length as usize];
+    let req0 = ReadRequest {
+        record_id: r0.record_id,
+        security_domain: r0.security_domain,
+        locator: r0.locator,
+        range: None,
+    };
+    let (_, _, none) = st
+        .read_with_tlv_blocking(&sc, req0, &mut b0, TLV_DEDUP_FINGERPRINT)
+        .unwrap();
+    assert_eq!(none, None);
+    drop(st);
+    // DENY: one byte of the fingerprint value flipped on disk
+    let path = seg_file(&pool, &r.locator.segment_id);
+    let len_before = std::fs::read(&path).unwrap().len();
+    let plen = prefix_len(&pool, r);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut p = vec![0u8; plen];
+    f.read_exact_at(&mut p, r.locator.offset).unwrap();
+    let at = p
+        .windows(fp.len())
+        .position(|x| x == fp.as_slice())
+        .expect("the fingerprint value sits in the prefix's TLV area")
+        + 7;
+    p[at] ^= 0x10;
+    f.write_all_at(&p[at..at + 1], r.locator.offset + at as u64)
+        .unwrap();
+    drop(f);
+    let scan = store(&pool, 0xC4, TARGET).scan_object_meta_bounded(&sc);
+    let scan = match scan {
+        Ok(s) => s,
+        // a stop with its report is never a replay either
+        Err(e) => {
+            assert!(e.stop.is_some(), "a report: {:?}", e.error.code());
+            return;
+        }
+    };
+    assert!(
+        !scan
+            .metas
+            .iter()
+            .any(|(m, _)| m.commit_id == w[1].1.commit_id),
+        "a flipped fingerprint's carrier is never listed for replay"
+    );
+    assert!(
+        !scan.scanned.contains(&r.locator.segment_id),
+        "its segment never settles"
+    );
+    let mut buf = vec![0u8; r.stored_length as usize];
+    assert!(
+        store(&pool, 0xC5, TARGET)
+            .read_with_tlv_blocking(&sc, req(), &mut buf, TLV_DEDUP_FINGERPRINT)
+            .is_err(),
+        "the TLV read refuses the record"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap().len(),
+        len_before,
+        "nothing cut"
     );
 }
 

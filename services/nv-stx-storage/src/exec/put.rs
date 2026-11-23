@@ -619,14 +619,23 @@ pub(crate) fn part_leaves_admitted(declared_len: u64, limits: &EngineLimits) -> 
 /// OBJECT_META TLV in the header as a raw carrier's, never keyed, under one fdatasync. Encryption and dedup stay
 /// two-sync, and so does a compressed bucket's UploadPart (`accept_with` refuses one before any byte; this never holds
 /// it either). Erasure coding is excluded where the PUT is planned (`route_put`'s `ec_layout`, `early_eligible`).
+///
+/// S6.21 gap 3f(i) A (SEAM-05 owner ruling of 23 November 2026): with `dedup_miss` (the PUT's dedup-miss gate,
+/// `PutExec::set_dedup_one_sync`), a dedup bucket's whole PutObject joins too when dedup is its only transform (no
+/// compression, no encryption, never a part: condition 5, the other transforms keep their own rules); whether its body
+/// missed on every record is decided by the session before its carrier flushes (`PutSession::decide_held_dedup`).
 pub(crate) fn one_sync_transforms(
     bucket: Option<&nv_stx_types::context::BucketContext>,
     part: bool,
+    dedup_miss: bool,
 ) -> bool {
     use nv_stx_types::context::EncryptionSummary;
     use nv_stx_types::profile::Selection;
     bucket.is_some_and(|b| {
-        matches!(b.deduplication, Selection::None)
+        // SEAM-05 INV-IO-13: S6.21 gap 3f(i) A, a dedup carrier only for a raw-framed whole PutObject (dedup + sealed and
+        // dedup + compressed stay two-sync)
+        (matches!(b.deduplication, Selection::None)
+            || (dedup_miss && !part && matches!(b.compression, Selection::None)))
             && matches!(b.encryption.mode, EncryptionSummary::None)
             // SEAM-05 INV-IO-09: a compressed carrier is the session's own codec output, so only a whole PutObject
             // (never a part, whose carrier is raw)
@@ -943,6 +952,16 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// is read again at the decision ([`Self::still_single_holder`]).
     #[cfg(feature = "data-path")]
     conditional_one_sync: Option<Arc<super::bench_ack::BenchAck>>,
+    /// S6.21 gap 3f(i) A: a whole PutObject into a dedup bucket may be held for the all-miss decision and answered
+    /// one-sync (`object_meta_one_sync_dedup_miss` on and a single-holder start, [`Self::set_dedup_one_sync`]); `None`
+    /// keeps every dedup PUT two-sync, as before. `Some` holds the start's `BenchAck`, whose single-holder state is read
+    /// again at the answer ([`Self::dedup_miss_still_open`]).
+    #[cfg(feature = "data-path")]
+    dedup_one_sync: Option<Arc<super::bench_ack::BenchAck>>,
+    /// S6.21 gap 3f(i) A: this PUT was held for the all-miss decision (its dedup session allowed a carrier), so a body
+    /// that ends without a held carrier took two-sync and is counted once ([`Self::count_dedup_two_sync`]).
+    #[cfg(feature = "data-path")]
+    dedup_held: bool,
     /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
     #[cfg(feature = "data-path")]
     hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
@@ -1256,6 +1275,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             conditional_one_sync: None,
             #[cfg(feature = "data-path")]
+            dedup_one_sync: None,
+            #[cfg(feature = "data-path")]
+            dedup_held: false,
+            #[cfg(feature = "data-path")]
             hook_audit: None,
             points: PhaseSet::EMPTY,
         })
@@ -1289,6 +1312,45 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         gate: Option<Arc<super::bench_ack::BenchAck>>,
     ) {
         self.conditional_one_sync = gate;
+    }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner ruling of 23 November 2026): `gate` is the start's `BenchAck` when
+    /// `object_meta_one_sync_dedup_miss` AND one-sync AND a single-holder start (`BenchAck::dedup_miss_one_sync`) hold at
+    /// admit, before [`Self::defer_for_bench`]; `None` otherwise. Only then may a whole, unconditional PutObject into a
+    /// dedup bucket (no compression, no encryption) be held for the all-miss decision; the single-holder state is read
+    /// again at its answer ([`Self::dedup_miss_still_open`]).
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_dedup_one_sync(&mut self, gate: Option<Arc<super::bench_ack::BenchAck>>) {
+        self.dedup_one_sync = gate;
+    }
+
+    /// S6.21 gap 3f(i) A: whether the start is still single-holder with the dedup-miss key on, read again at the
+    /// answer, not only at admit (as gap 3e's [`Self::still_single_holder`]: `BenchAck::demote_lifted` can clear it while
+    /// the body streams). A PUT with no gate never answers a dedup body one-sync.
+    #[cfg(feature = "data-path")]
+    fn dedup_miss_still_open(&self) -> bool {
+        self.dedup_one_sync
+            .as_ref()
+            .is_some_and(|ack| ack.dedup_miss_one_sync())
+    }
+
+    /// S6.21 gap 3f(i) A: whether this PUT's bucket selects dedup.
+    fn dedup_bucket(&self) -> bool {
+        self.ctx
+            .bucket()
+            .is_some_and(|b| !matches!(b.deduplication, nv_stx_types::profile::Selection::None))
+    }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner condition 1, "counted"): a dedup PUT held for the all-miss decision whose body
+    /// ended without its held carrier (a hit, a failed lookup or a key change released the hold) takes two-sync; counted
+    /// once per PUT on the start's `BenchAck`.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn count_dedup_two_sync(&mut self) {
+        if std::mem::take(&mut self.dedup_held)
+            && let Some(ack) = self.dedup_one_sync.as_ref()
+        {
+            ack.dedup_two_sync();
+        }
     }
 
     /// S6.21 gap 3e: whether this PUT's precondition admits a one-sync answer: none, or `If-None-Match: *` on a whole
@@ -3218,8 +3280,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// streams, so a GET, listing or key writer of its key is not held behind it (review MED-1, XO 12 Nov 2026).
     #[cfg(feature = "data-path")]
     pub(crate) fn early_candidate(&self) -> bool {
-        // S6.21 T1: a raw bucket's PutObject, or a compressed-only bucket's
-        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
+        // S6.21 T1: a raw bucket's PutObject, or a compressed-only bucket's; S6.21 gap 3f(i) A: never a dedup bucket's,
+        // whose all-miss decision is known only once its body is in (it takes its place at the permit)
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some(), false);
         self.outcome == Outcome::Pending
             && self.deferring
             // q79 slice 3: a multi-record body takes its place at the permit, never while it streams (review MED-1)
@@ -3248,8 +3311,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let Some(ready) = self.ready.as_ref() else {
             return false;
         };
-        // S6.21 T1: no selected transform but compression, and a compressed bucket's whole PutObject only
-        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
+        // S6.21 T1: no selected transform but compression, and a compressed bucket's whole PutObject only; S6.21 gap
+        // 3f(i) A: or a dedup bucket's all-miss whole PutObject ([`Self::dedup_all_miss`])
+        #[cfg(feature = "data-path")]
+        let dedup_miss = self.dedup_all_miss();
+        #[cfg(not(feature = "data-path"))]
+        let dedup_miss = false;
+        let raw = one_sync_transforms(self.ctx.bucket(), self.part.is_some(), dedup_miss);
         // option (A): with the OBJECT_META asked for, only a PUT whose one record is held (it carries its OBJECT_META
         // under one fdatasync, and was checked to fit when it was held, `defer_for_bench`); any other keeps the
         // synchronous publication (the bench 2-sync form, a separate OBJECT_META record, is removed: never replayed)
@@ -3385,6 +3453,12 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         };
         // S6.21 gap 3e: the condition section a conditional carrier records (`Self::meta_condition`), 0 for none
         let condition = self.meta_condition().map_or(0, |c| c.encoded_len());
+        // S6.21 gap 3f(i) A: the dedup section a dedup bucket's carrier records (its fingerprint key version)
+        let dedup = if self.dedup_bucket() {
+            nv_stx_format::object_meta::DEDUP_SECTION_LEN
+        } else {
+            0
+        };
         let len = nv_stx_format::object_meta::FIXED
             + part
             + nv_stx_format::object_meta::MAX_PRINCIPAL
@@ -3394,6 +3468,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             + entries
             + tags
             + condition
+            + dedup
             + if earlier > 0 || chain {
                 1 + nv_stx_format::object_meta::EARLIER_ENTRY_LEN * earlier
             } else {
@@ -3430,9 +3505,25 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // S6.21 T1 (SEAM-05 owner ruling, 22 Nov 2026): a single or last record is held for a raw bucket, or for a
         // compressed-only bucket's whole PutObject (its held record compressed through the session's codec); never for
         // a compressed bucket's UploadPart, nor with encryption or dedup (two-sync)
-        let carrier = one_sync_transforms(self.ctx.bucket(), self.part.is_some());
-        // q79 C4: a chain's carriers stay raw only (the S6.21 T1 ruling covers single and last records)
+        // S6.21 gap 3f(i) A: a dedup bucket's whole, unconditional PutObject is held only with the dedup-miss gate, its
+        // session told first that its held record may carry (`allow_dedup_miss_carrier`); a conditional or multipart
+        // dedup PUT never is (condition 5)
+        let dedup = self.dedup_bucket();
+        let dedup_ok = !dedup
+            || (self.dedup_one_sync.is_some()
+                && self.part.is_none()
+                && matches!(self.req.conditional, PutCondition::None));
+        let carrier = dedup_ok
+            && one_sync_transforms(self.ctx.bucket(), self.part.is_some(), dedup)
+            && (!dedup
+                || self
+                    .ingest
+                    .as_mut()
+                    .is_some_and(|i| i.allow_dedup_miss_carrier()));
+        // q79 C4: a chain's carriers stay raw only (the S6.21 T1 ruling covers single and last records); S6.21 gap
+        // 3f(i) A: and never a dedup body's (its chunks are not decided all-miss before their links are written)
         let raw = carrier
+            && !dedup
             && self
                 .ctx
                 .bucket()
@@ -3489,6 +3580,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             self.deferring_last = true;
             self.chain_ids = ids;
         }
+        self.dedup_held = dedup && self.deferring;
         self.deferring
     }
 
@@ -3570,7 +3662,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // S6.21 (q79): an inline body's record is only the commit mark, never a receipt of the body
         let staged = match self.ready.as_mut() {
             Some(ready) => {
-                (inline || ready.push_deferred_receipt(receipt).is_ok()) && {
+                // S6.21 gap 3f(i) A: a dedup carrier's receipt joins the body with its fingerprint (`fresh` row), so the
+                // publication's RecordDirectory entry is fingerprinted and the index learns it after the commit
+                (inline || ready.push_deferred_record(&held, receipt).is_ok()) && {
                     // MVP §9 step 4: the one record is durable now; the matched, persisted verdict makes the worker ready
                     self.worker.manifest_staged().is_ok()
                 }
@@ -3753,8 +3847,32 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // SEAM-04 INV-PF-04: S6.21 gap 3e, a conditional carrier records the head it was decided against (sections
             // bit 4), which a pre-3e decoder refuses, so no older binary publishes it without its guard
             condition: self.meta_condition(),
+            // SEAM-04 INV-PF-04: S6.21 gap 3f(i) A, an all-miss dedup carrier records the fingerprint key version of
+            // every record's DEDUP_FINGERPRINT (sections bit 5), which a pre-3f decoder refuses, so no older binary
+            // publishes it without indexing its records
+            dedup_key_version: self.deferred.as_ref().and_then(|d| d.dedup_key_version()),
         };
         meta.encode().ok()
+    }
+
+    /// S6.21 gap 3f(i) A (SEAM-05 owner condition 1): whether this dedup PUT is an all-miss body still held as its
+    /// carrier: the dedup-miss gate still open at the answer ([`Self::dedup_miss_still_open`]), a whole unconditional
+    /// PutObject, its held record decided a clean miss under one key version (`DeferredRecord::dedup_key_version`), and
+    /// no record of the body reused. Anything else is two-sync.
+    #[cfg(feature = "data-path")]
+    fn dedup_all_miss(&self) -> bool {
+        self.dedup_miss_still_open()
+            && self.part.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            && self
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.dedup_key_version().is_some())
+            && self
+                .ready
+                .as_ref()
+                .and_then(|r| r.dedup())
+                .is_some_and(|rows| rows.reused.is_empty())
     }
 
     /// The permit of an [`Self::early_eligible`] stream, answered before its publication. Steps 1-4 run exactly as

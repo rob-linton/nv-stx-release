@@ -257,6 +257,7 @@ pub(crate) fn complete_early(
         chain: None,
         // S6.21 3e covers a whole PutObject only: a Complete's carrier never records a condition
         condition: None,
+        dedup_key_version: None,
     };
     // a meta the codec refuses (a field past its bound) has written nothing: two-sync, as a PUT whose meta will not fit
     let Ok(meta) = meta.encode() else {

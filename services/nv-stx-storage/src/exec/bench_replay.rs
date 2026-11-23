@@ -253,6 +253,24 @@ pub(crate) trait ReplayPort {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
 
+    /// S6.21 gap 3f(i) A (SEAM-05 owner condition 2): the DEDUP_FINGERPRINT value of `record` (a record of the body an
+    /// all-miss dedup carrier, named by `carrier`, publishes), read from its verified header: the record's
+    /// `prefix_crc32c` covers its whole TLV area (SEAM-04 §3.8), so a value read here is the one written, and a record
+    /// whose header fails its CRC is never read. `None` when the header carries none. Asked only for a carrier whose
+    /// publication is not settled, as [`Self::earlier`] is. A port without it answers an error: the carrier is held (the
+    /// record's own), never published unindexed.
+    ///
+    /// # Errors
+    /// No verified read of `record`.
+    fn fingerprint(
+        &self,
+        record: &DurabilityReceipt,
+        carrier: &DurabilityReceipt,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let _ = (record, carrier);
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+
     /// q79 slice 4: the receipts of `earlier`, the earlier records an OBJECT_META v5 carrier (named by its receipt)
     /// lists, in object order, each read back whole and checked against its entry ([`check_earlier`]). The replay asks
     /// only for a carrier whose publication is not settled (its head does not decide it and its marker is absent), so
@@ -1263,6 +1281,70 @@ pub(crate) fn walk_chain(
 /// q79 C5: the records of one chunk (one inline page).
 const CHUNK_RECORDS: usize = nv_stx_object_io::pipeline::engine::MAX_INLINE_RECORDS as usize;
 
+/// S6.21 gap 3f(i) A (SEAM-05 owner conditions 2 and 3): the dedup rows of `job`, the replay of an all-miss dedup
+/// carrier (`carrier`) whose OBJECT_META records fingerprint key version `kv`: every record of its body (its receipts, in
+/// object order, the carrier's last) fresh, each with the fingerprint its own DEDUP_FINGERPRINT holds, read from its
+/// verified header ([`ReplayPort::fingerprint`]).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` (each with one ERROR line) for a record of a tenant, namespace or security domain other than
+/// the replay's namespace and the carrier's bucket's (condition 3), a record with no DEDUP_FINGERPRINT or one that does
+/// not decode (condition 2), or a build without CP-009; the read's error.
+fn recovered_dedup_rows(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    job: &Job,
+    carrier: &DurabilityReceipt,
+    kv: u64,
+) -> Result<nv_stx_object_io::pipeline::dedup::DedupRows, NvStxError> {
+    use nv_stx_object_io::pipeline::dedup::{DedupRows, Fingerprint};
+    let refused = |why: &'static str| {
+        tracing::error!(
+            namespace = %live.scope.namespace,
+            commit_id = %hex16(job.commit_id.as_bytes()),
+            why,
+            "BENCH REPLAY: an all-miss dedup carrier's body cannot be indexed; never published"
+        );
+        integrity()
+    };
+    // SEAM-05 INV-IO-14: the carrier's bucket's security domain, as the minted context holds it (another namespace's
+    // bucket was refused there)
+    let domain = job
+        .ctx
+        .bucket()
+        .map(|b| b.encryption.security_domain)
+        .ok_or_else(|| refused("no bucket context"))?;
+    let mut fresh = Vec::with_capacity(job.ready.receipts().len());
+    for r in job.ready.receipts() {
+        // SEAM-05 INV-IO-14: S6.21 gap 3f(i) A condition 3, every record is the replay's namespace's and the bucket's
+        // security domain's, so its pins and index entries are written there only
+        if r.tenant != live.scope.tenant
+            || r.namespace != live.scope.namespace
+            || r.security_domain != domain
+        {
+            return Err(refused("a record of another namespace or security domain"));
+        }
+        // SEAM-04 INV-PF-04: S6.21 gap 3f(i) A condition 2, the value is read from a header its prefix CRC verified
+        let value = port
+            .fingerprint(r, carrier)?
+            .ok_or_else(|| refused("a record with no DEDUP_FINGERPRINT"))?;
+        #[cfg(feature = "provider-cp-009")]
+        let bytes = nv_stx_cp_009_dedup::fingerprint_of_tlv_value(&value)
+            .ok_or_else(|| refused("a DEDUP_FINGERPRINT that does not decode"))?;
+        #[cfg(not(feature = "provider-cp-009"))]
+        let bytes: [u8; 32] = {
+            let _ = value;
+            return Err(refused("no CP-009 in this build"));
+        };
+        let fp = Fingerprint::new(bytes, kv).map_err(|_| refused("key version 0"))?;
+        fresh.push((r.record_id, fp));
+    }
+    Ok(DedupRows {
+        reused: Vec::new(),
+        fresh,
+    })
+}
+
 fn integrity() -> NvStxError {
     NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
 }
@@ -2039,6 +2121,21 @@ fn replay_one(
                             }
                         }
                     };
+                    // SEAM-05 INV-IO-13: S6.21 gap 3f(i) A, an all-miss dedup carrier is published with its body's
+                    // fresh rows (each record's fingerprint read from its CRC-verified header under the carrier's key
+                    // version), so its directory entries are fingerprinted and self-pinned and its index is written
+                    // only after the commit (`bench_ack::settle_held`); a record of another namespace or security
+                    // domain, or a fingerprint absent or malformed, holds the carrier (the record's own), never
+                    // published or indexed (conditions 2 and 3)
+                    let job = match m.dedup_key_version {
+                        None => job,
+                        Some(kv) => {
+                            let rows =
+                                recovered_dedup_rows(port, live, &job, &kept.1, kv).map_err(own)?;
+                            let ready = job.ready.with_recovered_dedup(rows).map_err(own)?;
+                            Job { ready, ..job }
+                        }
+                    };
                     // SEAM-21 INV-ADM-09: (R6) the answered PUT was admitted in process; its replay commits it as
                     // AdmittedLocal on a limited bucket (never refused), so its bytes count once
                     let job = Job {
@@ -2348,6 +2445,10 @@ pub(crate) struct MdReplay<'a> {
     /// q79 C5: reads one link record of a v6 carrier's chain from the node's pools (`serve`'s `read_link`): its
     /// receipt, payload and CHUNK_LINK value, checked by [`walk_chain`].
     pub(crate) link: Box<LinkReader<'a>>,
+    /// S6.21 gap 3f(i) A: reads a record's DEDUP_FINGERPRINT value from its verified header (`serve`'s
+    /// `read_fingerprint`), called only for an all-miss dedup carrier whose publication is not settled
+    /// ([`ReplayPort::fingerprint`]).
+    pub(crate) fingerprint: Box<FingerprintReader<'a>>,
     /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
     pub(crate) given_up: std::sync::Arc<GivenUp>,
     /// S6.23 restart replay: where an answered PUT left unpublished notes its bucket for the window rows.
@@ -2415,6 +2516,11 @@ pub(crate) type LinkReader<'a> =
 
 /// One link record read back: its receipt, payload and CHUNK_LINK value (`None` when its header carries none).
 pub(crate) type LinkRead = (DurabilityReceipt, Vec<u8>, Option<Vec<u8>>);
+
+/// S6.21 gap 3f(i) A: [`MdReplay::fingerprint`]: one record's receipt (and the carrier's) to the DEDUP_FINGERPRINT value
+/// of its verified header ([`ReplayPort::fingerprint`]).
+pub(crate) type FingerprintReader<'a> =
+    dyn Fn(&DurabilityReceipt, &DurabilityReceipt) -> Result<Option<Vec<u8>>, NvStxError> + 'a;
 
 /// [`MdReplay::earlier`]: a v5 carrier's earlier records (and the carrier's receipt) to their checked receipts.
 pub(crate) type EarlierReader<'a> = dyn Fn(&[MetaEarlierRecord], &DurabilityReceipt) -> Result<Vec<DurabilityReceipt>, NvStxError>
@@ -2588,6 +2694,14 @@ impl ReplayPort for MdReplay<'_> {
                 "BENCH REPLAY: a quarantined v6 carrier's chain does not read back; its DELETE hands no chunks over"
             ),
         }
+    }
+
+    fn fingerprint(
+        &self,
+        record: &DurabilityReceipt,
+        carrier: &DurabilityReceipt,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        (self.fingerprint)(record, carrier)
     }
 
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {

@@ -189,6 +189,7 @@ pub(crate) fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, Dur
         earlier: Vec::new(),
         chain: None,
         condition: None,
+        dedup_key_version: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -305,6 +306,13 @@ struct Md {
     left: RefCell<Vec<BucketId>>,
     /// S6.21 gap 3e: the publications asked under a carrier's condition (`Job::conditional`).
     conditional_jobs: Cell<u32>,
+    /// S6.21 gap 3f(i) A: each record's DEDUP_FINGERPRINT value as its verified header holds it (`None`: no such
+    /// TLV), by record ID; a record not in the map does not read back (as `serve`'s reader answers it).
+    fingerprints: RefCell<HashMap<[u8; 16], Option<Vec<u8>>>>,
+    /// S6.21 gap 3f(i) A: the fingerprint reads the replay made.
+    fingerprint_reads: Cell<u32>,
+    /// S6.21 gap 3f(i) A: every publication's dedup rows, in order.
+    dedups: RefCell<Vec<Option<nv_stx_object_io::pipeline::dedup::DedupRows>>>,
 }
 
 /// A v6 carrier's walked chain, as `walk_chain` returns it.
@@ -416,6 +424,19 @@ impl ReplayPort for Md {
             .ok_or_else(|| NvStxError::builder(io::IO_INTEGRITY_FAILURE).build())
     }
 
+    fn fingerprint(
+        &self,
+        record: &DurabilityReceipt,
+        _carrier: &DurabilityReceipt,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        self.fingerprint_reads.set(self.fingerprint_reads.get() + 1);
+        self.fingerprints
+            .borrow()
+            .get(record.record_id.as_bytes())
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build())
+    }
+
     fn given_up_chain(&self, m: &ObjectMetaV1, _carrier: &DurabilityReceipt) {
         assert!(m.chain.is_some());
         self.given_up_chains.set(self.given_up_chains.get() + 1);
@@ -440,6 +461,7 @@ impl ReplayPort for Md {
             self.completes.borrow_mut().push(c.root_page.clone());
         }
         self.bodies.borrow_mut().push(job.ready.receipts().to_vec());
+        self.dedups.borrow_mut().push(job.ready.dedup().cloned());
         self.chunk_jobs
             .borrow_mut()
             .push((job.chunks.clone(), job.staged_event_id.is_some()));
@@ -1396,6 +1418,8 @@ struct Guarded {
     deadline_bound: std::sync::atomic::AtomicBool,
     /// (S4.3 C2) Each publication's `(answered, lease-guarded)`, as object-io's guard reads them.
     seen: std::sync::Mutex<Vec<(bool, bool)>>,
+    /// S6.21 gap 3f(i) A: each `index_fresh` call's records, with the commits made before it.
+    indexed: std::sync::Mutex<Vec<(Vec<nv_stx_types::id::RecordId>, usize)>>,
 }
 
 impl Guarded {
@@ -1515,6 +1539,22 @@ impl super::put::Publish for Guarded {
         _: nv_stx_types::id::CommitId,
     ) -> Result<MarkerState, NvStxError> {
         self.marker_at(ctx.deadline())
+    }
+
+    async fn index_fresh(
+        &self,
+        _: &RequestContext,
+        fresh: &[(
+            nv_stx_types::id::RecordId,
+            nv_stx_object_io::pipeline::dedup::Fingerprint,
+        )],
+    ) -> usize {
+        let commits = self.commits.lock().unwrap().len();
+        self.indexed
+            .lock()
+            .unwrap()
+            .push((fresh.iter().map(|(r, _)| *r).collect(), commits));
+        fresh.len()
     }
 }
 
@@ -4562,4 +4602,218 @@ fn s624_d_seen_is_reached_once_for_each_versioned_carrier_in_every_outcome() {
         vec![b"c".to_vec(), b"p".to_vec(), b"s".to_vec(), b"x".to_vec()],
         "one `seen` per carrier, in every outcome"
     );
+}
+
+/// S6.21 gap 3f(i) A: the DEDUP_FINGERPRINT value CP-009 lays for the fingerprint `fp` (alg 0x0601 then the 32 bytes).
+#[cfg(feature = "provider-cp-009")]
+fn s621_3f_tlv(fp: [u8; 32]) -> Vec<u8> {
+    nv_stx_cp_009_dedup::tlv_value(&fp).to_vec()
+}
+
+/// S6.21 gap 3f(i) A: an all-miss dedup carrier's meta (`meta`, key version 5) of `key`, generation `g`, as one record
+/// (`multi` false) or as the v5 carrier of three ([`carrier_meta`], v7 entries), with every record's DEDUP_FINGERPRINT
+/// value (fingerprint bytes `0xA0 + k` for record `k`) in `md`.
+#[cfg(feature = "provider-cp-009")]
+fn s621_3f_meta(md: &Md, key: &[u8], g: u8, multi: bool) -> (ObjectMetaV1, DurabilityReceipt) {
+    let ((mut m, r), earlier) = if multi {
+        let ((m, r), stored) = carrier_meta(key, g, true);
+        let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+        md.earlier
+            .borrow_mut()
+            .insert(*r.record_id.as_bytes(), checked.clone());
+        ((m, r), checked)
+    } else {
+        (meta(BUCKET, key, g, 100), Vec::new())
+    };
+    m.dedup_key_version = Some(5);
+    for (k, rec) in earlier.iter().chain([&r]).enumerate() {
+        md.fingerprints.borrow_mut().insert(
+            *rec.record_id.as_bytes(),
+            Some(s621_3f_tlv([0xA0 + k as u8; 32])),
+        );
+    }
+    (m, r)
+}
+
+/// S6.21 gap 3f(i) A crash replay ALLOW (SEAM-05 owner conditions 2 and 4): an answered all-miss dedup PUT left
+/// unpublished by a crash (its carrier's OBJECT_META with the dedup section, key version 5) is replayed, as one record
+/// and as a v5 carrier of three, with its dedup rows: every record of the body fresh, in object order, each with the
+/// fingerprint its own verified header's DEDUP_FINGERPRINT holds under the carrier's key version, none reused; so its
+/// publication fingerprints and self-pins every record, and `publish_replayed` indexes them after the commit
+/// (`s621_3f_a_replayed_dedup_job_indexes_only_after_its_commit`). PRESERVE: a carrier without the dedup section
+/// reads no fingerprint and publishes no dedup rows.
+#[cfg(feature = "provider-cp-009")]
+#[test]
+fn s621_3f_a_dedup_carrier_is_replayed_with_every_records_fingerprint() {
+    use nv_stx_object_io::pipeline::dedup::Fingerprint;
+    for multi in [false, true] {
+        let md = Md::default();
+        let (m, r) = s621_3f_meta(&md, b"dd", 1, multi);
+        let n = run(&md, vec![(m, r.clone())]).unwrap();
+        assert_eq!(n.published, 1, "{multi}");
+        let body: Vec<nv_stx_types::id::RecordId> =
+            md.bodies.borrow()[0].iter().map(|x| x.record_id).collect();
+        let rows = md.dedups.borrow()[0].clone().expect("the job's dedup rows");
+        assert!(rows.reused.is_empty(), "{multi}: an all-miss body");
+        let want: Vec<(nv_stx_types::id::RecordId, Fingerprint)> = body
+            .iter()
+            .enumerate()
+            .map(|(k, id)| (*id, Fingerprint::new([0xA0 + k as u8; 32], 5).unwrap()))
+            .collect();
+        assert_eq!(
+            rows.fresh, want,
+            "{multi}: every record, its own fingerprint"
+        );
+        assert_eq!(
+            *body.last().unwrap(),
+            r.record_id,
+            "{multi}: the carrier last"
+        );
+        assert_eq!(md.fingerprint_reads.get() as usize, body.len(), "{multi}");
+    }
+    // PRESERVE: no dedup section, no fingerprint read, no dedup rows
+    let md = Md::default();
+    run(&md, vec![meta(BUCKET, b"plain", 2, 100)]).unwrap();
+    assert_eq!(md.fingerprint_reads.get(), 0);
+    assert_eq!(*md.dedups.borrow(), vec![None]);
+}
+
+/// S6.21 gap 3f(i) A DENY (SEAM-05 owner condition 2: a mismatched DEDUP_FINGERPRINT is refused at replay and never
+/// indexed). An all-miss dedup carrier whose body has a record (the carrier, or an earlier record of a v5 carrier) with
+/// no DEDUP_FINGERPRINT, with a value of another algorithm, with a short value, or whose header does not read back
+/// is never published (so never self-pinned or indexed): the replay fails as the record's own fault, the key's earlier
+/// version stays its head. (A value flipped on disk fails the record's prefix CRC and is never read: CP-014's
+/// `s621_3f_a_dedup_carriers_fingerprint_is_read_verified_and_a_flipped_one_is_never_replayed`.)
+#[cfg(feature = "provider-cp-009")]
+#[test]
+fn s621_3f_deny_a_carrier_whose_fingerprint_does_not_check_is_never_replayed() {
+    let mut other_alg = s621_3f_tlv([0xA1; 32]);
+    other_alg[0] ^= 1;
+    let short = s621_3f_tlv([0xA1; 32])[..33].to_vec();
+    for multi in [false, true] {
+        for (case, value) in [
+            ("absent", Some(None)),
+            ("another alg", Some(Some(other_alg.clone()))),
+            ("short", Some(Some(short.clone()))),
+            ("unreadable", None),
+        ] {
+            let what = format!("{multi} {case}");
+            let md = Md::default();
+            let (m, r) = s621_3f_meta(&md, b"dd", 3, multi);
+            // the carrier's own record, or (v5) the first earlier record
+            let target = if multi { tid(0x70) } else { r.record_id };
+            match value {
+                Some(v) => {
+                    md.fingerprints.borrow_mut().insert(*target.as_bytes(), v);
+                }
+                None => {
+                    md.fingerprints.borrow_mut().remove(target.as_bytes());
+                }
+            }
+            let old = Head {
+                generation: [0x0E; 16],
+                committed_at_ns: Some(50),
+            };
+            md.heads
+                .borrow_mut()
+                .insert((tid(BUCKET), b"dd".to_vec()), old);
+            assert!(
+                run(&md, vec![(m, r)]).is_err(),
+                "{what}: the replay fails closed"
+            );
+            assert!(md.published.borrow().is_empty(), "{what}: never published");
+            assert!(
+                md.dedups.borrow().is_empty(),
+                "{what}: never published, never indexed"
+            );
+            assert_eq!(
+                md.heads.borrow()[&(tid(BUCKET), b"dd".to_vec())].generation,
+                [0x0E; 16],
+                "{what}: the earlier version stays the head"
+            );
+        }
+    }
+}
+
+/// S6.21 gap 3f(i) A DENY (SEAM-05 owner condition 3: pins and index entries at replay are the carrier's namespace's and
+/// security domain's). An all-miss dedup carrier whose body names a record of another security domain, another
+/// namespace or another tenant than the replay's namespace and the carrier's bucket (the carrier itself, or an earlier
+/// record of a v5 carrier) is never published, so nothing is pinned or indexed anywhere: the replay fails as the
+/// record's own fault. (A carrier of a bucket another namespace owns is refused before this: `t5`.)
+#[cfg(feature = "provider-cp-009")]
+#[test]
+fn s621_3f_deny_a_carrier_naming_another_domain_or_namespace_is_never_replayed() {
+    for multi in [false, true] {
+        for case in ["security domain", "namespace", "tenant"] {
+            let what = format!("{multi} {case}");
+            let md = Md::default();
+            let (m, mut r) = s621_3f_meta(&md, b"dd", 4, multi);
+            let retarget = |x: &mut DurabilityReceipt| match case {
+                "security domain" => x.security_domain = tid(0x2F),
+                "namespace" => x.namespace = tid(0xB2),
+                _ => x.tenant = tid(0x02),
+            };
+            if multi {
+                let mut e = md.earlier.borrow()[r.record_id.as_bytes()].clone();
+                retarget(&mut e[0]);
+                md.earlier.borrow_mut().insert(*r.record_id.as_bytes(), e);
+            } else {
+                retarget(&mut r);
+            }
+            assert!(
+                run(&md, vec![(m, r)]).is_err(),
+                "{what}: the replay fails closed"
+            );
+            assert!(md.published.borrow().is_empty(), "{what}: never published");
+            assert!(
+                md.dedups.borrow().is_empty(),
+                "{what}: nothing pinned or indexed"
+            );
+        }
+    }
+}
+
+/// S6.21 gap 3f(i) A (SEAM-05 owner condition 4: the index runs only after the publication commits, in replay too): a
+/// replayed all-miss dedup job, published through the replay's own step (`publish_replayed`, as `MdReplay` publishes),
+/// indexes its fresh records once, after its commit landed. DENY: the same job that a newer version of its key
+/// supersedes (G3 refuses it, nothing written) indexes nothing.
+#[test]
+fn s621_3f_a_replayed_dedup_job_indexes_only_after_its_commit() {
+    use super::bench_ack::publish_replayed;
+    use nv_stx_object_io::pipeline::dedup::{DedupRows, Fingerprint};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (m, r) = meta(BUCKET, b"k", 1, 100);
+    let rows = DedupRows {
+        reused: Vec::new(),
+        fresh: vec![(r.record_id, Fingerprint::new([0xAB; 32], 5).unwrap())],
+    };
+    let dedup_job = || {
+        let job = job_of((m.clone(), r.clone()));
+        Job {
+            ready: job.ready.with_recovered_dedup(rows.clone()).unwrap(),
+            ..job
+        }
+    };
+    let md = Guarded::default();
+    assert_eq!(
+        publish_replayed(&md, rt.handle(), &dedup_job()).unwrap(),
+        crate::exec::bench_ack::Published::Committed
+    );
+    assert_eq!(
+        *md.indexed.lock().unwrap(),
+        vec![(vec![r.record_id], 1)],
+        "indexed once, after its commit"
+    );
+    // DENY: superseded by a newer version (nothing written), nothing indexed
+    let md = Guarded::default();
+    *md.head.lock().unwrap() = Some((gen_id(9), 200));
+    assert_eq!(
+        publish_replayed(&md, rt.handle(), &dedup_job()).unwrap(),
+        crate::exec::bench_ack::Published::Superseded
+    );
+    assert!(md.commits.lock().unwrap().is_empty());
+    assert!(md.indexed.lock().unwrap().is_empty(), "never indexed");
 }

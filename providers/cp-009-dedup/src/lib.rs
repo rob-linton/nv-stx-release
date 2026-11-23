@@ -77,6 +77,17 @@ pub fn tlv_value(fp: &[u8; FINGERPRINT_LEN]) -> [u8; TLV_VALUE_LEN] {
     v
 }
 
+/// S6.21 3f(i): the keyed fingerprint a [`tlv_value`] holds, or `None` for any other value (another length or `alg`):
+/// never a guess. A dedup carrier's crash replay reads it from the record's CRC-verified header.
+#[must_use]
+pub fn fingerprint_of_tlv_value(v: &[u8]) -> Option<[u8; FINGERPRINT_LEN]> {
+    let (alg, fp) = v.split_first_chunk::<2>()?;
+    if u16::from_le_bytes(*alg) != FINGERPRINT_ALG {
+        return None;
+    }
+    <[u8; FINGERPRINT_LEN]>::try_from(fp).ok()
+}
+
 /// The facts of one side of a reuse decision: the stored candidate (from its directory entry and owner row) or the
 /// destination record (from the writer's pinned pipeline).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +169,22 @@ mod tests {
         assert_eq!(&v[..2], &[0x01, 0x06]);
         assert_eq!(&v[2..], &[0xAB; 32]);
         assert!((8..=72).contains(&v.len()));
+    }
+
+    /// S6.21 3f(i): `fingerprint_of_tlv_value` inverts `tlv_value` (ALLOW); DENY: another `alg`, a short value and a
+    /// long one name no fingerprint.
+    #[test]
+    fn s621_3f_fingerprint_of_tlv_value_inverts_tlv_value_only() {
+        let v = tlv_value(&[0xAB; 32]);
+        assert_eq!(fingerprint_of_tlv_value(&v), Some([0xAB; 32]));
+        let mut other = v;
+        other[0] ^= 1;
+        assert_eq!(fingerprint_of_tlv_value(&other), None, "another alg");
+        assert_eq!(fingerprint_of_tlv_value(&v[..33]), None, "short");
+        let mut long = v.to_vec();
+        long.push(0);
+        assert_eq!(fingerprint_of_tlv_value(&long), None, "long");
+        assert_eq!(fingerprint_of_tlv_value(&[]), None);
     }
 
     fn base() -> ReuseFacts<'static> {

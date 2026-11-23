@@ -96,7 +96,9 @@
 //! | 4 | `payload_crc32c`: the CRC-32C of the record's WHOLE stored payload, from its `DurabilityReceipt` |
 //!
 //! So v8's chain section is [`CHAIN_SECTION_LEN`] = 144 bytes. The entry is a corruption and identity check of a raw
-//! (unkeyed, unsealed, not erasure-coded) record, never a tamper check: identity stays the CSPRNG `record_id` plus the
+//! (unkeyed, unsealed, not erasure-coded) record, never a tamper check (S6.21 3f(i): a dedup bucket's fresh record is
+//! raw and unkeyed in this sense: its `DEDUP_FINGERPRINT` TLV holds a keyed MAC value, never a key, KEY_CONTEXT or
+//! WRAPPED_DEK, so it may be an entry or a carrier beside its OBJECT_META): identity stays the CSPRNG `record_id` plus the
 //! locator (INV-PF-46: a CRC is never an identity), and nothing on this path is keyed. A replay checks the record ID, the
 //! locator, the logical length and the CRC against the record's rebuilt receipt and its bytes.
 //!
@@ -117,10 +119,20 @@
 //! | 2 | v8's chain section follows (carrier code 2 only) |
 //! | 3 | v4's complete section follows (carrier code 1 only, never with bit 0) |
 //! | 4 | the condition section follows (S6.21 3e: carrier code 1 or 2 only, never with bit 0 or bit 3) |
-//! | 5-7 | reserved, zero |
+//! | 5 | the dedup section follows (S6.21 3f(i): carrier code 1 or 2 only, never with bit 0, 2, 3 or 4) |
+//! | 6-7 | reserved, zero |
 //!
-//! The sections follow in v8's order (chain, part), then the complete section, then the condition section, then v2's
-//! variable parts and the records (carrier 0) or the earlier entries (carrier 2).
+//! The sections follow in v8's order (chain, part), then the complete section, then the condition section, then the
+//! dedup section, then v2's variable parts and the records (carrier 0) or the earlier entries (carrier 2).
+//!
+//! The dedup section (S6.21 3f(i), a dedup bucket's all-miss PutObject answered one-sync on a single node; the SEAM-04
+//! owner's form, the SEAM-05 owner's conditions 2 and 3 of 23 November 2026) is 8 bytes: `key_version` (u64, never 0),
+//! the namespace fingerprint key version every record of the body (the earlier records and the carrier) was
+//! fingerprinted under. Each of those records was written fresh with its own `DEDUP_FINGERPRINT` TLV (§3.9, 0x0005,
+//! non-critical, not in the AAD), which the record's `prefix_crc32c` covers as it covers the whole TLV area (§3.8), so a
+//! replay reads each record's fingerprint from its verified header and pairs it with this key version; the TLV value
+//! carries no key version of its own. A pre-3f v9 decoder's defined bits are `0x1F`, so it refuses a dedup carrier
+//! rather than publish it without its fingerprints and self-pins (the 3e downgrade rule; no new version number).
 //!
 //! The condition section (S6.21 3e, conditional PutObject one-sync on a single node; the SEAM-04 owner's form, the
 //! SEAM-05 owner's condition 4 of 24 November 2026) is the head the PUT was decided against at its answer, which the
@@ -215,9 +227,18 @@ const SECTION_COMPLETE: u8 = 1 << 3;
 /// v9's `sections` bit 4 (S6.21 3e): the condition section follows (carrier code 1 or 2 only, never with a part or a
 /// complete section).
 const SECTION_CONDITION: u8 = 1 << 4;
+/// v9's `sections` bit 5 (S6.21 3f(i)): the dedup section follows (carrier code 1 or 2 only, never with a part, a chain,
+/// a complete or a condition section).
+const SECTION_DEDUP: u8 = 1 << 5;
 /// v9's defined `sections` bits; any other set bit is unsupported, never ignored.
-const SECTIONS_V9: u8 =
-    SECTION_PART | SECTION_WHOLE_SHA | SECTION_CHAIN | SECTION_COMPLETE | SECTION_CONDITION;
+const SECTIONS_V9: u8 = SECTION_PART
+    | SECTION_WHOLE_SHA
+    | SECTION_CHAIN
+    | SECTION_COMPLETE
+    | SECTION_CONDITION
+    | SECTION_DEDUP;
+/// The dedup section's length (S6.21 3f(i)): the fingerprint key version, u64.
+pub const DEDUP_SECTION_LEN: usize = 8;
 /// The condition section's `kind` for [`MetaCondition::ExpectAbsent`].
 const CONDITION_EXPECT_ABSENT: u8 = 1;
 /// The condition section's `kind` for [`MetaCondition::ExpectEtag`].
@@ -588,6 +609,10 @@ pub struct ObjectMetaV1 {
     /// v9 only (S6.21 3e): the head a conditional PUT was decided against, on carrier code 1 or 2, never with a part
     /// or a complete section. `None` for v1-v8 and for an unconditional PUT.
     pub condition: Option<MetaCondition>,
+    /// v9 only (S6.21 3f(i)): a dedup bucket's all-miss body, every record of it (the earlier records and the carrier)
+    /// written fresh with its `DEDUP_FINGERPRINT` TLV under this fingerprint key version (never 0), on carrier code 1 or
+    /// 2, never with a part, a chain, a complete or a condition section. `None` for v1-v8 and every other PUT.
+    pub dedup_key_version: Option<u64>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -610,6 +635,7 @@ impl core::fmt::Debug for ObjectMetaV1 {
                     MetaCondition::ExpectEtag(_) => "expect-etag",
                 }),
             )
+            .field("dedup", &self.dedup_key_version.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -724,6 +750,19 @@ impl ObjectMetaV1 {
         {
             return Err(FormatError::LengthOverflow("OBJECT_META condition section"));
         }
+        // S6.21 3f(i): a dedup section rides v9 only, on carrier code 1 or 2, never with a part, a chain, a complete or
+        // a condition section, its key version never 0
+        if let Some(kv) = self.dedup_key_version
+            && (!v9
+                || kv == 0
+                || self.part.is_some()
+                || self.chain.is_some()
+                || self.complete.is_some()
+                || self.condition.is_some()
+                || !(self.carrier_is_object || carrier2))
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META dedup section"));
+        }
         // q79 slice 3 option (a): a writer emits CRC-form entries only, so only v7 and v8 (one form per value)
         if !entries_in_form(
             self.chain.iter().map(|c| &c.prev).chain(&self.earlier),
@@ -813,6 +852,7 @@ impl ObjectMetaV1 {
                 (self.chain.is_some(), SECTION_CHAIN),
                 (self.complete.is_some(), SECTION_COMPLETE),
                 (self.condition.is_some(), SECTION_CONDITION),
+                (self.dedup_key_version.is_some(), SECTION_DEDUP),
             ] {
                 if on {
                     sections |= bit;
@@ -852,6 +892,10 @@ impl ObjectMetaV1 {
                 );
                 v.extend_from_slice(e);
             }
+        }
+        // S6.21 3f(i): the fingerprint key version of the body's records, after the condition section (never both)
+        if let Some(kv) = self.dedup_key_version {
+            v.extend_from_slice(&kv.to_le_bytes());
         }
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
@@ -980,37 +1024,48 @@ impl ObjectMetaV1 {
             (None, 0)
         };
         // v5 to v8: the sections byte; an undefined bit is unsupported, never ignored
-        let (v5_part, chain_on, complete_on, whole, condition_on) = if v9 {
+        let (v5_part, chain_on, complete_on, whole, condition_on, dedup_on) = if v9 {
             // q143 = B: v9's sections byte always follows `tag_count`; an undefined bit is unsupported
             let s = match r.take(1)? {
                 [s] if s & !SECTIONS_V9 == 0 => *s,
                 _ => return Err(bad),
             };
-            let (part, chain, complete, condition) = (
+            let (part, chain, complete, condition, dedup) = (
                 s & SECTION_PART != 0,
                 s & SECTION_CHAIN != 0,
                 s & SECTION_COMPLETE != 0,
                 s & SECTION_CONDITION != 0,
+                s & SECTION_DEDUP != 0,
             );
             // SEAM-04 INV-PF-04: v9 holds only the shapes v2-v8 could: a chain on carrier 2 only, a Complete on carrier 1
             // only and never with a part, and a carrier-2 value without a chain lists at least one earlier record
             // S6.21 3e: a condition on carrier 1 or 2 only, never with a part or a Complete
+            // S6.21 3f(i): a dedup section on carrier 1 or 2 only, never with a part, a chain, a Complete or a condition
             if (chain && !carrier2)
                 || (complete && (!carrier_is_object || part))
                 || (carrier2 && !chain && record_count == 0)
                 || (condition && (part || complete || !(carrier_is_object || carrier2)))
+                || (dedup
+                    && (part || chain || complete || condition || !(carrier_is_object || carrier2)))
             {
                 return Err(bad);
             }
-            (part, chain, complete, s & SECTION_WHOLE_SHA != 0, condition)
+            (
+                part,
+                chain,
+                complete,
+                s & SECTION_WHOLE_SHA != 0,
+                condition,
+                dedup,
+            )
         } else if carrier2 {
             match r.take(1)? {
-                [0] => (false, v6, false, true, false),
-                [SECTION_PART] => (true, v6, false, true, false),
+                [0] => (false, v6, false, true, false, false),
+                [SECTION_PART] => (true, v6, false, true, false, false),
                 _ => return Err(bad),
             }
         } else {
-            (false, false, v4, true, false)
+            (false, false, v4, true, false, false)
         };
         // q143 = B: v1-v8 always carry the digest (zero bytes included); v9's flag says whether it does, and with the
         // flag clear the bytes must be zero (any other is a malformed value, unsupported, never read as a digest)
@@ -1088,6 +1143,16 @@ impl ObjectMetaV1 {
         } else {
             None
         };
+        let dedup_key_version = if dedup_on {
+            // SEAM-04 INV-PF-04: key version 0 names no fingerprint key: unsupported, never read as no dedup section (a
+            // replay would then publish the body without its fingerprints and self-pins)
+            match r.u64()? {
+                0 => return Err(bad),
+                kv => Some(kv),
+            }
+        } else {
+            None
+        };
         let etag = r.take(usize::from(etag_len))?.to_vec();
         let key = r.take(usize::from(key_len))?.to_vec();
         let content_type = r.take(usize::from(ct_len))?.to_vec();
@@ -1147,6 +1212,7 @@ impl ObjectMetaV1 {
             earlier,
             chain,
             condition,
+            dedup_key_version,
         })
     }
 }
@@ -1255,6 +1321,7 @@ mod tests {
             earlier: Vec::new(),
             chain: None,
             condition: None,
+            dedup_key_version: None,
         }
     }
 
@@ -2708,7 +2775,11 @@ mod tests {
         const PRE_3E_SECTIONS_V9: u8 = 0x0F;
         let pre_3e_accepts = |s: u8| s & !PRE_3E_SECTIONS_V9 == 0;
         assert_eq!(SECTION_CONDITION & PRE_3E_SECTIONS_V9, 0);
-        assert_eq!(SECTIONS_V9, PRE_3E_SECTIONS_V9 | SECTION_CONDITION);
+        // S6.21 3f(i) added bit 5 after 3e's bit 4 (`s621_3f_bit_5_is_outside_the_pre_3f_sections_mask`)
+        assert_eq!(
+            SECTIONS_V9,
+            PRE_3E_SECTIONS_V9 | SECTION_CONDITION | SECTION_DEDUP
+        );
         assert!(!pre_3e_accepts(unhex(V9_COND_ABSENT)[FIXED]));
         assert!(!pre_3e_accepts(unhex(V9_COND_ETAG_CHAINED)[FIXED]));
         for (m, g) in v9_goldens() {
@@ -2742,5 +2813,128 @@ mod tests {
         );
         m.user_metadata[0].1.push(0);
         assert!(matches!(m.encode(), Err(FormatError::LengthOverflow(_))));
+    }
+
+    /// S6.21 3f(i) golden. The bytes come from an independent oracle, never this encoder: a Python script that takes the
+    /// pinned `V9_ONE_SYNC` golden, ORs bit 5 into its sections byte (offset 190: 0x02 -> 0x22) and inserts the dedup
+    /// section, key version 7 as u64 little-endian (`07 00 00 00 00 00 00 00`), right after it (no other section precedes
+    /// it).
+    const V9_DEDUP_KV7: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3020022070000000000000022303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32";
+
+    fn with_dedup(mut m: ObjectMetaV1, kv: u64) -> ObjectMetaV1 {
+        m.dedup_key_version = Some(kv);
+        m
+    }
+
+    /// S6.21 3f(i) ALLOW: the dedup section round-trips on carrier code 1 (a dedup bucket's one-record body) and on
+    /// carrier code 2 (a 2..=16-record body's last record), and the dedup value is exactly the plain one plus the
+    /// section (bit 5 set, [`DEDUP_SECTION_LEN`] bytes inserted); the writer emits exactly the oracle's bytes for the
+    /// carrier-1 golden, which decodes to the value.
+    #[test]
+    fn s621_3f_dedup_section_round_trips_on_carrier_1_and_carrier_2() {
+        for base in [tagged(Vec::new()), last_of(3, true)] {
+            let plain = base.encode().expect("plain encodes");
+            for kv in [1u64, 7, u64::MAX] {
+                let m = with_dedup(base.clone(), kv);
+                let v = m.encode().expect("dedup encodes");
+                assert_eq!(v[8..10], VERSION_V9.to_le_bytes());
+                assert_eq!(v[FIXED], plain[FIXED] | SECTION_DEDUP);
+                assert_eq!(v.len(), plain.len() + DEDUP_SECTION_LEN);
+                let decoded = ObjectMetaV1::decode(&v).expect("decodes");
+                assert_eq!(decoded.dedup_key_version, Some(kv));
+                assert_eq!(decoded, m);
+            }
+        }
+        let golden = with_dedup(golden_forms()[1].clone(), 7);
+        assert_eq!(hex(&golden.encode().expect("encodes")), V9_DEDUP_KV7);
+        assert_eq!(
+            ObjectMetaV1::decode(&unhex(V9_DEDUP_KV7)).expect("decodes"),
+            golden
+        );
+    }
+
+    /// S6.21 3f(i) DENY (decode): every malformed dedup section is unsupported, never read as no section: key version 0;
+    /// a section cut short; bit 5 on carrier code 0 (the two-sync commit record), with a part, a complete or a
+    /// condition section.
+    #[test]
+    fn s621_3f_malformed_dedup_sections_are_unsupported() {
+        let unsupported = |b: &[u8], why: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{why}"
+            );
+        };
+        let good = unhex(V9_DEDUP_KV7);
+        assert!(ObjectMetaV1::decode(&good).is_ok());
+        let mut w = good.clone();
+        w[FIXED + 1..FIXED + 9].copy_from_slice(&[0; 8]);
+        unsupported(&w, "key version 0");
+        unsupported(&good[..FIXED + 5], "a dedup section cut short");
+        let kv7 = 7u64.to_le_bytes();
+        let mut c0 = meta().encode().expect("a v9 carrier-0 value");
+        assert_eq!(c0[11], 0);
+        c0[FIXED] |= SECTION_DEDUP;
+        c0.splice(FIXED + 1..FIXED + 1, kv7);
+        unsupported(&c0, "a dedup section on carrier 0");
+        // with a part: after V9_PART's 30-byte part section
+        let mut w = unhex(V9_PART);
+        w[FIXED] |= SECTION_DEDUP;
+        w.splice(FIXED + 1 + 30..FIXED + 1 + 30, kv7);
+        unsupported(&w, "a dedup section with a part");
+        // with a complete section: after V9_COMPLETE's 16-byte upload ID
+        let mut w = unhex(V9_COMPLETE);
+        w[FIXED] |= SECTION_DEDUP;
+        w.splice(FIXED + 1 + 16..FIXED + 1 + 16, kv7);
+        unsupported(&w, "a dedup section with a complete section");
+        // with a condition: after V9_COND_ABSENT's 1-byte condition section
+        let mut w = unhex(V9_COND_ABSENT);
+        w[FIXED] |= SECTION_DEDUP;
+        w.splice(FIXED + 2..FIXED + 2, kv7);
+        unsupported(&w, "a dedup section with a condition");
+    }
+
+    /// S6.21 3f(i) DENY (encode): the writer refuses a dedup section with key version 0, with a part, a chain, a
+    /// complete or a condition section, on carrier code 0, and in any pre-v9 form.
+    #[test]
+    fn s621_3f_the_writer_refuses_every_dedup_section_it_could_not_decode() {
+        let refused = |m: &ObjectMetaV1, why: &str| {
+            assert!(
+                matches!(m.encode(), Err(FormatError::LengthOverflow(_))),
+                "{why}"
+            );
+        };
+        let [_, one_sync, part, complete] = golden_forms();
+        refused(&with_dedup(one_sync.clone(), 0), "key version 0");
+        refused(&with_dedup(part, 1), "with a part");
+        refused(&with_dedup(complete, 1), "with a complete section");
+        refused(&with_dedup(chained(4, 2, true), 1), "with a chain");
+        refused(
+            &with_dedup(
+                with_condition(one_sync.clone(), MetaCondition::ExpectAbsent),
+                1,
+            ),
+            "with a condition",
+        );
+        refused(&with_dedup(meta(), 1), "on carrier 0");
+        assert!(matches!(
+            with_dedup(one_sync, 1).encode_v8(),
+            Err(FormatError::LengthOverflow(_))
+        ));
+    }
+
+    /// S6.21 3f(i) downgrade (the 3e rule): bit 5 lies outside the sections mask every pre-3f v9 binary decodes with
+    /// (`0x1F`, 3e's, pinned here as it shipped), so such a binary refuses a dedup carrier rather than publish it without
+    /// its fingerprints and self-pins. A value without the section keeps a sections byte inside that mask (PRESERVE).
+    #[test]
+    fn s621_3f_bit_5_is_outside_the_pre_3f_sections_mask() {
+        const PRE_3F_SECTIONS_V9: u8 = 0x1F;
+        let pre_3f_accepts = |s: u8| s & !PRE_3F_SECTIONS_V9 == 0;
+        assert_eq!(SECTION_DEDUP & PRE_3F_SECTIONS_V9, 0);
+        assert_eq!(SECTIONS_V9, PRE_3F_SECTIONS_V9 | SECTION_DEDUP);
+        assert!(!pre_3f_accepts(unhex(V9_DEDUP_KV7)[FIXED]));
+        for (m, g) in v9_goldens() {
+            assert!(m.dedup_key_version.is_none());
+            assert!(pre_3f_accepts(unhex(g)[FIXED]), "a value without dedup");
+        }
     }
 }

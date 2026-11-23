@@ -2293,6 +2293,8 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
         keys.push("object_meta_one_sync_multipart_parts");
         // S6.21 gap 3e: and the conditional one-sync key
         keys.push("object_meta_one_sync_conditional");
+        // S6.21 gap 3f(i) A: and the dedup all-miss one-sync key
+        keys.push("object_meta_one_sync_dedup_miss");
     }
     for on in [true, false] {
         for key in &keys {
@@ -3626,6 +3628,35 @@ fn s621_3e_conditional_key_is_off_when_absent_and_on_only_when_true() {
     }
     let mut x = values("cond-bad");
     x[OBJECT_META_ONE_SYNC_CONDITIONAL_KEY] = json!("yes");
+    assert!(parse_t(&file(x, ROLE)).is_err(), "not a boolean");
+}
+
+/// S6.21 gap 3f(i) A (SEAM-05 owner ruling): `object_meta_one_sync_dedup_miss` is a product key, OFF when absent and on
+/// only for an explicit `true`; the other one-sync keys keep their defaults. DENY: a value that is not a boolean refuses
+/// the start. (A build without the data path refuses it as an unknown key:
+/// `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.)
+#[cfg(feature = "data-path")]
+#[test]
+fn s621_3f_dedup_miss_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("dedup-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_one_sync_dedup_miss, "off by default");
+    assert!(absent.object_meta_one_sync, "one-sync unchanged");
+    assert!(
+        !absent.object_meta_one_sync_conditional,
+        "conditional unchanged"
+    );
+    for (tag, v) in [("dedup-on", true), ("dedup-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_DEDUP_MISS_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_dedup_miss,
+            v
+        );
+    }
+    let mut x = values("dedup-bad");
+    x[OBJECT_META_ONE_SYNC_DEDUP_MISS_KEY] = json!("yes");
     assert!(parse_t(&file(x, ROLE)).is_err(), "not a boolean");
 }
 

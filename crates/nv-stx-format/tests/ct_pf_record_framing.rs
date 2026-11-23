@@ -323,6 +323,59 @@ fn ct_pf_04_feature_and_tlv_rules() {
     );
 }
 
+/// S6.21 3f(i), the SEAM-05 owner's condition 2 (fingerprint integrity): a dedup carrier's header holds PROFILE_CONTEXT,
+/// a non-critical `DEDUP_FINGERPRINT` (0x0005, flags 0, CP-009's 34-byte `alg ‖ fingerprint`) and the critical, IN_AAD
+/// `OBJECT_META`; the format admits the pair (ALLOW: it encodes and decodes back to the same TLVs). DENY: the
+/// `DEDUP_FINGERPRINT` value is inside the span the `prefix_crc32c` covers (§3.8), so flipping any one bit of it (each of
+/// its 34 bytes, the low bit; and the top bit of its last byte) leaves bytes that never decode: `PF_CHECKSUM_MISMATCH`,
+/// so a replay never reads a fingerprint the writer did not write.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s621_3f_dedup_fingerprint_beside_object_meta_is_crc_covered() {
+    let d =
+        decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let mut fp = vec![0x01, 0x06];
+    fp.extend((0u8..32).map(|i| i.wrapping_mul(37).wrapping_add(11)));
+    let mut h = d.header.clone();
+    h.tlvs.push(Tlv {
+        typ: TLV_DEDUP_FINGERPRINT,
+        flags: 0,
+        value: fp.clone(),
+    });
+    h.tlvs.push(Tlv {
+        typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+        flags: TLV_CRITICAL | TLV_IN_AAD,
+        value: vec![0xAB; 200],
+    });
+    let (b, _) = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap();
+    let back = decode_record_prefix(&b, &V1Codes, DecodeOptions::default()).unwrap();
+    assert_eq!(back.header, h, "the pair is admitted and round-trips");
+    // the TLV as laid (§3.9: type u16, flags u16, length u32, value), found by its header and value
+    let mut needle = TLV_DEDUP_FINGERPRINT.to_le_bytes().to_vec();
+    needle.extend_from_slice(&0u16.to_le_bytes());
+    needle.extend_from_slice(&34u32.to_le_bytes());
+    needle.extend_from_slice(&fp);
+    let at = b
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("the DEDUP_FINGERPRINT TLV is in the prefix")
+        + 8;
+    let mut flips: Vec<(usize, u8)> = (0..fp.len()).map(|k| (at + k, 0x01)).collect();
+    flips.push((at + fp.len() - 1, 0x80));
+    for (i, bit) in flips {
+        let mut w = b.clone();
+        w[i] ^= bit;
+        assert_eq!(
+            decode_record_prefix(&w, &V1Codes, DecodeOptions::default())
+                .err()
+                .map(|e| e.code()),
+            Some("PF_CHECKSUM_MISMATCH"),
+            "byte {} of the fingerprint value flipped",
+            i - at
+        );
+    }
+}
+
 /// Reads one complete record from `buf` (§3.8 "complete"): prefix, span, trailer at `span - 48`, payload.
 fn read_record(buf: &[u8]) -> Result<Vec<u8>, nv_stx_format::FormatError> {
     let d = decode_record_prefix(buf, &V1Codes, DecodeOptions::default())?;

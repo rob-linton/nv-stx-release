@@ -287,6 +287,87 @@ impl EncodedStore for MemStore {
     }
 }
 
+/// S6.21 gap 3f(i) A: one scripted answer of [`Lookups`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "provider-cp-009"), allow(dead_code))]
+enum Lookup {
+    /// No candidate: the record is written fresh.
+    Miss,
+    /// A pinned, byte-identical candidate: the record is reused, never written.
+    Hit,
+    /// The lookup failed (an error, as a timeout answers).
+    Fail,
+}
+
+/// S6.21 gap 3f(i) A: a scripted reuse lookup for a dedup bucket's PUT ([`Pub::with_reuse`]): each call answers the next
+/// scripted [`Lookup`] (a miss once the script is spent) and records the length of the record it was asked about.
+#[derive(Default)]
+struct Lookups {
+    script: Mutex<std::collections::VecDeque<Lookup>>,
+    asked: Mutex<Vec<usize>>,
+}
+
+#[cfg_attr(not(feature = "provider-cp-009"), allow(dead_code))]
+impl Lookups {
+    fn scripted(answers: &[Lookup]) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            script: Mutex::new(answers.iter().copied().collect()),
+            asked: Mutex::default(),
+        })
+    }
+
+    /// How many lookups ran.
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+/// [`Lookups`] as the session holds it.
+struct ScriptedReuse(std::sync::Arc<Lookups>);
+
+impl nv_stx_object_io::pipeline::dedup::ReuseLookup for ScriptedReuse {
+    fn reuse<'a>(
+        &'a self,
+        q: nv_stx_object_io::pipeline::dedup::ReuseQuery<'a>,
+    ) -> nv_stx_object_io::pipeline::dedup::ReuseFuture<'a> {
+        let next = self
+            .0
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Lookup::Miss);
+        let n = {
+            let mut asked = self.0.asked.lock().unwrap();
+            asked.push(q.chunk.len());
+            asked.len() as u8
+        };
+        let len = q.chunk.len() as u64;
+        let staging = *q.staging.as_bytes();
+        Box::pin(async move {
+            match next {
+                Lookup::Miss => Ok(None),
+                Lookup::Fail => Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build()),
+                Lookup::Hit => {
+                    let record_id =
+                        RecordId::from_bytes([0x7E, n, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+                            .unwrap();
+                    Ok(Some(nv_stx_object_io::pipeline::dedup::ReusedRecord {
+                        record_id,
+                        logical_length: len,
+                        live_generation: 1,
+                        staging_pin: nv_stx_metadata::authority::RecordPinKey {
+                            record: record_id,
+                            kind: nv_stx_metadata::records::record_directory::PinKind::Staging,
+                            holder: staging,
+                        },
+                    }))
+                }
+            }
+        })
+    }
+}
+
 /// What a marker read answers when the publication was ambiguous.
 #[derive(Clone, Copy, Debug)]
 enum Mark {
@@ -381,6 +462,13 @@ struct Pub {
     /// (WP-D2-03 task 4, Q3 (b)) `gate_facts` reads so far: each answers with the first attempt's reads, and with no
     /// attempt the read fails.
     facts_reads: core::cell::Cell<usize>,
+    /// S6.21 gap 3f(i) A: the reuse lookup a dedup bucket's PUT reads ([`Self::with_reuse`]); `None`, the default, is a
+    /// port without a metadata store (a dedup PUT is refused before any byte).
+    reuse: Option<std::sync::Arc<Lookups>>,
+    /// S6.21 gap 3f(i) A: each publication's dedup rows, in order.
+    dedups: RefCell<Vec<Option<nv_stx_object_io::pipeline::dedup::DedupRows>>>,
+    /// S6.21 gap 3f(i) A: each `index_fresh` call's records, in order, with the publications committed before it.
+    indexed: RefCell<Vec<(Vec<RecordId>, usize)>>,
 }
 
 /// A fake W1's answer (the route tests are bed-only).
@@ -469,7 +557,17 @@ impl Pub {
             quotas: RefCell::new(Vec::new()),
             released: RefCell::new(Vec::new()),
             facts_reads: core::cell::Cell::new(0),
+            reuse: None,
+            dedups: RefCell::new(Vec::new()),
+            indexed: RefCell::new(Vec::new()),
         }
+    }
+
+    /// S6.21 gap 3f(i) A: with the reuse lookup `lookups`.
+    #[cfg_attr(not(feature = "provider-cp-009"), allow(dead_code))]
+    fn with_reuse(mut self, lookups: &std::sync::Arc<Lookups>) -> Self {
+        self.reuse = Some(std::sync::Arc::clone(lookups));
+        self
     }
 
     /// With W1 answering `w1`.
@@ -513,6 +611,7 @@ impl Publish for Pub {
             }
         }
         self.quotas.borrow_mut().push(req.quota);
+        self.dedups.borrow_mut().push(req.dedup.cloned());
         if let Some(live) = &self.live {
             self.live_at_publish.borrow_mut().extend(
                 req.receipts
@@ -578,6 +677,32 @@ impl Publish for Pub {
                 Err(ambiguous(req.commit_id))
             }
         }
+    }
+
+    fn reuse_lookup<'a, St: EncodedStore>(
+        &'a self,
+        _: &RequestContext,
+        _: &'a St,
+        _: Vec<StoreScope>,
+        _: i64,
+    ) -> Result<Option<Box<dyn nv_stx_object_io::pipeline::dedup::ReuseLookup + 'a>>, NvStxError>
+    {
+        Ok(self.reuse.as_ref().map(|l| {
+            Box::new(ScriptedReuse(std::sync::Arc::clone(l)))
+                as Box<dyn nv_stx_object_io::pipeline::dedup::ReuseLookup>
+        }))
+    }
+
+    async fn index_fresh(
+        &self,
+        _: &RequestContext,
+        fresh: &[(RecordId, nv_stx_object_io::pipeline::dedup::Fingerprint)],
+    ) -> usize {
+        let committed = self.committed.borrow().len();
+        self.indexed
+            .borrow_mut()
+            .push((fresh.iter().map(|(r, _)| *r).collect(), committed));
+        fresh.len()
     }
 
     async fn reconcile(
@@ -3835,6 +3960,10 @@ mod bed_rerun {
                 digests: Mutex<Vec<Option<[u8; 32]>>>,
                 /// S6.21 gap 3e: each background publication's guard (`put.conditional`).
                 conditions: Mutex<Vec<PutCondition>>,
+                /// S6.21 gap 3f(i) A: each background publication's dedup rows.
+                dedups: Mutex<Vec<Option<nv_stx_object_io::pipeline::dedup::DedupRows>>>,
+                /// S6.21 gap 3f(i) A: each `index_fresh` call's records, with the publications seen before it.
+                indexed: Mutex<Vec<(Vec<RecordId>, usize)>>,
             }
 
             impl Held {
@@ -3874,6 +4003,7 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push(req.put.conditional.clone());
+                    self.dedups.lock().unwrap().push(req.dedup.cloned());
                     self.seen.lock().unwrap().push((
                         req.commit_id,
                         req.put.generation,
@@ -3905,6 +4035,19 @@ mod bed_rerun {
                     _: CommitId,
                 ) -> Result<Reconciled, NvStxError> {
                     Ok(Reconciled::Absent)
+                }
+
+                async fn index_fresh(
+                    &self,
+                    _: &RequestContext,
+                    fresh: &[(RecordId, nv_stx_object_io::pipeline::dedup::Fingerprint)],
+                ) -> usize {
+                    let published = self.seen.lock().unwrap().len();
+                    self.indexed
+                        .lock()
+                        .unwrap()
+                        .push((fresh.iter().map(|(r, _)| *r).collect(), published));
+                    fresh.len()
                 }
             }
 
@@ -6115,6 +6258,34 @@ mod bed_rerun {
                 limits: EngineLimits,
                 bucket: Option<BucketContext>,
             ) -> Result<px::Completed, PutFailure> {
+                serve_bench_crc32c_dedup(
+                    script,
+                    publisher,
+                    bench,
+                    rt,
+                    store,
+                    len,
+                    limits,
+                    bucket,
+                    Default::default(),
+                )
+            }
+
+            /// [`serve_bench_crc32c_in`] with the node's dedup inputs `dedup` (S6.21 gap 3f(i) A: a fingerprinter for a
+            /// dedup bucket's PUT).
+            #[cfg(feature = "data-path")]
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_crc32c_dedup(
+                script: &mut Script,
+                publisher: &Pub,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                store: &MemStore,
+                len: u64,
+                limits: EngineLimits,
+                bucket: Option<BucketContext>,
+                dedup: crate::exec::route_put::DedupArgs,
+            ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
                 let mut sp = spec();
@@ -6162,7 +6333,7 @@ mod bed_rerun {
                         hook_audit: None,
                         put_zero_copy: false,
                         cross_server: None,
-                        dedup: Default::default(),
+                        dedup,
                     },
                     script,
                     Seq(0xC1),
@@ -6256,6 +6427,403 @@ mod bed_rerun {
                     .unwrap(),
                 );
                 b
+            }
+
+            /// S6.21 gap 3f(i) A: the fixtures' bucket with the built-in CP-009 release selected (dedup its only
+            /// transform: S4.9 slice 1 serves no other).
+            #[cfg(feature = "provider-cp-009")]
+            fn s621_3f_dedup_bucket() -> BucketContext {
+                let mut b = bucket_ctx(BUCKET);
+                b.deduplication = nv_stx_types::profile::Selection::Selected(
+                    nv_stx_types::profile::DedupSelection::new(
+                        nv_stx_types::profile::BUILTIN_CP009_PROVIDER,
+                        nv_stx_types::profile::BUILTIN_CP009_CHUNKING,
+                    )
+                    .unwrap(),
+                );
+                b
+            }
+
+            /// S6.21 gap 3f(i) A: the test's fingerprint key and its version (the carrier records the version).
+            #[cfg(feature = "provider-cp-009")]
+            const S621_3F_KEY: [u8; 32] = [0x3F; 32];
+            #[cfg(feature = "provider-cp-009")]
+            const S621_3F_KV: u64 = 7;
+
+            /// S6.21 gap 3f(i) A, the oracle: storage's keyed fingerprint of `record` under the test key, in the dedup
+            /// bucket's security domain (`fingerprint_key::keyed_fingerprint`, never the session's word).
+            #[cfg(feature = "provider-cp-009")]
+            fn s621_3f_fp(record: &[u8]) -> [u8; 32] {
+                crate::fingerprint_key::keyed_fingerprint(
+                    &S621_3F_KEY,
+                    &s621_3f_dedup_bucket().encryption.security_domain,
+                    record,
+                )
+                .unwrap()
+            }
+
+            /// S6.21 gap 3f(i) A: a one-sync start with multi-record one-sync on and `object_meta_one_sync_dedup_miss`
+            /// set to `on`, whose fallback found `holders` storage nodes (1: a single-holder start).
+            #[cfg(feature = "provider-cp-009")]
+            fn dedup_ack(on: bool, holders: usize) -> Arc<BenchAck> {
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_multi_record(true);
+                ack.set_dedup_miss(on);
+                crate::exec::bench_ack::OneSyncFallback::of_membership(holders).apply(&ack);
+                ack
+            }
+
+            /// S6.21 gap 3f(i) A: what one dedup PUT left: the normal path's port, the store and the lookups it ran.
+            #[cfg(feature = "provider-cp-009")]
+            struct DedupPut {
+                sync: Pub,
+                store: MemStore,
+                lookups: Arc<Lookups>,
+                answer: Result<px::Completed, PutFailure>,
+            }
+
+            /// S6.21 gap 3f(i) A: one PutObject of `body` into the dedup bucket, cut into `record`-byte records, under
+            /// `ack` (its background port `held`), its reuse lookups answering `script` in record order (a miss after).
+            #[cfg(feature = "provider-cp-009")]
+            fn s621_3f_put(
+                ack: &Arc<BenchAck>,
+                held: &Arc<Held>,
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                record: u64,
+                script: &[Lookup],
+            ) -> DedupPut {
+                let lookups = Lookups::scripted(script);
+                let sync = Pub::new(Then::Commit).with_reuse(&lookups);
+                let store = MemStore::default();
+                let len = body.len() as u64;
+                let mut s = Script::default();
+                s.inbox.extend([
+                    ev(Event::WindowPosted(px::WindowPosted {
+                        seq: 0,
+                        logical_offset: 0,
+                        len: body.len() as u32,
+                        window: body.to_vec(),
+                        crc32c: crc32c(body),
+                    })),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: len })),
+                    ev(Event::FinalValidationPermit(permit_crc32c_len(
+                        crc32c(body),
+                        len,
+                    ))),
+                ]);
+                let answer = serve_bench_crc32c_dedup(
+                    &mut s,
+                    &sync,
+                    Some(bench(ack, held, None, rt)),
+                    rt,
+                    &store,
+                    len,
+                    EngineLimits {
+                        record_size: record,
+                        ..RECORD_PATH
+                    },
+                    Some(s621_3f_dedup_bucket()),
+                    crate::exec::route_put::DedupArgs {
+                        fingerprinter: Some(Arc::new(
+                            crate::fingerprint_key::TestFingerprinter::new(S621_3F_KEY, S621_3F_KV),
+                        )),
+                        read: Vec::new(),
+                    },
+                );
+                DedupPut {
+                    sync,
+                    store,
+                    lookups,
+                    answer,
+                }
+            }
+
+            /// S6.21 gap 3f(i) A: the records `put` wrote, in write order.
+            #[cfg(feature = "provider-cp-009")]
+            fn s621_3f_written(put: &DedupPut) -> Vec<RecordId> {
+                put.store
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.0)
+                    .collect()
+            }
+
+            /// S6.21 gap 3f(i) A, a two-sync dedup PUT (`what`): answered, published by the normal path before its
+            /// answer and never in the background, no record carrying an OBJECT_META; its publication carried
+            /// `reused` reuse rows at those positions and the records it wrote as fresh rows, indexed once after that
+            /// commit (no index call when nothing is fresh).
+            #[cfg(feature = "provider-cp-009")]
+            fn s621_3f_two_sync(
+                what: &str,
+                ack: &Arc<BenchAck>,
+                held: &Held,
+                put: &DedupPut,
+                reused: &[usize],
+            ) {
+                put.answer
+                    .as_ref()
+                    .unwrap_or_else(|f| panic!("{what}: refused {:?}", f.error.code()));
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    (held.seen().len(), put.sync.count()),
+                    (0, 1),
+                    "{what}: two-sync"
+                );
+                assert!(
+                    put.store.metas.lock().unwrap().is_empty(),
+                    "{what}: no record carries an OBJECT_META"
+                );
+                let rows = put.sync.dedups.borrow()[0]
+                    .clone()
+                    .unwrap_or_else(|| panic!("{what}: the publication's dedup rows"));
+                let positions: Vec<usize> = rows.reused.iter().map(|(p, _)| *p).collect();
+                assert_eq!(positions, reused, "{what}: the reused positions");
+                let fresh: Vec<RecordId> = rows.fresh.iter().map(|(r, _)| *r).collect();
+                let written = s621_3f_written(put);
+                assert_eq!(fresh, written, "{what}: every written record fresh");
+                let indexed = put.sync.indexed.borrow().clone();
+                if written.is_empty() {
+                    assert!(indexed.is_empty(), "{what}: nothing to index");
+                } else {
+                    assert_eq!(
+                        indexed,
+                        vec![(written, 1)],
+                        "{what}: indexed after its commit"
+                    );
+                }
+            }
+
+            /// S6.21 gap 3f(i) A (PRESERVE, the default; the SEAM-05 owner's ruling: default OFF). With
+            /// `object_meta_one_sync_dedup_miss` OFF on a single-holder one-sync start, an all-miss PutObject into a
+            /// dedup bucket holds nothing: its one record is written fresh (no OBJECT_META) and the PUT is published
+            /// two-sync before its answer with its dedup rows, its record indexed after that commit, as on main. It was
+            /// never held for the decision, so it is not counted.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_with_the_key_off_a_dedup_put_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = dedup_ack(false, 1);
+                assert!(ack.one_sync() && !ack.dedup_miss() && !ack.dedup_miss_one_sync());
+                let put = s621_3f_put(&ack, &held, &rt, b"abc", RECORD_PATH.record_size, &[]);
+                s621_3f_two_sync("key off", &ack, &held, &put, &[]);
+                assert_eq!(s621_3f_written(&put).len(), 1);
+                assert_eq!(put.lookups.asked(), 1);
+                assert_eq!(ack.dedup_two_sync_count(), 0, "never held, never counted");
+            }
+
+            /// S6.21 gap 3f(i) A ALLOW (SEAM-05 owner conditions 1, 2 and 4). With the key ON on a single-holder start,
+            /// an all-miss PutObject into a dedup bucket is answered one-sync, as one record and as three (1-byte
+            /// records, multi-record one-sync): every record, the held one included, was looked up once and missed;
+            /// the last record is the only carrier, holding its OBJECT_META (v9 with the dedup section naming the
+            /// fingerprint key version) and its non-critical DEDUP_FINGERPRINT (CP-009's value of the keyed fingerprint
+            /// of its own bytes: the test's oracle `keyed_fingerprint`); nothing is published before the answer. The
+            /// background publication then carries the body's dedup rows (every record fresh, in object order, under
+            /// the key version, none reused: what the real publication turns into fingerprinted directory entries and
+            /// self Version pins, `cp009_e2e`), and the records are indexed once, only after it committed.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_allow_an_all_miss_dedup_put_is_one_sync_with_a_fingerprinted_carrier() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                for (record, n) in [(RECORD_PATH.record_size, 1usize), (1, 3)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = dedup_ack(true, 1);
+                    assert!(ack.dedup_miss_one_sync());
+                    let put = s621_3f_put(&ack, &held, &rt, b"abc", record, &[]);
+                    let answered = committed_put(
+                        put.answer
+                            .as_ref()
+                            .unwrap_or_else(|f| panic!("{n}: refused {:?}", f.error.code())),
+                    )
+                    .clone();
+                    assert!(
+                        held.seen().is_empty(),
+                        "{n}: answered before the publication"
+                    );
+                    assert_eq!(
+                        put.sync.count(),
+                        0,
+                        "{n}: never published by the normal path"
+                    );
+                    let written = put.store.written.lock().unwrap().clone();
+                    assert_eq!(written.len(), n, "{n}: records");
+                    assert_eq!(
+                        put.lookups.asked(),
+                        n,
+                        "{n}: every record looked up, the held one too"
+                    );
+                    let metas = put.store.metas.lock().unwrap().clone();
+                    assert_eq!(metas.len(), 1, "{n}: one carrier");
+                    assert_eq!(metas[0].0, written[n - 1].0, "{n}: the last record carries");
+                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                    assert_eq!(
+                        m.dedup_key_version,
+                        Some(S621_3F_KV),
+                        "{n}: the key version"
+                    );
+                    assert_eq!((m.logical_length, &m.etag), (3, &answered.etag));
+                    assert_eq!(m.carrier_is_object, n == 1, "{n}: carrier code");
+                    let tlvs = put.store.meta_tlvs.lock().unwrap()[0].clone();
+                    let fp = tlvs
+                        .iter()
+                        .find(|t| t.typ == nv_stx_format::record::TLV_DEDUP_FINGERPRINT)
+                        .expect("the carrier's DEDUP_FINGERPRINT");
+                    assert_eq!(fp.flags, 0, "{n}: non-critical");
+                    assert_eq!(
+                        fp.value,
+                        nv_stx_cp_009_dedup::tlv_value(&s621_3f_fp(&written[n - 1].1)).to_vec(),
+                        "{n}: the carrier's own keyed fingerprint"
+                    );
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(
+                        (held.seen().len(), put.sync.count()),
+                        (1, 0),
+                        "{n}: published in the background"
+                    );
+                    let rows = held.dedups.lock().unwrap()[0]
+                        .clone()
+                        .expect("the job's dedup rows");
+                    assert!(rows.reused.is_empty(), "{n}: nothing reused");
+                    let ids: Vec<RecordId> = written.iter().map(|w| w.0).collect();
+                    let fresh: Vec<RecordId> = rows.fresh.iter().map(|(r, _)| *r).collect();
+                    assert_eq!(fresh, ids, "{n}: every record fresh, in object order");
+                    for ((_, f), w) in rows.fresh.iter().zip(&written) {
+                        assert_eq!(f.key_version(), S621_3F_KV);
+                        assert_eq!(*f.bytes(), s621_3f_fp(&w.1), "{n}: its own fingerprint");
+                    }
+                    assert_eq!(
+                        *held.indexed.lock().unwrap(),
+                        vec![(ids, 1)],
+                        "{n}: indexed once, after its commit"
+                    );
+                    assert_eq!(ack.dedup_two_sync_count(), 0);
+                }
+            }
+
+            /// S6.21 gap 3f(i) A DENY (SEAM-05 owner condition 1: a held record that would be a hit is reused, not
+            /// written). With the key ON on a single-holder start, a dedup PutObject whose held LAST record hits (as one
+            /// record, and as the third of three whose first two missed) never answers one-sync: the held record is
+            /// reused and never written, no record carries an OBJECT_META, and the PUT is published two-sync before its
+            /// answer with the reuse row at the last position and the earlier records fresh; it is counted.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_deny_a_hit_on_the_held_last_record_is_two_sync_and_reused() {
+                for (record, script) in [
+                    (RECORD_PATH.record_size, vec![Lookup::Hit]),
+                    (1, vec![Lookup::Miss, Lookup::Miss, Lookup::Hit]),
+                ] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = dedup_ack(true, 1);
+                    let put = s621_3f_put(&ack, &held, &rt, b"abc", record, &script);
+                    let n = script.len();
+                    s621_3f_two_sync("last-record hit", &ack, &held, &put, &[n - 1]);
+                    let payloads: Vec<Vec<u8>> = put
+                        .store
+                        .written
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|w| w.1.clone())
+                        .collect();
+                    let want: Vec<Vec<u8>> =
+                        [b"a", b"b"][..n - 1].iter().map(|b| b.to_vec()).collect();
+                    assert_eq!(payloads, want, "the held record is never written");
+                    assert_eq!(put.lookups.asked(), n);
+                    assert_eq!(ack.dedup_two_sync_count(), 1, "counted");
+                }
+            }
+
+            /// S6.21 gap 3f(i) A DENY (SEAM-05 owner condition 1: any hit or partial hit is two-sync). With the key ON
+            /// on a single-holder start, a three-record dedup PutObject whose FIRST record hits and whose others miss
+            /// (the held last one included) never answers one-sync: the first record is reused, the other two are
+            /// written fresh and plainly (no OBJECT_META on the held one), and the PUT is published two-sync before
+            /// its answer; it is counted.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_deny_a_hit_on_an_earlier_record_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = dedup_ack(true, 1);
+                let put = s621_3f_put(
+                    &ack,
+                    &held,
+                    &rt,
+                    b"abc",
+                    1,
+                    &[Lookup::Hit, Lookup::Miss, Lookup::Miss],
+                );
+                s621_3f_two_sync("earlier hit", &ack, &held, &put, &[0]);
+                let payloads: Vec<Vec<u8>> = put
+                    .store
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.1.clone())
+                    .collect();
+                assert_eq!(payloads, vec![b"b".to_vec(), b"c".to_vec()]);
+                assert_eq!(put.lookups.asked(), 3, "the held record still looked up");
+                assert_eq!(ack.dedup_two_sync_count(), 1, "counted");
+            }
+
+            /// S6.21 gap 3f(i) A DENY (SEAM-05 owner condition 1: a lookup error or timeout is two-sync). With the key
+            /// ON on a single-holder start, a dedup PutObject one of whose lookups fails (the single record's; an
+            /// earlier record's of three; the held last record's of three) never answers one-sync: every record is
+            /// written fresh (a failed lookup writes fresh, as on main), none carries an OBJECT_META, and the PUT is
+            /// published two-sync before its answer with every record a fresh row; it is counted.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_deny_a_failed_lookup_is_two_sync() {
+                for (record, script) in [
+                    (RECORD_PATH.record_size, vec![Lookup::Fail]),
+                    (1, vec![Lookup::Miss, Lookup::Fail, Lookup::Miss]),
+                    (1, vec![Lookup::Miss, Lookup::Miss, Lookup::Fail]),
+                ] {
+                    let what = format!("{script:?}");
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = dedup_ack(true, 1);
+                    let put = s621_3f_put(&ack, &held, &rt, b"abc", record, &script);
+                    s621_3f_two_sync(&what, &ack, &held, &put, &[]);
+                    assert_eq!(s621_3f_written(&put).len(), script.len(), "{what}");
+                    assert_eq!(put.lookups.asked(), script.len(), "{what}");
+                    assert_eq!(ack.dedup_two_sync_count(), 1, "{what}: counted");
+                }
+            }
+
+            /// S6.21 gap 3f(i) A DENY (the SEAM-05 owner's ruling: a cluster stays two-sync per `ack_mode`). With the
+            /// key ON, a start whose fallback found two storage nodes (`single_holder` false), and a single-holder start
+            /// a membership change demoted (`BenchAck::demote_lifted`), never hold a dedup PutObject for the decision:
+            /// an all-miss one is published two-sync before its answer (no carrier), with its dedup rows, as with the
+            /// key off.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_on_a_cluster_start_a_dedup_put_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let cluster = dedup_ack(true, 2);
+                let demoted = dedup_ack(true, 1);
+                assert!(demoted.dedup_miss_one_sync(), "harness: single holder");
+                demoted.demote_lifted("a second member joined");
+                for (what, ack) in [("two holders", cluster), ("demoted", demoted)] {
+                    assert!(ack.dedup_miss() && !ack.dedup_miss_one_sync(), "{what}");
+                    for record in [RECORD_PATH.record_size, 1] {
+                        let put = s621_3f_put(&ack, &held, &rt, b"abc", record, &[]);
+                        s621_3f_two_sync(what, &ack, &held, &put, &[]);
+                    }
+                    assert_eq!(ack.dedup_two_sync_count(), 0, "{what}: never held");
+                }
             }
 
             /// S6.21 T1: 64 KiB of repetitive text (LZ4 shrinks it), as `cp010_e2e`'s bodies.
@@ -6465,7 +7033,9 @@ mod bed_rerun {
             /// bucket that selects encryption or dedup, with or without compression, whole PUT or part, so these stay
             /// two-sync; and a request with no bucket. (Erasure coding: a compressed PUT under an EC layout is refused
             /// before any byte by `route_put`'s `compression_codec`, `s48_a_cp010_build_compresses_a_whole_put_only`,
-            /// and `defer_for_bench` is never asked under an EC layout.)
+            /// and `defer_for_bench` is never asked under an EC layout.) S6.21 gap 3f(i) A: with the PUT's dedup-miss
+            /// gate off (`false`) all of this holds as before; with it on, only a raw-framed dedup bucket's whole
+            /// PutObject joins (never its UploadPart, never with compression or encryption: condition 5).
             #[test]
             fn s621_only_compression_joins_raw_buckets_on_the_one_sync_path() {
                 use crate::exec::put::one_sync_transforms;
@@ -6509,24 +7079,56 @@ mod bed_rerun {
                     ("dedup", deduplicated(raw.clone()), false, false),
                     (
                         "compressed and dedup",
-                        deduplicated(compressed),
+                        deduplicated(compressed.clone()),
                         false,
                         false,
                     ),
                 ];
-                for (name, b, whole, part) in cases {
+                for (name, b, whole, part) in &cases {
                     assert_eq!(
-                        one_sync_transforms(Some(&b), false),
-                        whole,
+                        one_sync_transforms(Some(b), false, false),
+                        *whole,
                         "{name}: PutObject"
                     );
                     assert_eq!(
-                        one_sync_transforms(Some(&b), true),
-                        part,
+                        one_sync_transforms(Some(b), true, false),
+                        *part,
                         "{name}: UploadPart"
                     );
                 }
-                assert!(!one_sync_transforms(None, false), "no bucket");
+                assert!(!one_sync_transforms(None, false, false), "no bucket");
+                // S6.21 gap 3f(i) A: the dedup-miss gate on admits a raw-framed dedup bucket's whole PutObject only
+                let gated = [
+                    ("raw", raw.clone(), true, true),
+                    ("compressed", compressed.clone(), true, false),
+                    ("encrypted", encrypted(raw.clone()), false, false),
+                    ("dedup", deduplicated(raw.clone()), true, false),
+                    (
+                        "compressed and dedup",
+                        deduplicated(compressed),
+                        false,
+                        false,
+                    ),
+                    (
+                        "encrypted and dedup",
+                        encrypted(deduplicated(raw)),
+                        false,
+                        false,
+                    ),
+                ];
+                for (name, b, whole, part) in gated {
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), false, true),
+                        whole,
+                        "gate on, {name}: PutObject"
+                    );
+                    assert_eq!(
+                        one_sync_transforms(Some(&b), true, true),
+                        part,
+                        "gate on, {name}: UploadPart"
+                    );
+                }
+                assert!(!one_sync_transforms(None, false, true), "no bucket");
             }
 
             /// q79, DENY: with `object_meta_one_sync_multi_record = false` (the start never turns it on), the same

@@ -930,3 +930,275 @@ async fn deny_s49_a_staging_pin_of_an_abandoned_put_keeps_the_record() {
         assert!(pinned(&md, &ctx, r, PinKind::Staging, [0x42; 16]).await);
     }
 }
+
+/// S6.21 gap 3f(i) A over the real pieces (SEAM-05 owner conditions 1-4): the real dedup session on a real CP-014 pool,
+/// object-io's `MdReuse` and the real publication over the in-memory metadata store, the product's index port
+/// (`MdPublisher::index_fresh`, which the background publication and the replay reach through `MdBackground`), and the
+/// replay's own readers (`serve`'s `read_earlier` and `read_fingerprint`) over the pool reopened after a crash. As one
+/// record and as a v5 carrier of three:
+/// - ALLOW: an all-miss body keeps its held record as the carrier (`DeferredRecord::dedup_key_version` the key's), which
+///   is written with its OBJECT_META (dedup section) and its DEDUP_FINGERPRINT; the publication with the body's dedup
+///   rows writes a directory entry carrying each record's fingerprint (the carrier's included) and its self Version
+///   pin, and indexes nothing itself; the index port then indexes every record in the carrier's namespace only (none
+///   under another namespace's scope); a second PUT of the same bytes reuses every record, and both GETs read the body
+///   back byte for byte.
+/// - DENY (condition 1, real lookup): the same bytes again with the carrier allowed find every record, the held one
+///   included, a hit: nothing is held (no carrier), nothing is written, every record is reused.
+/// - Replay (condition 2): the reopened pool's scan finds the carrier with its key version, and every record of its body
+///   reads back with the DEDUP_FINGERPRINT the publication's rows hold; DENY (condition 3) the reader refuses a carrier
+///   named in another namespace; DENY (condition 2, multi) one byte of an earlier record's DEDUP_FINGERPRINT flipped on
+///   disk fails that record's prefix CRC, so its fingerprint is never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s621_3f_an_all_miss_carrier_publishes_fingerprinted_self_pinned_records_and_replays() {
+    use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
+    let other_ns = NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(0x03),
+    };
+    for (multi, len) in [(false, RECORD as usize / 2), (true, len3())] {
+        let tag = if multi { "3f-multi" } else { "3f-single" };
+        let b = bed(tag, &[ns(), other_ns]);
+        let ctx = ctx_in(ns(), bucket_a());
+        let other = ctx_in(other_ns, bucket_a());
+        let md = Mem::default();
+        let fp = fingerprinter(0x3F, 4);
+        let data = body(len, 0x3F);
+        let n = len.div_ceil(RECORD as usize);
+        // the held record, decided all-miss before anything of it is written
+        let (mut s, req) = begin(&b, &ctx, &md, b"k", len, 0, fp.clone()).unwrap();
+        assert!(s.allow_dedup_miss_carrier(), "{tag}: a dedup session");
+        let holds = if multi {
+            s.defer_last_record()
+        } else {
+            s.defer_single_record()
+        };
+        assert!(holds, "{tag}: the held record");
+        let mut rids = Ids(0xC5, 0);
+        for w in data.chunks(100_000) {
+            s.write(w, &mut rids).await.unwrap();
+        }
+        let (mut ready, held) = s.finish_deferred().unwrap();
+        let held = held.expect("an all-miss body keeps its carrier");
+        assert_eq!(held.dedup_key_version(), Some(4), "{tag}");
+        let meta = ObjectMetaV1 {
+            bucket: *bucket_a().as_bytes(),
+            generation: *generation(0).as_bytes(),
+            commit_id: *commit_of(0).as_bytes(),
+            manifest_id: [0x71; 16],
+            policy_generation: 1,
+            placement_generation: 1,
+            committed_at_ns: 1,
+            logical_length: ready.logical_length(),
+            sha256: ready.sha256().copied(),
+            etag: b"\"e\"".to_vec(),
+            key: b"k".to_vec(),
+            content_type: Vec::new(),
+            principal: vec![0x16; 59],
+            user_metadata: Vec::new(),
+            tags: Vec::new(),
+            records: Vec::new(),
+            carrier_is_object: !multi,
+            audit: Some(MetaAudit {
+                request_id: [0x27; 16],
+                audit_event_id: [0x28; 16],
+            }),
+            part: None,
+            complete: None,
+            earlier: held.earlier().to_vec(),
+            chain: None,
+            condition: None,
+            dedup_key_version: held.dedup_key_version(),
+        };
+        let carrier_id = RecordId::from_bytes([0xCA; 16]).unwrap();
+        let receipt = held
+            .write(carrier_id, Some(meta.encode().unwrap()))
+            .await
+            .unwrap();
+        ready.push_deferred_record(&held, receipt).unwrap();
+        drop(held);
+        let rows = ready.dedup().expect("dedup rows").clone();
+        let ids: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+        assert_eq!(ids.len(), n, "{tag}");
+        assert_eq!(*ids.last().unwrap(), carrier_id, "{tag}: the carrier last");
+        assert!(rows.reused.is_empty(), "{tag}");
+        assert_eq!(
+            rows.fresh.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            ids,
+            "{tag}: every record fresh, the carrier included"
+        );
+        // the publication, with the body's dedup rows (as the background job's request carries them)
+        let sha = *ready.sha256().expect("whole digest");
+        let verdict = ready
+            .verdict(commit_of(0), [0x5A; 16], len as u64, &sha)
+            .unwrap();
+        let mut preq = put_req(len as u64, b"k");
+        preq.bucket = bucket_a();
+        preq.generation = generation(0);
+        assert_eq!(preq.key, req.key);
+        publish(
+            &md,
+            &PublishRequest {
+                commit_id: commit_of(0),
+                manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+                receipts: ready.receipts(),
+                key_refs: ready.key_refs(),
+                inline: ready.inline(),
+                etag: b"\"e\"".to_vec(),
+                committed_at_ns: 1,
+                audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+                outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+                handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+                staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+                answered: true,
+                dedup: ready.dedup(),
+                ..publish_request_default(&ctx, &preq, &verdict)
+            },
+        )
+        .await
+        .unwrap();
+        for (r, f) in &rows.fresh {
+            let e = entry(&md, &ctx, b"k", *r).await.unwrap();
+            assert_eq!(
+                e.fingerprint,
+                f.entry_bytes(),
+                "{tag}: a fingerprinted entry"
+            );
+            assert_eq!(e.pin_count_hint, 1, "{tag}");
+            assert!(
+                pinned(&md, &ctx, *r, PinKind::Version, *generation(0).as_bytes()).await,
+                "{tag}: its self Version pin"
+            );
+            assert!(
+                index_of(&md, &ctx, f).await.is_none(),
+                "{tag}: the publication indexes nothing itself"
+            );
+        }
+        // after the commit: the product's index port, in the carrier's namespace and security domain
+        let port = crate::exec::route_put::MdPublisher(
+            &md,
+            None,
+            None,
+            None,
+            None,
+            None,
+            nv_stx_kernel::resources::metering::Metering::Disabled,
+        );
+        assert_eq!(
+            crate::exec::put::Publish::index_fresh(&port, &ctx, &rows.fresh).await,
+            n,
+            "{tag}"
+        );
+        for (r, f) in &rows.fresh {
+            let idx = index_of(&md, &ctx, f).await.expect("indexed");
+            assert_eq!(idx.candidates[0].record_id, r.as_bytes().to_vec());
+            assert_eq!(idx.candidates[0].key_version, 4);
+            assert!(
+                index_of(&md, &other, f).await.is_none(),
+                "{tag}: nothing indexed under another namespace"
+            );
+        }
+        // the index serves: the same bytes again reuse every record
+        let again = put_dedup(&b, &ctx, &md, b"again", &data, 1, fp.clone()).await;
+        assert_eq!((again.fresh.len(), again.reused.len()), (0, n), "{tag}");
+        assert_eq!(records_of(&again), ids, "{tag}");
+        // DENY (condition 1, real lookup): the carrier allowed, every record a hit, the held one included
+        let (mut s, _) = begin(&b, &ctx, &md, b"hit", len, 2, fp.clone()).unwrap();
+        assert!(s.allow_dedup_miss_carrier());
+        assert!(if multi {
+            s.defer_last_record()
+        } else {
+            s.defer_single_record()
+        });
+        let mut rids = Ids(0xD5, 0);
+        for w in data.chunks(100_000) {
+            s.write(w, &mut rids).await.unwrap();
+        }
+        let (hit, held) = s.finish_deferred().unwrap();
+        assert!(held.is_none(), "{tag}: a hit releases the hold");
+        assert!(hit.receipts().is_empty(), "{tag}: nothing written");
+        assert_eq!(hit.dedup().unwrap().reused.len(), n, "{tag}: all reused");
+        let g = engine(copy_of(&md), &b);
+        for key in [&b"k"[..], b"again"] {
+            let (bytes, failure) = get(&g, &b, &ctx, key).await;
+            assert!(failure.is_none(), "{tag}: {failure:?}");
+            assert!(bytes == data, "{tag}: byte-exact");
+        }
+        drop(g);
+        // the crash and the restart: the replay's own readers over the reopened pool
+        let Bed {
+            _root: root,
+            set,
+            pools,
+        } = b;
+        drop(set);
+        let st = store_at(&root.0, pools[0].id, Arc::new(BaselineRepr));
+        let found = st
+            .scan_object_meta_blocking(&store_scope_only(&pools[0], &ctx))
+            .unwrap();
+        let (m, carrier) = found
+            .iter()
+            .find(|(_, c)| c.record_id == carrier_id)
+            .cloned()
+            .expect("the carrier on the pool");
+        assert_eq!(m.dedup_key_version, Some(4), "{tag}");
+        let node: Vec<(&XfsStore, &[Allocation])> = vec![(&st, pools[0].allocations.as_slice())];
+        let mut body_receipts =
+            crate::exec::serve::read_earlier(&node, CAP, &m.earlier, &carrier).unwrap();
+        body_receipts.push(carrier.clone());
+        assert_eq!(
+            body_receipts
+                .iter()
+                .map(|r| r.record_id)
+                .collect::<Vec<_>>(),
+            ids,
+            "{tag}"
+        );
+        for (r, (_, f)) in body_receipts.iter().zip(&rows.fresh) {
+            let v = crate::exec::serve::read_fingerprint(&node, CAP, r, &carrier)
+                .unwrap()
+                .expect("a DEDUP_FINGERPRINT");
+            assert_eq!(
+                v,
+                fp.tlv_value(f),
+                "{tag}: the publication's own fingerprint"
+            );
+        }
+        // DENY (condition 3): a carrier named in another namespace reads nothing of this one
+        let mut foreign = carrier.clone();
+        foreign.namespace = other_ns.namespace;
+        assert!(
+            crate::exec::serve::read_fingerprint(&node, CAP, &carrier, &foreign).is_err(),
+            "{tag}: another namespace's carrier"
+        );
+        if multi {
+            // DENY (condition 2): one byte of the first record's DEDUP_FINGERPRINT flipped on disk
+            let value = fp.tlv_value(&rows.fresh[0].1);
+            let mut flipped = 0;
+            let mut stack = vec![root.0.clone()];
+            while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(&dir).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let mut bytes = std::fs::read(&p).unwrap();
+                    if let Some(at) = bytes.windows(value.len()).position(|w| w == value) {
+                        bytes[at + 7] ^= 0x01;
+                        std::fs::write(&p, &bytes).unwrap();
+                        flipped += 1;
+                    }
+                }
+            }
+            assert_eq!(flipped, 1, "harness: the value sits once on the pool");
+            let st = store_at(&root.0, pools[0].id, Arc::new(BaselineRepr));
+            let node: Vec<(&XfsStore, &[Allocation])> =
+                vec![(&st, pools[0].allocations.as_slice())];
+            assert!(
+                crate::exec::serve::read_fingerprint(&node, CAP, &body_receipts[0], &carrier)
+                    .is_err(),
+                "a flipped DEDUP_FINGERPRINT is never read"
+            );
+        }
+    }
+}

@@ -844,9 +844,9 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// its single or last record may be held one-sync, and is compressed through this codec when it is handed over.
     codec: Option<std::sync::Arc<dyn RecordCodec>>,
     /// S4.9 slice 1: the deduplication state of a dedup bucket's PUT ([`Self::begin_deduped`]); `None` for every other
-    /// PUT. A dedup session writes each record from its own buffer (never inline, held, chained, striped, erasure-coded,
-    /// copied or gathered), fingerprints it under storage's key and reuses a byte-identical record of its bucket when
-    /// one is pinned for it.
+    /// PUT. A dedup session writes each record from its own buffer (never inline, chained, striped, erasure-coded,
+    /// copied or gathered; held only for S6.21 3f(i)'s all-miss decision, [`Self::allow_dedup_miss_carrier`]),
+    /// fingerprints it under storage's key and reuses a byte-identical record of its bucket when one is pinned for it.
     dedup: Option<DedupState<'s>>,
 }
 
@@ -861,6 +861,17 @@ struct DedupState<'s> {
     /// The records decided so far, in object order (the next record's position).
     position: usize,
     rows: super::dedup::DedupRows,
+    /// S6.21 3f(i) ([`PutSession::allow_dedup_miss_carrier`]): the single or last record may be held as the one-sync
+    /// carrier, and is only while every record of the body is a clean miss.
+    #[cfg(feature = "object-meta")]
+    one_sync: bool,
+    /// S6.21 3f(i): no record so far was reused and no lookup failed (every record a clean miss).
+    #[cfg(feature = "object-meta")]
+    all_miss: bool,
+    /// S6.21 3f(i): the held record's fingerprint and `DEDUP_FINGERPRINT` TLV, once its own lookup was a clean miss
+    /// after every earlier record's ([`PutSession::decide_held_dedup`]); `None` while undecided or when it was not.
+    #[cfg(feature = "object-meta")]
+    held: Option<(super::dedup::Fingerprint, Tlv)>,
 }
 
 /// Which transform a session applies to every record it writes ([`PutSession::begin_inner`]).
@@ -1112,8 +1123,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// the built-in CP-009 at fixed-size v1), of at most one inline page of records (chunk = record). Each record is
     /// fingerprinted by `fingerprinter` under the namespace's current fingerprint key and, when `lookup` pins a
     /// byte-identical record of the same bucket for it, reused instead of written; every other record is written fresh
-    /// with its `DEDUP_FINGERPRINT` TLV. Nothing is inline and nothing takes the one-sync path: a PUT whose every
-    /// record was reused writes no record at all. The fingerprint key is asked for here, so a refused or unreachable
+    /// with its `DEDUP_FINGERPRINT` TLV. Nothing is inline, and nothing takes the one-sync path unless storage allows an
+    /// all-miss body's carrier ([`Self::allow_dedup_miss_carrier`], S6.21 3f(i)): a PUT whose every record was reused
+    /// writes no record at all. The fingerprint key is asked for here, so a refused or unreachable
     /// key fails the PUT before any byte is written.
     ///
     /// # Errors
@@ -1172,6 +1184,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             ns,
             position: 0,
             rows: super::dedup::DedupRows::default(),
+            #[cfg(feature = "object-meta")]
+            one_sync: false,
+            #[cfg(feature = "object-meta")]
+            all_miss: true,
+            #[cfg(feature = "object-meta")]
+            held: None,
         });
         Ok(s)
     }
@@ -1179,6 +1197,23 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// S4.9 slice 1: whether this session deduplicates its records ([`Self::begin_deduped`]).
     pub fn deduped(&self) -> bool {
         self.dedup.is_some()
+    }
+
+    /// S6.21 3f(i) (SEAM-05 owner ruling A of 23 November 2026, storage's key `object_meta_one_sync_dedup_miss`): lets
+    /// this dedup session's single or last record be held as the one-sync carrier ([`Self::defer_single_record`],
+    /// [`Self::defer_last_record`]), asked before either. The hold is kept only for an ALL-MISS body: every earlier
+    /// record's lookup and then the held record's own one a clean miss (condition 1, [`Self::decide_held_dedup`]); any
+    /// hit, failed lookup or fingerprint-key version change releases it before anything of the held record is flushed,
+    /// and the PUT takes two-sync. Returns whether this is a dedup session (nothing changes otherwise).
+    #[cfg(feature = "object-meta")]
+    pub fn allow_dedup_miss_carrier(&mut self) -> bool {
+        match self.dedup.as_mut() {
+            Some(d) => {
+                d.one_sync = true;
+                true
+            }
+            None => false,
+        }
     }
 
     /// [`Self::begin`] against `budget`, which then serves both the base batch and a stripe's extra buffers (tests,
@@ -1327,9 +1362,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// streams and chains keep their own exclusions at each hold.
     #[cfg(feature = "object-meta")]
     fn holds_as_carrier(&self) -> bool {
-        // S4.9 slice 1: nor a dedup session's: dedup is never inline and never one-sync (a PUT whose every record was
-        // reused writes no record to carry its OBJECT_META)
-        self.sealer.is_none() && self.dedup.is_none()
+        // S4.9 slice 1: nor a dedup session's (a PUT whose every record was reused writes no record to carry its
+        // OBJECT_META), unless S6.21 3f(i) allowed it ([`Self::allow_dedup_miss_carrier`]): its held record is then
+        // the carrier only of an all-miss body ([`Self::decide_held_dedup`])
+        self.sealer.is_none() && self.dedup.as_ref().is_none_or(|d| d.one_sync)
     }
 
     /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
@@ -1541,7 +1577,22 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             // q79 slice 2: the last record is held, and the write that cuts it returns once every earlier one is durable
             #[cfg(feature = "object-meta")]
             if self.defer_last && cut >= self.planned {
-                if let Err(e) = self.hold_last(ids).await {
+                // S6.21 3f(i): a dedup body's held last record takes its own lookup now, after every earlier record's
+                // (written by `hold_last`) and before it is handed over (SEAM-05 owner condition 1)
+                let held = match self.hold_last(ids).await {
+                    Ok(()) if self.dedup.is_some() => self.decide_held_dedup(ids).await,
+                    r => r,
+                };
+                if let Err(e) = held {
+                    self.failed = true;
+                    return Err(e);
+                }
+                continue;
+            }
+            // S6.21 3f(i): a dedup body's held single record takes its lookup as soon as it is cut (condition 1)
+            #[cfg(feature = "object-meta")]
+            if self.defer && cut >= self.planned && self.dedup.is_some() {
+                if let Err(e) = self.decide_held_dedup(ids).await {
                     self.failed = true;
                     return Err(e);
                 }
@@ -2176,6 +2227,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         code = %e.code(),
                         "io.put: the dedup lookup failed; the record is written fresh"
                     );
+                    // S6.21 3f(i) (SEAM-05 owner condition 1): a failed lookup is no clean miss: two-sync
+                    #[cfg(feature = "object-meta")]
+                    {
+                        state.all_miss = false;
+                    }
                     None
                 }
             };
@@ -2185,6 +2241,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     return Err(refuse(err::ERR_INTERNAL));
                 }
                 state.rows.reused.push((position, r));
+                // S6.21 3f(i): a partial hit is never one-sync
+                #[cfg(feature = "object-meta")]
+                {
+                    state.all_miss = false;
+                }
                 continue;
             }
             let tlv = Tlv {
@@ -2194,6 +2255,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             };
             fresh.push((ids.record_id()?, buf, fp, tlv));
         }
+        self.write_fresh(fresh).await
+    }
+
+    /// S4.9 slice 1: writes a dedup session's `fresh` records (each with its fingerprint and `DEDUP_FINGERPRINT` TLV)
+    /// raw, in one `write_records` call (one `fdatasync`), and notes each as fresh for the publication's self-pin.
+    async fn write_fresh(
+        &mut self,
+        fresh: Vec<(RecordId, Vec<u8>, super::dedup::Fingerprint, Tlv)>,
+    ) -> Result<(), NvStxError> {
         if fresh.is_empty() {
             return Ok(());
         }
@@ -2504,6 +2574,122 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.drain_inflight().await
     }
 
+    /// S6.21 3f(i) (SEAM-05 owner ruling A, condition 1: "all miss" is decided before the held last record flushes,
+    /// INCLUDING the held record's own lookup): the held (single, or last) record of a dedup session, decided once
+    /// every earlier record was written (each looked up first, `write_deduped`), before it is handed over
+    /// ([`Self::finish_deferred`]) and so before any write of it. It is fingerprinted under the namespace's current key
+    /// and looked up like every other record:
+    /// - a clean miss, with every earlier record a clean miss under the same key version: it stays held, with its
+    ///   fingerprint and `DEDUP_FINGERPRINT` TLV, as the one-sync carrier of an all-miss body;
+    /// - a hit: it is reused (its `Staging` pin taken by the lookup), never written, exactly as today, and the hold is
+    ///   released (two-sync);
+    /// - a failed lookup (an error or a timeout), a miss after any earlier hit or failed lookup, or a fingerprint key
+    ///   version other than the earlier records': it is written fresh now, plainly (no OBJECT_META), and the hold is
+    ///   released (two-sync).
+    ///
+    /// A fingerprint failure fails the PUT before anything of the held record is written (as `write_deduped`).
+    ///
+    /// # Errors
+    /// The fingerprinter's refusal; `ERR_INTERNAL` with no held record in hand; the fresh write's.
+    async fn decide_held_dedup(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let single = self.defer;
+        let held = if single {
+            self.pending.pop()
+        } else {
+            self.last.take()
+        };
+        // a dedup session is fed by `write` only, so the held record is one owned buffer
+        let Some(Payload::Flat(buf)) = held else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let (security_domain, staging) = (self.security_domain, self.staging_lease);
+        let state = self
+            .dedup
+            .as_mut()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let position = state.position;
+        state.position = position
+            .checked_add(1)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // SEAM-15 INV-KEY-41: storage's keyed MAC under the CURRENT key; a key failure fails the PUT
+        let fp = state
+            .fingerprinter
+            .fingerprint(&state.ns, security_domain, &buf)?;
+        let skip: Vec<RecordId> = state.rows.reused.iter().map(|(_, r)| r.record_id).collect();
+        let q = super::dedup::ReuseQuery {
+            bucket: state.bucket,
+            security_domain,
+            fingerprint: &fp,
+            chunk: &buf,
+            staging,
+            skip: &skip,
+        };
+        let (reused, looked_up) = match state.lookup.reuse(q).await {
+            Ok(r) => (r, true),
+            Err(e) => {
+                tracing::info!(
+                    code = %e.code(),
+                    "io.put: the dedup lookup of a held record failed; it is written fresh and the PUT takes two-sync"
+                );
+                (None, false)
+            }
+        };
+        if let Some(r) = reused {
+            // SEAM-05 INV-IO-13: the reused record is exactly this record's bytes (checked by the lookup)
+            if u64::try_from(buf.len()).ok() != Some(r.logical_length) {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            state.rows.reused.push((position, r));
+            state.all_miss = false;
+            self.release_hold(single);
+            tracing::debug!(
+                "io.put: a dedup PUT's held record is reused (never written); the PUT takes two-sync"
+            );
+            return Ok(());
+        }
+        let tlv = Tlv {
+            typ: nv_stx_format::record::TLV_DEDUP_FINGERPRINT,
+            flags: 0,
+            value: state.fingerprinter.tlv_value(&fp),
+        };
+        // the carrier records ONE fingerprint key version for every record of the body (OBJECT_META dedup section)
+        let one_key = state
+            .rows
+            .fresh
+            .iter()
+            .all(|(_, f)| f.key_version() == fp.key_version());
+        // SEAM-05 INV-IO-01: S6.21 3f(i) condition 1, only an all-miss body keeps its held record as the carrier
+        if looked_up && state.all_miss && one_key && state.rows.reused.is_empty() {
+            state.held = Some((fp, tlv));
+            let back = Payload::Flat(buf);
+            if single {
+                self.pending.push(back);
+            } else {
+                self.last = Some(back);
+            }
+            return Ok(());
+        }
+        state.all_miss = false;
+        self.release_hold(single);
+        tracing::debug!(
+            looked_up,
+            one_key,
+            "io.put: a dedup PUT is not all-miss; its held record is written plainly and the PUT takes two-sync"
+        );
+        let id = ids.record_id()?;
+        self.write_fresh(vec![(id, buf, fp, tlv)]).await
+    }
+
+    /// S6.21 3f(i): releases this session's one-sync hold (the single record's, or the last record's) once its held
+    /// record is reused or written plainly: [`Self::finish_deferred`] then hands nothing over.
+    fn release_hold(&mut self, single: bool) {
+        if single {
+            self.defer = false;
+        } else {
+            self.defer_last = false;
+        }
+    }
+
     /// q79 slice 2: waits for every write still in flight (one parallel wait set), joining their receipts in record
     /// order.
     async fn drain_inflight(&mut self) -> Result<(), NvStxError> {
@@ -2596,6 +2782,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     earlier: Vec::new(),
                     chain: None,
                     io: self.write_io,
+                    // a dedup body is never inline
+                    dedup: None,
                 }),
             ));
         }
@@ -2610,6 +2798,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if u64::try_from(payload.len()).ok() != Some(logical_length) {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S6.21 3f(i): a dedup session hands over only a held record decided a clean miss (with its fingerprint)
+        let (dedup, held_dedup) = held_dedup_of(self.dedup.take())?;
         // S6.21 T1: a compressed session's one record, through its codec (before any carrier write)
         let (representation, record_length, payload) = held_record(self.codec.as_deref(), payload)?;
         Ok((
@@ -2622,7 +2812,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 copies: None,
                 key_refs: Vec::new(),
                 oldest_lease_deadline_ns: None,
-                dedup: None,
+                dedup,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2638,8 +2828,36 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 earlier: Vec::new(),
                 chain: None,
                 io: self.write_io,
+                dedup: held_dedup,
             }),
         ))
+    }
+}
+
+/// S6.21 3f(i): a finished session's dedup rows and its held record's fingerprint and TLV. A dedup session whose held
+/// record was not decided a clean miss holds nothing to hand over ([`PutSession::decide_held_dedup`] released it), so
+/// reaching a handover without one is a wiring fault: `ERR_INTERNAL`, never a carrier without its fingerprint.
+#[cfg(feature = "object-meta")]
+#[allow(
+    clippy::type_complexity,
+    reason = "the rows and the held fingerprint, each optional"
+)]
+fn held_dedup_of(
+    state: Option<DedupState<'_>>,
+) -> Result<
+    (
+        Option<super::dedup::DedupRows>,
+        Option<(super::dedup::Fingerprint, Tlv)>,
+    ),
+    NvStxError,
+> {
+    match state {
+        None => Ok((None, None)),
+        Some(mut d) => match d.held.take() {
+            // SEAM-05 INV-IO-01: S6.21 3f(i) condition 1, only an all-miss body's held record is handed over
+            Some(h) if d.all_miss && d.rows.reused.is_empty() => Ok((Some(d.rows), Some(h))),
+            _ => Err(refuse(err::ERR_INTERNAL)),
+        },
     }
 }
 
@@ -2864,6 +3082,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .map(earlier_entry)
             .collect();
+        // S6.21 3f(i): a dedup session hands over only a held last record decided a clean miss after every earlier
+        // record's
+        let (dedup, held_dedup) = held_dedup_of(self.dedup.take())?;
         // S6.21 T1: a compressed session's last record, through its codec as its earlier records were (before any
         // carrier write)
         let (representation, record_length, payload) = held_record(self.codec.as_deref(), payload)?;
@@ -2877,7 +3098,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 copies: None,
                 key_refs: self.key_refs,
                 oldest_lease_deadline_ns: self.oldest_lease_deadline_ns,
-                dedup: None,
+                dedup,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -2893,6 +3114,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 earlier,
                 chain,
                 io: self.write_io,
+                dedup: held_dedup,
             }),
         ))
     }
@@ -2918,6 +3140,11 @@ pub struct DeferredRecord<'s, St: EncodedStore> {
     /// is written the way its earlier records were (it was always [`WriteIo::Pool`]: one direct record per gated
     /// object, s627w3).
     io: WriteIo,
+    /// S6.21 3f(i): a dedup body's held record's fingerprint and its `DEDUP_FINGERPRINT` TLV (decided a clean miss,
+    /// [`PutSession::decide_held_dedup`]); written beside the PROFILE_CONTEXT whether the record carries the
+    /// OBJECT_META or not, and joined to the body's fresh rows by [`PutReady::push_deferred_record`]. `None` for every
+    /// other held record.
+    dedup: Option<(super::dedup::Fingerprint, Tlv)>,
 }
 
 /// q79 C2: what a chained body's carrier names besides its final chunk's earlier records (OBJECT_META v6's chain
@@ -2996,6 +3223,13 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
         self.chain.as_ref()
     }
 
+    /// S6.21 3f(i): a dedup body's fingerprint key version (every record of it was fingerprinted under it,
+    /// [`PutSession::decide_held_dedup`]), for the carrier's OBJECT_META dedup section; `None` for every other held
+    /// record.
+    pub fn dedup_key_version(&self) -> Option<u64> {
+        self.dedup.as_ref().map(|(fp, _)| fp.key_version())
+    }
+
     /// Writes the record, with `meta` (an encoded `ObjectMetaV1` whose carrier is this record) as its critical,
     /// IN_AAD OBJECT_META TLV when `Some` (the early path: the commit mark rides the data's own `fdatasync`), or as a
     /// plain data record when `None` (a fallback to the synchronous publication, which carries no mark). The receipt
@@ -3011,6 +3245,11 @@ impl<St: EncodedStore> DeferredRecord<'_, St> {
     ) -> Result<DurabilityReceipt, DeferredWriteFailed> {
         let failed = |error, written| DeferredWriteFailed { error, written };
         let mut tlvs = vec![self.lane.profile_context.clone()];
+        // S6.21 3f(i): a dedup body's held record is written fresh as every fresh dedup record is, with its non-critical
+        // DEDUP_FINGERPRINT (covered by the record's prefix CRC, SEAM-04 §3.8), carrier or not
+        if let Some((_, tlv)) = &self.dedup {
+            tlvs.push(tlv.clone());
+        }
         if let Some(value) = meta {
             tlvs.push(Tlv {
                 typ: nv_stx_format::object_meta::TLV_OBJECT_META,
@@ -3078,6 +3317,52 @@ impl PutReady {
         }
         self.receipts.push(r);
         Ok(())
+    }
+
+    /// [`Self::push_deferred_receipt`] for the receipt `r` of `held`, once [`DeferredRecord::write`] returned it. S6.21
+    /// 3f(i): a dedup body's held record also joins the body's fresh rows with its fingerprint, so the publication
+    /// self-pins it and writes its directory entry's fingerprint, and the index learns it after the commit.
+    ///
+    /// # Errors
+    /// [`Self::push_deferred_receipt`]'s; `ERR_INTERNAL` for a fingerprinted held record of a body with no dedup rows.
+    pub fn push_deferred_record<St: EncodedStore>(
+        &mut self,
+        held: &DeferredRecord<'_, St>,
+        r: DurabilityReceipt,
+    ) -> Result<(), NvStxError> {
+        if held.dedup.is_some() && self.dedup.is_none() {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let id = r.record_id;
+        self.push_deferred_receipt(r)?;
+        if let (Some((fp, _)), Some(rows)) = (&held.dedup, self.dedup.as_mut()) {
+            rows.fresh.push((id, *fp));
+        }
+        Ok(())
+    }
+
+    /// S6.21 3f(i) crash replay ONLY: a recovered dedup body ([`Self::recovered_records`]) with its `rows`, every record
+    /// fresh (an all-miss body: no reuse), one per receipt in object order, each with the fingerprint the replay read
+    /// from that record's verified header and the carrier's key version.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a reuse row, or fresh rows that are not exactly the receipts' records in order.
+    pub fn with_recovered_dedup(
+        mut self,
+        rows: super::dedup::DedupRows,
+    ) -> Result<Self, NvStxError> {
+        if !rows.reused.is_empty()
+            || rows.fresh.len() != self.receipts.len()
+            || rows
+                .fresh
+                .iter()
+                .zip(&self.receipts)
+                .any(|((id, _), r)| *id != r.record_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.dedup = Some(rows);
+        Ok(self)
     }
 
     /// BENCH ARM (A) crash replay ONLY (`small-put-parity-replay.md` §5): the body of an answered 1-sync PUT rebuilt

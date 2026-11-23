@@ -1335,6 +1335,23 @@ impl XfsStore {
         )
     }
 
+    /// S6.21 3f(i) (a dedup carrier's crash replay): [`Self::read_with_receipt_blocking`], also returning the value of
+    /// the verified header's TLV of type `tlv` (`None` when the record carries none). The value is from the prefix the
+    /// record's `prefix_crc32c` verified (SEAM-04 §3.8: the CRC covers the whole TLV area); nothing here interprets it.
+    ///
+    /// # Errors
+    /// As [`Self::read_with_receipt_blocking`].
+    #[cfg(feature = "object-meta")]
+    pub fn read_with_tlv_blocking(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &mut [u8],
+        tlv: u16,
+    ) -> Result<(DurabilityReceipt, usize, Option<Vec<u8>>), PfError> {
+        self.read_receipt_tlv(scope, req, buf, Some(tlv))
+    }
+
     /// The body of [`Self::read_with_receipt_blocking`], with the value of the verified header's TLV of type `tlv`.
     #[cfg(feature = "object-meta")]
     fn read_receipt_tlv(
