@@ -1,8 +1,9 @@
 //! Intake ledger record bodies v1 (SEAM-25 §3.11, §3.12, §3.24): the value bodies of the administrative families
 //! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage, `0x17` IntervalStatus, `0x18` LevelCarry, `0x1A`
-//! GapRecord and `0x1B` UsageCorrection, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,
-//! interval-usage,interval-status,level-carry,gap-record,usage-correction}.v1.proto` (field numbers and types are those
-//! files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
+//! GapRecord and `0x1B` UsageCorrection, and (S4.20 P3 prerequisite) the minimal `0x1C` Invoice and `0x1F`
+//! BillingSystem bodies, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,interval-usage,
+//! interval-status,level-carry,gap-record,usage-correction,invoice,billing-system}.v1.proto` (field numbers and types
+//! are those files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
 //!
 //! - `schema_id`s are this seam's `0x19xx` range (SEAM-25 OD-BIL-12: `0x1900`-`0x19FF`, seam number as high byte), from
 //!   `0x1901` up (the first allocation of a range is `xx01`, as SEAM-03's `0x0301` and SEAM-21's `0x1501`).
@@ -15,7 +16,9 @@
 
 use prost::Message;
 
-use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId, UsageCorrectionId};
+use nv_stx_types::id::{
+    BucketId, InvoiceId, NamespaceId, PrincipalId, ProducerId, UsageCorrectionId,
+};
 
 use crate::ledger::{PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, PrincipalRef};
 use crate::meter::{Aggregation, MeterOrdinal, by_ordinal};
@@ -36,6 +39,10 @@ pub const INTERVAL_STATUS_SCHEMA_ID: u16 = 0x1905;
 pub const LEVEL_CARRY_SCHEMA_ID: u16 = 0x1906;
 /// `schema_id` of the `UsageCorrection` body (SEAM-25 OD-BIL-12; S4.20 P2-5).
 pub const USAGE_CORRECTION_SCHEMA_ID: u16 = 0x1907;
+/// `schema_id` of the `Invoice` body (SEAM-25 OD-BIL-12; S4.20 P3 prerequisite).
+pub const INVOICE_SCHEMA_ID: u16 = 0x1908;
+/// `schema_id` of the `BillingSystem` body (SEAM-25 OD-BIL-12; S4.20 P3 prerequisite).
+pub const BILLING_SYSTEM_SCHEMA_ID: u16 = 0x1909;
 /// `schema_version` of every body in this module.
 pub const SCHEMA_VERSION: u16 = 1;
 /// The SEAM-03 value bound every body stays under.
@@ -355,6 +362,438 @@ impl UsageCorrectionKey {
                 .map_err(|_| RecordError("correction_id is not a correction ID"))?,
         })
     }
+}
+
+/// `Invoice.state` codes (§3.17 `InvoiceState`).
+pub mod invoice_state {
+    pub const DRAFT: u32 = 1;
+    pub const FINALIZING: u32 = 2;
+    pub const FINALIZED: u32 = 3;
+    pub const DISCARDED: u32 = 4;
+}
+
+/// `BillingSystem.kind` 1: the invoice number counter of one number prefix (§3.17, OD-BIL-10 gap-free).
+pub const BILLING_SYSTEM_KIND_INVOICE_NUMBER: u32 = 1;
+/// The longest `BillingSystem.key` (a number prefix) v1 admits.
+pub const MAX_BILLING_SYSTEM_KEY: usize = 64;
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The bytes a kind-1 `BillingSystem.key` begins with: its tenant's
+/// 16-byte `tenant_id`, the same raw bytes an Invoice key's `01 20 01 ‖ tenant_id` header carries.
+pub const BILLING_SYSTEM_TENANT_LEN: usize = 16;
+
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The tenant a kind-1 `BillingSystem.key` (a number prefix, its
+/// unescaped bytes) is bound to: its first [`BILLING_SYSTEM_TENANT_LEN`] bytes, a non-zero `tenant_id`.
+///
+/// # Errors
+/// A prefix shorter than a tenant ID, or one whose first 16 bytes are zero.
+pub fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], RecordError> {
+    let why = "BillingSystem key does not begin with a tenant_id";
+    let lead = key
+        .get(..BILLING_SYSTEM_TENANT_LEN)
+        .ok_or(RecordError(why))?;
+    nonzero_id(lead, why)?;
+    <[u8; 16]>::try_from(lead).map_err(|_| RecordError(why))
+}
+
+/// The most lines an Invoice body holds inline (S4.20 P3; §3.17 `LinesRef`: `InvoiceInputPage` pages come later).
+pub const MAX_INVOICE_LINES: usize = 256;
+/// The most rate versions an Invoice body pins (S4.20 P3).
+pub const MAX_INVOICE_RATE_VERSIONS: usize = 16;
+/// The most watermark namespaces an Invoice body carries (S4.20 P3: one, the route's; the bound leaves room).
+pub const MAX_INVOICE_WATERMARK_NAMESPACES: usize = 16;
+
+/// `InvoiceSourceRef.kind` codes (S4.20 P3).
+pub mod invoice_source {
+    /// A rate version (`id` its `RatePlanVersionId`).
+    pub const RATE_VERSION: u32 = 1;
+    /// A usage correction (`id` its `UsageCorrectionId`).
+    pub const CORRECTION: u32 = 2;
+    /// An adjustment (`id` its `AdjustmentId`).
+    pub const ADJUSTMENT: u32 = 3;
+    /// A recurring fee of the rate version (`fee` its name; no `id`).
+    pub const FEE: u32 = 4;
+}
+
+/// `0x1C` Invoice (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, TENANT scope (the key's header
+/// `01 20 01 ‖ tenant_id`), key tuple `invoice_id:id128`. Fields 1-3 are what the storage host checks (the tenant and
+/// the ID, in key and value, and the state); (S4.20 P3) fields 4-21 carry the rest of CP-023's invoice model, so a
+/// stored invoice decodes to the model and re-encodes to the same bytes (CP-023's `billing::invoice_record`).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct Invoice {
+    /// The key's tenant, 16 bytes, never zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// The key's `invoice_id`: a SEAM-02 `InvoiceId` (0x0095), 16 bytes, never zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub invoice_id: Vec<u8>,
+    /// An [`invoice_state`] code.
+    #[prost(uint32, tag = "3")]
+    pub state: u32,
+    /// (S4.20 P3) The invoice revision (the `If-Match` value): 1 at draft, +1 per change.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// (S4.20 P3) The billing account charged, 16 bytes (`BillingAccountId`).
+    #[prost(bytes = "vec", tag = "5")]
+    pub account_id: Vec<u8>,
+    /// (S4.20 P3) The billing period's start, Unix ms.
+    #[prost(int64, tag = "6")]
+    pub period_start_ms: i64,
+    /// (S4.20 P3) The billing period's end (exclusive), Unix ms.
+    #[prost(int64, tag = "7")]
+    pub period_end_ms: i64,
+    /// (S4.20 P3) The ISO 4217 currency code of every amount.
+    #[prost(string, tag = "8")]
+    pub currency: String,
+    /// (S4.20 P3) The rating engine version (`rating-v1`).
+    #[prost(string, tag = "9")]
+    pub engine: String,
+    /// (S4.20 P3) The rate versions rated with, sorted by ID, at most [`MAX_INVOICE_RATE_VERSIONS`].
+    #[prost(message, repeated, tag = "10")]
+    pub rate_versions: Vec<InvoiceRateVersion>,
+    /// (S4.20 P3) The lines in §3.16.3 order, at most [`MAX_INVOICE_LINES`].
+    #[prost(message, repeated, tag = "11")]
+    pub lines: Vec<InvoiceLineRecord>,
+    /// (S4.20 P3) Usage and recurring lines' exact sum, minor units, canonical i128 decimal.
+    #[prost(string, tag = "12")]
+    pub subtotal_minor: String,
+    /// (S4.20 P3) The adjustments' exact sum, minor units.
+    #[prost(string, tag = "13")]
+    pub adjustments_total_minor: String,
+    /// (S4.20 P3) The total, minor units.
+    #[prost(string, tag = "14")]
+    pub total_minor: String,
+    /// (S4.20 P3) SHA-256 of the draft inputs' canonical bytes (precondition 7), 32 bytes.
+    #[prost(bytes = "vec", tag = "15")]
+    pub draft_inputs_digest: Vec<u8>,
+    /// (S4.20 P3) The watermark's period end, Unix ms.
+    #[prost(int64, tag = "16")]
+    pub watermark_period_end_ms: i64,
+    /// (S4.20 P3) The watermark, per namespace, sorted by namespace ID.
+    #[prost(message, repeated, tag = "17")]
+    pub watermark: Vec<InvoiceNamespaceWatermark>,
+    /// (S4.20 P3) An interval rated closed on the development test clock.
+    #[prost(bool, tag = "18")]
+    pub development_clock: bool,
+    /// (S4.20 P3) A development-run interval was rated.
+    #[prost(bool, tag = "19")]
+    pub development_interval: bool,
+    /// (S4.20 P3) The `FinalizationRecord`, written once by the finalization transaction (state Finalized only).
+    #[prost(message, optional, tag = "20")]
+    pub finalization: Option<InvoiceFinalization>,
+    /// (S4.20 P3) The namespace the invoice rates (the route's chain namespace), 16 bytes; empty only in a v1 body from
+    /// before the field.
+    #[prost(bytes = "vec", tag = "21")]
+    pub namespace_id: Vec<u8>,
+}
+
+/// (S4.20 P3) One pinned rate version of an [`Invoice`].
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceRateVersion {
+    /// `RatePlanVersionId`, 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    /// `RateVersionState` code at draft: 1 Draft, 2 Active, 3 Retired.
+    #[prost(uint32, tag = "2")]
+    pub state: u32,
+    /// The version's recorded digest, 32 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub digest: Vec<u8>,
+}
+
+/// (S4.20 P3) One line of an [`Invoice`] (§3.17 `InvoiceLine`).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceLineRecord {
+    /// `LineKind` code: 1 usage, 2 recurring, 3 correction, 4 adjustment, 5 estimate, 6 true-up.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// The meter's ID; empty when the line names no meter.
+    #[prost(string, tag = "2")]
+    pub meter_id: String,
+    /// The meter's version (with `meter_id`).
+    #[prost(uint32, tag = "3")]
+    pub meter_version: u32,
+    /// The plan segment's start, Unix ms.
+    #[prost(int64, optional, tag = "4")]
+    pub segment_start_ms: Option<i64>,
+    /// The plan segment's end, Unix ms.
+    #[prost(int64, optional, tag = "5")]
+    pub segment_end_ms: Option<i64>,
+    /// The tier index.
+    #[prost(uint32, optional, tag = "6")]
+    pub tier_index: Option<u32>,
+    /// The quantity in base units, canonical i128 decimal.
+    #[prost(string, optional, tag = "7")]
+    pub quantity_base_units: Option<String>,
+    /// The unit price's value (`value × 10^-scale`), canonical i128 decimal.
+    #[prost(string, optional, tag = "8")]
+    pub unit_price_value: Option<String>,
+    /// The unit price's scale, 0..=12.
+    #[prost(uint32, optional, tag = "9")]
+    pub unit_price_scale: Option<u32>,
+    /// The amount, minor units, canonical i128 decimal.
+    #[prost(string, tag = "10")]
+    pub amount_minor: String,
+    /// Where the amount comes from.
+    #[prost(message, repeated, tag = "11")]
+    pub refs: Vec<InvoiceSourceRef>,
+}
+
+/// (S4.20 P3) A line's source ([`invoice_source`]).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceSourceRef {
+    /// An [`invoice_source`] code.
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// The source's 16-byte ID; empty for a fee.
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+    /// A fee's name; empty otherwise.
+    #[prost(string, tag = "3")]
+    pub fee: String,
+}
+
+/// (S4.20 P3) One namespace's part of an [`Invoice`] watermark.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceNamespaceWatermark {
+    /// The namespace, 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// Its period intervals, ascending and contiguous.
+    #[prost(message, repeated, tag = "2")]
+    pub intervals: Vec<InvoiceIntervalRef>,
+    /// SHA-256 over the intervals' canonical bytes, 32 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub intervals_digest: Vec<u8>,
+    /// The covered gaps, sorted by gap ID.
+    #[prost(message, repeated, tag = "4")]
+    pub gaps: Vec<InvoiceGapRef>,
+}
+
+/// (S4.20 P3) One interval's `IntervalStatus` as rated.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceIntervalRef {
+    /// The namespace, 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: Vec<u8>,
+    /// The interval's start, Unix ms.
+    #[prost(int64, tag = "2")]
+    pub start_ms: i64,
+    /// The interval's end, Unix ms.
+    #[prost(int64, tag = "3")]
+    pub end_ms: i64,
+    /// An [`interval_state`] code.
+    #[prost(uint32, tag = "4")]
+    pub state: u32,
+    /// The SEAM-06 `TimeQuality` code of the closure's read time; 0 = none.
+    #[prost(uint32, tag = "5")]
+    pub time_quality: u32,
+    /// Closed on the development test clock.
+    #[prost(bool, tag = "6")]
+    pub development_clock: bool,
+    /// A development-run interval.
+    #[prost(bool, tag = "7")]
+    pub development_interval: bool,
+    /// SHA-256 of the stored status row's bytes, 32 bytes.
+    #[prost(bytes = "vec", tag = "8")]
+    pub status_digest: Vec<u8>,
+}
+
+/// (S4.20 P3) A gap of the watermark and the adjustment covering it.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceGapRef {
+    /// The `GapRecordId`, 16 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub gap_id: Vec<u8>,
+    /// The namespace, 16 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// The covering `AdjustmentId`, 16 bytes; empty when uncovered.
+    #[prost(bytes = "vec", tag = "3")]
+    pub covered_by: Vec<u8>,
+}
+
+/// (S4.20 P3) The invoice's one `FinalizationRecord` (§3.17; INV-BIL-08).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct InvoiceFinalization {
+    /// The number prefix (1 to 16 of `A-Z0-9`).
+    #[prost(string, tag = "1")]
+    pub prefix: String,
+    /// The gap-free sequence number, >= 1.
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    /// `<prefix>-<yyyy>-<seq:06>`.
+    #[prost(string, tag = "3")]
+    pub number: String,
+    /// When it was finalized, Unix ms (storage's trusted time).
+    #[prost(int64, tag = "4")]
+    pub finalized_at_ms: i64,
+    /// The SEAM-06 `TimeQuality` code of that time.
+    #[prost(uint32, tag = "5")]
+    pub time_quality: u32,
+    /// The inputs digest finalized, 32 bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub inputs_digest: Vec<u8>,
+    /// The finalizing request's idempotency token: the SEAM-20 key fingerprint's lowercase hex (never the key).
+    #[prost(string, tag = "7")]
+    pub idempotency_key: String,
+    /// The finalizing actor's `PrincipalId`, 16 bytes.
+    #[prost(bytes = "vec", tag = "8")]
+    pub actor: Vec<u8>,
+    /// The finalizing request's `OperationId`, 16 bytes.
+    #[prost(bytes = "vec", tag = "9")]
+    pub operation: Vec<u8>,
+}
+
+/// The key tuple of a `0x1C` Invoice after the family byte: `invoice_id:id128` (its 16 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct InvoiceKey {
+    /// The invoice.
+    pub invoice_id: InvoiceId,
+}
+
+impl InvoiceKey {
+    /// Bytes of the tuple.
+    pub const TUPLE_LEN: usize = 16;
+
+    /// The tuple's bytes.
+    #[must_use]
+    pub fn to_tuple(&self) -> [u8; Self::TUPLE_LEN] {
+        *self.invoice_id.as_bytes()
+    }
+
+    /// Parses [`Self::to_tuple`].
+    ///
+    /// # Errors
+    /// A wrong length or a zero ID.
+    pub fn from_tuple(b: &[u8]) -> Result<InvoiceKey, RecordError> {
+        let id: [u8; 16] = b
+            .try_into()
+            .map_err(|_| RecordError("an Invoice key tuple is not 16 bytes"))?;
+        Ok(InvoiceKey {
+            invoice_id: InvoiceId::from_bytes(id)
+                .map_err(|_| RecordError("invoice_id is not an invoice ID"))?,
+        })
+    }
+}
+
+impl Invoice {
+    /// The row's key tuple, from its body.
+    ///
+    /// # Errors
+    /// An `invoice_id` that is not 16 non-zero bytes.
+    pub fn key(&self) -> Result<InvoiceKey, RecordError> {
+        InvoiceKey::from_tuple(&self.invoice_id)
+    }
+
+    /// The body's tenant.
+    ///
+    /// # Errors
+    /// A `tenant_id` that is not 16 non-zero bytes.
+    pub fn tenant(&self) -> Result<[u8; 16], RecordError> {
+        nonzero_id(&self.tenant_id, "tenant_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.tenant_id.as_slice()).map_err(|_| RecordError("tenant_id"))
+    }
+}
+
+/// `0x1F` BillingSystem (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, SYSTEM scope (header
+/// `01 20 00`), key tuple `kind:u8 ‖ key:esc`. v1 defines kind 1 only, the invoice number counter of one prefix.
+/// (XO tenancy ruling of 23 November 2026) A kind-1 prefix begins with its tenant's 16-byte `tenant_id`, which the
+/// value names too, so one tenant's counter is never another's.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BillingSystem {
+    /// The key's kind: [`BILLING_SYSTEM_KIND_INVOICE_NUMBER`].
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// The key's `key` component (its unescaped bytes): the number prefix, [`BILLING_SYSTEM_TENANT_LEN`]..=
+    /// [`MAX_BILLING_SYSTEM_KEY`] bytes, beginning with `tenant_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The last number assigned under the prefix, never 0.
+    #[prost(uint64, tag = "3")]
+    pub last_number: u64,
+    /// The counter's tenant, 16 bytes, never zero: the first 16 bytes of `key`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub tenant_id: Vec<u8>,
+}
+
+impl BillingSystem {
+    /// The body's tenant.
+    ///
+    /// # Errors
+    /// A `tenant_id` that is not 16 non-zero bytes.
+    pub fn tenant(&self) -> Result<[u8; 16], RecordError> {
+        nonzero_id(&self.tenant_id, "tenant_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.tenant_id.as_slice()).map_err(|_| RecordError("tenant_id"))
+    }
+}
+
+/// The file's rules on an `Invoice` (S4.20 P3 prerequisite).
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_invoice(v: &Invoice) -> Result<(), RecordError> {
+    // SEAM-25 INV-BIL-17: the tenant and the invoice ID are in the value, so ownership is checked against the key on
+    // write and read
+    v.tenant()?;
+    v.key()?;
+    if !(invoice_state::DRAFT..=invoice_state::DISCARDED).contains(&v.state) {
+        return Err(RecordError("unknown invoice state"));
+    }
+    // (S4.20 P3) the model's bounds: at most 256 lines inline, a bounded watermark, a 16-byte namespace when named
+    if v.lines.len() > MAX_INVOICE_LINES
+        || v.rate_versions.len() > MAX_INVOICE_RATE_VERSIONS
+        || v.watermark.len() > MAX_INVOICE_WATERMARK_NAMESPACES
+    {
+        return Err(RecordError("an Invoice body over its bounds"));
+    }
+    if !v.namespace_id.is_empty() {
+        nonzero_id(&v.namespace_id, "namespace_id is not 16 non-zero bytes")?;
+    }
+    // SEAM-25 INV-BIL-08: a FinalizationRecord exists only on a finalized invoice
+    if v.finalization.is_some() && v.state != invoice_state::FINALIZED {
+        return Err(RecordError(
+            "a FinalizationRecord on an invoice not finalized",
+        ));
+    }
+    Ok(())
+}
+
+impl Invoice {
+    /// (S4.20 P3) The namespace the invoice rates, when the body names one.
+    ///
+    /// # Errors
+    /// A `namespace_id` that is not 16 non-zero bytes; `Ok(None)` when it is empty.
+    pub fn namespace(&self) -> Result<Option<[u8; 16]>, RecordError> {
+        if self.namespace_id.is_empty() {
+            return Ok(None);
+        }
+        nonzero_id(&self.namespace_id, "namespace_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.namespace_id.as_slice())
+            .map(Some)
+            .map_err(|_| RecordError("namespace_id"))
+    }
+}
+
+/// The file's rules on a `BillingSystem` (S4.20 P3 prerequisite).
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_billing_system(v: &BillingSystem) -> Result<(), RecordError> {
+    if v.kind != BILLING_SYSTEM_KIND_INVOICE_NUMBER {
+        return Err(RecordError("unknown BillingSystem kind"));
+    }
+    if v.key.is_empty() || v.key.len() > MAX_BILLING_SYSTEM_KEY {
+        return Err(RecordError("BillingSystem key is not 1..=64 bytes"));
+    }
+    // SEAM-25 INV-BIL-17: (XO tenancy ruling of 23 November 2026) the counter is its tenant's: the prefix begins with
+    // the value's tenant_id, so the storage host's key and value tenant checks bind one to the other
+    if billing_system_key_tenant(&v.key)? != v.tenant()? {
+        return Err(RecordError("BillingSystem key names another tenant"));
+    }
+    // SEAM-25 INV-BIL-09: (OD-BIL-10) a counter row exists only once a number was assigned
+    if v.last_number == 0 {
+        return Err(RecordError("BillingSystem last_number is 0"));
+    }
+    Ok(())
 }
 
 /// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
@@ -899,6 +1338,20 @@ codec!(
     encode_usage_correction,
     decode_usage_correction,
     "UsageCorrection"
+);
+codec!(
+    Invoice,
+    check_invoice,
+    encode_invoice,
+    decode_invoice,
+    "Invoice"
+);
+codec!(
+    BillingSystem,
+    check_billing_system,
+    encode_billing_system,
+    decode_billing_system,
+    "BillingSystem"
 );
 
 impl UsageBatch {

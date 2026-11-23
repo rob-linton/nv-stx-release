@@ -401,6 +401,7 @@ fn p1_install_webhook_file_never_follows_a_symlink() {
 fn p1_install_webhook_file_never_logs_the_content() {
     use crate::log_sink::{LOG_FILE, LOG_FILE_CAP, LOG_SUBDIR, LogSink, LogSubscriber};
     static SINK: LogSink = LogSink::new(LOG_FILE_CAP);
+    crate::tests::hold_callsite_interest();
     let b = card();
     let logs = b.dir.join("logs");
     std::fs::create_dir_all(&logs).unwrap();

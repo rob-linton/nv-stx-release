@@ -416,6 +416,7 @@ fn run_open(fx: &Fixture, reg_fs_uuid: [u8; 16]) -> Result<Observed, Fail> {
         fs_uuid: reg_fs_uuid,
         // SEAM-04 INV-PF-42: the class discovery gives what it cannot classify; it opens a development-only pool only
         attachment: Attachment::Unknown,
+        pool_generation: None,
     };
     let pool = match block_on(lifecycle().open(Path::new(&fx.mount), &reg)) {
         Ok(p) => p,

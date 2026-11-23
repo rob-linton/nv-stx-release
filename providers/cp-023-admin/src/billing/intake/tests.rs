@@ -402,7 +402,11 @@ fn read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorC
             next = rows.last().map(|r| r.key.clone());
         }
     }
-    ok(&RecordsReadAnswer { rows, next })
+    ok(&RecordsReadAnswer {
+        rows,
+        next,
+        read_time: None,
+    })
 }
 
 fn consumer_read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorCode> {
@@ -504,6 +508,8 @@ fn commit(m: &mut Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::
     ok(&CommitAnswer {
         written,
         acked_order,
+        audit_ref: None,
+        replayed_resource: None,
     })
 }
 

@@ -483,9 +483,9 @@ fn check_stripe(_s: &StripeRef) -> Result<(), MdCodecError> {
     Err(bad("stripe is not part of v1 (EC is M2)"))
 }
 
-/// R11's stripe rule under `ec-provisional` (S4.12 slice 1, XO approval of 12 November 2026; OD-PF-14 provisional): a
-/// SEAM-02 `EcGroupId` (16 bytes, non-zero) and a member index of a GF(2^8) stripe (below 255). The layout itself is the
-/// StripeDescriptor `0x25` row.
+/// R11's stripe rule under `ec-provisional` (S4.12 slice 1, XO approval of 12 November 2026; scheme 0x8001 registered,
+/// SEAM-04 owner ruling 21 Nov): a SEAM-02 `EcGroupId` (16 bytes, non-zero) and a member index of a GF(2^8) stripe
+/// (below 255). The layout itself is the StripeDescriptor `0x25` row.
 #[cfg(feature = "ec-provisional")]
 fn check_stripe(s: &StripeRef) -> Result<(), MdCodecError> {
     id(&s.stripe_id, "stripe_id is not a 16-byte non-zero id")?;

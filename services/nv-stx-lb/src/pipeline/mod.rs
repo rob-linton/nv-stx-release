@@ -876,11 +876,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             return fail(e, Stage::Parse);
         }
         // WP-D2-05 task 2 PR-2: a destination-grant write has DeleteBucket's head and its one argument (the release
-        // digest, the grant's text), each malformed one 400 before any lookup
+        // digest, the grant's text), each malformed one 400 before any lookup; (S3.9 1b) a create's signed source-bucket
+        // and grantee headers too (a source bucket's name is resolved after the owner's decision, in `bucket_write`)
         let grant_write = match p.op() {
             S3OperationId::CreateDestinationGrant => {
                 match nv_stx_cp_021_s3::bucket::create_destination_grant_args(&p) {
-                    Ok(digest) => Some(create_bucket::BucketWrite::CreateGrant(digest)),
+                    Ok(args) => Some(create_bucket::BucketWrite::CreateGrant(Box::new(args))),
                     Err(e) => return fail(e, Stage::Parse),
                 }
             }

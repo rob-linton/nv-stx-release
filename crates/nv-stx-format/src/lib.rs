@@ -29,7 +29,8 @@ pub mod record;
 pub mod replay_floor;
 pub mod segment;
 /// S4.12 slice 1: the §3.12 stripe descriptor codec (cargo feature `ec-provisional`, enabled by nv-stx-storage's data
-/// path through nv-stx-object-io; coding scheme 0x8001 is OD-PF-14 provisional).
+/// path through nv-stx-object-io, so every product storage build carries it; coding scheme 0x8001 is registered,
+/// SEAM-04 owner ruling 21 Nov).
 #[cfg(feature = "ec-provisional")]
 pub mod stripe;
 

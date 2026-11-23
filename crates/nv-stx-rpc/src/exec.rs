@@ -1772,6 +1772,13 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                             RELEASE_DIGEST_LEN,
                             "target.release_digest",
                         )?;
+                        // S3.9 1b: the source bucket and the grantee are each empty or a 16-byte non-zero ID
+                        if !b.grant_source_bucket.is_empty() {
+                            id(&b.grant_source_bucket, "target.grant_source_bucket")?;
+                        }
+                        if !b.grant_grantee.is_empty() {
+                            id(&b.grant_grantee, "target.grant_grantee")?;
+                        }
                     } else {
                         id(&b.grant_id, "target.grant_id")?;
                     }
@@ -1822,6 +1829,23 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if b.op != px::BUCKET_OP_REVOKE_GRANT && !b.grant_id.is_empty() {
                 return Err(ExecError::Unexpected {
                     field: "target.grant_id",
+                });
+            }
+            // S4.25: the delete action only on a grant create, so no other request is ever read as one
+            if b.op != px::BUCKET_OP_CREATE_GRANT && b.grant_delete {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_delete",
+                });
+            }
+            // S3.9 1b: the source bucket and grantee only on a grant create, refused on every other op
+            if b.op != px::BUCKET_OP_CREATE_GRANT && !b.grant_source_bucket.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_source_bucket",
+                });
+            }
+            if b.op != px::BUCKET_OP_CREATE_GRANT && !b.grant_grantee.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_grantee",
                 });
             }
             // Slice 1 of SEAM-21: the expected generation only on the limits write

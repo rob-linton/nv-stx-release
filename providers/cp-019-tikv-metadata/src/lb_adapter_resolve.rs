@@ -485,6 +485,33 @@ pub const LAYOUT_V1: u8 = 0x01;
 /// At most this many candidates per page (§3.16 `PageSummary`).
 const CANDIDATES_MAX: usize = 4;
 
+/// S4.32 S4f: the stored bytes one candidate node holds of a page: of its DATA records (the manifest's records,
+/// an erasure-coded object's data members among them, both copies of a converted member counted on their own nodes),
+/// and of its stripes' parity members.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldBytes {
+    pub(crate) data: u64,
+    pub(crate) parity: u64,
+}
+
+/// S4.32 S4f (design §3.6 item 2, "cp-019 orders candidates with data-member holders first"): the candidate order of
+/// page 0, then the cap. A holder of any data record leads every holder of parity only (a GET there reads data members
+/// itself and fetches the rest; a parity-only holder must fetch every data member, or decode); within each tier the
+/// node holding more bytes leads (M4), ties by node ID ascending (never by insertion or instance order). Today's
+/// ResolveRead reads the page's records' rows only, so every candidate is a data holder and the order is M4's; a
+/// parity-only holder ranks last once the stripes' parity rows are read here (owed: that needs the `0x25` descriptor
+/// read in this crate).
+pub(crate) fn order_candidates<T>(candidates: &mut Vec<(NodeId, T, HeldBytes)>) {
+    candidates.sort_by(|(na, _, a), (nb, _, b)| {
+        (b.data > 0)
+            .cmp(&(a.data > 0))
+            .then_with(|| b.data.cmp(&a.data))
+            .then_with(|| b.parity.cmp(&a.parity))
+            .then_with(|| na.as_bytes().cmp(nb.as_bytes()))
+    });
+    candidates.truncate(CANDIDATES_MAX);
+}
+
 /// S4.32 S3: drops from `candidates` each holder whose node the ClusterMembership `0x22` record, read in `snap`, has
 /// Fenced or Removed, so the lb's walk of page 0 does not lead with a released node. No record: nothing is dropped. When
 /// every candidate is released, the list stays as it is: an empty list would tell the lb that any storage serves the
@@ -1218,18 +1245,21 @@ where
         if candidates.len() > 1 {
             drop_released_holders(snap, &mut candidates).await?;
         }
-        candidates.sort_by(|(na, a), (nb, b)| {
-            b.local_encoded_bytes
-                .cmp(&a.local_encoded_bytes)
-                .then_with(|| na.as_bytes().cmp(nb.as_bytes()))
-        });
-        candidates.truncate(CANDIDATES_MAX);
+        // S4.32 S4f: data-member holders first (every holder here holds the page's data records)
+        let mut candidates: Vec<(NodeId, CandidateHolder, HeldBytes)> = candidates
+            .into_iter()
+            .map(|(n, c)| {
+                let data = c.local_encoded_bytes;
+                (n, c, HeldBytes { data, parity: 0 })
+            })
+            .collect();
+        order_candidates(&mut candidates);
         let confidence = if candidates.is_empty() { 0 } else { 100 };
         let summary = PageSummary {
             page: 0,
             logical_start: 0,
             logical_len: version.logical_length,
-            candidates: candidates.into_iter().map(|(_, c)| c).collect(),
+            candidates: candidates.into_iter().map(|(_, c, _)| c).collect(),
             layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
         };
         Ok((vec![summary], confidence, 1))

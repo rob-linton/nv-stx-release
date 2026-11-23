@@ -638,6 +638,38 @@ fn peer_write_scope(
     ))
 }
 
+/// (S4.32 S5 part 3) The target-chosen marker's write scope: this node's OWN current write allocation of `scope`'s
+/// namespace, the first pool (in pool order) whose placement verdict gives one ([`placement::write_allocation`]), then
+/// exactly [`peer_write_scope`]'s path for it (the same verdict, read again). `None` when no pool of this node takes the
+/// namespace's writes.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5 part 3: a bed start's C4 target (LazyStageHost) and the tests are its callers"
+    )
+)]
+fn peer_own_write_scope(
+    pools: &[PoolData],
+    scope: &NamespaceScope,
+    capability: nv_stx_types::id::ScopedCapabilityId,
+) -> Option<(DriveId, StoreScope)> {
+    let (tenant, namespace) = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+    pools.iter().find_map(|p| {
+        // SEAM-11 INV-TOP-12: the same placement verdict a named allocation's stage is held to
+        let a = placement::write_allocation(
+            &p.allocations,
+            p.placement.as_ref(),
+            tenant,
+            namespace,
+            Instant::now(),
+        )
+        .ok()?;
+        let id = nv_stx_types::id::AllocationId::from_bytes(a.id).ok()?;
+        peer_write_scope(pools, scope, id, capability).filter(|(pool, _)| *pool == p.id)
+    })
+}
+
 /// S4.32 slice S2: a C4 target's view of this node's pools and drives ([`super::peer_stage::StageHost`]). The
 /// placement generation is the node's current one: `PlacementGeneration::FIRST` until TOP records exist (the PILOT note
 /// of `placement`).
@@ -669,12 +701,20 @@ impl super::peer_stage::StageHost for PoolsStageHost {
         peer_write_scope(&self.pools, scope, allocation, capability)
     }
 
+    fn own_write_scope(
+        &self,
+        scope: &NamespaceScope,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_own_write_scope(&self.pools, scope, capability)
+    }
+
     fn placement_generation(&self) -> Option<nv_stx_types::generation::PlacementGeneration> {
         Some(self.placement)
     }
 
-    fn drives(&self) -> &dyn DynDriveIo {
-        &*self.drives
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        Some(&*self.drives)
     }
 
     fn read_scope(
@@ -693,6 +733,43 @@ impl super::peer_stage::StageHost for PoolsStageHost {
 
     fn owners(&self) -> Option<&dyn super::peer_stage::fetch::RecordOwners> {
         self.owners.as_deref()
+    }
+}
+
+/// (S4.32 S5) A C4 target's view of an exec host's data path, read at each stage: until the pools open every stage is
+/// refused (no write scope, no drives). It serves no fetch (no RecordOwner source in this start).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct LazyStageHost {
+    data: Arc<OnceLock<DataPath>>,
+    placement: nv_stx_types::generation::PlacementGeneration,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl super::peer_stage::StageHost for LazyStageHost {
+    fn write_scope(
+        &self,
+        scope: &NamespaceScope,
+        allocation: nv_stx_types::id::AllocationId,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_write_scope(&self.data.get()?.pools, scope, allocation, capability)
+    }
+
+    fn own_write_scope(
+        &self,
+        scope: &NamespaceScope,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_own_write_scope(&self.data.get()?.pools, scope, capability)
+    }
+
+    fn placement_generation(&self) -> Option<nv_stx_types::generation::PlacementGeneration> {
+        Some(self.placement)
+    }
+
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        self.data.get().map(|d| &*d.drives as &dyn DynDriveIo)
     }
 }
 
@@ -955,13 +1032,28 @@ pub(crate) struct ExecHost<S: ExecSource> {
     span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the read/repair-only decoder `[ec_provider]` names without `ec_layout`
+    /// ([`Self::with_ec_read`]); the GET engine and the reclaimer take it when `ec` is `None`. Writes never see it.
+    ec_read: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    /// S4.32 S4e: the cluster layout's parity coder, loaded when the cluster's effective layout is EC (the EC gate open
+    /// and an EC value of `protection.default_layout`, [`Self::with_cluster_ec`]) or, S4e-3 (SEAM-04 OD-PF-14 (b)), when
+    /// the node holds EC members (`[ec_provider]`), whatever the cluster layout; `None` otherwise. The GET engine and
+    /// the reclaimer take it when the node has no other decoder; S5e's EC write path is its write-side reader.
+    cluster_coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
     /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
     /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
     /// untagged).
     descriptor_auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    /// S4.9 slice 1: the keyed CP-009 fingerprinter over the data-KMS ([`Self::with_keys`] with a `Present` provider and
+    /// CP-009 linked); `None` otherwise, so a dedup bucket's PUT is refused before any byte (never fingerprinted
+    /// unkeyed).
+    fingerprinter: Option<Arc<dyn nv_stx_object_io::pipeline::dedup::RecordFingerprinter>>,
     /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
     /// default.
     put_zero_copy: bool,
+    /// q193 (b) (`object_meta_group_delete`): concurrent key DELETEs of one bucket deleted several per metadata
+    /// transaction; off by default.
+    delete_group: Arc<super::delete_group::DeleteGrouper>,
     /// S6.27 (q116, `idle_trim_after_s`): the activity the idle-trim watcher reads, fed by every `Dispatch`; `None`
     /// (the default) keeps no counter and starts no watcher.
     idle: Option<Arc<super::idle_trim::Activity>>,
@@ -972,6 +1064,15 @@ pub(crate) struct ExecHost<S: ExecSource> {
     rebalance_bytes_per_pass: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
+    /// (S4.32 S5) The C4 admitted peer set's refresh, handed to the writer lease when it is made
+    /// ([`Self::set_peer_feed`]); `None` (every start without `storage_peers`) feeds nothing.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    peer_feed: std::sync::Mutex<Option<super::writer_lease::PeerFeed>>,
+    /// (S4.32 S5 part 3) The bed's `servers[]` W1 source (with its copier) every PUT's W1 pin reads
+    /// ([`Self::set_cross_server`]); unset (every product start, and a bed with no `server` labels): no bound view, so
+    /// every PUT takes main's path (case U).
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    cross_server: OnceLock<Arc<super::bed_servers::BedServers>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
     /// configured, then `Present` ([`Self::with_keys`], WP-M0-20 task 4c), which still refuses every key-using request.
     keys: KeyProviderHandle,
@@ -1280,6 +1381,41 @@ impl<S: ExecSource> ExecHost<S> {
     /// time gate only while the handle reads `Qualified` (or a development `TestClock`) at that op; until then (no time
     /// policy, an unqualified NTS client, too few agreeing sources) every op is refused `ERR_FEATURE_UNQUALIFIED`, as
     /// before (SEAM-06 INV-LK-31, INV-LK-32: never the host's own clock).
+    /// (S4.32 S5) Feeds every ClusterMembership record the writer lease reads to `feed` (the C4 admitted peer set of
+    /// `storage_peers`). Without it nothing is fed.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_peer_feed(&self, feed: super::writer_lease::PeerFeed) {
+        *self
+            .peer_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(feed);
+    }
+
+    /// (S4.32 S5 part 3) Sets, once, the bed's `servers[]` W1 source (with its copier) every later PUT reads.
+    // S4.32 INTERIM: removed by S5b (the server binding comes from the 0x22 member field `server`)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_cross_server(&self, source: Arc<super::bed_servers::BedServers>) {
+        let _ = self.cross_server.set(source);
+    }
+
+    /// (S4.32 S6r M1) The pin set of this host's reclaimer, through which its C4 target pins the records it stages
+    /// (`LiveLeases::stage_pins`): the sweep never takes a pinned record's copy.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn stage_pins(&self) -> nv_stx_object_io::pipeline::reclaim::StagePins {
+        self.reclaim.live().stage_pins()
+    }
+
+    /// (S4.32 S5) This host's data path as a C4 target sees it, read at each stage (the pools open after the start).
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn c4_stage_host(&self) -> LazyStageHost {
+        LazyStageHost {
+            data: Arc::clone(&self.data),
+            placement: nv_stx_types::generation::PlacementGeneration::FIRST,
+        }
+    }
+
     pub(crate) fn with_trusted_time(mut self, time: crate::time_sampler::TimeHandle) -> Self {
         self.trusted_time = Some(time);
         self
@@ -1293,6 +1429,11 @@ impl<S: ExecSource> ExecHost<S> {
         #[cfg(feature = "provider-cp-011")]
         {
             self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
+        }
+        // S4.9 slice 1: one host-wide fingerprinter over the same provider, so its lease cache serves every PUT
+        #[cfg(feature = "provider-cp-009")]
+        {
+            self.fingerprinter = crate::fingerprint_key::for_keys(&keys);
         }
         self.keys = keys;
         self
@@ -1388,12 +1529,18 @@ impl<S: ExecSource> ExecHost<S> {
             #[cfg(feature = "bed-config-source")]
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
+            ec_read: None,
+            cluster_coder: None,
             descriptor_auth: None,
+            fingerprinter: None,
             put_zero_copy: false,
+            delete_group: Arc::default(),
             idle: None,
             scrub_bytes_per_s: 0,
             rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
             data: Arc::new(OnceLock::new()),
+            peer_feed: std::sync::Mutex::new(None),
+            cross_server: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(knobs.reclaim),
@@ -2141,6 +2288,15 @@ impl<S: ExecSource> ExecHost<S> {
             lease.allow_rejoin(counts);
         }
         let lease = Arc::new(lease);
+        // S4.32 S5: the C4 admitted peer set follows the record the lease thread reads
+        if let Some(feed) = self
+            .peer_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            lease.set_peer_feed(feed);
+        }
         bench.set_lease(Arc::clone(&lease));
         let port = Arc::new(MdLease {
             meta: self.meta.clone(),
@@ -3144,6 +3300,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// q193 (b) (`object_meta_group_delete`): key DELETEs of one bucket that arrive while another of its DELETEs is in
+    /// flight are deleted several per metadata transaction (`delete_group::DeleteGrouper`, one WARN when on); off (the
+    /// default) every DELETE takes its own transaction as before.
+    pub(crate) fn with_delete_group(self, on: bool) -> Self {
+        self.delete_group.set_on(on);
+        self
+    }
+
     /// S6.27 (operator decision q116, `idle_trim_after_s`): after `after_s` seconds with no `Dispatch`, storage calls
     /// `malloc_trim(0)` once per idle period (`idle_trim::start`); 0 changes nothing (the builder's own default; the
     /// config's is 60 s, q118).
@@ -3174,11 +3338,42 @@ impl<S: ExecSource> ExecHost<S> {
                 key = crate::ec::EC_LAYOUT_KEY,
                 k = e.layout.k,
                 m = e.layout.m,
-                "exec: one-stripe PUTs are erasure coded (S4.12 slice 1; coding scheme 0x8001, OD-PF-14 provisional)"
+                "exec: one-stripe PUTs are erasure coded (S4.12 slice 1; coding scheme 0x8001 v1, registered)"
             );
         }
         self.ec = ec;
         self
+    }
+
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the read/repair-only decoder ([`crate::ec::read_coder_at_start`]). The GET
+    /// engine rebuilds a lost member and the reclaimer scrubs and repairs the stripes the node holds with it, as with
+    /// `ec_layout`; PUTs are unchanged (copies). `None` changes nothing.
+    pub(crate) fn with_ec_read(
+        mut self,
+        coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    ) -> Self {
+        self.ec_read = coder;
+        self
+    }
+
+    /// S4.32 S4e: the cluster layout's parity coder ([`crate::ec::cluster_coder_at_start`]): loaded when `cluster_ec`
+    /// (the EC gate open and `protection.default_layout` EC) or, S4e-3 (SEAM-04 OD-PF-14 (b)), when the node holds EC
+    /// members (`[ec_provider]`), whatever the cluster layout; with neither nothing is loaded and nothing is refused.
+    /// The node's decoder is reused when there is one ([`Self::with_ec`] and [`Self::with_ec_read`] first), else CP-012
+    /// is loaded from `provider`.
+    ///
+    /// # Errors
+    /// The refusal's text (the start answers it as a configuration error, exit 78): an effective EC layout with no
+    /// `[ec_provider]`, a library the loader refuses, or a coder of another scheme.
+    pub(crate) fn with_cluster_ec(
+        mut self,
+        cluster_ec: bool,
+        provider: Option<&crate::ec::EcProviderConfig>,
+    ) -> Result<Self, String> {
+        let loaded = crate::ec::decoder(self.ec.as_ref(), self.ec_read.as_ref());
+        self.cluster_coder =
+            crate::ec::cluster_coder_at_start(cluster_ec, loaded.as_ref(), provider)?;
+        Ok(self)
     }
 
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
@@ -3564,14 +3759,18 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
         spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
-        if let Some(ec) = &self.ec {
-            engine.set_parity_coder(Arc::clone(&ec.coder));
+        // SEAM-04 OD-PF-14: ruling (b), the write layout's coder, or without `ec_layout` the read/repair-only decoder, or
+        // the cluster layout's (S4e)
+        if let Some(coder) = crate::ec::decoder(self.ec.as_ref(), self.ec_read.as_ref())
+            .or_else(|| self.cluster_coder.clone())
+        {
+            engine.set_parity_coder(Arc::clone(&coder));
             // S4.12b R1a: a degraded GET offers a lost data member to the queue the reclaimer's passes repair from
             let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
             engine.set_repair_queue(Arc::clone(&queue));
             self.reclaim.set_repair_queue(queue);
             // S4.12b R1e: the reclaimer's parity scrub re-encodes a lost parity member with the same coder
-            self.reclaim.set_parity_coder(Arc::clone(&ec.coder));
+            self.reclaim.set_parity_coder(coder);
             // S4.12b M3: and scrubs every namespace with pools, noted by a request or not, under the kernel's scrub
             // context (a storage with no admitted cluster mints none: only noted namespaces are scrubbed)
             if let Some(cluster) = self.cluster {
@@ -3664,16 +3863,19 @@ pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthorit
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
 ) {
-    delete_steps_ordered(meta, req, fp, OrderStamp::None).await
+    delete_steps_ordered(meta, req, fp, OrderStamp::None, None).await
 }
 
 /// S6.23 (the md.cleared_at gate): [`delete_steps`] whose DELETE writes its order stamp under `stamp`
-/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`).
+/// (`ExecHost::order_stamp`, the one stamp-or-not decision; object-io `delete_current_ordered`). q193 (b): with `group`
+/// (the host's grouper, `object_meta_group_delete`) and no failpoint armed, the DELETE may commit in a group
+/// transaction with other key DELETEs of its bucket (`delete_group::DeleteGrouper::delete`); its answer is its own.
 pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::MetadataAuthority>(
     meta: &M,
     req: &DeleteRequest<'_>,
     fp: Option<W6>,
     stamp: OrderStamp,
+    group: Option<&super::delete_group::DeleteGrouper>,
 ) -> (
     Option<nv_stx_metadata::records::publication::ManifestRootRef>,
     Result<DeleteOutcome, NvStxError>,
@@ -3696,7 +3898,10 @@ pub(super) async fn delete_steps_ordered<M: nv_stx_metadata::authority::Metadata
         Some(p @ W6::AfterCommitBeforeReply) => delete_current_ordered(meta, req, stamp)
             .await
             .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
-        None => delete_current_ordered(meta, req, stamp).await,
+        None => match group {
+            Some(g) => g.delete(meta, req, stamp).await,
+            None => delete_current_ordered(meta, req, stamp).await,
+        },
     };
     t.end("cp019.delete", deleted.is_ok());
     (root_before, deleted)
@@ -4576,17 +4781,26 @@ pub(super) fn scan_replay(
             floor_seq = f.floor_seq,
             skipped = scan.skipped,
             scanned = scan.scanned.len(),
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
             "BENCH REPLAY: the replay floor bounds the scan (settled segments are not read again)"
         ),
         FloorState::Absent => tracing::info!(
             namespace = %scope.namespace,
             scanned = scan.scanned.len(),
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
             "BENCH REPLAY: no replay floor; every segment is scanned"
         ),
         FloorState::Invalid { code } => tracing::warn!(
             namespace = %scope.namespace,
             code = %code,
             scanned = scan.scanned.len(),
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
             "BENCH REPLAY: the replay floor is unusable; every segment is scanned (fail-safe, never a skip)"
         ),
         FloorState::OtherGeneration {
@@ -4596,6 +4810,9 @@ pub(super) fn scan_replay(
             floor_generation = allocation_generation,
             allocation_generation = read.allocation_generation,
             scanned = scan.scanned.len(),
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
             "BENCH REPLAY: the replay floor is of another allocation generation; every segment is scanned (fail-safe)"
         ),
     }
@@ -6031,6 +6248,20 @@ impl<S: ExecSource> SessionExec<S> {
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
+        // S4.9 slice 1: a dedup bucket's PUT reads reuse candidates through this node's READ scopes of the namespace
+        // (never WRITE), one per pool holding its allocation; any other PUT reads nothing
+        let dedup = if super::route_put::selects_dedup(&a.ctx) {
+            super::route_put::DedupArgs {
+                fingerprinter: self.host.fingerprinter.clone(),
+                read: data
+                    .pools
+                    .iter()
+                    .filter_map(|p| self::store_scope(&p.allocations, &a.ctx, cap, StoreOps::READ))
+                    .collect(),
+            }
+        } else {
+            super::route_put::DedupArgs::default()
+        };
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(
@@ -6054,6 +6285,7 @@ impl<S: ExecSource> SessionExec<S> {
             stripe,
             ec,
             publisher: &publisher,
+            dedup,
             rt: &self.host.rt,
             keys: &self.host.keys,
             meters: &self.host.put_meters,
@@ -6101,6 +6333,13 @@ impl<S: ExecSource> SessionExec<S> {
                 .clone()
                 .map(|s| s as Arc<dyn super::hook_denied::DenialSink>),
             put_zero_copy: self.host.put_zero_copy,
+            // S4.32 S5 part 3: the bed's servers[] source when one is set (a bed with `server` labels), else none
+            cross_server: self.host.cross_server.get().map(|b| {
+                b.note_own_pools(nv_stx_object_io::pipeline::drive_io::DynDriveIo::pool_ids(
+                    &*data.drives,
+                ));
+                &**b as &dyn super::cross_server::W1Source
+            }),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -7038,6 +7277,11 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(release_digest) = super::destination_grant::release_digest(t) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // S3.9 1b: tags 10 and 11 (`validate_target` admitted empty or a 16-byte ID); CP-019 checks the source is a
+        // bucket of this namespace and the grantee an Active member, in the grant's own transaction
+        let Ok((source_bucket, grantee)) = super::destination_grant::source_and_grantee(t) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
         // SEAM-02 INV-DM-32: a call site of the `STORAGE_PILOT_ISSUED` kind DestinationGrantId (0x00D8), for
         // CreateDestinationGrant only (WP-D2-05 task 2 PR-2 pilot); the grant ID is never taken from the request
         let (Ok(grant), Ok(commit_id)) = (
@@ -7055,8 +7299,12 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             grant,
             release_digest,
+            // S4.25: `validate_target` admitted the flag on a CREATE_GRANT only
+            allow_delete: t.grant_delete,
             created_ms,
             commit_id,
+            source_bucket,
+            grantee,
         };
         match self
             .host
@@ -7064,7 +7312,11 @@ impl<S: ExecSource> SessionExec<S> {
             .block_on(create_destination_grant(self.host.meta.authority(), &req))
         {
             Ok(_) => {
-                tracing::info!(grant = %grant.to_text(), "exec: destination grant created");
+                tracing::info!(
+                    grant = %grant.to_text(),
+                    allow_delete = t.grant_delete,
+                    "exec: destination grant created"
+                );
                 ok_with(proto::response_envelope::Body::Completed(
                     super::destination_grant::completed(bucket, commit_id, Some(grant)),
                 ))
@@ -7585,6 +7837,8 @@ impl<S: ExecSource> SessionExec<S> {
             cap,
             &req,
             stamp,
+            // q193 (b): with `object_meta_group_delete` on, in a group transaction with other DELETEs of the bucket
+            Some(&self.host.delete_group),
         );
         match done {
             Ok((deleted, _root, marker)) => {
@@ -8696,7 +8950,17 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
 ) -> Result<DeleteCommitted, NvStxError> {
-    delete_commit_ordered(meta, rt, fp, reclaim, sealer, cap, req, OrderStamp::None)
+    delete_commit_ordered(
+        meta,
+        rt,
+        fp,
+        reclaim,
+        sealer,
+        cap,
+        req,
+        OrderStamp::None,
+        None,
+    )
 }
 
 /// What [`delete_commit`] answers: the removed generation, the version's root and the delete marker written.
@@ -8707,7 +8971,8 @@ pub(crate) type DeleteCommitted = (
 );
 
 /// S6.23 (the md.cleared_at gate): [`delete_commit`] whose DELETE writes its order stamp under `stamp`
-/// ([`delete_steps_ordered`]).
+/// ([`delete_steps_ordered`]); q193 (b): in a group transaction when `group` takes it (an undetermined group commit is
+/// settled below by this DELETE's own CommitId, as an undetermined per-key one).
 ///
 /// # Errors
 /// As [`delete_commit`].
@@ -8721,12 +8986,13 @@ pub(crate) fn delete_commit_ordered<Md: nv_stx_metadata::authority::MetadataAuth
     cap: [u8; 16],
     req: &DeleteRequest<'_>,
     stamp: OrderStamp,
+    group: Option<&super::delete_group::DeleteGrouper>,
 ) -> Result<DeleteCommitted, NvStxError> {
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
         // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
-        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp).await;
+        let (root_before, deleted) = delete_steps_ordered(meta, req, fp, stamp, group).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {
@@ -8865,7 +9131,7 @@ impl<S: ExecSource> SessionExec<S> {
         };
         // S4.32 S9: the Complete's W1 read of protection.ack_mode, as a PUT's (`route_put`): over bound copies,
         // one-sync-holders with the S6.26 cross-server gate closed takes two-sync, decided before anything is written
-        if ack.ack_mode_two_sync(false) {
+        if ack.ack_mode_two_sync(false, ack.bucket_versioned(bucket)) {
             return two_sync();
         }
         // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start

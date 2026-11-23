@@ -92,6 +92,7 @@ impl WorkerLauncher for TestLauncher {
         Ok(Box::new(TestWorker {
             release: self.exe.release,
             answer: self.answer,
+            killed: false,
         }))
     }
 }
@@ -99,6 +100,8 @@ impl WorkerLauncher for TestLauncher {
 struct TestWorker {
     release: [u8; 32],
     answer: Answer,
+    /// (S3.9 P3) Killed: every later call answers `EXT_WORKER_CRASHED`, as a dead process's session does.
+    killed: bool,
 }
 
 fn has_dataset(md: &[(&[u8], &[u8])]) -> bool {
@@ -109,8 +112,9 @@ impl LiveWorker for TestWorker {
     fn digest(&self) -> [u8; 32] {
         self.release
     }
+    // (S3.9 P3) no real process: 0, which `ext.worker.kill` never signals (it kills through `kill` instead)
     fn pid(&self) -> i32 {
-        7
+        0
     }
     fn gate(
         &mut self,
@@ -174,6 +178,9 @@ impl LiveWorker for TestWorker {
         _deadline: Duration,
         _lease: Option<&dyn nv_stx_extension::broker::job::JobLease>,
     ) -> Result<(), ExtError> {
+        if self.killed {
+            return Err(ExtError::WorkerCrashed);
+        }
         match self.answer {
             Answer::Fail(e) => Err(e),
             Answer::Output => {
@@ -211,7 +218,9 @@ impl LiveWorker for TestWorker {
             }])),
         }
     }
-    fn kill(&mut self) {}
+    fn kill(&mut self) {
+        self.killed = true;
+    }
 }
 
 /// A resolver over the trees under `root`, with `n` slots from 1_000_000, launching through [`TestSlots`].

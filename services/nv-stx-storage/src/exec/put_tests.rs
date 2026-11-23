@@ -2594,6 +2594,37 @@ mod bed_rerun {
             keys: &KeyProviderHandle,
             store: &MemStore,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_crossed(
+                script,
+                publisher,
+                bucket,
+                meters,
+                live,
+                stamp,
+                pre_publish,
+                keys,
+                store,
+                None,
+            )
+        }
+
+        /// S4.32 S5: [`serve_keyed`] whose W1 pin reads `cross` (the cluster's bound view).
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "serve_keyed's inputs and the W1 view S5 adds"
+        )]
+        fn serve_crossed(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            stamp: crate::stamp::StampClock,
+            pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
+            keys: &KeyProviderHandle,
+            store: &MemStore,
+            cross: Option<&dyn crate::exec::cross_server::W1Source>,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2643,6 +2674,8 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
+                    cross_server: cross,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -2656,6 +2689,166 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// S4.32 S5: a W1 view of `servers` bound servers (node `b` on server `b`, one pool each), node 1 the writer,
+        /// every other node eligible; `live` turns the view on and off.
+        struct BoundView {
+            servers: std::sync::atomic::AtomicU8,
+        }
+
+        impl crate::exec::cross_server::W1Source for BoundView {
+            fn view(&self) -> Option<crate::exec::cross_server::W1View> {
+                use nv_stx_topology::placement::{
+                    NodeLifecycle, NodeView, OpaquePoolRef, PoolCapacityView, PoolState,
+                    ProtectionPolicyId, TopologySnapshot,
+                };
+                use nv_stx_types::generation::{
+                    ClusterEpoch, NodePlacementEpoch, TopologyGeneration,
+                };
+                let n = self.servers.load(std::sync::atomic::Ordering::Acquire);
+                let id = |b: u8| nv_stx_types::id::NodeId::from_bytes([b; 16]).unwrap();
+                let srv = |b: u8| {
+                    nv_stx_types::id::ServerId::from_bytes([
+                        0x50, b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ])
+                    .unwrap()
+                };
+                // three members always (T = replica3-server1); only the first `n` are eligible and bound
+                let snapshot = TopologySnapshot {
+                    generation: TopologyGeneration::new(9).unwrap(),
+                    cluster_epoch: ClusterEpoch::FIRST,
+                    nodes: (1..=3)
+                        .map(|b| NodeView {
+                            node: id(b),
+                            lifecycle: NodeLifecycle::Member,
+                            instance_ready: true,
+                            placement_epoch: NodePlacementEpoch::FIRST,
+                            server: Some(srv(b)),
+                        })
+                        .collect(),
+                    pools: (1..=3)
+                        .map(|b| PoolCapacityView {
+                            pool: OpaquePoolRef::new([b; 16]),
+                            node: id(b),
+                            state: PoolState::Active,
+                            usable_bytes: 1 << 40,
+                            free_bytes: 1 << 40,
+                        })
+                        .collect(),
+                };
+                Some(crate::exec::cross_server::W1View {
+                    snapshot,
+                    eligible: (2..=n).map(id).collect(),
+                    coordinator: id(1),
+                    voters: (1..=3).map(id).collect(),
+                    target: ProtectionPolicyId::Replica3Server1,
+                    default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+                })
+            }
+        }
+
+        /// S4.32 S5 (the S5 row, DESIGN §3.6 R1): a lone server (the two peers gone from the eligible set) refuses the
+        /// PUT at its W1 pin with FAILED `IO_ADMISSION_REJECTED` (the lb's 503 SlowDown) carrying `retry_after_ms`
+        /// 5000 (`Retry-After: 5`), before `Accepted`, the W1 reservation and any byte; one ERROR on entering R, never
+        /// one per PUT. A peer back (2 servers, D2) clears R with one WARN and no operator step; with the cross-server
+        /// copier not wired the D2 PUT is still refused retryable (fail closed), never acked as one local copy. No
+        /// view (every product build today) PRESERVEs main's path.
+        #[cfg(feature = "data-path")]
+        #[test]
+        fn s432_s5_a_lone_server_refuses_503_retry_after_5_before_any_byte() {
+            use crate::exec::cross_server::{copier_missing_count, refused_count};
+            fn captured_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+                #[derive(Clone, Default)]
+                struct Log(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for Log {
+                    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                        self.0.lock().unwrap().extend_from_slice(b);
+                        Ok(b.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                let log = Log::default();
+                let w = log.clone();
+                let sub = tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::WARN)
+                    .finish();
+                let out = tracing::subscriber::with_default(sub, f);
+                let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+                (out, text)
+            }
+            // the R level is process-wide: no other test's W1 pin runs while this one counts its log lines
+            let _pin = crate::exec::cross_server::W1_PIN_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let view = BoundView {
+                servers: std::sync::atomic::AtomicU8::new(1),
+            };
+            let put = |cross: Option<&dyn crate::exec::cross_server::W1Source>| {
+                let publisher = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let (r, _) = serve_crossed(
+                    &mut s,
+                    &publisher,
+                    None,
+                    &PutMeters::default(),
+                    None,
+                    crate::stamp::tests::ANY,
+                    None,
+                    &KeyProviderHandle::Absent,
+                    &store,
+                    cross,
+                );
+                let written = store.written.lock().unwrap().len();
+                (r, s.sent.len(), written, publisher.count())
+            };
+            let refused0 = refused_count();
+            let ((), log) = captured_log(|| {
+                for _ in 0..2 {
+                    let (r, sent, written, published) = put(Some(&view));
+                    let f = r.unwrap_err();
+                    assert_eq!(f.status, RpcStatus::Failed);
+                    assert_eq!(f.error.code(), io::IO_ADMISSION_REJECTED);
+                    assert_eq!(
+                        f.error.to_status().retry_after_ms,
+                        5_000,
+                        "RpcStatus carries Retry-After: 5"
+                    );
+                    assert_eq!(
+                        (sent, written, published),
+                        (0, 0, 0),
+                        "before Accepted and any byte"
+                    );
+                }
+            });
+            assert!(refused_count() >= refused0 + 2);
+            assert_eq!(
+                log.matches("writes refused: fewer than 2 eligible servers")
+                    .count(),
+                1,
+                "one ERROR on entering R, not one per PUT: {log}"
+            );
+            // a peer comes back: R clears by itself, one WARN; the D2 PUT is refused retryable (no copier wired)
+            view.servers.store(2, std::sync::atomic::Ordering::Release);
+            let missing0 = copier_missing_count();
+            let ((), log) = captured_log(|| {
+                let (r, sent, written, _) = put(Some(&view));
+                let f = r.unwrap_err();
+                assert_eq!(f.error.code(), io::IO_ADMISSION_REJECTED);
+                assert_eq!(f.error.to_status().retry_after_ms, 5_000);
+                assert_eq!((sent, written), (0, 0), "never one local copy");
+            });
+            assert!(log.contains("writes resume"), "{log}");
+            assert!(copier_missing_count() > missing0);
+            // PRESERVE: no view is main's path, served
+            let (r, _, _, _) = put(None);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
         }
 
         /// S6.27: [`serve_with`]'s admitted 3-byte PUT, on the record path, over `store`, with `put_zero_copy` set to
@@ -2707,6 +2900,8 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
+                    cross_server: None,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -3531,6 +3726,71 @@ mod bed_rerun {
             assert_eq!(publisher.count(), 0);
         }
 
+        /// S5.10 task 2, local IPC half (SEAM-09 CT-TR-14 and the local half of CT-TR-21): the completion of a relayed
+        /// PUT on the local IPC payload path is the lb's `FinalValidationPermit`, posted on the `Dispatch` stream after
+        /// the inline windows and `StreamEnd`. DENY: through the stream arm itself (`route_put`), a permit naming another
+        /// namespace is refused with 5 + `DM_OWNERSHIP`, and one bound to the worker's earlier instance generation (a
+        /// stale completion from before a restart) with 15; the window was received and released, and nothing is
+        /// published. ALLOW: the same stream with the current, same-namespace permit publishes once.
+        #[test]
+        fn deny_route_put_refuses_a_foreign_or_stale_permit_and_the_current_one_publishes() {
+            type Edit = fn(&mut px::FinalValidationPermit);
+            let deny: [(&str, Edit, RpcStatus, ErrorCode); 2] = [
+                // SEAM-09 INV-TR-28: the stream's namespace is the admitted one; a completion naming another is refused
+                (
+                    "another namespace",
+                    |p| p.namespace = raw(B).to_vec(),
+                    RpcStatus::NamespaceMismatch,
+                    dm::DM_OWNERSHIP,
+                ),
+                // SEAM-09 INV-TR-14: the binding carries the worker and its generations; an earlier incarnation's
+                // completion is stale
+                (
+                    "a stale instance generation",
+                    |p| {
+                        let e = p.exec.as_mut().unwrap();
+                        e.instance_generation = e.instance_generation.checked_sub(1).unwrap();
+                        assert_ne!(e.instance_generation, 0, "still a well-formed generation");
+                    },
+                    RpcStatus::PermitMismatch,
+                    PERMIT_MISMATCH_INTERIM,
+                ),
+            ];
+            for (what, edit, status, code) in deny {
+                let mut p = permit_abc();
+                edit(&mut p);
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(b"abc", crc32c(b"abc")),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                let f = r.expect_err(what);
+                assert_eq!((f.status, f.error.code()), (status, code), "{what}");
+                assert!(
+                    s.inbox.is_empty(),
+                    "{what}: the permit was read from the stream"
+                );
+                assert!(
+                    s.sent
+                        .iter()
+                        .any(|e| matches!(e.event, Some(Event::WindowReleased(_)))),
+                    "{what}: the window was received before the permit: {:?}",
+                    s.sent
+                );
+                assert_eq!(publisher.count(), 0, "{what}: published");
+            }
+            // ALLOW: the same stream shape with the current permit of the admitted namespace
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
+        }
+
         /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
         #[cfg(feature = "data-path")]
         mod bench {
@@ -3787,7 +4047,28 @@ mod bed_rerun {
                 edit: impl FnOnce(&mut px::PutTarget),
                 keyed: Option<Keyed<'_>>,
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+                ids: (u8, u8),
+            ) -> Result<px::Completed, PutFailure> {
+                serve_bench_crossed(
+                    script, publisher, bench, rt, limits, policy, edit, keyed, wire, ids, None,
+                )
+            }
+
+            /// S4.32 S5 part 2: [`serve_bench_keyed`] whose W1 pin reads `cross` (the cluster's bound view and, when it
+            /// supplies one, its copier).
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn serve_bench_crossed<'w, St: EncodedStore, Pb: Publish>(
+                script: &mut Script,
+                publisher: &Pb,
+                bench: Option<BenchPut>,
+                rt: &tokio::runtime::Runtime,
+                limits: EngineLimits,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+                edit: impl FnOnce(&mut px::PutTarget),
+                keyed: Option<Keyed<'_>>,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
                 (seq, generation): (u8, u8),
+                cross: Option<&dyn crate::exec::cross_server::W1Source>,
             ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
@@ -3863,11 +4144,955 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        cross_server: cross,
+                        dedup: Default::default(),
                     },
                     script,
                     // S6.24: the session's ID entropy (its first draw is the PUT's CommitId)
                     Seq(seq),
                 )
+            }
+
+            /// S4.32 S5 part 2: a bound copies PUT through the REAL `route_put_with` (its W1 pin, the q125 copies write
+            /// path, the W6 re-check and the real publication into the bed's metadata), the coordinator's copy on six
+            /// real CP-014 pools of node [8; 16], each peer slot staged by the copier over C4 to a REAL C4 target
+            /// (`exec::peer_stage::PeerTarget`) on its own real CP-014 pool and node, through an in-process connector
+            /// whose `call` is the target's own `serve` (the wire session is `storage_peer_tests::copier_dial_tests`).
+            mod s432_copier {
+                use super::*;
+
+                use std::sync::atomic::Ordering::SeqCst;
+
+                use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+                use nv_stx_rpc::peer::state;
+                use nv_stx_topology::placement::{
+                    NodeLifecycle, NodeView, OpaquePoolRef, PoolCapacityView, PoolState,
+                    ProtectionPolicyId, TopologySnapshot,
+                };
+                use nv_stx_types::generation::{
+                    ClusterEpoch, NodePlacementEpoch, TopologyGeneration,
+                };
+                use nv_stx_types::id::{NodeId, ServerId};
+
+                use crate::exec::copier::{
+                    Copier, PeerAllocations, PeerPool, TargetChosenAllocations, below_policy_count,
+                    copies_placed_count, slots_replaced_count,
+                };
+                use crate::exec::cross_server::{W1Source, W1View};
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    Bed, bed as six_pools, ec_plain_body, route_wiring_any, stored_bytes,
+                };
+                use crate::exec::serve::drive_tests::peer_stage_tests::acceptor_kit::{
+                    Holder, InProcConnector, NodeFault, Rendezvous, facts_of, holder,
+                };
+
+                /// The coordinator: the node every bed pool's store names.
+                const COORD: [u8; 16] = [8; 16];
+                const B: [u8; 16] = [0xB2; 16];
+                const C: [u8; 16] = [0xB3; 16];
+
+                fn id(b: [u8; 16]) -> NodeId {
+                    NodeId::from_bytes(b).unwrap()
+                }
+
+                fn srv(b: u8) -> ServerId {
+                    ServerId::from_bytes([0x50, b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                        .unwrap()
+                }
+
+                /// Each peer's pool and allocation of the test namespace (the injected source no live start has).
+                struct Allocs(Vec<(NodeId, PeerPool)>);
+
+                impl PeerAllocations for Allocs {
+                    fn locate(
+                        &self,
+                        node: &NodeId,
+                        _pool: Option<&[u8; 16]>,
+                        _scope: &nv_stx_types::scope::NamespaceScope,
+                    ) -> Option<PeerPool> {
+                        self.0.iter().find(|(n, _)| n == node).map(|(_, p)| *p)
+                    }
+                }
+
+                /// The cluster's W1 facts: `members` (node, server byte, pools), the peers `eligible` now, and the copier.
+                struct Cluster {
+                    members: Vec<([u8; 16], u8, Vec<[u8; 16]>)>,
+                    eligible: Mutex<Vec<[u8; 16]>>,
+                    copier: Option<Arc<Copier>>,
+                    /// (S4.32 S5 part 3, MED-1) `(n, node)`: from the n-th view on (0 is the W1 pin's, 1 the W6
+                    /// re-check's), `node` reads Fenced.
+                    fence_from: Mutex<Option<(usize, [u8; 16])>>,
+                    views: std::sync::atomic::AtomicUsize,
+                }
+
+                impl W1Source for Cluster {
+                    fn view(&self) -> Option<W1View> {
+                        let call = self.views.fetch_add(1, SeqCst);
+                        let fenced = (*self.fence_from.lock().unwrap())
+                            .filter(|(from, _)| call >= *from)
+                            .map(|(_, n)| n);
+                        let snapshot = TopologySnapshot {
+                            generation: TopologyGeneration::new(9).unwrap(),
+                            cluster_epoch: ClusterEpoch::FIRST,
+                            nodes: self
+                                .members
+                                .iter()
+                                .map(|(n, s, _)| NodeView {
+                                    node: id(*n),
+                                    lifecycle: if fenced == Some(*n) {
+                                        NodeLifecycle::Fenced
+                                    } else {
+                                        NodeLifecycle::Member
+                                    },
+                                    instance_ready: true,
+                                    placement_epoch: NodePlacementEpoch::FIRST,
+                                    server: Some(srv(*s)),
+                                })
+                                .collect(),
+                            pools: self
+                                .members
+                                .iter()
+                                .flat_map(|(n, _, pools)| {
+                                    pools.iter().map(|p| PoolCapacityView {
+                                        pool: OpaquePoolRef::new(*p),
+                                        node: id(*n),
+                                        state: PoolState::Active,
+                                        usable_bytes: 1 << 40,
+                                        free_bytes: 1 << 40,
+                                    })
+                                })
+                                .collect(),
+                        };
+                        Some(W1View {
+                            snapshot,
+                            eligible: self
+                                .eligible
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .copied()
+                                .map(id)
+                                .collect(),
+                            coordinator: id(COORD),
+                            voters: self.members.iter().map(|(n, _, _)| id(*n)).collect(),
+                            // a one-member cluster's target is `local-dev` (OD-TOP-21 (a): replica3-server1 above one)
+                            target: if self.members.len() == 1 {
+                                ProtectionPolicyId::LocalDev
+                            } else {
+                                ProtectionPolicyId::Replica3Server1
+                            },
+                            default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+                        })
+                    }
+
+                    fn copier(&self) -> Option<Arc<Copier>> {
+                        self.copier.clone()
+                    }
+                }
+
+                /// The coordinator's bed, its peers (each a real target on its own pool) with their faults, and the
+                /// cluster of the coordinator and `peers` (one server each).
+                struct World {
+                    /// The W1 level is process-wide (`cross_server::W1_PIN_LOCK`).
+                    _pin: std::sync::MutexGuard<'static, ()>,
+                    bed: Bed,
+                    holders: Vec<Holder>,
+                    faults: Vec<Arc<NodeFault>>,
+                    cluster: Cluster,
+                }
+
+                fn world(tag: &str, peers: &[[u8; 16]], rt: &tokio::runtime::Runtime) -> World {
+                    let placed: Vec<([u8; 16], u8)> = peers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (*p, 2 + i as u8))
+                        .collect();
+                    world_with(tag, &placed, rt, false)
+                }
+
+                /// [`world`] with each peer on the server byte it names, and (S4.32 S5 part 3) the copier's peer
+                /// allocations target-chosen (the live source, the SEAM-08 marker) or named (each holder's own).
+                fn world_with(
+                    tag: &str,
+                    peers: &[([u8; 16], u8)],
+                    rt: &tokio::runtime::Runtime,
+                    target_chosen: bool,
+                ) -> World {
+                    let pin = crate::exec::cross_server::W1_PIN_LOCK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let bed = six_pools(&format!("s5c-{tag}"));
+                    let mut conn = InProcConnector::new(id(COORD));
+                    let mut holders = Vec::new();
+                    let mut faults = Vec::new();
+                    let mut allocs = Vec::new();
+                    let mut members =
+                        vec![(COORD, 1u8, (0..6u8).map(|i| [0x90 + i; 16]).collect())];
+                    for (i, (p, server)) in peers.iter().enumerate() {
+                        let i = i as u8;
+                        let (pool, alloc) = ([0xD0 + i; 16], [0x60 + i; 16]);
+                        let h = holder(&format!("{tag}-{i}"), *p, pool, alloc, rt, &facts_of(*p));
+                        faults.push(conn.with(&h, facts_of(*p)));
+                        allocs.push((
+                            id(*p),
+                            PeerPool {
+                                pool,
+                                allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                                    nv_stx_types::id::AllocationId::from_bytes(alloc).unwrap(),
+                                ),
+                            },
+                        ));
+                        members.push((*p, *server, vec![pool]));
+                        holders.push(h);
+                    }
+                    let allocations: Arc<dyn PeerAllocations> = if target_chosen {
+                        Arc::new(TargetChosenAllocations)
+                    } else {
+                        Arc::new(Allocs(allocs))
+                    };
+                    let copier = Copier::new(
+                        id(COORD),
+                        nv_stx_types::topology::InstanceRef {
+                            id: tid(0x42),
+                            generation: nv_stx_types::generation::InstanceGeneration::new(1)
+                                .unwrap(),
+                        },
+                        conn.factory(),
+                        crate::exec::copier::default_tuning(),
+                        allocations,
+                        30_000,
+                    );
+                    World {
+                        _pin: pin,
+                        bed,
+                        holders,
+                        faults,
+                        cluster: Cluster {
+                            members,
+                            eligible: Mutex::new(peers.iter().map(|(p, _)| *p).collect()),
+                            copier: Some(Arc::new(copier)),
+                            fence_from: Mutex::new(None),
+                            views: std::sync::atomic::AtomicUsize::new(0),
+                        },
+                    }
+                }
+
+                fn mt() -> tokio::runtime::Runtime {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(4)
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                }
+
+                /// One PUT of `body` at `limits` on `w`'s coordinator, its W1 pin reading `w.cluster`.
+                fn put(
+                    rt: &tokio::runtime::Runtime,
+                    w: &World,
+                    body: &[u8],
+                    limits: EngineLimits,
+                ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                    ec_plain_route_put_crossed(
+                        rt,
+                        body,
+                        limits,
+                        None,
+                        |a| {
+                            let (store, scope, _ec, stripe, _n) =
+                                route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                            Wiring {
+                                store,
+                                scope,
+                                stripe: Some(stripe),
+                                ec: None,
+                            }
+                        },
+                        Some(&w.cluster),
+                    )
+                }
+
+                /// [`put`] with its W1 pin reading `src` and the start's `ack`.
+                fn put_via(
+                    rt: &tokio::runtime::Runtime,
+                    w: &World,
+                    body: &[u8],
+                    src: &dyn W1Source,
+                    ack: Arc<crate::exec::bench_ack::BenchAck>,
+                ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                    ec_plain_route_put_acked(
+                        rt,
+                        body,
+                        RECORD_PATH,
+                        None,
+                        |a| {
+                            let (store, scope, _ec, stripe, _n) =
+                                route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                            Wiring {
+                                store,
+                                scope,
+                                stripe: Some(stripe),
+                                ec: None,
+                            }
+                        },
+                        Some(src),
+                        ack,
+                    )
+                }
+
+                fn retryable_503(r: &Result<px::Completed, PutFailure>, what: &str) {
+                    let f = r
+                        .as_ref()
+                        .err()
+                        .unwrap_or_else(|| panic!("{what}: acknowledged"));
+                    assert_eq!(f.status, RpcStatus::Failed, "{what}");
+                    assert_eq!(
+                        f.error.code(),
+                        nv_stx_errors::io::IO_ADMISSION_REJECTED,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        f.error.to_status().retry_after_ms,
+                        5_000,
+                        "{what}: Retry-After: 5"
+                    );
+                }
+
+                fn nodes_of(e: &RecordDirectoryEntry) -> std::collections::BTreeSet<Vec<u8>> {
+                    e.placements.iter().map(|p| p.node_id.clone()).collect()
+                }
+
+                fn sha(b: &[u8]) -> Vec<u8> {
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+                        .as_ref()
+                        .to_vec()
+                }
+
+                /// S4.32 S5 (C3) ALLOW: with 3 eligible servers the PUT is acknowledged only with every copy durable,
+                /// and its published RecordDirectory entry names 3 placements on 3 distinct NODES (the coordinator's
+                /// and the two peers', each from its own receipt) on 3 distinct pools; each peer's target holds the
+                /// stage DURABLE. Kill one (any one holder lost): the copies left read back from their own pools are
+                /// SHA-256-equal to the body.
+                #[test]
+                fn s432_s5_c3_put_publishes_three_placements_on_three_nodes() {
+                    let rt = mt();
+                    let w = world("c3", &[B, C], &rt);
+                    let body = ec_plain_body(1000, 0x5C3);
+                    let placed0 = copies_placed_count();
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged with every copy durable");
+                    let entries = md.mem.rows_of::<RecordDirectoryEntry>();
+                    assert_eq!(entries.len(), 1, "one record: {entries:?}");
+                    let e = &entries[0];
+                    assert_eq!(e.placements.len(), 3, "3 placements: {e:?}");
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(nodes_of(e), want, "on 3 distinct nodes");
+                    let pools: std::collections::BTreeSet<_> =
+                        e.placements.iter().map(|p| p.pool_id.clone()).collect();
+                    assert_eq!(pools.len(), 3, "on 3 distinct pools");
+                    assert!(
+                        copies_placed_count() >= placed0 + 2,
+                        "two peer copies counted"
+                    );
+                    for h in &w.holders {
+                        let st = h.stages();
+                        assert_eq!(st.len(), 1, "one stage on {:?}", h.node);
+                        assert_eq!(st[0].2, state::DURABLE, "held durable");
+                    }
+                    // kill one: each holder in turn is lost, the other two still hold SHA-256-equal bytes
+                    let record =
+                        RecordId::from_bytes(<[u8; 16]>::try_from(e.record_id.as_slice()).unwrap())
+                            .unwrap();
+                    let domain = nv_stx_types::id::SecurityDomainId::from_bytes(
+                        <[u8; 16]>::try_from(e.security_domain.as_slice()).unwrap(),
+                    )
+                    .unwrap();
+                    let read = |p: &nv_stx_metadata::records::record_directory::Placement| {
+                        let loc = nv_stx_format::locator::decode_locator(&p.locator).unwrap();
+                        if p.node_id == COORD.to_vec() {
+                            rt.block_on(stored_bytes(&w.bed, record, domain, loc, body.len()))
+                        } else {
+                            let h = w
+                                .holders
+                                .iter()
+                                .find(|h| h.node.as_bytes().to_vec() == p.node_id)
+                                .unwrap();
+                            h.read(&rt, record, domain, loc, body.len())
+                        }
+                    };
+                    for lost in 0..3 {
+                        for (i, p) in e.placements.iter().enumerate() {
+                            if i != lost {
+                                assert_eq!(
+                                    sha(&read(p)),
+                                    sha(&body),
+                                    "lost {lost}: copy {i} SHA-256-equal"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                /// S4.32 S5 (D2): with 2 eligible servers the PUT is written as D2 copies on 2 servers (3 copies on 3
+                /// distinct pools, 2 of them on the coordinator's own pools) and counted below policy
+                /// (UNDER_PROTECTED); every copy is durable before the ack.
+                #[test]
+                fn s432_s5_two_servers_write_d2_below_policy() {
+                    let rt = mt();
+                    let w = world("d2", &[B, C], &rt);
+                    *w.cluster.eligible.lock().unwrap() = vec![B];
+                    let below0 = below_policy_count();
+                    let body = ec_plain_body(1000, 0x5D2);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(nodes_of(e), want, "on 2 servers: {e:?}");
+                    let pools: std::collections::BTreeSet<_> =
+                        e.placements.iter().map(|p| p.pool_id.clone()).collect();
+                    assert_eq!(
+                        pools.len(),
+                        e.placements.len(),
+                        "every copy on its own pool"
+                    );
+                    assert!((2..=3).contains(&e.placements.len()), "D2: {e:?}");
+                    assert!(
+                        below_policy_count() > below0,
+                        "reported below policy (UNDER_PROTECTED)"
+                    );
+                    assert!(
+                        w.holders[1].stages().is_empty(),
+                        "the ineligible peer took nothing"
+                    );
+                }
+
+                /// S4.32 S5 (release mid-PUT) DENY: a PUT of 3 records whose second peer's stage fails after the first
+                /// peer's stage is held is refused retryable (503, Retry-After 5), publishes nothing, and abandons every
+                /// peer stage it held: each target's StageStatus shows them ABANDONED and no staged byte is held.
+                #[test]
+                fn s432_s5_a_failed_peer_copy_abandons_every_held_stage() {
+                    let rt = mt();
+                    let w = world("rel", &[B, C], &rt);
+                    w.faults[1].fail_stage.store(1, SeqCst);
+                    // at most 1000 bytes: the bed's PUT token authorizes no more
+                    let body = ec_plain_body(1000, 0x5AB);
+                    let limits = EngineLimits {
+                        record_size: 400,
+                        ..RECORD_PATH
+                    };
+                    let (r, md) = put(&rt, &w, &body, limits);
+                    retryable_503(&r, "a peer copy failed");
+                    assert!(
+                        md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                        "nothing published"
+                    );
+                    let held = w.holders[0].stages();
+                    assert!(
+                        !held.is_empty(),
+                        "harness: the first peer held a stage before the failure"
+                    );
+                    for h in &w.holders {
+                        let commits: std::collections::BTreeSet<[u8; 16]> =
+                            h.stages().iter().map(|(c, _, _)| *c).collect();
+                        for c in commits {
+                            for (stage, st) in h.status(id(COORD), c) {
+                                assert_eq!(st, state::ABANDONED, "stage {stage:?} on {:?}", h.node);
+                            }
+                        }
+                        assert_eq!(h.staged_bytes(), 0, "no staged byte held on {:?}", h.node);
+                    }
+                }
+
+                /// S4.32 S5 (writes resume) DENY then ALLOW: a peer down (its session cannot open; no other server to
+                /// re-place it on) refuses the PUT retryable before any byte (503, Retry-After 5; no stage reached any
+                /// target, nothing published); the peer back, the next PUT succeeds on 3 nodes with no operator step.
+                #[test]
+                fn s432_s5_writes_resume_when_the_peer_returns() {
+                    let rt = mt();
+                    let w = world("resume", &[B, C], &rt);
+                    w.faults[1].down.store(true, SeqCst);
+                    let body = ec_plain_body(1000, 0x5E5);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "a peer down");
+                    assert!(
+                        md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                        "nothing published"
+                    );
+                    for f in &w.faults {
+                        assert_eq!(f.staged.load(SeqCst), 0, "before any byte");
+                    }
+                    w.faults[1].down.store(false, SeqCst);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("the peer is back: acknowledged");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    assert_eq!(nodes_of(e).len(), 3, "on 3 nodes again");
+                }
+
+                /// S4.32 S5 DENY (SEAM-14 INV-AUZ-34): a peer session with no verified holder facts gets no
+                /// `ReplicaWrite` token: nothing is staged on it and the PUT is refused retryable, never acked on fewer
+                /// copies. ALLOW is the C3 test above (the facts present, the token verified by the real target).
+                #[test]
+                fn s432_s5_a_peer_without_verified_facts_gets_no_token() {
+                    let rt = mt();
+                    let w = world("nofacts", &[B, C], &rt);
+                    w.faults[0].no_facts.store(true, SeqCst);
+                    let body = ec_plain_body(1000, 0x5F0);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "no holder facts");
+                    assert!(
+                        md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                        "nothing published"
+                    );
+                    assert_eq!(
+                        w.faults[0].staged.load(SeqCst),
+                        0,
+                        "no stage sent without a token"
+                    );
+                    assert!(w.holders[0].stages().is_empty());
+                }
+
+                /// S4.32 S5 PRESERVE (`local-dev`): a one-member cluster takes main's path unchanged: the PUT is
+                /// acknowledged with its one placement on the coordinator and the copier is never used.
+                #[test]
+                fn s432_s5_one_member_preserves_local_dev() {
+                    let rt = mt();
+                    let mut w = world("ld", &[], &rt);
+                    w.cluster.members.truncate(1);
+                    let body = ec_plain_body(1000, 0x5DD);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    assert_eq!(e.placements.len(), 1, "main's one placement");
+                    assert_eq!(e.placements[0].node_id, COORD.to_vec());
+                    assert!(
+                        w.holders.is_empty() && w.faults.is_empty(),
+                        "harness: no peer"
+                    );
+                }
+
+                /// The peer placements of `e`, each `(node, pool, allocation)` from its locator.
+                fn peer_locations(e: &RecordDirectoryEntry) -> Vec<([u8; 16], [u8; 16], [u8; 16])> {
+                    e.placements
+                        .iter()
+                        .filter(|p| p.node_id != COORD.to_vec())
+                        .map(|p| {
+                            let loc = nv_stx_format::locator::decode_locator(&p.locator).unwrap();
+                            (
+                                <[u8; 16]>::try_from(p.node_id.as_slice()).unwrap(),
+                                loc.pool_id,
+                                loc.allocation_id,
+                            )
+                        })
+                        .collect()
+                }
+
+                /// S4.32 S5 part 3 (item 3) ALLOW through the REAL route_put: with the live allocation source (the
+                /// target-chosen marker) the copier knows nothing of its peers' pools, yet the C3 PUT is acknowledged
+                /// with every copy durable, and each peer placement the publication records is that peer's OWN
+                /// location (its pool and allocation, from its receipt's locator), never the marker or the synthetic
+                /// routing pool.
+                #[test]
+                fn s432_s5_target_chosen_c3_records_each_peers_own_location() {
+                    let rt = mt();
+                    let w = world_with("tc3", &[(B, 2), (C, 3)], &rt, true);
+                    let body = ec_plain_body(1000, 0x5C7);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged with every copy durable");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    assert_eq!(nodes_of(e).len(), 3, "3 nodes: {e:?}");
+                    let got = peer_locations(e);
+                    assert_eq!(got.len(), 2);
+                    for (node, pool, alloc) in got {
+                        let h = w
+                            .holders
+                            .iter()
+                            .find(|h| *h.node.as_bytes() == node)
+                            .unwrap();
+                        assert_eq!(
+                            (pool, alloc),
+                            (h.pool, h.alloc),
+                            "{node:?}: its own location"
+                        );
+                        assert_ne!(alloc, [0; 16], "never the marker");
+                        assert_ne!(
+                            pool,
+                            crate::exec::copier::target_chosen_pool(&h.node),
+                            "never the routing pool"
+                        );
+                    }
+                    // (item 4) the PUT's ProtectionReceipt, built at W6 from the receipts it is published with
+                    let pr = w
+                        .cluster
+                        .copier
+                        .as_ref()
+                        .unwrap()
+                        .last_receipt()
+                        .expect("a protection receipt");
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::C3);
+                    assert_eq!(pr.ack_mode, nv_stx_metadata::catalog::AckMode::TwoSync);
+                    assert!(!pr.below_policy);
+                    assert_eq!(pr.slots.len(), 3);
+                    assert_eq!(pr.slots[0].node, id(COORD), "slot 0 the coordinator's");
+                    let slot_nodes: std::collections::BTreeSet<_> =
+                        pr.slots.iter().map(|s| s.node).collect();
+                    assert_eq!(slot_nodes.len(), 3);
+                    for sl in &pr.slots[1..] {
+                        let h = w.holders.iter().find(|h| h.node == sl.node).unwrap();
+                        assert_eq!(
+                            (sl.pool, sl.allocation),
+                            (h.pool, h.alloc),
+                            "from the locator"
+                        );
+                    }
+                    assert!(
+                        pr.slots.windows(2).all(|x| x[0].digest == x[1].digest),
+                        "every slot holds the same records"
+                    );
+                }
+
+                /// S4.32 S5 part 3 (MED-1 (i)) DENY: a holder fenced between W1 and W6 (the W6 re-check reads the
+                /// snapshot again) refuses the PUT with PutCheck::Protection: retryable 503 (Retry-After 5), nothing
+                /// published, and every peer stage the PUT held abandoned.
+                #[test]
+                fn s432_s5_a_w6_refusal_publishes_nothing_and_abandons() {
+                    let rt = mt();
+                    let w = world("w6", &[B, C], &rt);
+                    *w.cluster.fence_from.lock().unwrap() = Some((1, C));
+                    let body = ec_plain_body(1000, 0x5F6);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "W6 refused");
+                    assert!(
+                        w.cluster.views.load(SeqCst) >= 2,
+                        "harness: W1 and W6 both read the view"
+                    );
+                    assert!(
+                        md.mem.rows_of::<RecordDirectoryEntry>().is_empty(),
+                        "nothing published"
+                    );
+                    for h in &w.holders {
+                        let st = h.stages();
+                        assert_eq!(st.len(), 1, "harness: each peer held its stage before W6");
+                        assert_eq!(st[0].2, state::ABANDONED, "abandoned on {:?}", h.node);
+                    }
+                }
+
+                /// S4.32 S5 part 3 (MED-1 (ii)) ALLOW: a peer slot whose node is down at the W1 pin is re-placed
+                /// ONCE, before any byte, on the free eligible node of a free server; the re-placed PUT is acknowledged,
+                /// its publication names the re-placed node, and the W6 re-check (held to the slots as re-placed)
+                /// passes. The first PUT, with every peer up, shows which nodes the placement picks.
+                #[test]
+                fn s432_s5_a_replaced_slot_publishes_and_passes_w6() {
+                    const D: [u8; 16] = [0xB4; 16];
+                    let rt = mt();
+                    let peers = [(B, 2), (C, 3), (D, 4)];
+                    let body = ec_plain_body(1000, 0x5E7);
+                    let first = {
+                        let w = world_with("rp0", &peers, &rt, false);
+                        let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                        r.expect("harness: acknowledged");
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0])
+                    };
+                    let down = [B, C, D]
+                        .into_iter()
+                        .find(|n| first.contains(n.as_slice()))
+                        .unwrap();
+                    let spare = [B, C, D]
+                        .into_iter()
+                        .find(|n| !first.contains(n.as_slice()))
+                        .unwrap();
+                    let w = world_with("rp1", &peers, &rt, false);
+                    let i = peers.iter().position(|(n, _)| *n == down).unwrap();
+                    w.faults[i].down.store(true, SeqCst);
+                    let replaced0 = slots_replaced_count();
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("the re-placed PUT is acknowledged (W6 passed)");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let nodes = nodes_of(e);
+                    assert!(
+                        nodes.contains(spare.as_slice()),
+                        "on the re-placed node: {e:?}"
+                    );
+                    assert!(!nodes.contains(down.as_slice()), "not on the down node");
+                    assert_eq!(nodes.len(), 3);
+                    assert!(slots_replaced_count() > replaced0, "counted as re-placed");
+                }
+
+                /// S4.32 S5 part 3 (LOW-3) DENY: a re-place never lands on a server another slot already holds. B is
+                /// the only node of server 2; C and D share server 3. With B down, the only free node is on server 3,
+                /// which holds a slot: no re-place, the PUT is refused retryable BEFORE any byte (no stage reached any
+                /// target), never written and then refused at W6.
+                #[test]
+                fn s432_s5_a_replace_never_lands_on_a_held_server() {
+                    const D: [u8; 16] = [0xB4; 16];
+                    let rt = mt();
+                    let w = world_with("rps", &[(B, 2), (C, 3), (D, 3)], &rt, false);
+                    w.faults[0].down.store(true, SeqCst);
+                    let replaced0 = slots_replaced_count();
+                    let body = ec_plain_body(1000, 0x5E8);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    retryable_503(&r, "no re-place on a free server");
+                    assert!(md.mem.rows_of::<RecordDirectoryEntry>().is_empty());
+                    for f in &w.faults {
+                        assert_eq!(f.staged.load(SeqCst), 0, "before any byte");
+                    }
+                    assert_eq!(slots_replaced_count(), replaced0, "nothing re-placed");
+                }
+
+                /// S4.32 S5 part 3 (MED-2): a C3 PUT's two peer slots stage CONCURRENTLY: each stage waits at a
+                /// rendezvous of two, and both meet there (both in flight before either ends), so no lock is held
+                /// across one peer's stage. The PUT is acknowledged on three nodes.
+                #[test]
+                fn s432_s5_c3_slots_stage_concurrently() {
+                    let rt = mt();
+                    let w = world("conc", &[B, C], &rt);
+                    let meet = Rendezvous::new(2, std::time::Duration::from_secs(10));
+                    for f in &w.faults {
+                        *f.rendezvous.lock().unwrap() = Some(Arc::clone(&meet));
+                    }
+                    let body = ec_plain_body(1000, 0x5CC);
+                    let (r, md) = put(&rt, &w, &body, RECORD_PATH);
+                    r.expect("acknowledged");
+                    assert_eq!(
+                        meet.met.load(SeqCst),
+                        2,
+                        "both stages were in flight at once"
+                    );
+                    assert_eq!(
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0]).len(),
+                        3
+                    );
+                }
+
+                /// S4.32 S5 part 3 (item 6), slice G's decision through the REAL route_put with the bed-opened gate,
+                /// `protection.ack_mode = one-sync-holders` and an unversioned bucket:
+                /// - ALLOW (C3): 3 holders at policy: G's decision keeps the write's own one-sync decision (no
+                ///   below-policy, gate-closed, too-few-holders or versioned two-sync is counted); the copied PUT is
+                ///   acknowledged with every copy durable (S9 brings the holders' one-sync answer);
+                /// - DENY (D2): below policy: refused one-sync, two-sync counted `below_policy`, acknowledged two-sync.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_g_c3_gate_open_keeps_one_sync_and_d2_is_two_sync() {
+                    use nv_stx_metadata::catalog::AckMode;
+                    let rt = mt();
+                    let w = world("g6", &[B, C], &rt);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.open_cross_server_gate_on_bed();
+                    ack.set_ack_mode(AckMode::OneSyncHolders);
+                    assert!(ack.cross_server_gate_open(), "harness: bed-opened");
+                    let counts = |a: &crate::exec::bench_ack::BenchAck| {
+                        (
+                            a.below_policy_two_sync_count(),
+                            a.ack_mode_two_sync_count(),
+                            a.too_few_holders_two_sync_count(),
+                            a.versioned_holders_two_sync_count(),
+                        )
+                    };
+                    let body = ec_plain_body(1000, 0x5C6);
+                    let (r, md) = put_via(&rt, &w, &body, &w.cluster, Arc::clone(&ack));
+                    r.expect("C3 acknowledged");
+                    assert_eq!(
+                        nodes_of(&md.mem.rows_of::<RecordDirectoryEntry>()[0]).len(),
+                        3
+                    );
+                    assert_eq!(counts(&ack), (0, 0, 0, 0), "C3: one-sync allowed by G");
+                    *w.cluster.eligible.lock().unwrap() = vec![B];
+                    let (r, _) = put_via(&rt, &w, &body, &w.cluster, Arc::clone(&ack));
+                    r.expect("D2 acknowledged two-sync");
+                    assert_eq!(counts(&ack), (1, 0, 0, 0), "D2: two-sync, below policy");
+                    let pr = w.cluster.copier.as_ref().unwrap().last_receipt().unwrap();
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::D2);
+                    assert!(pr.below_policy, "the receipt says below policy");
+                }
+
+                /// S4.32 S5 part 3 (XO, item 1 (a)) START LEVEL: the start's own wiring (`serve::copier_binding`, the
+                /// function `wire_copier` calls before READY) over a bed config parsed by this build's parser that labels
+                /// three servers (this node `srv-a`, `[[storage_peers]]` B on `srv-b` and C on `srv-c`, at their real
+                /// `storage.rpc` addresses), this node's `ProcessCtx` from its loaded product identity (its
+                /// `dial_identity`), and the C4 admitted set; the egress policy is the test's loopback allowance (the
+                /// start's `ProductionPolicy` refuses loopback; MINOR-LOG 22 Nov). A C3 PUT through the real
+                /// `route_put_with`, its W1 pin reading the wired `BedServers`, is ACKNOWLEDGED through the wired copier
+                /// over the real dial and acceptors: its ProtectionReceipt has 3 slots on 3 nodes, each peer's at its own
+                /// location (the target-chosen marker), and the published entry names the same 3 nodes.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_the_start_wiring_acks_c3_through_the_wired_copier() {
+                    use crate::acceptor::peer_admitted::PeerAdmittedSet;
+                    use crate::acceptor::product_tests::storage_peer_tests::copier_dial_tests::{
+                        bed_config, loopback_policy, start_peers,
+                    };
+                    let rt = mt();
+                    // the coordinator's six real pools (node COORD), no in-process peer
+                    let w = world_with("start", &[], &rt, true);
+                    let sp = start_peers("s5-start", COORD, &[B, C], &rt);
+                    let labels: Vec<(NodeId, std::net::SocketAddr, &str)> = sp
+                        .peers
+                        .iter()
+                        .zip(["srv-b", "srv-c"])
+                        .map(|((n, a, _), l)| (*n, *a, l))
+                        .collect();
+                    let cfg = bed_config("s5-start", Some("srv-a"), &labels);
+                    let admitted = Arc::new(PeerAdmittedSet::new([id(B), id(C)]));
+                    let bed = crate::serve::copier_binding(
+                        &cfg,
+                        Some(COORD),
+                        Some(sp.instance),
+                        &sp.ctx,
+                        Some(&admitted),
+                        loopback_policy(),
+                    )
+                    .expect("the start wires")
+                    .expect("three labelled servers bind");
+                    // as the PUT arm does before its W1 pin
+                    let own: Vec<[u8; 16]> = (0..6u8).map(|i| [0x90 + i; 16]).collect();
+                    bed.note_own_pools(&own);
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let body = ec_plain_body(1000, 0x57A);
+                    let (r, md) = put_via(&rt, &w, &body, &*bed, ack);
+                    r.expect("C3 acknowledged through the wired copier");
+                    let pr = bed
+                        .copier()
+                        .expect("the start set the copier")
+                        .last_receipt()
+                        .expect("its ProtectionReceipt");
+                    assert_eq!(pr.case, nv_stx_topology::layout::Case::C3, "{pr:?}");
+                    assert!(!pr.below_policy);
+                    assert_eq!(pr.slots.len(), 3, "3 slots");
+                    let nodes: std::collections::BTreeSet<_> =
+                        pr.slots.iter().map(|s| *s.node.as_bytes()).collect();
+                    assert_eq!(nodes, [COORD, B, C].into_iter().collect(), "on 3 nodes");
+                    assert!(
+                        pr.slots.windows(2).all(|p| p[0].digest == p[1].digest),
+                        "every slot holds the same records"
+                    );
+                    for (n, _, h) in &sp.peers {
+                        let slot = pr.slots.iter().find(|s| s.node == *n).unwrap();
+                        assert_eq!(
+                            (slot.pool, slot.allocation),
+                            (h.pool, h.alloc),
+                            "its own location"
+                        );
+                    }
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(
+                        nodes_of(e),
+                        want,
+                        "the published entry names the same 3 nodes"
+                    );
+                }
+
+                /// S4.32 S5 part 3 (XO, item 1 (b)) in a production build (no `bed-config-source`): the exec host's
+                /// W1 source cell is set only by the bed-only `set_cross_server` (`serve::wire_copier`, bed-only), so
+                /// the PUT arm passes `cross_server: None`, and the PUT takes main's path: acknowledged with one
+                /// placement, on this node; no peer is staged and the copier writes nothing, though the cluster would
+                /// resolve C3 for a bound view. Its binary half is `storage_start`'s
+                /// `s432_s5_a_production_build_boots_with_copies_off`.
+                #[cfg(not(feature = "bed-config-source"))]
+                #[test]
+                fn s432_s5_a_production_put_takes_mains_path_with_no_w1_source() {
+                    let rt = mt();
+                    let w = world("prod", &[B, C], &rt);
+                    let bound = w
+                        .cluster
+                        .view()
+                        .unwrap()
+                        .resolve(nv_stx_types::id::CommitId::from_bytes([0xC3; 16]).unwrap())
+                        .unwrap();
+                    assert!(
+                        bound.bound_copies(),
+                        "harness: a bound view would copy (C3)"
+                    );
+                    let body = ec_plain_body(1000, 0x9D0);
+                    let (r, md) = ec_plain_route_put_crossed(
+                        &rt,
+                        &body,
+                        RECORD_PATH,
+                        None,
+                        |a| {
+                            let (store, scope, _ec, stripe, _n) =
+                                route_wiring_any(&w.bed, &a.ctx, a.placement, None);
+                            Wiring {
+                                store,
+                                scope,
+                                stripe: Some(stripe),
+                                ec: None,
+                            }
+                        },
+                        None,
+                    );
+                    r.expect("acknowledged on main's path");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD.to_vec()].into_iter().collect();
+                    assert_eq!(nodes_of(e), want, "one placement, on this node");
+                    for h in &w.holders {
+                        assert_eq!(h.staged_bytes(), 0, "no peer staged");
+                    }
+                    assert!(
+                        w.cluster.copier.as_ref().unwrap().last_receipt().is_none(),
+                        "the copier wrote nothing"
+                    );
+                }
+
+                /// S4.32 S5 part 3 (items 2, 3 and 5) END TO END on a bed build: the W1 view comes from the bed's
+                /// `server` labels (`BedServers`: this node and two peers on three labelled servers, both admitted by
+                /// the 0x22-fed set), the copier stages with the live target-chosen allocations, and the refusal is
+                /// lifted for bed builds (`COPIER_ACKS`): the PUT resolves C3 and is ACKNOWLEDGED with three
+                /// placements on three nodes, each peer's at its own location. PRESERVE: the same bed with no labels
+                /// builds no source, so the W1 pin has no bound view and the PUT takes main's one placement.
+                #[cfg(feature = "bed-config-source")]
+                #[test]
+                fn s432_s5_a_bed_with_server_labels_acks_c3_copies_end_to_end() {
+                    use crate::acceptor::peer_admitted::PeerAdmittedSet;
+                    use crate::config::server_of_label;
+                    use crate::exec::bed_servers::BedServers;
+                    const {
+                        assert!(
+                            crate::exec::cross_server::COPIER_ACKS,
+                            "lifted for bed builds"
+                        )
+                    };
+                    let rt = mt();
+                    let w = world_with("bed", &[(B, 2), (C, 3)], &rt, true);
+                    let admitted = Arc::new(PeerAdmittedSet::new([id(B), id(C)]));
+                    let peers = [
+                        (id(B), server_of_label("srv-b")),
+                        (id(C), server_of_label("srv-c")),
+                    ];
+                    let bed = BedServers::new(
+                        id(COORD),
+                        server_of_label("srv-a"),
+                        &peers,
+                        Arc::clone(&admitted),
+                    )
+                    .expect("three labelled servers");
+                    let own: Vec<[u8; 16]> = (0..6u8).map(|i| [0x90 + i; 16]).collect();
+                    bed.note_own_pools(&own);
+                    bed.set_copier(Arc::clone(w.cluster.copier.as_ref().unwrap()));
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let body = ec_plain_body(1000, 0x5BE);
+                    let (r, md) = put_via(&rt, &w, &body, &bed, ack);
+                    r.expect("C3 acknowledged with every copy durable");
+                    let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                    let want: std::collections::BTreeSet<Vec<u8>> =
+                        [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                    assert_eq!(nodes_of(e), want, "3 placements on 3 nodes");
+                    for (node, pool, alloc) in peer_locations(e) {
+                        let h = w
+                            .holders
+                            .iter()
+                            .find(|h| *h.node.as_bytes() == node)
+                            .unwrap();
+                        assert_eq!((pool, alloc), (h.pool, h.alloc), "its own location");
+                    }
+                    // PRESERVE: no labels, no source, main's path
+                    assert!(
+                        BedServers::new(id(COORD), None, &[(id(B), None), (id(C), None)], admitted)
+                            .is_none()
+                    );
+                }
             }
 
             /// S5.9 task 7 (CT-IO-52 tier A): the SEAM-05 §3.29 write-phase failpoints (W1..W5), armed by the bed's
@@ -4341,6 +5566,8 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        cross_server: None,
+                        dedup: Default::default(),
                     },
                     script,
                     Seq(0xC1),
@@ -8375,6 +9602,8 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            cross_server: None,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),
@@ -8482,6 +9711,33 @@ mod bed_rerun {
                 keyed: Option<Keyed<'_>>,
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
             ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                ec_plain_route_put_crossed(rt, body, limits, keyed, wire, None)
+            }
+
+            /// S4.32 S5 part 2: [`ec_plain_route_put_keyed`] whose W1 pin reads `cross`.
+            fn ec_plain_route_put_crossed<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                keyed: Option<Keyed<'_>>,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+                cross: Option<&dyn crate::exec::cross_server::W1Source>,
+            ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ec_plain_route_put_acked(rt, body, limits, keyed, wire, cross, ack)
+            }
+
+            /// [`ec_plain_route_put_crossed`] under the start's `ack` (S4.32 S5 part 3: its ack mode and gate set by the
+            /// test).
+            fn ec_plain_route_put_acked<'w, St: EncodedStore>(
+                rt: &tokio::runtime::Runtime,
+                body: &[u8],
+                limits: EngineLimits,
+                keyed: Option<Keyed<'_>>,
+                wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
+                cross: Option<&dyn crate::exec::cross_server::W1Source>,
+                ack: Arc<crate::exec::bench_ack::BenchAck>,
+            ) -> (Result<px::Completed, PutFailure>, Arc<Outbox>) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -8534,7 +9790,6 @@ mod bed_rerun {
                     ))
                     .unwrap();
                 }
-                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
                 let b = BenchPut {
                     ack: Arc::clone(&ack),
                     publisher: Arc::clone(&md) as Arc<dyn BgPublish>,
@@ -8553,7 +9808,7 @@ mod bed_rerun {
                     })),
                     ev(Event::FinalValidationPermit(p)),
                 ]);
-                let r = serve_bench_keyed(
+                let r = serve_bench_crossed(
                     &mut s,
                     &*md,
                     Some(b),
@@ -8564,6 +9819,7 @@ mod bed_rerun {
                     keyed,
                     wire,
                     (0xC1, GEN),
+                    cross,
                 );
                 if r.is_ok() {
                     // a PUT answered before its publication is published by now (none under the EC layout)
@@ -9604,6 +10860,8 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            cross_server: None,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),
@@ -14244,8 +15502,9 @@ mod bed_rerun {
             /// by the harness), each small PUT a default one-sync start would hold and answer early is served two-sync
             /// (published before its answer, no held record, no background publication), counted once per PUT, with ONE
             /// ERROR, at the change, for the three PUTs; the process keeps serving. Live change: the next PUT's W1 pin
-            /// reads a change back to `two-sync` and is answered one-sync again (counted no more), and a change to
-            /// `one-sync-holders` again logs its ERROR once more and sends the next PUT to two-sync.
+            /// reads a change back to `two-sync`, which S4.32 S5 makes two-sync for bound copies as well (nv-stx5
+            /// MED-2; counted no more), and a change to `one-sync-holders` again logs its ERROR once more and sends the
+            /// next PUT to two-sync.
             #[cfg(feature = "data-path")]
             #[test]
             fn s432_s9_one_sync_holders_with_the_gate_closed_takes_two_sync_and_a_live_change_applies_to_the_next_put()
@@ -14295,25 +15554,20 @@ mod bed_rerun {
                     log.contains("protection.ack_mode") && log.contains("two-sync is used"),
                     "{log}"
                 );
-                // a live change back to the default: the next PUT is answered one-sync, before its publication
+                // a live change back to the default: S4.32 S5 (nv-stx5 MED-2) ends the q90 single-copy one-sync for
+                // bound copies, so the next PUT over them takes two-sync too, published before its answer, and the
+                // default counts nothing (a case U write keeps q90 one-sync: the PRESERVE test below)
                 let ((), log) = captured_log(|| {
                     ack.set_ack_mode(AckMode::TwoSync);
                     put();
                 });
                 assert_eq!(
                     sync.count(),
-                    3,
-                    "no synchronous publication: one-sync again"
+                    4,
+                    "S5: bound copies under two-sync are published before the answer"
                 );
-                assert_eq!(
-                    store.written.lock().unwrap().len(),
-                    1,
-                    "its one held record"
-                );
-                assert!(held.seen().is_empty(), "answered before the publication");
-                held.release();
-                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
-                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert!(store.written.lock().unwrap().is_empty(), "no held record");
+                assert!(held.seen().is_empty(), "no background publication");
                 assert_eq!(
                     ack.ack_mode_two_sync_count(),
                     3,
@@ -14325,7 +15579,7 @@ mod bed_rerun {
                     ack.set_ack_mode(AckMode::OneSyncHolders);
                     put();
                 });
-                assert_eq!(sync.count(), 4, "two-sync again");
+                assert_eq!(sync.count(), 5, "two-sync again");
                 assert_eq!(ack.ack_mode_two_sync_count(), 4);
                 assert_eq!(log.matches("ERROR").count(), 1, "{log}");
             }
@@ -16551,6 +17805,78 @@ mod bed_rerun {
                     other => panic!("not answered: {other:?}"),
                 }
                 assert_eq!(put.state(), PutState::Committed);
+            }
+
+            /// S4.32 S5 part 3 (item 1, nv-stx5's slice G MED): a BOUND write (C3/D2) re-reads its bucket's versioning
+            /// at COMMIT time, from the permit view its guards are decided in, never from the W1 view's held state.
+            /// - DENY: the W1 view held the bucket unversioned (G's W1 decision lets it keep one-sync: gate open, 3
+            ///   holders, at policy, `versioned` false) but the permit view at commit reads Enabled (and Suspended):
+            ///   `Early::BoundVersioned`, nothing answered and nothing prepared, so the PUT takes two-sync; the reason
+            ///   is counted apart.
+            /// - ALLOW: unversioned at both reads: the bound write keeps G's one-sync path (answered early).
+            /// - PRESERVE: an UNBOUND write into the Enabled bucket keeps S6.24's one-sync answer.
+            #[test]
+            fn s432_s5_a_bound_write_rereads_versioning_at_commit() {
+                use crate::exec::bench_ack::{AckModeEffect, ack_mode_effect};
+                use nv_stx_metadata::catalog::AckMode;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                // the stale W1 view: G's decision at W1 (unversioned as held) keeps the write's own one-sync decision
+                assert_eq!(
+                    ack_mode_effect(AckMode::OneSyncHolders, false, true, false, 3, false, true),
+                    AckModeEffect::Unchanged,
+                    "harness: W1 alone would allow one-sync"
+                );
+                let stand_ins = bed_view::fixture();
+                let run = |state: Versioning, bound: bool| {
+                    let reads = ExecReads::new(
+                        bed_view::store_versioned(BucketState::Active, state as i32),
+                        &stand_ins,
+                    );
+                    let mut fx = Fx::std();
+                    let store = MemStore::default();
+                    let mut put = open(&mut fx, &store, 3);
+                    send(&fx, &mut put, b"abc");
+                    put.set_bound_copies(bound);
+                    assert!(put.early_eligible(), "harness: {state:?} eligible");
+                    let early = bed_view::block(put.permit_early(
+                        &fx.s,
+                        &reads,
+                        lb_service().admission,
+                        &permit_abc(),
+                        audit_ok(),
+                        fx.at(3),
+                    ));
+                    (early, put.state())
+                };
+                for state in [Versioning::Enabled, Versioning::Suspended] {
+                    let (early, st) = run(state, true);
+                    assert!(
+                        matches!(early, Early::BoundVersioned),
+                        "{state:?} at commit: two-sync, {early:?}"
+                    );
+                    assert_ne!(st, PutState::Committed, "{state:?}: nothing answered");
+                }
+                let (early, st) = run(Versioning::Unversioned, true);
+                assert!(
+                    matches!(early, Early::Acked(..)),
+                    "unversioned at both: G's one-sync path, {early:?}"
+                );
+                assert_eq!(st, PutState::Committed);
+                let (early, _) = run(Versioning::Enabled, false);
+                assert!(
+                    matches!(early, Early::Acked(..)),
+                    "an unbound write keeps S6.24's one-sync: {early:?}"
+                );
+                // counted as its own reason, apart from G's W1 Versioned count
+                let ack = crate::exec::bench_ack::BenchAck::default();
+                ack.bound_versioned_at_commit();
+                assert_eq!(
+                    (
+                        ack.bound_versioned_at_commit_count(),
+                        ack.versioned_holders_two_sync_count()
+                    ),
+                    (1, 0)
+                );
             }
 
             /// S6.22 slice A, DENY (XO): a PUT whose permit view took no TSO of its own is refused retryable

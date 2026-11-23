@@ -1,6 +1,7 @@
-//! S4.12 slice 1: [`ParityMatrix::cauchy`], the matrix of the provisional coding scheme 0x8001 (OD-PF-14 provisional),
-//! against the independent golden vectors. The oracle is the fixture's `coefficients` lines, written by
-//! `tools/fixture-ref/cp012_ref.py` (`cauchy_example`, carry-less GF arithmetic), which shares no code with this crate.
+//! S4.12 slice 1: [`ParityMatrix::cauchy`], the matrix of coding scheme 0x8001 v1 (registered, SEAM-04 owner ruling
+//! 21 Nov; its own 4+2 KAT is `ct_pf_ec_8001_kat.rs`), against the independent golden vectors. The oracle is the
+//! fixture's `coefficients` lines, written by `tools/fixture-ref/cp012_ref.py` (`cauchy_example`, carry-less GF
+//! arithmetic), which shares no code with this crate.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_cp_012_ec::{

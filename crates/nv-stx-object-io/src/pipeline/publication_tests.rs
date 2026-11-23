@@ -114,6 +114,9 @@ pub(crate) struct Store {
     /// S6.25 item 1(b): how many times each key was read inside a transaction (every read path: `get`,
     /// `get_for_update`, `get_many`, the fenced reads), for the "read once per attempt" oracle.
     pub(crate) reads_of: BTreeMap<Vec<u8>, usize>,
+    /// S4.9 slice 1 (XO review): reads inside a transaction by key family, the same paths as `reads_of` plus each
+    /// `record_pins_locked` scan (counted once under RecordPin `0x23`), for the "no pin read" oracle.
+    pub(crate) reads_by_family: BTreeMap<u8, usize>,
     /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
     pub(crate) membership: Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
     /// S6.29-P4b: for each `cluster_membership_for_update`, the keys its transaction held locked when it ran.
@@ -288,6 +291,7 @@ impl MemTxn {
         let kb = k.encode(&self.scope)?;
         let mut s = self.store.lock().unwrap();
         *s.reads_of.entry(kb.clone()).or_default() += 1;
+        *s.reads_by_family.entry(R::FAMILY).or_default() += 1;
         match s.rows.get(&kb) {
             None => Ok(None),
             Some((b, rev)) => Ok(Some(Versioned {
@@ -371,6 +375,39 @@ impl GuardedTxn for MemTxn {
                     R::Key::decode_under(&self.scope, k)?,
                     Versioned {
                         record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    },
+                ))
+            })
+            .collect()
+    }
+    /// (S4.9 slice 1) As CP-019: the record's own RecordPin prefix, committed rows only (the latest state this double
+    /// has), bounded by the trait's limit rule.
+    async fn record_pins_locked(
+        &mut self,
+        record: nv_stx_types::id::RecordId,
+        limit: u32,
+    ) -> Result<
+        nv_stx_metadata::authority::ScanRows<nv_stx_metadata::records::record_directory::RecordPin>,
+        NvStxError,
+    > {
+        use nv_stx_metadata::authority::{RecordPinKey, ScanKey};
+        nv_stx_metadata::authority::check_record_pin_limit(limit)?;
+        let r = nv_stx_metadata::authority::record_pin_range(&self.scope, record)?;
+        let mut s = self.store.lock().unwrap();
+        *s.reads_by_family
+            .entry(nv_stx_metadata::authority::FAMILY_RECORD_PIN)
+            .or_default() += 1;
+        s.rows
+            .range(r.start..r.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (body, revision))| {
+                Ok((
+                    RecordPinKey::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: <nv_stx_metadata::records::record_directory::RecordPin as Record>::decode_body(
+                            body, 1,
+                        )?,
                         revision: *revision,
                     },
                 ))
@@ -486,6 +523,25 @@ impl GuardedTxn for MemTxn {
                 let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
                 self.held.push((k, holder));
                 Ok(())
+            }
+            // (S4.9 slice 1) as CP-019: the record's entry, found through its RecordOwner 0x2B row, is present,
+            // `Protected` and at the expected live generation (`record_pins::record_live`), else MD_CONFLICT
+            Guard::RecordLive {
+                record,
+                live_generation,
+            } => {
+                let owner = self.read::<RecordOwner>(&RecordOwnerKey { record })?;
+                let entry = match owner {
+                    Some(o) => self
+                        .read::<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>(
+                        &nv_stx_metadata::record_pins::record_entry_key(&o.record, record)?,
+                    )?,
+                    None => None,
+                };
+                nv_stx_metadata::record_pins::record_live(
+                    entry.as_ref().map(|e| &e.record),
+                    live_generation,
+                )
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
         }
@@ -2996,6 +3052,7 @@ fn job_row() -> nv_stx_metadata::records::job::Job {
         output_generation: Vec::new(),
         binding_id: Vec::new(),
         binding_generation: 0,
+        delete_cursor: Vec::new(),
     }
 }
 
@@ -3743,6 +3800,8 @@ fn active_grant() -> DestinationGrant {
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        source_bucket: Vec::new(),
+        grantee: Vec::new(),
     }
 }
 

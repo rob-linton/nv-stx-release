@@ -3089,6 +3089,7 @@ dependencies = [
  "nv-stx-billing",
  "nv-stx-config",
  "nv-stx-cp-005-backup",
+ "nv-stx-cp-009-dedup",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-013-placement",

@@ -8,14 +8,18 @@
 //!
 //! - [`ProviderOwnedKey::encode`] answers only under a `ProviderOwnedRecords` scope whose table row lists the family:
 //!   the key must validate against the registry (INV-MD-06), be administrative under the scope's own tenant header,
-//!   name the record's family, and its `namespace_id` component must be the scope's own namespace (B3). Every other
-//!   key is `MD_SCOPE_VIOLATION`, before the store is asked.
+//!   name the record's family, and its `namespace_id` component must be the scope's own namespace (B3). (S4.20 P3
+//!   prerequisite) A family whose tuple names no namespace is scoped by the registry ([`owned_key_scope`]): a tenant
+//!   one's key under the scope's own tenant header, a system one's (SEAM-25 §3.24 `scope = "system"`) under the system
+//!   header `01 20 00`. Every other key is `MD_SCOPE_VIOLATION`, before the store is asked.
 //! - The value header the store writes is its own (owner = the scope's tenant, namespace zero, as every tenant
-//!   administrative value; INV-MD-05), with `SCHEMA_ID` and `schema_version` 1.
+//!   administrative value; all-zero for a system-scope family's; INV-MD-05), with `SCHEMA_ID` and `schema_version` 1.
 
 use nv_stx_errors::{NvStxError, md};
 
-use crate::authority::{MdError, MetadataScope, Record, RecordKey, ScopePurpose};
+use crate::authority::{
+    MdError, MetadataScope, OwnedKeyScope, Record, RecordKey, ScopePurpose, owned_key_scope,
+};
 use crate::families::{tuple_id, validate_key};
 use crate::key::{AdminScope, DomainClass};
 
@@ -56,13 +60,21 @@ impl<const FAMILY: u8> RecordKey for ProviderOwnedKey<FAMILY> {
         }
         // SEAM-03 INV-MD-06: the bytes are parsed against the registry, never ad hoc
         let (h, f) = validate_key(&self.key)?;
-        let own_header = h.domain == DomainClass::Administrative
-            && h.admin_scope == Some(AdminScope::Tenant(*tenant.as_bytes()))
-            && h.family == FAMILY
-            && f.tag == FAMILY;
-        // SEAM-03 INV-MD-02: (nv-stx5's B3) the row's namespace is the scope's own, never another of the tenant's
-        let own_namespace = tuple_id(&self.key, "namespace_id")? == Some(*namespace.as_bytes());
-        if !own_header || !own_namespace {
+        let own_family =
+            h.domain == DomainClass::Administrative && h.family == FAMILY && f.tag == FAMILY;
+        let own_tenant = h.admin_scope == Some(AdminScope::Tenant(*tenant.as_bytes()));
+        // SEAM-03 INV-MD-02: (nv-stx5's B3) the row's namespace is the scope's own, never another of the tenant's;
+        // (S4.20 P3 prerequisite) a tenant-scope family's row is under the scope's own tenant, a system-scope family's
+        // under the system header, as the registry scopes the family
+        let own_scope = match owned_key_scope(FAMILY) {
+            Some(OwnedKeyScope::Namespace(_)) => {
+                own_tenant && tuple_id(&self.key, "namespace_id")? == Some(*namespace.as_bytes())
+            }
+            Some(OwnedKeyScope::Tenant) => own_tenant,
+            Some(OwnedKeyScope::System) => h.admin_scope == Some(AdminScope::System),
+            None => false,
+        };
+        if !own_family || !own_scope {
             return Err(violation());
         }
         Ok(self.key.clone())

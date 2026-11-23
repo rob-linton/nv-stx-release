@@ -17,7 +17,7 @@
   "properties": {
     "schema": { "const": "nv-stx.workspace.build-record.v1" },
     "artifact": { "type": "string", "description": "Binary or example name (e.g. nv-stx-agent, nv-stx-helper, card-guard)" },
-    "artifact_kind": { "enum": ["bin", "example"], "description": "SEAM-01 0.6 (INV-WS-50): `bin` when absent (records written before 0.6); `example` for test tooling built with `dist --example`, never a product artifact, never packaged (SEAM-19) and never compared with a `bin` record" },
+    "artifact_kind": { "enum": ["bin", "example", "cdylib"], "description": "SEAM-01 0.6 (INV-WS-50): `bin` when absent (records written before 0.6); `example` for test tooling built with `dist --example`, never a product artifact, never packaged (SEAM-19) and never compared with a `bin` record; `cdylib` for an in-process provider library built with `dist --cdylib` from a `link-mode = \"cdylib\"` crate (SEAM-19 packages it as a native-dependency)" },
     "package": { "type": "string" },
     "version": { "type": "string" },
     "artifact_class": { "enum": ["card", "ws"], "description": "SEAM-01 §3.2 runs-on class the artifact was built for; `card` means a node in either deployment profile" },

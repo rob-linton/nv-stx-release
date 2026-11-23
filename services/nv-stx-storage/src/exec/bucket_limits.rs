@@ -93,6 +93,7 @@ mod tests {
     fn target(doc: &[u8]) -> px::BucketTarget {
         px::BucketTarget {
             object_lock_enabled: false,
+            grant_delete: false,
             op: px::BUCKET_OP_PUT_LIMITS,
             name: Vec::new(),
             bucket: vec![0x66; 16],
@@ -100,6 +101,8 @@ mod tests {
             release_digest: Vec::new(),
             grant_id: Vec::new(),
             expected_generation: 0,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }
     }
 

@@ -344,9 +344,10 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     // 2026) and the tenant user's create; (S5.8 slice 3, nv-stx7 SEAM-14 ruling 19 Nov: super-admin ⊇ infra-admin for
     // §3.9-row areas) and the ingress-group read and (XO ruling 19 Nov, standing rule (a)) write; (SEAM-06 §3.15.5,
     // nv-stx7's ruling of 20 November 2026) and the time policy's read and change; (S3.6 slice 3, nv-stx7's ruling Q2)
-    // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S3.6 slice 1a, nv-stx7's
-    // ruling of 19 November 2026, condition 1) and the tenant create; and (S3.6 slice 1b, the XO's ruling of 19
-    // November 2026, option (b)) the namespace create in a tenant: exactly these fifteen
+    // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S4.20 P3, SEAM-25 §3.25)
+    // and a namespace's invoice draft, read and finalize; (S3.6 slice 1a, nv-stx7's ruling of 19 November 2026,
+    // condition 1) and the tenant create; and (S3.6 slice 1b, the XO's ruling of 19 November 2026, option (b)) the
+    // namespace create in a tenant: exactly these eighteen
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const GET: &str = "mgmt:tenants.get";
     const LIST: &str = "mgmt:tenants.list";
@@ -355,6 +356,9 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const USERS: &str = "mgmt:tenants.users.create";
     const KEYS: &str = "mgmt:tenants.users.s3_credentials.create";
     const REVOKE: &str = "mgmt:tenants.users.s3_credentials.revoke";
+    const INVOICE_CREATE: &str = "mgmt:tenants.billing.invoices.create";
+    const INVOICE_GET: &str = "mgmt:tenants.billing.invoices.get";
+    const INVOICE_FINALIZE: &str = "mgmt:tenants.billing.invoices.finalize";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
@@ -377,6 +381,9 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             USERS,
             KEYS,
             REVOKE,
+            INVOICE_CREATE,
+            INVOICE_GET,
+            INVOICE_FINALIZE,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -407,6 +414,9 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             USERS,
             KEYS,
             REVOKE,
+            INVOICE_CREATE,
+            INVOICE_GET,
+            INVOICE_FINALIZE,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -952,6 +962,177 @@ fn s36r_the_revoke_action_is_the_registry_operation_and_only_super_admin_holds_i
         !nv_stx_auth::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&want.as_str()),
         "the system root's implicit set does not hold it"
     );
+}
+
+/// (S4.20 P3; SEAM-25 §3.17 and §3.25) The three invoice actions, `mgmt:tenants.billing.invoices.{create,get,finalize}`,
+/// are `mgmt:` + the operation names SEAM-17's route registry gives `POST /v1/tenants/{tenant_id}/billing/invoices`, `GET
+/// .../billing/invoices/{invoice_id}` and `POST .../billing/invoices/{invoice_id}/finalize` (read from the registry file,
+/// never copied from the catalogue), in both catalogue files with the S3 key revoke's fields, held by
+/// `system.super-admin` alone and outside the system root's implicit set. ALLOW: a system-home principal with an Active
+/// System-scope `system.super-admin` binding is allowed each through `rbac::system_permission`, on that binding. DENY:
+/// the same principal with a `system.read-only` or `system.infrastructure-admin` binding, or with none (the system root
+/// included), is `NotPermitted`; a tenant-home principal (its tenant's root) holding the super-admin binding is
+/// `SystemOnly` (INV-AUZ-17).
+#[test]
+fn s420p3_the_invoice_actions_are_the_registry_operations_and_only_super_admin_holds_them() {
+    use nv_stx_auth::rbac::{
+        Denied, Grounds, HeldBinding, Permission, ResourceScope, system_permission,
+    };
+    use nv_stx_types::id::{PrincipalId, RoleBindingId, TenantId};
+    use nv_stx_types::principal::PrincipalHome;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let routes = registry["routes"].as_array().unwrap();
+    let actions = load("actions.v1.json");
+    let rows = actions["actions"].as_array().unwrap();
+    let roles = load("roles-builtin.v1.json");
+    let mut revoke = rows
+        .iter()
+        .find(|r| r["id"] == catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE)
+        .unwrap()
+        .clone();
+    revoke.as_object_mut().unwrap().remove("id");
+    let revoke_rust =
+        catalogue::action(catalogue::ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE).unwrap();
+    let principal = PrincipalId::from_bytes([0x5C; 16]).unwrap();
+    let tenant = TenantId::from_bytes([0x62; 16]).unwrap();
+    let bind = |n: u8, role: [u8; 16]| HeldBinding {
+        binding: RoleBindingId::from_bytes([n; 16]).unwrap(),
+        principal,
+        role: RoleId::from_bytes(role).unwrap(),
+        scope: ResourceScope::System,
+        conditions: Vec::new(),
+        active: true,
+        not_after_ns: None,
+    };
+    let super_admin = bind(0x71, catalogue::ROLE_SYSTEM_SUPER_ADMIN);
+    let read_only = bind(0x72, catalogue::ROLE_SYSTEM_READ_ONLY);
+    let infra = bind(0x73, catalogue::ROLE_SYSTEM_INFRASTRUCTURE_ADMIN);
+    for (method, path, constant) in [
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/invoices",
+            catalogue::ACTION_TENANTS_BILLING_INVOICES_CREATE,
+        ),
+        (
+            "GET",
+            "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}",
+            catalogue::ACTION_TENANTS_BILLING_INVOICES_GET,
+        ),
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize",
+            catalogue::ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
+        ),
+    ] {
+        let row = routes
+            .iter()
+            .find(|r| r["method"] == method && r["path_template"] == path)
+            .expect("the route is in the registry");
+        let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+        assert_eq!(constant, want);
+        assert_eq!(row["action"]["fixed"], want.as_str());
+        let rust = catalogue::action(&want).expect("in the Rust catalogue");
+        assert_eq!(
+            (
+                rust.scope_kind,
+                rust.system_only,
+                rust.requires_reason,
+                rust.min_assurance,
+                rust.separation_of_duties,
+                rust.data_access
+            ),
+            (
+                revoke_rust.scope_kind,
+                revoke_rust.system_only,
+                revoke_rust.requires_reason,
+                revoke_rust.min_assurance,
+                revoke_rust.separation_of_duties,
+                revoke_rust.data_access
+            ),
+            "{want}"
+        );
+        let mut j = rows
+            .iter()
+            .find(|r| r["id"] == want.as_str())
+            .expect("in actions.v1.json")
+            .clone();
+        j.as_object_mut().unwrap().remove("id");
+        assert_eq!(j, revoke, "{want}: every field but the id is the revoke's");
+        let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+            .iter()
+            .filter(|r| r.allows(&want))
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(holders, ["system.super-admin"], "{want}");
+        let json_holders: Vec<&str> = roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|x| x == want.as_str())
+            })
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(json_holders, ["system.super-admin"], "{want}");
+        assert!(
+            !nv_stx_auth::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&want.as_str()),
+            "{want}: the system root's implicit set does not hold it"
+        );
+        let action: ActionId = want.parse().unwrap();
+        // ALLOW: the super administrator, on its binding
+        assert_eq!(
+            system_permission(
+                principal,
+                PrincipalHome::System,
+                false,
+                &action,
+                std::slice::from_ref(&super_admin),
+                0
+            ),
+            Permission::Allow(Grounds::Binding(super_admin.binding)),
+            "{want}: super-admin is allowed"
+        );
+        // DENY: system.read-only, system.infrastructure-admin, no binding (the system root included)
+        for (label, held) in [
+            ("system.read-only", vec![read_only.clone()]),
+            ("system.infrastructure-admin", vec![infra.clone()]),
+            ("no binding", Vec::new()),
+        ] {
+            for system_root in [false, true] {
+                assert_eq!(
+                    system_permission(
+                        principal,
+                        PrincipalHome::System,
+                        system_root,
+                        &action,
+                        &held,
+                        0
+                    ),
+                    Permission::Deny(Denied::NotPermitted),
+                    "{want}: {label} is refused (root {system_root})"
+                );
+            }
+        }
+        // DENY: a tenant-home principal, its tenant's root, even holding the super-admin binding
+        assert_eq!(
+            system_permission(
+                principal,
+                PrincipalHome::Tenant(tenant),
+                true,
+                &action,
+                std::slice::from_ref(&super_admin),
+                0
+            ),
+            Permission::Deny(Denied::SystemOnly),
+            "{want}: a tenant-home principal is refused"
+        );
+    }
 }
 
 /// (S4.22 task 2 slices 2-3) the namespace metrics read, `mgmt:` + the SEAM-17 operation of `GET

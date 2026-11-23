@@ -1,0 +1,141 @@
+# S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 8 of 11: second bucket. CT-AUZ-34 (SEAM-14 INV-AUZ-36). The set,
+# its bed and its gaps: ../cp008-single-put/README.md. Format: tests/scenarios/src/scenario/mod.rs.
+#
+# What it shows (the deny half): a CP-008 binding whose destination grant covers only its own bucket writes its
+# summary there and NOTHING into a second bucket of the same namespace: without a DestinationGrant for that bucket
+# there is no way for the job to write into it (the job names only its binding's grant, and the sink checks the grant
+# covers the output's bucket in every publication: services/nv-stx-storage/src/exec/derived.rs module docs,
+# "Authority"). The paired positive is the same job's summary in its own bucket.
+#
+# NOT_AVAILABLE (product, README "Gaps" P2; SEAM-16 broker and sink with SEAM-14's DestinationGrant and CP-019's binding
+# create, a seam-owner question): the allow half, "with a DestinationGrant for the second bucket the output is written
+# there". SEAM-14 (INV-AUZ-36, CT-AUZ-34) and SEAM-16 (the DestinationGrant row: "write derived output into another
+# bucket of the same namespace", [ARCH] MKT §4 L151) allow it, but main refuses it at two places:
+# - the binding create checks the output grant against the BINDING's own bucket: `output_grant(txn, bucket, ...)` with
+#   the chain's bucket, so a grant for another bucket is `GrantDenied::OtherBucket`, MGT_FIELD_INVALID (422)
+#   (providers/cp-019-tikv-metadata/src/plugin_binding.rs, `output_grant` and its call in the create; module docs
+#   "Output grant": "for another bucket ... is MGT_FIELD_INVALID");
+# - the sink publishes every output "as a new object in the source object's bucket under .nvstx-derived/"
+#   (services/nv-stx-storage/src/exec/derived.rs module docs, first paragraph).
+# The allow-half steps are kept below, commented out, exactly as they would run once both places take a grant for a
+# second bucket (they need actor `src2` on a second fresh source bucket and {dst_grant}, the grant minted on bucket D
+# for the CP-008 release). Run today, they would stop at `bind-cp008-to-dst` as ProductFailure (422), which is why
+# they are not active: the gap is recorded here and in the README, not as a failed run.
+#
+# NEEDS: as cp008-single-put for the source bucket (actor src: a FRESH bucket, its own destination grant
+# {destination_grant}); actor dst: a second bucket D of the same namespace, owned by the same principal, with no
+# grant for the CP-008 release.
+#
+# Vars (--var): tenant_id, namespace_id, bucket_id (the source bucket), cp008_release, destination_grant (32 hex, for
+# the source bucket).
+#
+# Run: nv-stx-scenarios scenario run <this file> --actor src=<ip:port>,<sni>,<0600 creds>,<source bucket>
+#      --actor dst=<ip:port>,<sni>,<0600 creds>,<bucket D> --ca <ca.pem> --mgmt-actor src=<https://host[:port]>,<0600 token>
+#      --probes <probes.toml> --var ... --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "cp008-second-bucket"
+seed    = 20261130
+purpose = "A CP-008 job whose destination grant covers only its own bucket writes its summary there and nothing into a second bucket of the namespace (CT-AUZ-34 deny half; the allow half with a grant for the second bucket is refused by main at binding create)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "src"
+
+[[actor]]
+name = "dst"
+
+[[step]]
+actor           = "src"
+id              = "install-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant_id}/plugin-installations"
+idempotency_key = "s39-cp008-2b-install-{bucket_id}"
+body            = { release_digest = "{cp008_release}", allowed_hooks = ["object.committed"], automatic_bucket_activation = false }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation_id = "/installation_id" }
+
+# 1. The binding's grant covers the source bucket only.
+[[step]]
+actor           = "src"
+id              = "bind-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings"
+idempotency_key = "s39-cp008-2b-bind-{bucket_id}"
+body            = { installation_id = "{installation_id}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }], output = { destination_grant = "{destination_grant}" } }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding_id = "/binding_id" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-008 binding not active or its release not installed on the node" }
+
+[[step]]
+actor  = "src"
+id     = "put-source"
+op     = "put"
+key    = "scenarios/ext/cp008-second-bucket/src-1"
+size   = 65536
+expect = { status = 200 }
+
+[[step]]
+actor = "src"
+op    = "wait"
+ms    = 15000
+
+# 2. ALLOW (paired positive): the summary in the granted bucket.
+[[step]]
+actor  = "src"
+id     = "get-summary-own-bucket"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-second-bucket/src-1/v1.summary.json"
+expect = { status = 200 }
+
+# 3. DENY: no DestinationGrant for bucket D, so nothing of the job is in D (the same output key, read in D).
+[[step]]
+actor    = "dst"
+id       = "get-summary-second-bucket"
+op       = "get"
+key      = ".nvstx-derived/cp-008/scenarios/ext/cp008-second-bucket/src-1/v1.summary.json"
+expect   = { status = 404 }
+negative = { paired_positive = "get-summary-own-bucket", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+[[step]]
+actor = "src"
+id    = "delete-source"
+op    = "delete"
+key   = "scenarios/ext/cp008-second-bucket/src-1"
+
+# NOT_AVAILABLE: the allow half (see the header). Activate once a binding may name a grant for another bucket of its
+# namespace and the sink publishes into the grant's bucket; add `[[actor]] name = "src2"` (a second fresh source bucket,
+# {bucket2_id}) and the vars bucket2_id and dst_grant (32 hex, minted on bucket D for the CP-008 release).
+#
+# [[step]]
+# actor           = "src2"
+# id              = "bind-cp008-to-dst"
+# op              = "mgmt"
+# method          = "POST"
+# path            = "/v1/namespaces/{namespace_id}/buckets/{bucket2_id}/plugin-bindings"
+# idempotency_key = "s39-cp008-2b-bind-dst-{bucket2_id}"
+# body            = { installation_id = "{installation_id}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }], output = { destination_grant = "{dst_grant}" } }
+# expect          = { status = 201, json = { "/generation" = "1" } }
+#
+# [[step]]
+# actor  = "src2"
+# id     = "put-source-2"
+# op     = "put"
+# key    = "scenarios/ext/cp008-second-bucket/src-2"
+# size   = 65536
+#
+# [[step]]
+# actor = "src2"
+# op    = "wait"
+# ms    = 15000
+#
+# [[step]]
+# actor  = "dst"
+# id     = "get-summary-granted-second-bucket"
+# op     = "get"
+# key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-second-bucket/src-2/v1.summary.json"
+# expect = { status = 200 }

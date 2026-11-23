@@ -427,3 +427,154 @@ fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
     drop(again);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// One request from throttle source `source`, answered by `respond_from` over an in-memory stream under the connection
+/// deadline `deadline`: the status, the response head, and the body, a problem document's per-request `request_id`
+/// removed (so every other byte is compared).
+async fn answer_by(
+    console: &std::sync::Arc<crate::api::Console>,
+    source: &[u8],
+    deadline: Instant,
+    req: String,
+) -> (u16, String, serde_json::Value) {
+    let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+    client.write_all(req.as_bytes()).await.unwrap();
+    crate::api::respond_from(&mut server, source.to_vec(), console, deadline).await;
+    drop(server);
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let status = text[9..12].parse().unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    if status >= 400
+        && let Some(o) = body.as_object_mut()
+    {
+        assert!(o.remove("request_id").is_some(), "{text}");
+    }
+    (status, head.to_owned(), body)
+}
+
+/// CT-AUZ-04 deadline follow-up, at the console's sign-in route (nv-stx7 items 2 and 4; XO). DENY: a sign-in whose
+/// permit deadline (`PERMIT_DEADLINE_MARGIN` before the connection's own deadline) has passed is answered, not dropped:
+/// the one 503 `AUZ_DEPENDENCY_UNAVAILABLE` problem (retry `backoff`), the same status, head and body but for its
+/// `request_id` for the right password, a wrong one, an unknown name, two names that cannot exist and a name in
+/// throttle backoff, with no hash computed and no sign-in refusal recorded on C1 (from a fresh source, where any
+/// refusal would open a window and write a record). The deadline is the server's argument only: client headers naming
+/// a deadline or a timeout change nothing. ALLOW: with the deadline a connection gets in production (accept +
+/// `REQUEST_DEADLINE`) the route answers its verify results, 201 and 401 `AUZ_LOGIN_FAILED`, and the throttle saw none
+/// of the refusals: from the fresh source the 5th wrong password is still a 401 and only the 6th a 429.
+#[test]
+fn a_sign_in_past_its_permit_deadline_is_one_503_for_every_name_and_password() {
+    const LOCKED: &[u8] = b"src-locked";
+    const FRESH: &[u8] = b"src-fresh";
+    let d = scratch("signin-deadline");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (console, _cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let ok = || Instant::now() + crate::api::REQUEST_DEADLINE;
+        // 5 failures from LOCKED put "locked-out" in backoff (its pair window)
+        for _ in 0..5 {
+            let (st, _, body) = answer_by(
+                &console,
+                LOCKED,
+                ok(),
+                login("locked-out", "not the password"),
+            )
+            .await;
+            assert_eq!(
+                (st, body["detail_code"].as_str()),
+                (401, Some("AUZ_LOGIN_FAILED"))
+            );
+        }
+        let (st, _, _) = answer_by(&console, LOCKED, ok(), login("locked-out", PASSWORD)).await;
+        assert_eq!(st, 429);
+        let c1 = |kind: &str| {
+            console
+                .store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .count()
+        };
+        // refusals are written beside their answer: let LOCKED's two records land before counting
+        let _ = wait_for(&console, "mgt.session.login_failed", 1).await;
+        let _ = wait_for(&console, "mgt.session.login_throttled", 1).await;
+        let recorded = (
+            c1("mgt.session.login_failed"),
+            c1("mgt.session.login_throttled"),
+        );
+        let computed = console.hash_computed();
+        // the connection's deadline is the margin away: its permit deadline is now, passed by the time it is read
+        let late = Instant::now() + nv_stx_auth::local::PERMIT_DEADLINE_MARGIN;
+        let header = |req: String| {
+            req.replacen(
+                "host: localhost\r\n",
+                "host: localhost\r\nx-nv-stx-deadline-ms: 600000\r\nrequest-timeout: 600\r\n",
+                1,
+            )
+        };
+        let cases = [
+            (FRESH, login("root-admin", PASSWORD)),
+            (FRESH, login("root-admin", "not the password")),
+            (FRESH, login("nobody-here", PASSWORD)),
+            (FRESH, login("not a valid name!", PASSWORD)),
+            (FRESH, login("", PASSWORD)),
+            (FRESH, header(login("root-admin", PASSWORD))),
+            (LOCKED, login("locked-out", PASSWORD)),
+        ];
+        let mut answers = Vec::new();
+        for (source, req) in cases {
+            answers.push(answer_by(&console, source, late, req).await);
+        }
+        let (st, _, first) = &answers[0];
+        assert_eq!(*st, 503, "{first}");
+        assert_eq!(first["detail_code"], "AUZ_DEPENDENCY_UNAVAILABLE");
+        assert_eq!(first["retry"]["class"], "backoff", "{first}");
+        for (i, a) in answers.iter().enumerate() {
+            assert_eq!(a, &answers[0], "case {i}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(console.hash_computed(), computed, "a refusal computed");
+        assert_eq!(
+            (
+                c1("mgt.session.login_failed"),
+                c1("mgt.session.login_throttled")
+            ),
+            recorded,
+            "a refusal was recorded as a sign-in refusal"
+        );
+        // ALLOW: within the deadline the route answers its verify results (the 201 from a third source, so its success
+        // resets no window of FRESH's)
+        let (st, _, body) =
+            answer_by(&console, b"src-other", ok(), login("root-admin", PASSWORD)).await;
+        assert_eq!(st, 201, "{body}");
+        // the throttle saw none of FRESH's refusals: 5 wrong passwords still verify, the 6th attempt backs off
+        for i in 1..=5 {
+            let (st, _, body) = answer_by(
+                &console,
+                FRESH,
+                ok(),
+                login("root-admin", "not the password"),
+            )
+            .await;
+            assert_eq!(
+                (st, body["detail_code"].as_str()),
+                (401, Some("AUZ_LOGIN_FAILED")),
+                "failure {i}"
+            );
+        }
+        let (st, _, body) = answer_by(&console, FRESH, ok(), login("root-admin", PASSWORD)).await;
+        assert_eq!(
+            (st, body["detail_code"].as_str()),
+            (429, Some("AUZ_RATE_LIMITED"))
+        );
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}

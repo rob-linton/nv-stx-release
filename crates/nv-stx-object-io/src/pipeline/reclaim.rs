@@ -62,8 +62,8 @@ use nv_stx_metadata::authority::{
     BACKUP_KIND_STATE, BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, MAX_SCAN_READ,
     ManifestPageKey, MarkerPut, MetadataAuthority, MetadataScope, MultipartPartKey,
     MultipartUploadKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose,
-    ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, RecordPinKey,
+    ScopePurpose, ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::backup_state::{BackupState, KIND_FULL};
@@ -79,7 +79,7 @@ use nv_stx_metadata::records::publication::{
     PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    ManifestPageBody, PinKind, ProtectionState, RecordDirectoryEntry, RecordOwner,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -140,6 +140,9 @@ pub struct DeadSegment {
 /// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): and, where storage can run more than one storage node, the
 /// hook ([`RemoteWindows`]) through which every upload-level retire asks whether another node may hold an answered,
 /// unpublished one-sync write of the bucket (a Complete whose pinned ASSEMBLY no metadata names yet).
+///
+/// S4.32 S6r part 2 (M1, XO MAJOR of 23 November 2026): and the records this node's C4 peer target holds staged for
+/// another node ([`StagePins`]): the sweep never takes a pinned record's copy, as an orphan or as a moved copy.
 #[derive(Debug, Default)]
 pub struct LiveLeases {
     held: Mutex<HashMap<[u8; 16], usize>>,
@@ -147,6 +150,137 @@ pub struct LiveLeases {
     restores: Mutex<HashMap<[u8; 16], std::time::Instant>>,
     completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
     remote: std::sync::OnceLock<std::sync::Arc<dyn RemoteWindows>>,
+    pins: StagePins,
+}
+
+/// S4.32 S6r part 2 (M1, XO MAJOR of 23 November 2026): the records a C4 peer stage on this node holds for its
+/// coordinator, from before the stage writes them until the coordinator abandons the stage or the pin's time ends
+/// (a backstop far above any unit deadline). A re-protect stage writes a copy of a record whose row already exists and
+/// does not name it yet: to the sweep that copy is *moved* (and an earlier abandoned attempt's sighting of the same
+/// record and segment can make it due at once), so without the pin it could be unlinked between the stage and the
+/// coordinator's CAS, and the row would then name a copy that is gone. The sweep checks the pin under the row lock, in
+/// the plan and again in the apply, before any unlink (`apply_sweep`); the coordinator's commit-time probe (C4
+/// `StageStatus`, answered `Durable` only while the pin holds) runs under its own lock of the same row.
+///
+/// In memory only, like the staging leases: after a restart no pin exists, and no stage either (a coordinator's probe
+/// then finds none and commits nothing). A clone is a handle to the same set.
+#[derive(Clone, Debug, Default)]
+pub struct StagePins {
+    inner: std::sync::Arc<Mutex<PinSet>>,
+}
+
+#[derive(Debug, Default)]
+struct PinSet {
+    next: u64,
+    /// Each pinned record's pins: (pin, held until).
+    by_record: HashMap<[u8; 16], Vec<(u64, std::time::Instant)>>,
+}
+
+/// One stage's pin over its records ([`StagePins::pin`]); dropping it releases them.
+#[derive(Debug)]
+pub struct RecordPin {
+    pins: StagePins,
+    id: u64,
+    records: Vec<[u8; 16]>,
+    until: std::time::Instant,
+}
+
+impl StagePins {
+    /// Pins `records` for `ttl` from now, until the returned pin drops or the time ends.
+    pub fn pin(&self, records: &[RecordId], ttl: std::time::Duration) -> RecordPin {
+        let until = std::time::Instant::now() + ttl;
+        let records: Vec<[u8; 16]> = records.iter().map(|r| *r.as_bytes()).collect();
+        let mut set = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = set.next;
+        set.next = set.next.wrapping_add(1);
+        for r in &records {
+            set.by_record.entry(*r).or_default().push((id, until));
+        }
+        RecordPin {
+            pins: self.clone(),
+            id,
+            records,
+            until,
+        }
+    }
+
+    /// Whether a pin whose time has not ended holds `record`. A poisoned set answers `true`: fail closed, nothing is
+    /// reclaimed.
+    #[must_use]
+    pub fn is_pinned(&self, record: RecordId) -> bool {
+        let now = std::time::Instant::now();
+        self.inner.lock().map_or(true, |set| {
+            set.by_record
+                .get(record.as_bytes())
+                .is_some_and(|v| v.iter().any(|(_, until)| *until > now))
+        })
+    }
+
+    /// The records pinned now (tests).
+    #[must_use]
+    pub fn pinned(&self) -> usize {
+        let now = std::time::Instant::now();
+        self.inner.lock().map_or(0, |set| {
+            set.by_record
+                .values()
+                .filter(|v| v.iter().any(|(_, until)| *until > now))
+                .count()
+        })
+    }
+}
+
+impl RecordPin {
+    /// Whether this pin's time has not ended.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        std::time::Instant::now() < self.until
+    }
+
+    /// What is left of this pin's time (zero once it ended).
+    #[must_use]
+    pub fn left(&self) -> std::time::Duration {
+        self.until
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    /// Holds the pin for `ttl` from now instead (the coordinator's probe: what is left of its commit, then a margin).
+    pub fn hold_for(&mut self, ttl: std::time::Duration) {
+        let until = std::time::Instant::now() + ttl;
+        self.until = until;
+        let mut set = self
+            .pins
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for r in &self.records {
+            if let Some(v) = set.by_record.get_mut(r) {
+                for p in v.iter_mut().filter(|p| p.0 == self.id) {
+                    p.1 = until;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RecordPin {
+    fn drop(&mut self) {
+        let mut set = self
+            .pins
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for r in &self.records {
+            if let Some(v) = set.by_record.get_mut(r) {
+                v.retain(|p| p.0 != self.id);
+                if v.is_empty() {
+                    set.by_record.remove(r);
+                }
+            }
+        }
+    }
 }
 
 /// q79 C8d: another storage node's answered, unpublished one-sync writes, as its q90 NodeWindow row lists their buckets.
@@ -241,6 +375,18 @@ impl LiveLeases {
                 std::time::Instant::now().saturating_duration_since(*t) < RESTORE_LEASE_TTL
             })
         })
+    }
+
+    /// (S4.32 S6r M1) The handle through which this node's C4 peer target pins the records it stages ([`StagePins`]).
+    #[must_use]
+    pub fn stage_pins(&self) -> StagePins {
+        self.pins.clone()
+    }
+
+    /// (S4.32 S6r M1) Whether a peer stage on this node pins `record` ([`StagePins::is_pinned`]).
+    #[must_use]
+    pub fn is_pinned(&self, record: RecordId) -> bool {
+        self.pins.is_pinned(record)
     }
 
     /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).
@@ -439,9 +585,22 @@ pub struct Orphans<'a> {
 }
 
 impl Orphans<'_> {
-    /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan.
-    fn taken(&self, lease: StagingLeaseId, since: Option<u64>, now_ms: u64) -> bool {
-        !self.live.is_live(lease) && self.due(since, now_ms)
+    /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan;
+    /// (S4.32 S6r M1) nor one a peer stage on this node pins.
+    fn taken(
+        &self,
+        record: RecordId,
+        lease: StagingLeaseId,
+        since: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        !self.live.is_live(lease) && !self.live.is_pinned(record) && self.due(since, now_ms)
+    }
+
+    /// (S4.32 S6r M1) A moved copy sighted at `since` is taken once due, unless a peer stage on this node pins its
+    /// record (a re-protect copy its coordinator has not committed or abandoned yet).
+    fn moved_taken(&self, record: RecordId, since: Option<u64>, now_ms: u64) -> bool {
+        !self.live.is_pinned(record) && self.due(since, now_ms)
     }
 
     /// A sighting at least `grace_ms` old at `now_ms` (on the clock's own reading: [`OrphanClock::monotonic`]).
@@ -1628,8 +1787,125 @@ async fn no_version<T: GuardedTxn>(txn: &mut T, c: &StagedChunks) -> Result<bool
         .is_none())
 }
 
-/// Flips every `Protected` row of `records` to `Retiring` at `now_ms`, in batches of [`ROWS_PER_TXN`], each its own
-/// transaction that runs `check` first and commits under a fresh `CommitId` from `mint`. Stops when `check` fails.
+/// The row writes one flip transaction may queue: SEAM-03 §3.23's 256 mutations less the marker.
+const FLIP_WRITE_BUDGET: usize = MAX_MUTATIONS as usize - 1;
+
+/// The most row writes one record's flip queues: its entry and (S4.9 slice 1) the release of its version pin.
+const FLIP_WRITES_PER_RECORD: usize = 2;
+
+/// What [`flip_one`] queued for one record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlipOne {
+    /// Row writes queued (the entry, a released pin row).
+    writes: usize,
+    /// Whether the entry was queued `Retiring`.
+    retiring: bool,
+}
+
+/// One record of a flip, in `txn` (which ran `check` first): its RecordDirectory `0x22` entry read locked, under the
+/// object's own group or (S4.9 slice 1, a record a dedup PUT reused) the owner's in the same bucket, found through the
+/// record's RecordOwner `0x2B` row. A held row is turned `Retiring` only when no RecordPin `0x23` row remains (a
+/// version's retire first releases its own version pin); a row still pinned is kept, written back only when this
+/// retire released a pin. An absent or unheld row is left as it is.
+///
+/// With `pins` false (the bucket selects no deduplication, [`bucket_may_pin`]) this is the flip before slice 1: the
+/// entry under the object's own group, read locked, and its `Retiring` write; no RecordOwner or RecordPin read.
+async fn flip_one<T: GuardedTxn>(
+    txn: &mut T,
+    check: Recheck<'_>,
+    record: RecordId,
+    now_ms: u64,
+    pins: bool,
+) -> Result<FlipOne, NvStxError> {
+    let obj = check.obj();
+    let own = obj.directory(record);
+    let (key, row) = match txn.get_for_update::<RecordDirectoryEntry>(&own).await? {
+        Some(row) => (own, row),
+        // SEAM-05 INV-IO-14: only a dedup PUT reuses a record, so a non-dedup bucket's entry is under its own object
+        None if !pins => return Ok(FlipOne::default()),
+        None => {
+            // S4.9 slice 1: a reused record has no entry under the reuser's object; its owner row names the group that
+            // holds it. SEAM-05 INV-IO-14: only an owner in this object's own bucket (and the scope's namespace) is
+            // followed (slice 1 reuses within one bucket); any other is left as an absent row is
+            let Some(owner) = txn.get::<RecordOwner>(&RecordOwnerKey { record }).await? else {
+                return Ok(FlipOne::default());
+            };
+            let key = nv_stx_metadata::record_pins::record_entry_key(&owner.record, record)?;
+            if key.bucket != obj.bucket || key.key == *obj.key {
+                return Ok(FlipOne::default());
+            }
+            let Some(row) = txn.get_for_update::<RecordDirectoryEntry>(&key).await? else {
+                return Ok(FlipOne::default());
+            };
+            (key, row)
+        }
+    };
+    if !held(row.record.protection_state) {
+        return Ok(FlipOne::default());
+    }
+    let mut entry = row.record;
+    if !pins {
+        // SEAM-05 INV-IO-33: nothing pins a record of a bucket created without deduplication (only a dedup PUT pins,
+        // in its own bucket, and a bucket keeps its creation-time selection), so the entry lock is the whole recheck
+        let retiring = RecordDirectoryEntry {
+            protection_state: ProtectionState::Retiring as i32,
+            retiring_since_ts: Some(now_ms),
+            ..entry
+        };
+        txn.put_if_revision(&key, &retiring, Some(row.revision))?;
+        return Ok(FlipOne {
+            writes: 1,
+            retiring: true,
+        });
+    }
+    // SEAM-05 INV-IO-33: the pins are rechecked in the transaction that retires, under the entry lock just taken: the
+    // bounded RecordPin read is the proof that nothing holds the record, and `pin_count_hint` only fast-paths "keep"
+    // (SEAM-03 L808/L819). A failed pin read fails the retire, so the record is kept, never retired
+    let (released, pinned) = match check {
+        Recheck::Version(s) => {
+            let mine = RecordPinKey {
+                record,
+                kind: PinKind::Version,
+                holder: *s.generation.as_bytes(),
+            };
+            let u = nv_stx_metadata::record_pins::unpin_record(txn, &mut entry, &mine).await?;
+            (u.released, u.pinned)
+        }
+        _ => (
+            false,
+            entry.pin_count_hint > 0
+                || nv_stx_metadata::record_pins::others_pinned(txn, record, &[]).await?,
+        ),
+    };
+    let release = usize::from(released);
+    if pinned {
+        if !released {
+            return Ok(FlipOne::default());
+        }
+        // SEAM-05 INV-IO-34: the release writes the entry a concurrent pin writes, so exactly one of them commits
+        txn.put_if_revision(&key, &entry, Some(row.revision))?;
+        return Ok(FlipOne {
+            writes: release + 1,
+            retiring: false,
+        });
+    }
+    let retiring = RecordDirectoryEntry {
+        protection_state: ProtectionState::Retiring as i32,
+        retiring_since_ts: Some(now_ms),
+        ..entry
+    };
+    txn.put_if_revision(&key, &retiring, Some(row.revision))?;
+    Ok(FlipOne {
+        writes: release + 1,
+        retiring: true,
+    })
+}
+
+/// Flips every held row of `records` that no pin holds to `Retiring` at `now_ms` ([`flip_one`]), at most
+/// [`ROWS_PER_TXN`] records (and [`FLIP_WRITE_BUDGET`] row writes) per transaction, each of which runs `check` first and
+/// commits under a fresh `CommitId` from `mint`; a record named twice is flipped once. A transaction that only
+/// released pins commits too. Stops when `check` fails. Returns the rows turned `Retiring`. Whether the records may be
+/// pinned is read once, in the first transaction ([`bucket_may_pin`]): a non-dedup bucket's flip reads no pin.
 async fn flip<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
@@ -1638,8 +1914,16 @@ async fn flip<M: MetadataAuthority>(
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
     check: Recheck<'_>,
 ) -> Result<usize, NvStxError> {
+    let mut seen = HashSet::with_capacity(records.len());
+    let records: Vec<RecordId> = records
+        .iter()
+        .copied()
+        .filter(|r| seen.insert(*r))
+        .collect();
     let mut flipped = 0usize;
-    for batch in records.chunks(ROWS_PER_TXN) {
+    let mut next = 0usize;
+    let mut may_pin: Option<bool> = None;
+    while next < records.len() {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
@@ -1655,32 +1939,34 @@ async fn flip<M: MetadataAuthority>(
                 return Err(e);
             }
         }
-        let mut n = 0usize;
-        for r in batch {
-            let key = check.obj().directory(*r);
-            let row = match txn.get_for_update::<RecordDirectoryEntry>(&key).await {
-                Ok(row) => row,
+        let pins = match may_pin {
+            Some(p) => p,
+            None => {
+                let p = bucket_may_pin(&mut txn, check.obj().bucket).await;
+                may_pin = Some(p);
+                p
+            }
+        };
+        let per_record = if pins { FLIP_WRITES_PER_RECORD } else { 1 };
+        let (mut n, mut writes, mut taken) = (0usize, 0usize, 0usize);
+        while let Some(&r) = records.get(next) {
+            if taken == ROWS_PER_TXN || writes + per_record > FLIP_WRITE_BUDGET {
+                break;
+            }
+            next += 1;
+            taken += 1;
+            match flip_one(&mut txn, check, r, now_ms, pins).await {
+                Ok(one) => {
+                    writes += one.writes;
+                    n += usize::from(one.retiring);
+                }
                 Err(e) => {
                     let _ = txn.rollback().await;
                     return Err(e);
                 }
-            };
-            let Some(row) = row else { continue };
-            if !held(row.record.protection_state) {
-                continue;
             }
-            let retiring = RecordDirectoryEntry {
-                protection_state: ProtectionState::Retiring as i32,
-                retiring_since_ts: Some(now_ms),
-                ..row.record
-            };
-            if let Err(e) = txn.put_if_revision(&key, &retiring, Some(row.revision)) {
-                let _ = txn.rollback().await;
-                return Err(e);
-            }
-            n += 1;
         }
-        if n == 0 {
+        if writes == 0 {
             let _ = txn.rollback().await;
             continue;
         }
@@ -1696,6 +1982,35 @@ async fn flip<M: MetadataAuthority>(
         flipped += n;
     }
     Ok(flipped)
+}
+
+/// (S4.9 slice 1) Whether `bucket`'s records may hold RecordPin `0x23` rows, from one plain read of its BucketRecord
+/// `0x03` in `txn`: false only for a record whose `BucketContext` selects no deduplication. Only a dedup PUT pins, in
+/// its own bucket, and a bucket keeps the selection it was created with, so one read serves a whole flip. Fail-safe:
+/// an absent record, one that does not read or decode, or any other selection is true (the flip reads the pins).
+async fn bucket_may_pin<T: GuardedTxn>(txn: &mut T, bucket: BucketId) -> bool {
+    match txn.get::<BucketRecord>(&BucketRecordKey { bucket }).await {
+        Ok(Some(b)) => match b.record.bucket_context() {
+            Ok(c) => !matches!(c.deduplication, nv_stx_types::profile::Selection::None),
+            Err(e) => {
+                tracing::warn!(
+                    origin = ORIGIN,
+                    code = e.code(),
+                    "io.reclaim: a bucket context that does not decode; the retire reads the record pins"
+                );
+                true
+            }
+        },
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(
+                origin = ORIGIN,
+                code = %e.code(),
+                "io.reclaim: the bucket record read failed; the retire reads the record pins"
+            );
+            true
+        }
+    }
 }
 
 /// The version just before `version_seq` at `bucket`/`key`, from the version-order index (one read, rolled back).
@@ -2749,7 +3064,9 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                             floor.is_none() && moved(&row.record, allocation, seg.segment) && {
                                 let at = (*r.record_id.as_bytes(), seg.segment.segment_id);
                                 seen_moved.insert(at);
-                                o.due(
+                                // S4.32 S6r M1: sighted even while pinned; never taken while pinned
+                                o.moved_taken(
+                                    r.record_id,
                                     o.clock
                                         .observe_moved(r.record_id, at.1, now_ms, allocation),
                                     now_ms,
@@ -2764,7 +3081,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                 (None, Some(o)) => {
                     absent.insert(*r.record_id.as_bytes());
                     let since = o.clock.observe(r.record_id, now_ms, allocation);
-                    o.taken(r.staging_lease, since, now_ms)
+                    o.taken(r.record_id, r.staging_lease, since, now_ms)
                 }
                 (None, None) => false,
             };
@@ -2953,14 +3270,16 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
                             &row.record,
                             *reclaim.allocation.as_bytes(),
                             dead_segment.segment,
-                        ) && o.due(
+                        ) && o.moved_taken(
+                            *r,
                             o.clock
                                 .first_moved(*r, dead_segment.segment.segment_id),
                             now_ms,
                         )
                     })
             }
-            (None, Some(o)) => o.taken(*lease, o.clock.first(*r), now_ms),
+            // S4.32 S6r M1: a pinned record is rechecked here too, under the lock and before any unlink
+            (None, Some(o)) => o.taken(*r, *lease, o.clock.first(*r), now_ms),
             (None, None) => false,
         };
         if !still_dead {

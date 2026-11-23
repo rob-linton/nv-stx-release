@@ -112,8 +112,11 @@ fn writable_only_by_root_or_me(file: &File) -> Result<(), LoadError> {
 pub(crate) fn load(provider: &EcProviderConfig) -> Result<Arc<dyn ParityCoder>, String> {
     match open(provider) {
         Ok(c) => {
+            // the SEAM-19 owner's PR 3 condition 5: the paired library and the digest its bytes were checked against
+            let sha256: String = provider.sha256.iter().map(|b| format!("{b:02x}")).collect();
             tracing::info!(
                 library = %provider.library.display(),
+                sha256 = %sha256,
                 scheme = ?c.module.scheme(),
                 instances = c.module.instances(),
                 describe = %c.describe(),

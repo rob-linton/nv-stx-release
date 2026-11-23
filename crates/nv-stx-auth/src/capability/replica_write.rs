@@ -42,6 +42,48 @@ pub const REPLICA_WRITE_BINDING_VERSION: u16 = 1;
 /// The most record IDs one `ReplicaWrite` token binds: 128 × 16 bytes keeps the token well inside 4,096 bytes.
 pub const MAX_REPLICA_RECORDS: usize = 128;
 
+/// (S4.32 S5 part 3; the SEAM-08 co-owner nv-stx8's ruling (a); the encoding is the SEAM-14 owner's, nv-stx7) Where a
+/// `ReplicaWrite` stage writes: an allocation the coordinator names, or the TARGET-CHOSEN marker, with which the target
+/// picks its own current write allocation of the namespace (its write-scope path and its INV-TOP-12 placement verdict).
+///
+/// On the wire (the binding's 16 bytes and `StageProtected.allocation`) the marker is 16 zero bytes
+/// ([`TARGET_CHOSEN_WIRE`]); a named allocation is its own non-zero bytes, unchanged from v1. `AllocationId` itself
+/// still refuses all zero: the marker is read only here, on this one field. The two never compare equal: marker equals
+/// marker, an allocation equals the same allocation, and neither is a wildcard for the other (step 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaAllocation {
+    /// The target chooses its own current write allocation of the namespace.
+    TargetChosen,
+    /// This allocation of the target's.
+    Named(AllocationId),
+}
+
+/// The wire form of [`ReplicaAllocation::TargetChosen`]: 16 zero bytes (an `AllocationId` is never all zero).
+pub const TARGET_CHOSEN_WIRE: [u8; 16] = [0u8; 16];
+
+impl ReplicaAllocation {
+    /// The field's 16 wire bytes: [`TARGET_CHOSEN_WIRE`] for the marker, else the allocation's own.
+    pub const fn to_wire(&self) -> [u8; 16] {
+        match self {
+            Self::TargetChosen => TARGET_CHOSEN_WIRE,
+            Self::Named(a) => *a.as_bytes(),
+        }
+    }
+
+    /// The field read from its 16 wire bytes: exactly [`TARGET_CHOSEN_WIRE`] is the marker; anything else must be a
+    /// named allocation, and bytes `AllocationId` refuses are refused here too (never read as the marker).
+    ///
+    /// # Errors
+    /// `AllocationId::from_bytes`'s refusal of bytes that are not the marker.
+    pub fn from_wire(b: [u8; 16]) -> Result<Self, nv_stx_types::DomainError> {
+        // SEAM-14 INV-AUZ-32: the marker is the one explicit byte pattern, never the fallback of a failed decode
+        if b == TARGET_CHOSEN_WIRE {
+            return Ok(Self::TargetChosen);
+        }
+        AllocationId::from_bytes(b).map(Self::Named)
+    }
+}
+
 /// What a `ReplicaWrite` token binds (struct `0x1405` v1, the first field of its `CapBody`). Decoded at the target as
 /// a claim and compared field by field with the stage ([`verify_replica_write`] step 5); it authorizes nothing by
 /// itself.
@@ -51,9 +93,9 @@ pub struct ReplicaWriteBinding {
     pub scope: NamespaceScope,
     /// The commit whose records the target stages.
     pub commit_id: CommitId,
-    /// The TARGET's allocation of the namespace: the target writes into its own allocation only, never a reference to
-    /// the coordinator's.
-    pub allocation: AllocationId,
+    /// The TARGET's allocation of the namespace, or (S4.32 S5 part 3) the target-chosen marker: the target writes into
+    /// its own allocation only, never a reference to the coordinator's.
+    pub allocation: ReplicaAllocation,
     /// The target node; its role is always `Storage`.
     pub target: ServiceInstanceRef,
     /// The placement generation the coordinator's kernel validated the target under (SEAM-11 §3.20).
@@ -87,7 +129,8 @@ impl ReplicaWriteBinding {
         w.struct_header(binding_code()?, REPLICA_WRITE_BINDING_VERSION);
         self.scope.encode(w);
         self.commit_id.encode(w);
-        self.allocation.encode(w);
+        // SEAM-14 INV-AUZ-32: the marker's 16 zero bytes, or the allocation's own (v1's bytes, unchanged)
+        w.raw(&self.allocation.to_wire());
         self.target.encode(w);
         self.placement.encode(w);
         let n = u16::try_from(self.record_ids.len()).map_err(|_| invalid())?;
@@ -104,7 +147,7 @@ impl ReplicaWriteBinding {
         }
         let scope = NamespaceScope::decode(r).map_err(dm)?;
         let commit_id = CommitId::decode(r).map_err(dm)?;
-        let allocation = AllocationId::decode(r).map_err(dm)?;
+        let allocation = ReplicaAllocation::from_wire(r.array().map_err(dm)?).map_err(dm)?;
         let target = ServiceInstanceRef::decode(r).map_err(dm)?;
         let placement = PlacementGeneration::decode(r).map_err(dm)?;
         let n = usize::from(r.u16().map_err(dm)?);
@@ -237,8 +280,9 @@ pub struct ReplicaWriteRequestFacts<'a> {
     pub scope: &'a NamespaceScope,
     /// The envelope's commit.
     pub commit_id: &'a CommitId,
-    /// The allocation the stage names, which the target resolved as its own allocation of `scope`.
-    pub allocation: &'a AllocationId,
+    /// The allocation the stage names (`StageProtected.allocation`, read with [`ReplicaAllocation::from_wire`]): its
+    /// own allocation of `scope`, or the target-chosen marker.
+    pub allocation: &'a ReplicaAllocation,
     /// This target: its node (from its own identity) and role `Storage`.
     pub target: &'a ServiceInstanceRef,
     /// The placement generation the stage names.
@@ -325,6 +369,8 @@ pub fn verify_replica_write(
     // record it writes is one the token names (binary search over the canonical ascending list)
     let claim = &body.binding;
     // SEAM-14 INV-AUZ-31: a token for another namespace, allocation, node or placement generation stages nothing
+    // SEAM-14 INV-AUZ-32: (S4.32 S5 part 3) the allocation compares as it is, marker == marker and an allocation == the
+    // same allocation; a marker against an allocation, either way round, is refused (never a wildcard)
     if claim.scope != *request.scope
         || claim.commit_id != *request.commit_id
         || claim.allocation != *request.allocation
@@ -350,4 +396,41 @@ pub fn verify_replica_write(
         return Err(invalid().into());
     }
     Ok(VerifiedReplicaWrite { header, body })
+}
+
+#[cfg(test)]
+mod allocation_wire_tests {
+    use super::{AllocationId, ReplicaAllocation, TARGET_CHOSEN_WIRE};
+
+    /// S4.32 S5 part 3 (LOW-1): `from_wire` reads the marker only from exactly [`TARGET_CHOSEN_WIRE`]. ALLOW: the 16
+    /// zero bytes are the marker and round-trip. DENY of a fallback: every pattern one byte away from the marker (each
+    /// position set to 1 and to 0xFF) is a NAMED allocation of those very bytes, never the marker; `AllocationId` has no
+    /// refusal other than all zero, so no non-marker bytes decode as anything but `Named`, and its own refusal of all zero
+    /// is never what makes the marker.
+    #[test]
+    fn s432_s5_the_marker_is_read_only_from_its_exact_bytes() {
+        assert_eq!(
+            ReplicaAllocation::from_wire(TARGET_CHOSEN_WIRE),
+            Ok(ReplicaAllocation::TargetChosen)
+        );
+        assert_eq!(
+            ReplicaAllocation::TargetChosen.to_wire(),
+            TARGET_CHOSEN_WIRE
+        );
+        assert!(AllocationId::from_bytes(TARGET_CHOSEN_WIRE).is_err());
+        for i in 0..16 {
+            for v in [1u8, 0xFF] {
+                let mut b = TARGET_CHOSEN_WIRE;
+                if let Some(x) = b.get_mut(i) {
+                    *x = v;
+                }
+                let got = ReplicaAllocation::from_wire(b);
+                assert!(
+                    matches!(got, Ok(ReplicaAllocation::Named(a)) if *a.as_bytes() == b),
+                    "byte {i} = {v:#x}: {got:?}"
+                );
+                assert_eq!(got.map(|a| a.to_wire()), Ok(b), "round trip");
+            }
+        }
+    }
 }

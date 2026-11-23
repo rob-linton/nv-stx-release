@@ -1145,6 +1145,18 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Infrastructure, None, None) if R::DOMAIN == DomainClass::Infrastructure => {
             ([0u8; 16], [0u8; 16])
         }
+        // SEAM-03 INV-MD-05: (S4.20 P3 prerequisite) a provider's row of a system-scope administrative family
+        // (BillingSystem 0x1F, keyed under `01 20 00`) is owned by no tenant: all-zero, which the read path checks
+        // against the key header
+        (_, Some(_), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::ProviderOwnedRecords
+                && nv_stx_metadata::authority::owned_key_scope(R::FAMILY)
+                    == Some(nv_stx_metadata::authority::OwnedKeyScope::System) =>
+        {
+            ([0u8; 16], [0u8; 16])
+        }
         // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
         // also when a namespace target's limits scope writes it beside that namespace's own rows
         // (S4.20 P1b-1) as a provider's ProviderOwnedRecords scope writes its rows beside its namespace's cursor
@@ -6158,6 +6170,30 @@ impl GuardedTxn for TikvTxn<'_> {
                 (Vec::<u8>::from(k), v)
             }),
         )
+    }
+
+    async fn record_pins_locked(
+        &mut self,
+        record: nv_stx_types::id::RecordId,
+        limit: u32,
+    ) -> Result<ScanRows<nv_stx_metadata::records::record_directory::RecordPin>, MdError> {
+        use nv_stx_metadata::records::record_directory::RecordPin;
+        nv_stx_metadata::authority::check_record_pin_limit(limit)?;
+        // SEAM-03 INV-MD-07: (S4.9 slice 1, nv-stx2's ruling) the record's own 0x23 prefix only, built by the codec
+        // under this transaction's scope, bounded by `limit`
+        let r = nv_stx_metadata::authority::record_pin_range(&self.scope, record)?;
+        self.gate.scan_range::<RecordPin>(&r)?;
+        self.gate.scan_bounded::<RecordPin>(&r, limit)?;
+        // SEAM-03 INV-MD-43: read at the latest for_update_ts, at or above the caller's entry lock, so a pin that
+        // committed before that lock was granted is seen (a read at the start timestamp would miss it while the
+        // entry lock was being retaken); no TSO of its own
+        let x = fence_ts(
+            self.txn.start_timestamp().version(),
+            self.txn.for_update_timestamp().map(|t| t.version()),
+        );
+        let (_, mut snap) = self.owner.snapshot_at(Some(x)).await?;
+        let pairs = PolicySnapshot::scan(&mut snap, r.start, r.end, limit).await?;
+        scan_rows::<RecordPin>(&self.scope, pairs)
     }
 
     async fn outbox_after(

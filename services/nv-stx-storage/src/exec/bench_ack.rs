@@ -402,14 +402,33 @@ pub(crate) struct BenchAck {
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
     ack_mode: std::sync::atomic::AtomicU8,
     /// S4.32 S9: this process's writes are copies bound across servers, the writes `one-sync-holders` governs
-    /// ([`ack_mode_effect`]). S5's copies wiring sets it; nothing on main does (no server binding yet), so every write
-    /// is single-node or case U (an unbound multi-member cluster) and keeps main's q90 single-copy one-sync.
+    /// ([`ack_mode_effect`]). S4.32 S5's start sets it when it wires storage peers over a bound bed source
+    /// ([`Self::set_bound_copies`]); a PUT whose own W1 placement is resolved reads its own facts instead
+    /// ([`Self::ack_mode_two_sync_at`]).
     bound_copies: std::sync::atomic::AtomicBool,
     /// S4.32 S9 (§7 Q11, ruling 5(a)): the EC override's INFO is logged (once per process).
     ack_mode_ec_logged: std::sync::atomic::AtomicBool,
     /// S4.32 S9: writes over bound copies that took two-sync because `protection.ack_mode` is `one-sync-holders` and
     /// the S6.26 cross-server gate is closed ([`cross_server_one_sync_open`]), one per write.
     ack_mode_two_sync: AtomicU64,
+    /// S4.32 S5 (nv-stx7's ruling (1)): writes over bound copies below policy (D2) that took two-sync under
+    /// `one-sync-holders`, counted apart from the gate-closed fallback.
+    below_policy_two_sync: AtomicU64,
+    /// S6.23 slice G: bound writes under `one-sync-holders` with the gate open that took two-sync for fewer than two
+    /// holder nodes ([`AckModeEffect::TooFewHolders`]), one per write.
+    too_few_holders_two_sync: AtomicU64,
+    /// S6.23 slice G: bound writes under `one-sync-holders` with the gate open into a versioned bucket that took
+    /// two-sync ([`AckModeEffect::Versioned`]), one per write.
+    versioned_holders_two_sync: AtomicU64,
+    /// S4.32 S5 part 3 (item 1, nv-stx5's slice G MED): bound writes (C3/D2) whose permit view at COMMIT time read a
+    /// versioned bucket (Enabled or Suspended), whatever the W1 view held; each took two-sync
+    /// ([`Self::bound_versioned_at_commit`]), counted apart from G's W1 `Versioned` reason.
+    bound_versioned_at_commit_two_sync: AtomicU64,
+    /// S6.23 slice G (H5): the bed's opener of the S6.26 cross-server gate, set once at start from the bed config
+    /// (`one_sync.cross_server_gate = "open"`, [`Self::open_cross_server_gate_on_bed`]); never closed again. Exists only in
+    /// a bed build: a product build has no way to open the gate.
+    #[cfg(feature = "bed-config-source")]
+    bed_cross_server_gate: std::sync::atomic::AtomicBool,
 }
 
 /// E5b tail run: how often a held publication looks at its hold file again.
@@ -1042,44 +1061,80 @@ pub(crate) fn enabled_one_sync(state: i32) -> bool {
     state == nv_stx_metadata::records::policy_state::Versioning::Enabled as i32
 }
 
-/// S4.32 S9 (DESIGN §3.8): the S6.26 gate for one-sync over cross-server copies. Closed until S6.26 is green for
-/// cross-server copies; nv-stx5 opens it. While it is closed, a write over bound copies under
-/// `protection.ack_mode = one-sync-holders` runs two-sync ([`ack_mode_effect`]).
+/// S6.23 slice G (G1): the production half of the S6.26 cross-server gate. `false` until the S6.26 3- and 8-node runs
+/// PASS (G2 flips it, citing their OUTCOME rows).
+pub(crate) const PRODUCTION_OPEN: bool = false;
+
+/// S4.32 S9 (DESIGN §3.8), S6.23 slice G: the S6.26 gate for one-sync over cross-server copies in a build with no bed
+/// opener, [`PRODUCTION_OPEN`]. While it is closed, a write over bound copies under
+/// `protection.ack_mode = one-sync-holders` runs two-sync ([`ack_mode_effect`]). A bed build may also open it for its
+/// own process at start (`BenchAck::open_cross_server_gate_on_bed`); [`BenchAck::cross_server_gate_open`] is the
+/// gate a W1 read uses.
 pub(crate) const fn cross_server_one_sync_open() -> bool {
-    false
+    PRODUCTION_OPEN
 }
+
+/// S6.23 slice G: the holder count of a write whose W1 placement is not resolved (no `ResolvedPlacement` at this
+/// read): unknown, so fewer than two (fail closed: [`AckModeEffect::TooFewHolders`]).
+pub(crate) const HOLDERS_UNRESOLVED: usize = 0;
 
 /// S4.32 S9: what `protection.ack_mode` does to one write's one-sync decision at its W1 pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AckModeEffect {
-    /// Nothing: the decision is the one the write makes without the key (`two-sync`, the default, changes nothing;
-    /// nor does `one-sync-holders` for a single-node or case U write, which keeps main's q90 single-copy one-sync).
+    /// Nothing: the decision is the one the write makes without the key (a single-node or case U write keeps main's
+    /// q90 single-copy one-sync under every mode; an EC write is two-sync already).
     Unchanged,
+    /// S4.32 S5 (nv-stx5 MED-2): a write over bound copies under `two-sync`, the default: two-sync. The q90
+    /// single-copy one-sync ends for bound clusters; case U keeps it.
+    BoundTwoSync,
+    /// S4.32 S5 (nv-stx7's ruling (1)): a write over bound copies BELOW policy (D2) under `one-sync-holders`: two-sync,
+    /// counted apart, decided before the gate-closed reason.
+    BelowPolicy,
     /// An EC layout under `one-sync-holders`: always two-sync and no held marker (§7 Q11, nv-stx5 rulings 5(a)-(c)).
     /// An EC write takes two-sync under every mode already (`PutExec::early_eligible`); this only names the override.
     EcTwoSync,
     /// A write over bound copies under `one-sync-holders` with the S6.26 cross-server gate closed: two-sync, counted.
     GateClosed,
+    /// S6.23 slice G: a write over bound copies under `one-sync-holders`, gate open, whose W1 placement names fewer than
+    /// two holder nodes (`ResolvedPlacement::one_sync_holders`; [`HOLDERS_UNRESOLVED`] when no placement is resolved):
+    /// two-sync, counted.
+    TooFewHolders,
+    /// S6.23 slice G: a write over bound copies under `one-sync-holders`, gate open, at least two holders, into a
+    /// versioned bucket: two-sync, counted (H5 lifts the fallback for unversioned buckets only; S6.24's rules stand).
+    Versioned,
 }
 
-/// S4.32 S9: [`AckModeEffect`] of `mode` for a write whose layout is EC (`ec_layout`), or copies bound across servers
-/// (`bound`), under the gate's state (`gate_open`: [`cross_server_one_sync_open`] in production). Not bound (a single
-/// node, or case U: an unbound multi-member cluster, nv-stx7's ruling (2)): unchanged under every mode. With the gate
-/// open the holders path is S9's later wiring over S5's copies; until then the write's own decision stands. nv-stx7's
-/// ruling (1) (a bound write below policy runs two-sync, counted apart, checked before the gate) needs the bound layout
-/// and its policy at the W1 pin, which only S5's copies path knows: it goes in that wiring slice.
+/// S4.32 S9/S5, S6.23 slice G: [`AckModeEffect`] of `mode` for a write whose layout is EC (`ec_layout`), or copies
+/// bound across servers (`bound`), below the cluster's target policy or not (`below_policy`, the W1 placement's
+/// `ResolvedPlacement::below_policy`), held on `holders` distinct nodes (`ResolvedPlacement::one_sync_holders`), into a
+/// versioned bucket or not (`versioned`), under the gate's state (`gate_open`: [`BenchAck::cross_server_gate_open`]).
+/// Not bound (a single node, or case U: an unbound multi-member cluster, nv-stx7's ruling (2)): unchanged under every
+/// mode. Bound under `two-sync`: two-sync (S5, nv-stx5 MED-2). Bound under `one-sync-holders`, in this order: below
+/// policy (ruling (1)), the closed gate, fewer than two holders, a versioned bucket; only a write past all four keeps
+/// its own one-sync decision.
 pub(crate) const fn ack_mode_effect(
     mode: nv_stx_metadata::catalog::AckMode,
     ec_layout: bool,
     bound: bool,
+    below_policy: bool,
+    holders: usize,
+    versioned: bool,
     gate_open: bool,
 ) -> AckModeEffect {
     use nv_stx_metadata::catalog::AckMode;
     match mode {
+        AckMode::TwoSync if bound && !ec_layout => AckModeEffect::BoundTwoSync,
         AckMode::TwoSync => AckModeEffect::Unchanged,
         AckMode::OneSyncHolders if ec_layout => AckModeEffect::EcTwoSync,
-        AckMode::OneSyncHolders if !bound || gate_open => AckModeEffect::Unchanged,
-        AckMode::OneSyncHolders => AckModeEffect::GateClosed,
+        AckMode::OneSyncHolders if !bound => AckModeEffect::Unchanged,
+        // SEAM-05 INV-IO-17: (S5, ruling (1)) a write below policy is two-sync before the gate is even asked
+        AckMode::OneSyncHolders if below_policy => AckModeEffect::BelowPolicy,
+        AckMode::OneSyncHolders if !gate_open => AckModeEffect::GateClosed,
+        // SEAM-05 INV-IO-17: (S6.23 slice G, H5) one-sync over cross-server copies needs at least two durable holder
+        // nodes at the ack, and an unversioned bucket; anything else is two-sync
+        AckMode::OneSyncHolders if holders < 2 => AckModeEffect::TooFewHolders,
+        AckMode::OneSyncHolders if versioned => AckModeEffect::Versioned,
+        AckMode::OneSyncHolders => AckModeEffect::Unchanged,
     }
 }
 
@@ -1666,8 +1721,9 @@ impl BenchAck {
 
     /// S4.32 S9: the cluster's `protection.ack_mode` from now on (the start sets it from the bed source or the signed
     /// catalog). Every later W1 pin reads it ([`Self::ack_mode_two_sync`]). A change to `one-sync-holders` while the
-    /// S6.26 cross-server gate is closed logs ONE ERROR (per change of the value, never per write) and never stops the
-    /// process.
+    /// S6.26 cross-server gate is not open in production ([`PRODUCTION_OPEN`]) logs ONE ERROR (per change of the value,
+    /// never per write) naming the gate's source, production closed or bed-opened ([`Self::cross_server_gate_source`]),
+    /// and never stops the process.
     pub(crate) fn set_ack_mode(&self, mode: nv_stx_metadata::catalog::AckMode) {
         use nv_stx_metadata::catalog::AckMode;
         let v = match mode {
@@ -1678,19 +1734,77 @@ impl BenchAck {
             && mode == AckMode::OneSyncHolders
             && !cross_server_one_sync_open()
         {
-            tracing::error!(
-                key = "protection.ack_mode",
-                value = mode.as_str(),
-                "S4.32 S9: protection.ack_mode one-sync-holders: S6.26 cross-server gate closed; two-sync is used for \
-                 writes over bound copies (counted as ack_mode_two_sync); single-node and case U writes keep q90 \
-                 one-sync; the process keeps serving"
+            if self.cross_server_gate_open() {
+                tracing::error!(
+                    key = "protection.ack_mode",
+                    value = mode.as_str(),
+                    gate = self.cross_server_gate_source(),
+                    "S6.23 slice G: protection.ack_mode one-sync-holders: S6.26 cross-server gate closed in production \
+                     but bed-opened (one_sync.cross_server_gate = open, not a product state); writes over bound copies \
+                     take one-sync only at or above policy, on at least two holder nodes, into an unversioned bucket \
+                     (every other is two-sync, counted by reason); the process keeps serving"
+                );
+            } else {
+                tracing::error!(
+                    key = "protection.ack_mode",
+                    value = mode.as_str(),
+                    gate = self.cross_server_gate_source(),
+                    "S4.32 S9: protection.ack_mode one-sync-holders: S6.26 cross-server gate production closed; \
+                     two-sync is used for writes over bound copies (counted as ack_mode_two_sync); single-node and \
+                     case U writes keep q90 one-sync; the process keeps serving"
+                );
+            }
+        }
+    }
+
+    /// S6.23 slice G (H5): the S6.26 cross-server gate a W1 read uses: [`PRODUCTION_OPEN`], or this bed process's own
+    /// opener (`Self::open_cross_server_gate_on_bed`, bed builds only). A build without `bed-config-source` has only
+    /// the first.
+    pub(crate) fn cross_server_gate_open(&self) -> bool {
+        // SEAM-05 INV-IO-17: (S6.23 slice G, H5) closed in production until S6.26 PASS; only a bed build can open it
+        cross_server_one_sync_open() || self.bed_opened()
+    }
+
+    /// S6.23 slice G: the gate's source, for the [`Self::set_ack_mode`] ERROR.
+    pub(crate) fn cross_server_gate_source(&self) -> &'static str {
+        if cross_server_one_sync_open() {
+            "production-open"
+        } else if self.bed_opened() {
+            "bed-opened"
+        } else {
+            "production-closed"
+        }
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn bed_opened(&self) -> bool {
+        self.bed_cross_server_gate.load(Ordering::Acquire)
+    }
+
+    /// A build without `bed-config-source` has no opener.
+    #[cfg(not(feature = "bed-config-source"))]
+    const fn bed_opened(&self) -> bool {
+        false
+    }
+
+    /// S6.23 slice G (H5): opens the S6.26 cross-server gate for this process. Called once at a bed start whose config
+    /// says `one_sync.cross_server_gate = "open"` (`crate::config::ONE_SYNC_CROSS_SERVER_GATE_KEY`), before the
+    /// start sets `protection.ack_mode`; never closed again. Exists only in a `bed-config-source` build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn open_cross_server_gate_on_bed(&self) {
+        // SEAM-05 INV-IO-17: (S6.23 slice G, H5) a bed-only opener, so the S6.26 multi-node runs exercise the gate
+        if !self.bed_cross_server_gate.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                key = "one_sync.cross_server_gate",
+                value = "open",
+                "S6.23 slice G: the S6.26 cross-server one-sync gate is bed-opened for this process (not a product \
+                 state)"
             );
         }
     }
 
-    /// S4.32 S9: this process's writes are copies bound across servers (the `bound_copies` field). S5's copies
-    /// wiring is its production caller; until then only tests set it.
-    #[cfg(test)]
+    /// S4.32 S9: this process's writes are copies bound across servers (the `bound_copies` field), set by S5's start
+    /// when it wires storage peers over a bound bed source.
     pub(crate) fn set_bound_copies(&self, bound: bool) {
         self.bound_copies.store(bound, Ordering::Release);
     }
@@ -1708,12 +1822,41 @@ impl BenchAck {
     /// `two-sync` (the default): `false`, nothing else happens. `one-sync-holders`: a write over bound copies with the
     /// S6.26 cross-server gate closed is `true` and counted (the ERROR is [`Self::set_ack_mode`]'s); a single-node or
     /// case U write is `false` (q90 one-sync unchanged); an EC layout (`ec_layout`) is `true`, with one INFO per
-    /// process (§7 Q11; an EC write is two-sync and holds no record anyway).
-    pub(crate) fn ack_mode_two_sync(&self, ec_layout: bool) -> bool {
-        let mode = self.ack_mode();
+    /// process (§7 Q11; an EC write is two-sync and holds no record anyway). S6.23 slice G: no W1 placement is resolved
+    /// here, so the holder count is [`HOLDERS_UNRESOLVED`] (a bound write past the gate is two-sync, fail closed);
+    /// `versioned` is the bucket's versioning as this process already holds it ([`Self::bucket_versioned`]).
+    pub(crate) fn ack_mode_two_sync(&self, ec_layout: bool, versioned: bool) -> bool {
         let bound = self.bound_copies.load(Ordering::Acquire);
-        match ack_mode_effect(mode, ec_layout, bound, cross_server_one_sync_open()) {
+        self.ack_mode_two_sync_at(ec_layout, bound, false, HOLDERS_UNRESOLVED, versioned)
+    }
+
+    /// S4.32 S5, S6.23 slice G: [`Self::ack_mode_two_sync`] for a PUT whose W1 placement is resolved: `bound`,
+    /// `below_policy` and `holders` are that placement's own facts (`ResolvedPlacement::bound_copies`,
+    /// `ResolvedPlacement::below_policy`, `ResolvedPlacement::one_sync_holders`); `versioned` is the bucket's.
+    pub(crate) fn ack_mode_two_sync_at(
+        &self,
+        ec_layout: bool,
+        bound: bool,
+        below_policy: bool,
+        holders: usize,
+        versioned: bool,
+    ) -> bool {
+        let mode = self.ack_mode();
+        match ack_mode_effect(
+            mode,
+            ec_layout,
+            bound,
+            below_policy,
+            holders,
+            versioned,
+            self.cross_server_gate_open(),
+        ) {
             AckModeEffect::Unchanged => false,
+            AckModeEffect::BoundTwoSync => true,
+            AckModeEffect::BelowPolicy => {
+                self.below_policy_two_sync.fetch_add(1, Ordering::Relaxed);
+                true
+            }
             AckModeEffect::EcTwoSync => {
                 if !self.ack_mode_ec_logged.swap(true, Ordering::AcqRel) {
                     tracing::info!(
@@ -1729,12 +1872,64 @@ impl BenchAck {
                 self.ack_mode_two_sync.fetch_add(1, Ordering::Relaxed);
                 true
             }
+            AckModeEffect::TooFewHolders => {
+                self.too_few_holders_two_sync
+                    .fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            AckModeEffect::Versioned => {
+                self.versioned_holders_two_sync
+                    .fetch_add(1, Ordering::Relaxed);
+                true
+            }
         }
     }
 
     /// S4.32 S9: the count of [`Self::ack_mode_two_sync`]'s gate-closed fallbacks.
     pub(crate) fn ack_mode_two_sync_count(&self) -> u64 {
         self.ack_mode_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S4.32 S5: the count of bound writes below policy that `one-sync-holders` sent to two-sync.
+    pub(crate) fn below_policy_two_sync_count(&self) -> u64 {
+        self.below_policy_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S6.23 slice G: the count of bound writes past the open gate with fewer than two holder nodes.
+    pub(crate) fn too_few_holders_two_sync_count(&self) -> u64 {
+        self.too_few_holders_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S6.23 slice G: the count of bound writes past the open gate into a versioned bucket.
+    pub(crate) fn versioned_holders_two_sync_count(&self) -> u64 {
+        self.versioned_holders_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S4.32 S5 part 3 (item 1): a bound write's permit view at commit time read a versioned bucket, so it took
+    /// two-sync (never acked one-sync), whatever its W1 view held. One DEBUG line per write and a count.
+    pub(crate) fn bound_versioned_at_commit(&self) {
+        let n = self
+            .bound_versioned_at_commit_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "S4.32 S5: a bound write read a versioned bucket at commit time; it takes two-sync"
+        );
+    }
+
+    /// S4.32 S5 part 3 (item 1): the count of [`Self::bound_versioned_at_commit`].
+    pub(crate) fn bound_versioned_at_commit_count(&self) -> u64 {
+        self.bound_versioned_at_commit_two_sync
+            .load(Ordering::Relaxed)
+    }
+
+    /// S6.23 slice G: whether `bucket` is versioned as this process already holds it, with no metadata read: listed
+    /// two-sync by the start's versioning read or a run-time versioning change ([`Self::two_sync_bucket`],
+    /// `VersioningChange`), or an Enabled bucket whose PUTs keep one-sync ([`Self::puts_only_bucket`]).
+    pub(crate) fn bucket_versioned(&self, bucket: BucketId) -> bool {
+        let s = self.lock();
+        s.two_sync_buckets.contains(&bucket) || s.puts_only.contains(&bucket)
     }
 
     /// Whether every PUT of this process takes two-sync (S6.19's process fallback, [`Self::two_sync_process`]).
@@ -2043,6 +2238,9 @@ impl BenchAck {
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             unlisted_two_sync = self.unlisted_two_sync.load(Ordering::Relaxed),
             ack_mode_two_sync = self.ack_mode_two_sync_count(),
+            too_few_holders_two_sync = self.too_few_holders_two_sync_count(),
+            versioned_holders_two_sync = self.versioned_holders_two_sync_count(),
+            bound_versioned_at_commit_two_sync = self.bound_versioned_at_commit_count(),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"
@@ -4346,6 +4544,8 @@ pub(crate) fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishR
         release: None,
         // S6.23 MAJOR-B: set by a restart replay's publication only (`publish_replayed`)
         held_marker: false,
+        // S4.9 slice 1: a dedup bucket's PUT is never answered early (`one_sync_transforms`), so none is published here
+        dedup: None,
     }
 }
 

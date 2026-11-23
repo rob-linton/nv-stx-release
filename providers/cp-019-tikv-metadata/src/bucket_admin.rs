@@ -45,18 +45,19 @@ use nv_stx_metadata::authority::{
     MetadataScope, OP_CREATE_BUCKET, OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET,
     OP_DELETE_BUCKET_POLICY, OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY,
     OP_PUT_BUCKET_VERSIONING, OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT,
-    OutboxEventDraft, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions,
-    UsageCounterShardKey, bucket_content_ranges, commit_placed,
+    OutboxEventDraft, PolicyStripeKey, PrincipalMirrorKey, STRIPES, ScopePurpose, StripeScope,
+    TxnOptions, UsageCounterShardKey, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::{
-    ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    ACTION_DERIVED_CREATE, ACTION_MUTATION_DELETE, DestinationGrant, GrantState,
 };
 use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
@@ -72,8 +73,8 @@ use nv_stx_types::id::{
     SecurityDomainId,
 };
 use nv_stx_types::profile::{
-    BucketEncryptionProfile, BucketTransformConfig, CodecSelection, EncryptionDefault,
-    EncryptionMode,
+    BucketEncryptionProfile, BucketTransformConfig, CodecSelection, DedupSelection,
+    EncryptionDefault, EncryptionMode,
 };
 use nv_stx_types::{Cbe, Selection};
 
@@ -121,6 +122,9 @@ pub(crate) struct NewBucket<'a> {
     /// (S4.8 task 3) The bucket's creation-time compression: explicit `none`, or the namespace default's codec
     /// ([`compression_for_new_bucket`]).
     pub(crate) compression: Selection<CodecSelection>,
+    /// (S4.9 slice 1) The bucket's creation-time deduplication: explicit `none`, or the namespace default's pipeline
+    /// ([`dedup_for_new_bucket`]).
+    pub(crate) deduplication: Selection<DedupSelection>,
     pub(crate) created_at_ns: i64,
 }
 
@@ -137,16 +141,17 @@ pub(crate) struct NewBucketRecords {
 /// `MD_VALUE_MALFORMED` if a generation 1 cannot be formed (never, for the constants used).
 pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
     // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
-    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly (deduplication `none`; compression the
-    // creation-time selection, S4.8 task 3), never left out
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly (each the creation-time selection,
+    // S4.8 task 3 and S4.9 slice 1), never left out
     // SEAM-03 INV-MD-38: (S4.8 task 3, owner ruling R3) the compression rides the 0x03 record's BucketContext, which
     // every row has always carried with it (explicit `none` before), so an older row reads as none and the PUT reads
-    // it in the same snapshot as the rest of the context
+    // it in the same snapshot as the rest of the context; (S4.9 slice 1) the deduplication likewise, captured once at
+    // creation, so a later profile (or an old writer dropping its field 3) never changes an existing bucket's
     // SEAM-02 INV-DM-17: the empty pipeline is a valid configuration, built as the SEAM-02 §3.10 types
     let config = BucketTransformConfig {
         pipeline_generation: PipelineGeneration::new(1)
             .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
-        deduplication: Selection::None,
+        deduplication: b.deduplication.clone(),
         compression: b.compression.clone(),
         encryption: b.encryption_profile,
     };
@@ -602,6 +607,39 @@ pub fn compression_for_new_bucket(
     Ok(compression)
 }
 
+/// (S4.9 slice 1) The new bucket's deduplication from its namespace's current NamespaceSecurityProfile `0xC0` (the
+/// same row, read once): no profile row, or one written before its dedup field, is `none`; otherwise the namespace
+/// default as it says. The provider was admitted when the default was written
+/// ([`crate::namespace_profile::admit_dedup`]) and is checked again by storage's write path; the record is created
+/// with it explicitly.
+///
+/// # Errors
+/// A present dedup default its rules refuse (`MD_VALUE_MALFORMED`), never `none` in place of a bad row;
+/// `ERR_UNSUPPORTED` when it selects dedup and `compression` selects a codec or `encryption` is encrypted (slice 1
+/// deduplicates neither), before anything is written.
+pub fn dedup_for_new_bucket(
+    profile: Option<&NamespaceSecurityProfile>,
+    compression: &Selection<CodecSelection>,
+    encryption: &EncryptionMode,
+) -> Result<Selection<DedupSelection>, MdError> {
+    let Some(profile) = profile else {
+        return Ok(Selection::None);
+    };
+    let dedup = profile.dedup_default()?;
+    // SEAM-05 INV-IO-09: dedup with compression or encryption is refused at creation, never a bucket whose PUTs all
+    // fail
+    if matches!(dedup, Selection::Selected(_))
+        && (matches!(compression, Selection::Selected(_))
+            || !matches!(encryption, EncryptionMode::None))
+    {
+        tracing::info!(
+            "bucket create refused: the namespace selects dedup with compression or encryption"
+        );
+        return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+    }
+    Ok(dedup)
+}
+
 /// (S4.10a) The new bucket's BucketEncryptionProfile `0xC1` record (SEAM-02 §3.10): the request's profile ID, the
 /// scope's namespace as owner, the encryption and security domain [`resolve_encryption`] chose, created under the
 /// namespace profile's version and the context's policy generation. A namespace with no `0xC0` row is read as its
@@ -694,10 +732,11 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
             refuse(md::MD_BUCKET_EXISTS)
         });
     }
-    // the namespace's current profile, read once for both defaults (S4.8 task 3)
+    // the namespace's current profile, read once for every default (S4.8 task 3, S4.9 slice 1)
     let profile = txn.current_namespace_profile().await?;
     let (encryption, security_domain) = resolve_encryption(profile.as_ref(), req.security_domain)?;
     let compression = compression_for_new_bucket(profile.as_ref(), &encryption)?;
+    let deduplication = dedup_for_new_bucket(profile.as_ref(), &compression, &encryption)?;
     let encryption_record =
         encryption_profile_record(req, profile.as_ref(), &encryption, security_domain)?;
     let mut new = new_bucket_records(&NewBucket {
@@ -708,6 +747,7 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         security_domain,
         encryption,
         compression,
+        deduplication,
         created_at_ns: req.created_at_ns,
     })?;
     // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled bucket is born versioning Enabled with its
@@ -1570,10 +1610,20 @@ pub struct CreateDestinationGrantRequest<'a> {
     pub grant: DestinationGrantId,
     /// The extension release the grant names.
     pub release_digest: [u8; 32],
+    /// (S4.25) The grant also names `nvstx:mutation.delete`, so the release's jobs may propose deletes in the bucket;
+    /// false for a write-only grant (`nvstx:derived.create` alone).
+    pub allow_delete: bool,
     /// The creation time in Unix milliseconds (the caller's bed clock), at least 1.
     pub created_ms: u64,
     /// The storage-minted commit identity the publication marker carries.
     pub commit_id: CommitId,
+    /// (S3.9 1b) The source bucket the grant names (field 14), resolved by nv-stx-lb in the scope's namespace;
+    /// `None` for none. It must be an `Active` bucket of the scope's namespace, read in this transaction.
+    pub source_bucket: Option<BucketId>,
+    /// (S3.9 1b) The grantee the grant names (field 15); `None` for none. Required when `source_bucket` names another
+    /// bucket than `bucket`; it must be an Active member of the scope's namespace (its principal mirror), read in this
+    /// transaction.
+    pub grantee: Option<PrincipalId>,
 }
 
 /// A RevokeDestinationGrant's metadata (WP-D2-05 task 2 PR-2), under a `BucketAdmin` scope of that operation.
@@ -1612,6 +1662,49 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         .principal()
         .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
         .principal;
+    // SEAM-14 INV-AUZ-36: (S3.9 1b, nv-stx7's pairing) a grant naming another source bucket names its grantee, refused
+    // at issue before anything more is read (the body's check refuses it again)
+    if req.source_bucket.is_some_and(|s| s != req.bucket) && req.grantee.is_none() {
+        return Err(refuse(md::MD_VALUE_MALFORMED));
+    }
+    // SEAM-03 INV-MD-02: (S3.9 1b, nv-stx5 condition 2) the source bucket is an Active bucket of the SAME namespace,
+    // read for update in the grant's own transaction (a concurrent delete conflicts); the key derives from the scope,
+    // so another namespace's bucket of this ID is concealed exactly like one that does not exist
+    if let Some(source) = req.source_bucket.filter(|s| *s != req.bucket) {
+        let live = txn
+            .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: source })
+            .await?
+            .is_some_and(|r| r.record.state == BucketState::Active as i32);
+        if !live {
+            tracing::info!(
+                "destination grant refused: the source bucket is not a bucket of this namespace"
+            );
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+    }
+    // SEAM-14 INV-AUZ-41: (S3.9 1b, nv-stx7) the grantee is an ACTIVE member of this namespace at issue: its principal
+    // mirror, read for update (a concurrent disable conflicts); an absent, inactive or foreign mirror is one concealed
+    // answer, so no principal can be probed
+    if let Some(grantee) = req.grantee {
+        let member = txn
+            .get_for_update::<PrincipalMirror>(&PrincipalMirrorKey { principal: grantee })
+            .await?
+            .is_some_and(|m| {
+                m.record.principal_id.as_slice() == grantee.as_bytes().as_slice()
+                    && matches!(m.record.membership_active(), Ok(true))
+            });
+        if !member {
+            tracing::info!(
+                "destination grant refused: the grantee is not an active member of this namespace"
+            );
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+    }
+    // S4.25: a write-only grant never names the delete action; the owner opts in per grant
+    let mut actions = vec![ACTION_DERIVED_CREATE.to_owned()];
+    if req.allow_delete {
+        actions.push(ACTION_MUTATION_DELETE.to_owned());
+    }
     let grant = DestinationGrant {
         grant_id: req.grant.as_bytes().to_vec(),
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
@@ -1619,13 +1712,22 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         release_digest: req.release_digest.to_vec(),
         binding_id: Vec::new(),
         binding_generation: 0,
-        actions: vec![ACTION_DERIVED_CREATE.to_owned()],
+        actions,
         granted_by: granted_by.as_bytes().to_vec(),
         created_ms: req.created_ms,
         expires_at_ms: 0,
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        // S3.9 1b (nv-stx5 condition 3): written once here, by ID; no update path writes either field
+        source_bucket: req
+            .source_bucket
+            .map(|b| b.as_bytes().to_vec())
+            .unwrap_or_default(),
+        grantee: req
+            .grantee
+            .map(|p| p.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     grant.check()?;
@@ -1635,14 +1737,16 @@ async fn stage_create_grant<T: BucketAdminTxn>(
 }
 
 /// Writes one new DestinationGrant `0x44` in one guarded transaction (WP-D2-05 task 2 PR-2): `Active`, generation 1,
-/// action `nvstx:derived.create`, no expiry, no binding, granted by the scope's principal, for the request's bucket of
-/// the scope's namespace.
+/// action `nvstx:derived.create` (and `nvstx:mutation.delete` when `allow_delete`, S4.25), no expiry, no binding,
+/// granted by the scope's principal, for the request's bucket of the scope's namespace.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateDestinationGrant`, before anything is
 ///   read.
-/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
-/// - `MD_VALUE_MALFORMED`: a body its own rules refuse (an all-zero digest, `created_ms` 0), nothing written.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace; (S3.9 1b) no `Active` source
+///   bucket of that ID there, or a grantee that is not an Active member of the namespace, nothing written.
+/// - `MD_VALUE_MALFORMED`: a body its own rules refuse (an all-zero digest, `created_ms` 0; (S3.9 1b) another source
+///   bucket with no grantee), nothing written.
 /// - `MD_CONFLICT` (a reused grant ID), `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
 pub async fn create_destination_grant<A>(
     authority: &A,

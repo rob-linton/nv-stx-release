@@ -1834,6 +1834,25 @@ impl PackageHost {
         Ok((rec, manifest))
     }
 
+    /// CP-012 PR 3c (the XO's ruling on 3b's M1): whether any `0x8030` record ever named `digest` (staged, then
+    /// perhaps removed): such a release had a kept manifest, so a missing one is a loss, never an adopted release's
+    /// absence. A journal that cannot be read answers `true` (fail closed).
+    pub(crate) fn ever_staged(&self, digest: &ArtifactDigest) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        j.frames()
+            .iter()
+            .filter(|f| f.record_type == staged_rec::RECORD_TYPE)
+            .any(|f| {
+                staged_rec::decode(&f.payload, f.payload_version)
+                    .map(|r| r.artifact)
+                    .ok()
+                    .or_else(|| staged_rec::artifact_hint(&f.payload))
+                    == Some(digest.0)
+            })
+    }
+
     /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
     /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
     /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
