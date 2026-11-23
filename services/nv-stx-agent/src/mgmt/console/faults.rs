@@ -103,6 +103,8 @@ pub(crate) enum ActionKind {
     Error,
     Crash,
     DropConnection,
+    /// (S3.9 P3) `kill_process`: storage's `ext.worker.kill` site kills the binding worker mid-call.
+    KillProcess,
 }
 
 #[cfg(any(test, feature = "dev-failpoints"))]
@@ -114,6 +116,7 @@ impl ActionKind {
             Self::Error => "error",
             Self::Crash => "crash",
             Self::DropConnection => "drop_connection",
+            Self::KillProcess => "kill_process",
         }
     }
 }
@@ -146,6 +149,13 @@ pub(crate) const FAILPOINTS: &[Failpoint] = &[
         name: CON_CHANNEL_DROP_MID_OP,
         process: "nv-stx-agent",
         actions: &[ActionKind::DropConnection],
+    },
+    // S3.9 P3 (CT-ERR-29): SEAM-20 §3.28's worker kill, armed in nv-stx-storage over the SCC like the points below; it
+    // acts on the binding resolver's worker supervisors, once per `max_hits` (the registry file's order)
+    Failpoint {
+        name: "ext.worker.kill",
+        process: STORAGE,
+        actions: &[ActionKind::KillProcess],
     },
     // S2.13 PR-3: SEAM-05 §3.29 points armed in nv-stx-storage over the SCC (module doc, "Storage points")
     Failpoint {
@@ -181,8 +191,8 @@ fn kind_of(a: &FaultAction) -> Option<ActionKind> {
         FaultAction::Error { .. } => Some(ActionKind::Error),
         FaultAction::Crash => Some(ActionKind::Crash),
         FaultAction::DropConnection => Some(ActionKind::DropConnection),
-        FaultAction::KillProcess
-        | FaultAction::ExhaustBudget { .. }
+        FaultAction::KillProcess => Some(ActionKind::KillProcess),
+        FaultAction::ExhaustBudget { .. }
         | FaultAction::WithholdDestination
         | FaultAction::Reorder { .. } => None,
     }
@@ -1068,13 +1078,16 @@ mod tests {
         for (name, process, _) in &file {
             assert!(valid_failpoint(name), "{name}");
             // each process's own domain: the agent's journal and (S3.11) its console channel, storage's SEAM-05 §3.29
-            // IO steps (S2.13 PR-3)
+            // IO steps (S2.13 PR-3) and (S3.9 P3) its worker supervisor's kill
             match process.as_str() {
                 "nv-stx-agent" => assert!(
                     name.starts_with("mgt.journal.") || name.starts_with("con.channel."),
                     "{name}"
                 ),
-                STORAGE => assert!(name.starts_with("io.w"), "{name}"),
+                STORAGE => assert!(
+                    name.starts_with("io.w") || name == "ext.worker.kill",
+                    "{name}"
+                ),
                 other => panic!("{name}: process {other}"),
             }
         }
