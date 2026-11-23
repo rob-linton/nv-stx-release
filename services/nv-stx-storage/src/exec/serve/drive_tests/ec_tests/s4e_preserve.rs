@@ -17,6 +17,7 @@ use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
 use super::*;
 
 // S4.32 S4f PRESERVE: the GET side of the same node-local paths, byte-compared against main
+#[cfg(test)]
 mod s4f_get;
 
 /// Segment IDs `[pool, 0x5F × 7] ++ n` for `n = 1, 2, …`, one counter per pool: no process-wide draw, and no race

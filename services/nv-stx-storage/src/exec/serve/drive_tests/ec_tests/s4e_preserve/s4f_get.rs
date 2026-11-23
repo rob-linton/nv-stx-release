@@ -86,7 +86,10 @@ async fn get_digest(tag: &str, path: Path) -> String {
             }
         }
         let want = range.map_or(g.body.as_slice(), |(a, b)| &g.body[a..b]);
-        assert!(got == want, "{path:?} {label}: the bytes read are the PUT's");
+        assert!(
+            got == want,
+            "{path:?} {label}: the bytes read are the PUT's"
+        );
     }
     let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
     sha_hex(&refs)
@@ -96,7 +99,10 @@ async fn get_digest(tag: &str, path: Path) -> String {
 async fn golden_get(path: Path, pinned: &str) {
     let a = get_digest(&format!("get-{path:?}-a"), path).await;
     let b = get_digest(&format!("get-{path:?}-b"), path).await;
-    assert_eq!(a, b, "{path:?}: the same reads on two fresh beds digest the same");
+    assert_eq!(
+        a, b,
+        "{path:?}: the same reads on two fresh beds digest the same"
+    );
     assert_eq!(
         a, pinned,
         "{path:?}: every GET's metadata, leases and payload check are byte-identical to main"

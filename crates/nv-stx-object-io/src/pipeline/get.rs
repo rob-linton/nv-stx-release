@@ -1736,6 +1736,10 @@ pub struct GetEngine<M> {
     /// read failed offers the rebuilt member to it. Without one nothing is offered.
     #[cfg(feature = "ec-provisional")]
     repair: std::sync::OnceLock<Arc<super::repair::RepairQueue>>,
+    /// S4.32 S4f: the host's C4 `FetchSource` client ([`GetEngine::set_member_fetcher`]); a stripe member placed on a
+    /// peer node is fetched through it. Without one such a member is unavailable here, as before.
+    #[cfg(feature = "ec-provisional")]
+    fetcher: std::sync::OnceLock<Arc<dyn super::ec_fetch::MemberFetcher>>,
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
@@ -1972,11 +1976,20 @@ impl<M: SnapshotSource> GetEngine<M> {
             coder: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
             repair: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            fetcher: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
             codec: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
             descriptor_auth: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.32 S4f: injects the host's C4 `FetchSource` client, through which a GET fetches a stripe member placed on a
+    /// peer node (and decodes from the stripe when no placement of it answers). Set once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_member_fetcher(&self, fetcher: Arc<dyn super::ec_fetch::MemberFetcher>) -> bool {
+        self.fetcher.set(fetcher).is_ok()
     }
 
     /// S4.12b R1a: injects the queue a degraded GET offers a lost data member's rebuilt bytes to (the host drains it in
@@ -2305,6 +2318,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             &plan.reads,
             &degraded,
             &plan.meta.generation,
+            self.fetcher.get(),
         )?;
         let mut session = GetSession {
             meta: plan.meta,
