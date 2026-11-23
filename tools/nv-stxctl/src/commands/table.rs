@@ -2359,9 +2359,10 @@ pub(crate) const COMMANDS: &[Command] = &[
             S3_CREDENTIALS_SSM,
             Arg::req("--bucket", "bucket_name"),
             Arg::req("--release", "hex64"),
+            Arg::switch("--allow-delete"),
             S3_OUTPUT,
         ],
-        "Creates a destination grant on a bucket (its owner only).",
+        "Creates a destination grant on a bucket (its owner only); --allow-delete also lets the release's jobs delete.",
     )
     .ex(s3_ex!("grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")),
     s3(
