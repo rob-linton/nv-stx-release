@@ -51,8 +51,15 @@ const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 struct TmpDir(PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        clear(&self.0);
     }
+}
+/// Removes a test journal directory and its `<dir>.audit` sibling (the store's audit directory, outside it), as
+/// `bootstrap_store`'s tests do: a leaked sibling opens a later same-named journal read-only (1 552 leaked on the train
+/// builder, 23 Nov 2026).
+fn clear(p: &Path) {
+    let _ = std::fs::remove_dir_all(p);
+    let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(p));
 }
 fn tmp(tag: &str) -> TmpDir {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -61,7 +68,7 @@ fn tmp(tag: &str) -> TmpDir {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&p);
+    clear(&p);
     TmpDir(p)
 }
 
