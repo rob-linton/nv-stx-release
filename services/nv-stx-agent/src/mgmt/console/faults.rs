@@ -1137,6 +1137,7 @@ mod tests {
         impl Drop for Dir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&self.0));
             }
         }
 
@@ -1147,7 +1148,9 @@ mod tests {
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
+            // the store's audit directory `<dir>.audit` lies outside the directory: cleared too (train evictions, 23 Nov)
             let _ = std::fs::remove_dir_all(&p);
+            let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&p));
             Dir(p)
         }
 
