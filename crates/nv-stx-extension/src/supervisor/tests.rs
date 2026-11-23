@@ -718,7 +718,177 @@ fn arm(fault: CallFault, prefix: &[u8]) -> FaultArm {
         fault,
         hook: None,
         prefix: prefix.to_vec(),
+        count: None,
     }
+}
+
+/// An arm of `fault` for `hook` on `prefix` that acts on the next `n` matching calls only (S3.9 P3).
+#[cfg(feature = "dev-failpoints")]
+fn arm_n(fault: CallFault, hook: Option<HookId>, prefix: &[u8], n: u64) -> FaultArm {
+    FaultArm {
+        hook,
+        count: Some(HitCount::new(n).unwrap()),
+        ..arm(fault, prefix)
+    }
+}
+
+/// S3.9 P3 (CT-ERR-29's kill once): a count-1 `ext.worker.kill` acts on exactly one of three matching calls.
+/// ALLOW: the first matching call is killed. DENY: the second and third are not (the arm is spent). PRESERVE: a call of
+/// another hook or on another key never fires and never takes the count (the arm still fires on its first match after
+/// them); the always-on form fires on every matching call. No worker is involved: nothing is signalled.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s39_a_count_one_arm_fires_on_the_first_matching_call_only() {
+    let committed = HookId::from_name("object.committed").unwrap();
+    let (_, s) = supervisor();
+    let s = s.with_failpoints(vec![arm_n(
+        CallFault::WorkerKill,
+        Some(committed),
+        b"cp8k/",
+        1,
+    )]);
+    // never matching: another hook on the key, the hook on another key, the hook on no key
+    assert_eq!(s.fault_at(hook(), Some(b"cp8k/a")), None);
+    assert_eq!(s.fault_at(committed, Some(b"other/a")), None);
+    assert_eq!(s.fault_at(committed, None), None);
+    assert_eq!(s.faults[0].count.as_ref().map(HitCount::left), Some(1));
+    // ALLOW, then DENY twice
+    assert_eq!(
+        s.fault_at(committed, Some(b"cp8k/a")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(s.fault_at(committed, Some(b"cp8k/a")), None, "the 2nd call");
+    assert_eq!(s.fault_at(committed, Some(b"cp8k/b")), None, "the 3rd call");
+    assert_eq!(s.faults[0].count.as_ref().map(HitCount::left), Some(0));
+
+    // the always-on form, unchanged: every matching call, never another
+    let (_, s) = supervisor();
+    let s = s.with_failpoints(vec![arm(CallFault::WorkerKill, b"cp8k/")]);
+    for _ in 0..3 {
+        assert_eq!(
+            s.fault_at(committed, Some(b"cp8k/a")),
+            Some(CallFault::WorkerKill)
+        );
+    }
+    assert_eq!(s.fault_at(committed, Some(b"x/cp8k/a")), None);
+
+    // a count of 2 spends on two calls; a spent arm lets a later arm on the same key act
+    let (_, s) = supervisor();
+    let s = s.with_failpoints(vec![
+        arm_n(CallFault::WorkerKill, None, b"k/", 2),
+        arm(CallFault::HookTimeout, b"k/"),
+    ]);
+    assert_eq!(
+        s.fault_at(hook(), Some(b"k/1")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(
+        s.fault_at(hook(), Some(b"k/2")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(
+        s.fault_at(hook(), Some(b"k/3")),
+        Some(CallFault::HookTimeout)
+    );
+}
+
+/// S3.9 P3: clones of one counted arm share its count, so arming two supervisors (the resolver's per-binding ones)
+/// with the same count-1 arm kills one call in all, not one per supervisor.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s39_clones_of_a_counted_arm_share_its_count() {
+    let a = arm_n(CallFault::WorkerKill, None, b"k/", 1);
+    let (_, s1) = supervisor();
+    let (_, s2) = supervisor();
+    let (s1, s2) = (
+        s1.with_failpoints(vec![a.clone()]),
+        s2.with_failpoints(vec![a]),
+    );
+    assert_eq!(
+        s1.fault_at(hook(), Some(b"k/a")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(s2.fault_at(hook(), Some(b"k/a")), None);
+    assert_eq!(s1.fault_at(hook(), Some(b"k/a")), None);
+}
+
+/// A run-time source that answers `fault` for keys under `prefix`, counting each answer.
+#[cfg(feature = "dev-failpoints")]
+struct Source {
+    prefix: &'static [u8],
+    fault: CallFault,
+    asked: AtomicUsize,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl CallFaults for Source {
+    fn fire(&self, _hook: HookId, object: &[u8]) -> Option<CallFault> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        object.starts_with(self.prefix).then_some(self.fault)
+    }
+}
+
+/// S3.9 P3: the run-time source is asked only when no start-time arm matched, and its answer acts like an arm's.
+/// PRESERVE: a call on no key never reaches it; without a source nothing changes.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s39_the_run_time_source_is_asked_when_no_start_arm_matches() {
+    let src = Arc::new(Source {
+        prefix: b"rt/",
+        fault: CallFault::WorkerKill,
+        asked: AtomicUsize::new(0),
+    });
+    let (_, s) = supervisor();
+    let s = s
+        .with_failpoints(vec![arm(CallFault::HookTimeout, b"bed/")])
+        .with_fault_source(src.clone());
+    assert_eq!(
+        s.fault_at(hook(), Some(b"bed/a")),
+        Some(CallFault::HookTimeout)
+    );
+    assert_eq!(src.asked.load(Ordering::SeqCst), 0, "a start arm matched");
+    assert_eq!(
+        s.fault_at(hook(), Some(b"rt/a")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(s.fault_at(hook(), Some(b"x/a")), None);
+    assert_eq!(s.fault_at(hook(), None), None);
+    assert_eq!(src.asked.load(Ordering::SeqCst), 2);
+}
+
+/// S3.9 P3: the bed form's `:<count>` suffix, after the optional hook. ALLOW: `:1` and `:1000000`, with and without a
+/// hook, and a prefix holding ':' (the count is read before '=' only). DENY: an empty, zero, signed, spaced,
+/// non-decimal or too large count, and a count before the hook, arm nothing.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s39_the_bed_form_takes_a_count_suffix() {
+    let committed = HookId::from_name("object.committed");
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill@object.committed:1=cp8k/"),
+        Ok(arm_n(CallFault::WorkerKill, committed, b"cp8k/", 1))
+    );
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill:1000000=a:b/").map(|a| (a.count, a.prefix)),
+        Ok((HitCount::new(1_000_000), b"a:b/".to_vec()))
+    );
+    // PRESERVE: no suffix is the always-on form
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill=a:1").map(|a| a.count),
+        Ok(None)
+    );
+    for bad in [
+        "ext.worker.kill:=k/",
+        "ext.worker.kill:0=k/",
+        "ext.worker.kill:+1=k/",
+        "ext.worker.kill: 1=k/",
+        "ext.worker.kill:x=k/",
+        "ext.worker.kill:1000001=k/",
+        "ext.worker.kill:1@object.committed=k/",
+        "ext.worker.kill@object.committed:1=",
+    ] {
+        assert!(FaultArm::parse(bad).is_err(), "{bad}");
+    }
+    assert!(HitCount::new(0).is_none());
 }
 
 /// S3.7: the failpoints' names are SEAM-20 §3.28's, an empty prefix arms nothing, and a call is matched by its object
