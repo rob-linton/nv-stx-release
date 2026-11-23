@@ -19,13 +19,13 @@
 //! (SEAM-11 §3.20, slice S5); this issuer binds them as given and the target checks each against its own state.
 
 use nv_stx_auth::capability::{
-    DEFAULT_TTL_MS, HolderBinding, MAX_REPLICA_RECORDS, MAX_TTL_MS, ReplicaWriteBinding,
-    ReplicaWriteMintRequest, SessionCapKey, mint_replica_write,
+    DEFAULT_TTL_MS, HolderBinding, MAX_REPLICA_RECORDS, MAX_TTL_MS, ReplicaAllocation,
+    ReplicaWriteBinding, ReplicaWriteMintRequest, SessionCapKey, mint_replica_write,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AccessClass, AdmissionRef, RequestContext};
 use nv_stx_types::generation::PlacementGeneration;
-use nv_stx_types::id::{AllocationId, CommitId, RecordId, ScopedCapabilityId};
+use nv_stx_types::id::{CommitId, RecordId, ScopedCapabilityId};
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 /// The peer target a `ReplicaWrite` token is for: as the lb issuer's holder facts, from the target's verified C4
@@ -49,8 +49,9 @@ pub struct ReplicaWriteIssue<'a> {
     pub ctx: &'a RequestContext,
     /// The commit the records belong to (the coordinator kernel's W1 `CommitId`).
     pub commit_id: CommitId,
-    /// The target's allocation of the context's namespace, from the validated placement.
-    pub allocation: AllocationId,
+    /// The target's allocation of the context's namespace, from the validated placement, or (S4.32 S5 part 3) the
+    /// target-chosen marker: the target then picks its own current write allocation.
+    pub allocation: ReplicaAllocation,
     /// The placement generation the target was validated under.
     pub placement: PlacementGeneration,
     /// The records the target may stage.
