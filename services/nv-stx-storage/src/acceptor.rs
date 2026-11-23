@@ -7001,6 +7001,104 @@ mod tests {
         );
     }
 
+    /// S5.10 task 2, local IPC half (the local half of SEAM-09 CT-TR-21): a late completion of an ended `Dispatch`
+    /// stream, over the real `rpc.sock` SEQPACKET session. The lb's stream 1 ended (its last event carried
+    /// `END_STREAM`, storage closed its half), and the lb's stream 3 is the open `Dispatch`. ALLOW: stream 3's own
+    /// window is delivered to it. DENY: a `WindowPosted` on stream 1 afterwards is never delivered to stream 3; storage
+    /// ends the session with one SESSION_ERROR `PROTOCOL_VIOLATION`.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_late_window_of_an_ended_dispatch_stream_never_reaches_the_open_one() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let (me, peer) = pair("late-window");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let limits = lb.decode_limits();
+        let send = |ft: FrameType, flags: u16, id: u64, body: &[u8]| {
+            let len = u32::try_from(body.len()).expect("len");
+            let h = FrameHeader::new(ft, flags, id, len, limits).expect("hdr");
+            peer.send(&[&h.encode()[..], body].concat()).expect("send");
+        };
+        let window = |fill: u8| px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 16,
+                window: vec![fill; 16],
+                crc32c: 1,
+            })),
+        };
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let take = |conn: &mut Conn| {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's frame");
+            };
+            assert!(!conn.feed(h, n), "a frame of the lb's own streams");
+            conn.wipe(n);
+        };
+        // the earlier Dispatch: opened, its last event sent with END_STREAM, storage's half closed
+        let old = lb.open_stream().expect("open");
+        send(FrameType::Request, 0, old, &[0]);
+        take(&mut conn);
+        send(
+            FrameType::Event,
+            END_STREAM,
+            old,
+            &window(0x01).encode_to_vec(),
+        );
+        take(&mut conn);
+        conn.session.local_end(old).expect("storage ends its half");
+        assert!(!conn.session.open_streams().contains(&old));
+        // the open Dispatch
+        let id = lb.open_stream().expect("open");
+        assert_ne!(id, old);
+        send(FrameType::Request, 0, id, &[0]);
+        take(&mut conn);
+        let keys = ready_keys();
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+            owed: 0,
+            unwiped: 0,
+        };
+        // ALLOW: the open stream's own window
+        send(FrameType::Event, 0, id, &window(0x03).encode_to_vec());
+        assert_eq!(io.pump().ok().flatten(), Some(window(0x03)));
+        // DENY: the ended stream's late window
+        // SEAM-09 INV-TR-31: a completion of an ended stream is stale; it is never applied to the open one
+        send(FrameType::Event, 0, old, &window(0x01).encode_to_vec());
+        assert!(
+            io.pump().is_err(),
+            "a late window of an ended stream ends the session"
+        );
+        let packet = recv_packet(&peer);
+        let (h, body) = frame::decode_datagram(&packet, limits).expect("frame");
+        assert_eq!(h.frame_type(), FrameType::SessionError);
+        assert_eq!(
+            proto::SessionError::decode(body).expect("body").status,
+            RpcStatus::ProtocolViolation.to_wire()
+        );
+    }
+
     /// XO order, 7 November 2026 (frame decode: 8 STREAM_CREDIT frames per 64 KiB PUT on main). PRESERVE: a 64 KiB
     /// PUT's 4 lb events (2 WindowPosted, StreamEnd, the permit) cost no STREAM_CREDIT, and a 40-event stream still
     /// flows, its credits returned in 5 batches of 8 (`credit_batch` of 16) with the lb never short of a credit.

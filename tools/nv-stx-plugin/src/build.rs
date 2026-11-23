@@ -435,6 +435,7 @@ fn build_spec(
         artifact: name.to_owned(),
         bin: None,
         example: None,
+        cdylib: false,
         target: a.target.clone(),
         profile: "release".to_owned(),
         features: vec![],

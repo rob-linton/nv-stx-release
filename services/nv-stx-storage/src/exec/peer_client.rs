@@ -23,10 +23,16 @@
 )]
 
 pub(crate) mod breaker;
+// S4.32 S4e: an EC stripe's peer members (role Fragment), mirroring `plan` and `stage_peer_slots` for copies
+pub(crate) mod ec;
+// S4.32 S4f: the FetchSource client (S2f's holder is `peer_stage::fetch`): a cross-server stripe's GET
+pub(crate) mod fetch;
 pub(crate) mod plan;
 
 #[cfg(test)]
 mod breaker_tests;
+#[cfg(test)]
+mod ec_tests;
 #[cfg(test)]
 mod plan_tests;
 
@@ -567,7 +573,16 @@ pub(crate) fn stage_peer_slots(
             let (admitted, t) = health.admit(&node, now);
             log_transition(&node, t, health);
             let result = if admitted {
-                attempt(health, &mut budget, connector, mint, req, slot, node, bytes)
+                attempt(
+                    health,
+                    &mut budget,
+                    connector,
+                    mint,
+                    req,
+                    (slot, peer::role::REPLICA),
+                    node,
+                    bytes,
+                )
             } else {
                 // an open breaker: not a target (no failure counted), re-placed like a failed slot
                 Err(StageError::Call(CallError::Unreachable))
@@ -610,17 +625,20 @@ pub(crate) fn stage_peer_slots(
     out
 }
 
+/// One slot's stage on `node` under the slot deadline and breaker of `health`, inside the PUT's `budget`. `(slot,
+/// role)`: the slot index the stage names and its `StageProtected.role` (Replica for a copy; S4.32 S4e: Fragment for an
+/// EC member, `slot` its member index).
 #[allow(
     clippy::too_many_arguments,
     reason = "one slot attempt's inputs, all borrowed from the caller"
 )]
-fn attempt(
+pub(super) fn attempt(
     health: &mut PeerHealth,
     budget: &mut PutBudget<'_>,
     connector: &mut dyn PeerConnector,
     mint: &mut dyn FnMut(&MintFor<'_>) -> Option<Minted>,
     req: &SlotRequest<'_>,
-    slot: usize,
+    (slot, role): (usize, u32),
     node: NodeId,
     bytes: u64,
 ) -> Result<pp::StageReceipt, StageError> {
@@ -649,8 +667,8 @@ fn attempt(
                         scope: req.scope,
                         stage_id: m.stage_id,
                         allocation: m.allocation,
-                        // a whole copy (S4); a Fragment member is a later slice's
-                        role: peer::role::REPLICA,
+                        // a whole copy (S4), or an EC member (S4.32 S4e)
+                        role,
                         index: u32::try_from(slot).unwrap_or(u32::MAX),
                         placement_generation: req.placement_generation,
                         topology_generation: req.topology_generation,
