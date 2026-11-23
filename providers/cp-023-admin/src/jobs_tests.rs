@@ -68,6 +68,7 @@ fn request(body: &str) -> DispatchRequest {
         development_epoch: 0,
         principal_state_generation: 7,
         kms_admin: None,
+        lent_ids: Vec::new(),
         query: Vec::new(),
     }
 }

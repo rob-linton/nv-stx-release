@@ -1396,7 +1396,7 @@ fn ct_dep_40_a_release_not_owned_by_root_is_refused() {
 /// The native-dependency InstallRelease and its bind at a dependent's ActivateGeneration (joint ruling, 12 November
 /// 2026), on this module's bed.
 #[path = "native_dep_tests.rs"]
-mod native_dep;
+pub(crate) mod native_dep;
 
 /// A provider release's own `sysusers.d` fragment at InstallRelease (F1; SEAM-19 §3.4), on this module's bed.
 #[path = "release_sysusers_tests.rs"]

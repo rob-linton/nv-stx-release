@@ -2396,6 +2396,10 @@ mod provider_owned;
 #[path = "tests_provider_owned_read.rs"]
 mod provider_owned_read;
 
+// (S4.20 P3 prerequisite) the tenant-scope Invoice 0x1C and system-scope BillingSystem 0x1F under purposes 47 and 50
+#[path = "tests_provider_owned_p3.rs"]
+mod provider_owned_p3;
+
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]
 mod consumer_register;

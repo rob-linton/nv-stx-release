@@ -230,6 +230,7 @@ impl RacksDispatch {
             // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
             development_epoch: 0,
             kms_admin: None,
+            lent_ids: Vec::new(),
         };
         Ok((outer, tenant, namespace))
     }
