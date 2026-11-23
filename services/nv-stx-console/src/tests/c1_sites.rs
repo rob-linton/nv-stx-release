@@ -1870,10 +1870,11 @@ fn a_code_shared_with_the_card_registry_names_the_same_operation() {
         }
     }
     shared.dedup();
-    // the shared codes are the operations both serve; a new one is a deliberate change to this list
+    // the shared codes are the operations both serve; a new one is a deliberate change to this list (13: the card's
+    // local `system.console_bindings.revoke`, S5.16 slice 3, beside the console's own revoke)
     assert_eq!(
         shared,
-        [8, 9, 14],
+        [8, 9, 13, 14],
         "the codes the console shares with the card"
     );
 }

@@ -158,6 +158,9 @@ fn planned(r: u8) -> RestoreRecord {
         last_batch_digest: Vec::new(),
         discard_pending: false,
         restored_levels: Vec::new(),
+        reservation_id: Vec::new(),
+        // (S4.18 T4-3f) the plan's estimate, recorded with it
+        reserve_estimate: Some(4096),
     }
 }
 
@@ -170,6 +173,7 @@ fn failed(r: u8) -> RestoreRecord {
         manifest_digest: Vec::new(),
         plan_digest: Vec::new(),
         base_seq: 0,
+        reserve_estimate: None,
         dependencies: Some(RestoreDependenciesBody {
             unsupported_schemas: vec!["checkpoint kind incremental".into()],
             ..RestoreDependenciesBody::default()
@@ -611,14 +615,39 @@ fn started(
     fp: u64,
     seen: &Mutex<Vec<StartedFacts>>,
 ) -> Result<RestoreWritten, MdError> {
+    started_with(mem, s, r, fp, &reserve(), seen)
+}
+
+/// (S4.18 T4-3e) The fresh reservation ID `0x5E…` a start reserves under; (T4-3f) the estimate is the record's.
+fn reserve() -> crate::restore_quota::RestoreReserve {
+    crate::restore_quota::RestoreReserve {
+        reservation: nv_stx_types::id::ReservationId::from_bytes([0x5E; 16]).unwrap(),
+    }
+}
+
+fn started_with(
+    mem: &Mem,
+    s: &MetadataScope,
+    r: u8,
+    fp: u64,
+    ask: &crate::restore_quota::RestoreReserve,
+    seen: &Mutex<Vec<StartedFacts>>,
+) -> Result<RestoreWritten, MdError> {
     // each start key emits its own audit event ID
     let e = r
         .wrapping_add(0x60)
         .wrapping_add(u8::try_from(fp & 0x0F).unwrap());
-    block_on(start(mem, s, rd(r), &start_idem(fp), |f: &StartedFacts| {
-        seen.lock().unwrap().push(*f);
-        Ok((draft(e), [e; 16]))
-    }))
+    block_on(start(
+        mem,
+        s,
+        rd(r),
+        ask,
+        &start_idem(fp),
+        |f: &StartedFacts| {
+            seen.lock().unwrap().push(*f);
+            Ok((draft(e), [e; 16]))
+        },
+    ))
 }
 
 /// The stage fence of `r` at generation `g` with the planned digest, checked in its own transaction.
@@ -638,9 +667,18 @@ fn fence_check(mem: &Mem, s: &MetadataScope, r: u8, g: u64) -> Result<(), MdErro
 
 /// A created and validated restore `r` in namespace [`A`].
 fn validated_restore(r: u8) -> (Mem, MetadataScope) {
+    validated_restore_with(r, Some(4096))
+}
+
+/// (S4.18 T4-3f) As [`validated_restore`], its plan recording `estimate` (field 31; `None`: a record written before it).
+fn validated_restore_with(r: u8, estimate: Option<u64>) -> (Mem, MetadataScope) {
     let mem = seeded(A);
     let s = rscope(A);
-    created(&mem, &s, planned(r), 1, 0x11, &Mutex::new(Vec::new())).unwrap();
+    let record = RestoreRecord {
+        reserve_estimate: estimate,
+        ..planned(r)
+    };
+    created(&mem, &s, record, 1, 0x11, &Mutex::new(Vec::new())).unwrap();
     validated(&mem, &s, r, 2, &Mutex::new(Vec::new())).unwrap();
     (mem, s)
 }

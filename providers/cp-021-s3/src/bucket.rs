@@ -84,16 +84,41 @@ fn grant_query_value(req: &ParsedRequest<'_>, name: &[u8]) -> Option<Vec<u8>> {
     crate::http::pct::decode_once(value).ok()
 }
 
+/// The optional CreateDestinationGrant header naming the grant's extra action (S4.25).
+pub const GRANT_ACTIONS_HEADER: &[u8] = b"x-nv-stx-grant-actions";
+
+/// The one value [`GRANT_ACTIONS_HEADER`] takes: the grant also names `nvstx:mutation.delete`.
+pub const GRANT_ACTION_MUTATION_DELETE: &[u8] = b"mutation.delete";
+
+/// What CreateDestinationGrant's head says: the release and whether the grant also lets it delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateDestinationGrantArgs {
+    /// The extension release digest the grant names.
+    pub digest: [u8; 32],
+    /// (S4.25) `x-nv-stx-grant-actions: mutation.delete`: the grant names `nvstx:mutation.delete` beside
+    /// `nvstx:derived.create`; false (the header absent) for a write-only grant.
+    pub allow_delete: bool,
+}
+
 /// (WP-D2-05 task 2 PR-2, pilot) CreateDestinationGrant's checks, before any lookup: DeleteBucket's (a valid bucket
 /// name, no body, no refused header) and the `x-nv-stx-destination-grants` value: the extension release digest as
-/// exactly 64 lowercase hex digits. Returns the 32 digest bytes; the grant ID is storage's to mint, never the request's.
+/// exactly 64 lowercase hex digits. The grant ID is storage's to mint, never the request's. (S4.25) An optional
+/// `x-nv-stx-grant-actions` header, given once and exactly `mutation.delete`, sets `allow_delete`.
 ///
 /// # Errors
 /// As [`delete_bucket_args`]; `DM_NON_CANONICAL_TEXT` (400 `InvalidArgument`) for a missing, short, long, uppercase or
-/// non-hex digest.
-pub fn create_destination_grant_args(req: &ParsedRequest<'_>) -> Result<[u8; 32], S3Error> {
+/// non-hex digest, and for an `x-nv-stx-grant-actions` header of any other value or given more than once.
+pub fn create_destination_grant_args(
+    req: &ParsedRequest<'_>,
+) -> Result<CreateDestinationGrantArgs, S3Error> {
     delete_bucket_args(req)?;
     let bad = || fail(nv_stx_errors::dm::DM_NON_CANONICAL_TEXT);
+    // S4.25: absent is a write-only grant; anything but one exact `mutation.delete` is refused, never ignored
+    let allow_delete = match crate::adapter::single_header(req, GRANT_ACTIONS_HEADER) {
+        Ok(None) => false,
+        Ok(Some(v)) if v.trim_ascii() == GRANT_ACTION_MUTATION_DELETE => true,
+        Ok(Some(_)) | Err(()) => return Err(bad()),
+    };
     let text = grant_query_value(req, b"x-nv-stx-destination-grants").ok_or_else(bad)?;
     // Lowercase hex only: checked here, so `from_str_radix` never sees a sign or an uppercase digit.
     if text.len() != 64 || !text.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
@@ -110,7 +135,10 @@ pub fn create_destination_grant_args(req: &ParsedRequest<'_>) -> Result<[u8; 32]
             .and_then(|s| u8::from_str_radix(s, 16).ok())
             .ok_or_else(bad)?;
     }
-    Ok(digest)
+    Ok(CreateDestinationGrantArgs {
+        digest,
+        allow_delete,
+    })
 }
 
 /// (WP-D2-05 task 2 PR-2, pilot) RevokeDestinationGrant's checks, before any lookup: DeleteBucket's and the

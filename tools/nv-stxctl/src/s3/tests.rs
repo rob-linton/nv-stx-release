@@ -55,6 +55,11 @@ const DATE: &str = "20261109T120000Z";
 const ORACLE_CREATE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
 Signature=fc2b865dd52250a4ba99a7efa03c46bb5ea2f359eabe8b4570ee19dd2b0d034e";
+// S4.25, the same oracle with the header (`h` above plus "x-nv-stx-grant-actions":"mutation.delete", the create's
+// query); it reproduces ORACLE_CREATE without the header
+const ORACLE_CREATE_DELETE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
+SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-nv-stx-grant-actions, \
+Signature=15f6363c0d496d334271289504b297fdc2ad5993c241aa33528083cfacbbe74f";
 const ORACLE_REVOKE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
 Signature=2ff84b608a41c053f7859356117ef18ab4327c422caaf86b82f845f1636f1fd4";
@@ -101,6 +106,7 @@ fn grant(op: GrantOp, port: u16, ca: PathBuf, credentials: PathBuf) -> Grant {
 fn create_op() -> GrantOp {
     GrantOp::Create {
         release: RELEASE.to_owned(),
+        allow_delete: false,
     }
 }
 
@@ -160,6 +166,30 @@ fn sigv4_matches_the_s3obj_oracle_for_create_and_revoke() {
         assert_eq!(header(&head, "Content-Length"), Some("0"));
         assert!(head.ends_with("\r\n\r\n") && !head.contains(SECRET));
     }
+}
+
+/// S4.25: `grant create --allow-delete` sends `x-nv-stx-grant-actions: mutation.delete` and signs it (SEAM-07
+/// INV-S3-25: an unsigned `x-nv-stx-*` header is refused); the signature is the s3obj oracle's. PRESERVE: without the
+/// flag the head carries no such header (`sigv4_matches_the_s3obj_oracle_for_create_and_revoke`).
+#[test]
+fn allow_delete_sends_the_signed_grant_actions_header() {
+    let ca = PathBuf::from("unused");
+    let op = GrantOp::Create {
+        release: RELEASE.to_owned(),
+        allow_delete: true,
+    };
+    let head = request_head(&grant(op, 9443, ca.clone(), ca), &creds(), DATE);
+    assert_eq!(
+        header(&head, "x-nv-stx-grant-actions"),
+        Some("mutation.delete")
+    );
+    assert_eq!(header(&head, "Authorization"), Some(ORACLE_CREATE_DELETE));
+    let plain = request_head(
+        &grant(create_op(), 9443, "unused".into(), "unused".into()),
+        &creds(),
+        DATE,
+    );
+    assert_eq!(header(&plain, "x-nv-stx-grant-actions"), None);
 }
 
 /// AWS's published SigV4 suite, `get-vanilla` (credentials AKIDEXAMPLE, 20150830T123600Z), copied from its `.authz`
@@ -254,6 +284,26 @@ fn grant_arguments_deny_bad_forms_and_allow_good_ones() {
     assert!(parse(&json).unwrap().json);
     let g = parse(&argv_revoke(GRANT)).unwrap();
     assert_eq!(g.op, revoke_op());
+    // S4.25: `--allow-delete` on a create sets the flag; absent it stays false (above)
+    let mut del = argv_create(RELEASE);
+    del.push("--allow-delete".to_owned());
+    assert_eq!(
+        parse(&del).unwrap().op,
+        GrantOp::Create {
+            release: RELEASE.to_owned(),
+            allow_delete: true,
+        }
+    );
+    // DENY: a revoke does not take it, a value is refused, and twice is refused
+    let mut on_revoke = argv_revoke(GRANT);
+    on_revoke.push("--allow-delete".to_owned());
+    assert!(parse(&on_revoke).is_err());
+    let mut with_value = argv_create(RELEASE);
+    with_value.push("--allow-delete=yes".to_owned());
+    assert!(parse(&with_value).is_err());
+    let mut twice = del.clone();
+    twice.push("--allow-delete".to_owned());
+    assert!(parse(&twice).is_err());
 
     let upper = RELEASE.to_uppercase();
     for bad in [
