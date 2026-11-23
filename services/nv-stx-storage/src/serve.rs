@@ -2875,7 +2875,9 @@ fn c4_storage_peers(
         digest,
         service.admission,
         host.c4_stage_host(),
-    );
+    )
+    // S4.32 S6r M1: each stage pins its records against this node's reclaimer until abandoned or its time ends
+    .with_pins(host.stage_pins());
     tracing::warn!(
         peers = configured.len(),
         "S4.32 S5 (INTERIM, bed): storage_peers opens this node's C4 target to its configured peers, each admitted only \
