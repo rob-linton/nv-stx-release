@@ -9708,7 +9708,7 @@ async fn d1_put(bed: &Bed, key: &[u8], body: &[u8], tag: u8) -> (Mem, PutRequest
     let plan = w.coded.expect("the EC wiring codes this PUT");
     let k = plan.k;
     assert_eq!(plan.m, 2, "parity is never reduced below m");
-    assert_eq!(plan.pools.len(), usize::from(k) + 2);
+    assert_eq!(plan.members.len(), usize::from(k) + 2);
     let req = put_req(body.len() as u64, key);
     let limits = ec_limits(body.len() as u64, k, &EngineLimits::DEFAULT).unwrap();
     let mut s = PutSession::begin(

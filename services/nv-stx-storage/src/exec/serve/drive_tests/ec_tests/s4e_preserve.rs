@@ -156,6 +156,13 @@ async fn digests(tag: &str, path: Path) -> [String; 3] {
                 .unwrap()
                 .unwrap();
             let plan = crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).unwrap();
+            // S4.32 S4e: the node-local plan never holds the peer coordinator, and every member is local
+            assert!(plan.peers.is_none());
+            assert!(
+                plan.members
+                    .iter()
+                    .all(|m| matches!(m, nv_stx_object_io::pipeline::ec::EcMember::Local { .. }))
+            );
             assert!(s.set_ec(&ctx, plan).unwrap());
         }
     }
