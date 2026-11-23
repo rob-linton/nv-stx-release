@@ -114,6 +114,9 @@ pub(crate) struct Store {
     /// S6.25 item 1(b): how many times each key was read inside a transaction (every read path: `get`,
     /// `get_for_update`, `get_many`, the fenced reads), for the "read once per attempt" oracle.
     pub(crate) reads_of: BTreeMap<Vec<u8>, usize>,
+    /// S4.9 slice 1 (XO review): reads inside a transaction by key family, the same paths as `reads_of` plus each
+    /// `record_pins_locked` scan (counted once under RecordPin `0x23`), for the "no pin read" oracle.
+    pub(crate) reads_by_family: BTreeMap<u8, usize>,
     /// S6.29-P4b: the ClusterMembership `0x22` record `cluster_membership_for_update` answers (`None`: no record).
     pub(crate) membership: Option<nv_stx_metadata::records::cluster_membership::ClusterMembership>,
     /// S6.29-P4b: for each `cluster_membership_for_update`, the keys its transaction held locked when it ran.
@@ -288,6 +291,7 @@ impl MemTxn {
         let kb = k.encode(&self.scope)?;
         let mut s = self.store.lock().unwrap();
         *s.reads_of.entry(kb.clone()).or_default() += 1;
+        *s.reads_by_family.entry(R::FAMILY).or_default() += 1;
         match s.rows.get(&kb) {
             None => Ok(None),
             Some((b, rev)) => Ok(Some(Versioned {
@@ -390,7 +394,10 @@ impl GuardedTxn for MemTxn {
         use nv_stx_metadata::authority::{RecordPinKey, ScanKey};
         nv_stx_metadata::authority::check_record_pin_limit(limit)?;
         let r = nv_stx_metadata::authority::record_pin_range(&self.scope, record)?;
-        let s = self.store.lock().unwrap();
+        let mut s = self.store.lock().unwrap();
+        *s.reads_by_family
+            .entry(nv_stx_metadata::authority::FAMILY_RECORD_PIN)
+            .or_default() += 1;
         s.rows
             .range(r.start..r.end)
             .take(usize::try_from(limit).unwrap())

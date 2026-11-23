@@ -37,7 +37,29 @@ fn record_of(g: u8) -> RecordId {
 }
 
 fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
-    let b = bucket_ctx();
+    seed_bucket_with(md, ctx, versioning, nv_stx_types::profile::Selection::None);
+}
+
+/// (S4.9 slice 1) As [`seed_bucket`], for a bucket created with the built-in CP-009 deduplication: the only kind of
+/// bucket whose records a PUT pins.
+fn seed_dedup_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    use nv_stx_types::profile::{
+        BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, DedupSelection, Selection,
+    };
+    let dedup = DedupSelection::new(BUILTIN_CP009_PROVIDER, BUILTIN_CP009_CHUNKING).unwrap();
+    seed_bucket_with(md, ctx, versioning, Selection::Selected(dedup));
+}
+
+fn seed_bucket_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    versioning: Versioning,
+    deduplication: nv_stx_types::profile::Selection<nv_stx_types::profile::DedupSelection>,
+) {
+    let b = nv_stx_types::context::BucketContext {
+        deduplication,
+        ..bucket_ctx()
+    };
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
         name: b"photos".to_vec(),
@@ -4436,9 +4458,9 @@ fn superseded_at(key: ObjectKey, g: u8) -> Superseded {
 /// self-pins it; the reusing version 0x52 names the same record in its manifest with no directory entry of its own
 /// (its row is the owner's, reached through the record's RecordOwner row, which names `KEY`) and its own version pin;
 /// the hint counts both. Both keys are then overwritten (0x44 at `KEY`, 0x53 at `REUSER`), so 0x41 and 0x52 are
-/// superseded. Returns the shared record.
+/// superseded. Returns the shared record. The bucket selects deduplication (only such a bucket's records are pinned).
 fn shared_record(md: &Mem, ctx: &RequestContext) -> RecordId {
-    seed_bucket(md, ctx, Versioning::Unversioned);
+    seed_dedup_bucket(md, ctx, Versioning::Unversioned);
     let r = record_of(0x41);
     put_at(md, ctx, 0x41, KEY, None);
     let owner = intent(md, ctx, r).unwrap();
@@ -4598,7 +4620,7 @@ fn dedup_last_delete_retires_and_sweep_reclaims_reuser_last_owner_first() {
 fn deny_s49_a_pin_row_without_its_hint_still_blocks_the_flip() {
     let ctx = context();
     let md = Mem::default();
-    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
     let r = record_of(0x41);
     put_at(&md, &ctx, 0x41, KEY, None);
     assert_eq!(
@@ -4624,7 +4646,7 @@ fn deny_s49_a_pin_row_without_its_hint_still_blocks_the_flip() {
 fn deny_s49_a_failed_pin_read_fails_the_retire_and_keeps_the_record() {
     let ctx = context();
     let md = Mem::default();
-    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
     let r = record_of(0x41);
     put_at(&md, &ctx, 0x41, KEY, None);
     put_at(&md, &ctx, 0x42, KEY, None);
@@ -4643,14 +4665,19 @@ fn deny_s49_a_failed_pin_read_fails_the_retire_and_keeps_the_record() {
 
 /// S4.9 slice 1 PRESERVE: a record of a non-dedup bucket (no pins) retires exactly as before: `Retiring` at the retire
 /// time with its hint 0, a 1 200-record version in 200-record transactions (six commits). DENY: with every record
-/// version-pinned, each transaction stays within SEAM-03 §3.23's mutation bound (127 records of entry + pin release,
-/// so ten commits), every pin is released and every record retires.
+/// version-pinned (in a dedup bucket, the only kind whose records are pinned), each transaction stays within SEAM-03
+/// §3.23's mutation bound (127 records of entry + pin release, so ten commits), every pin is released and every record
+/// retires.
 #[test]
 fn preserve_s49_a_non_dedup_record_retires_as_before_and_pinned_batches_stay_in_bounds() {
     let ctx = context();
     for pinned in [false, true] {
         let md = Mem::default();
-        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        if pinned {
+            seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
+        } else {
+            seed_bucket(&md, &ctx, Versioning::Unversioned);
+        }
         put(&md, &ctx, 0x51);
         let (records, _, _) = make_paged(&md, &ctx, 0x51, 600, 509);
         if pinned {
@@ -4723,9 +4750,9 @@ fn pin_marker() -> PublicationMarker {
     }
 }
 
-/// A record `KEY`'s superseded version 0x41 owns, and its overwrite 0x42; no pins yet.
+/// A record `KEY`'s superseded version 0x41 owns, and its overwrite 0x42, in a dedup bucket; no pins yet.
 fn retirable(md: &Mem, ctx: &RequestContext) -> RecordId {
-    seed_bucket(md, ctx, Versioning::Unversioned);
+    seed_dedup_bucket(md, ctx, Versioning::Unversioned);
     put_at(md, ctx, 0x41, KEY, None);
     put_at(md, ctx, 0x42, KEY, None);
     record_of(0x41)
@@ -4802,4 +4829,230 @@ fn pin_vs_flip_exactly_one_commits_flip_wins() {
     assert_eq!(entry.protection_state, ProtectionState::Retiring as i32);
     assert_eq!(entry.pin_count_hint, 0);
     assert!(!holds(&md, &ctx, &version_pin(r, 0x77)));
+}
+
+// ---- S4.9 slice 1 (XO review): a non-dedup bucket's retire pays no RecordPin read
+
+use nv_stx_metadata::authority::{FAMILY_BUCKET_RECORD, FAMILY_RECORD_OWNER, FAMILY_RECORD_PIN};
+
+/// Clears the double's per-family read counts.
+fn reset_reads(md: &Mem) {
+    md.0.lock().unwrap().reads_by_family.clear();
+}
+
+/// The reads of family `f` since [`reset_reads`].
+fn family_reads(md: &Mem, f: u8) -> usize {
+    md.0.lock()
+        .unwrap()
+        .reads_by_family
+        .get(&f)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// DENY of the cost (XO review of S4.9 slice 1): the retire of a 1 200-record version in a bucket created without
+/// deduplication reads no RecordPin `0x23` row and no RecordOwner `0x2B` row, and still retires every record. Against
+/// the same retire in a dedup bucket with no pins, every other family is read exactly as often (the BucketRecord read
+/// included), and the dedup retire reads two pin rows per record (its own version pin, locked, and the record's pin
+/// prefix): the only difference is the pin reads.
+#[test]
+fn deny_s49_cost_a_non_dedup_retire_reads_no_record_pin() {
+    let ctx = context();
+    let mut seen = Vec::new();
+    for dedup in [false, true] {
+        let md = Mem::default();
+        if dedup {
+            seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
+        } else {
+            seed_bucket(&md, &ctx, Versioning::Unversioned);
+        }
+        put(&md, &ctx, 0x51);
+        let (records, _, _) = make_paged(&md, &ctx, 0x51, 600, 509);
+        assert_eq!(put(&md, &ctx, 0x52).superseded, Some(generation(0x51)));
+        reset_reads(&md);
+        let n = block_on(retire(
+            &md,
+            &maintenance(&ctx),
+            &superseded(0x51, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap();
+        assert_eq!(n, 1_200, "dedup {dedup}");
+        for r in &records {
+            assert_eq!(
+                state(&md, &ctx, *r),
+                ProtectionState::Retiring,
+                "dedup {dedup}"
+            );
+        }
+        seen.push(md.0.lock().unwrap().reads_by_family.clone());
+    }
+    let (plain, dedup) = (&seen[0], &seen[1]);
+    assert_eq!(plain.get(&FAMILY_RECORD_PIN), None, "{plain:?}");
+    assert_eq!(plain.get(&FAMILY_RECORD_OWNER), None, "{plain:?}");
+    assert_eq!(dedup.get(&FAMILY_RECORD_PIN), Some(&2_400), "{dedup:?}");
+    assert!(plain.get(&FAMILY_BUCKET_RECORD).is_some_and(|n| *n > 0));
+    let rest = |m: &std::collections::BTreeMap<u8, usize>| {
+        m.iter()
+            .filter(|(f, _)| **f != FAMILY_RECORD_PIN && **f != FAMILY_RECORD_OWNER)
+            .map(|(f, n)| (*f, *n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rest(plain), rest(dedup));
+}
+
+/// DENY of the cost (pilot review LOW): a version naming a record with no directory entry under its own object (the
+/// shape a dedup reuse leaves) retires nothing in a non-dedup bucket, as before slice 1: no RecordOwner `0x2B` read, no
+/// pin read, and the record's row elsewhere is left exactly as it is. In a dedup bucket the same retire follows the
+/// owner row (the counter sees it), releases nothing it does not hold and keeps the owner-pinned row.
+#[test]
+fn deny_s49_cost_a_non_dedup_retire_follows_no_owner_row() {
+    let ctx = context();
+    for dedup in [false, true] {
+        let md = Mem::default();
+        if dedup {
+            seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
+        } else {
+            seed_bucket(&md, &ctx, Versioning::Unversioned);
+        }
+        let r = record_of(0x41);
+        put_at(&md, &ctx, 0x41, KEY, None);
+        let owner = intent(&md, &ctx, r).unwrap();
+        raw_remove::<RecordOwner>(&md, &ctx, &RecordOwnerKey { record: r });
+        put_at(&md, &ctx, 0x52, REUSER, Some(r));
+        raw_remove::<RecordDirectoryEntry>(
+            &md,
+            &ctx,
+            &RecordDirectoryKey {
+                bucket: bucket_ctx().bucket,
+                key: reuser_key(),
+                record: r,
+            },
+        );
+        raw_put(&md, &ctx, &RecordOwnerKey { record: r }, &owner);
+        if dedup {
+            let mut e = row(&md, &ctx, r);
+            e.pin_count_hint = 1;
+            raw_put(&md, &ctx, &dir_key(r), &e);
+            seed_pin(&md, &ctx, &version_pin(r, 0x41));
+        }
+        assert_eq!(
+            put_at(&md, &ctx, 0x53, REUSER, None).superseded,
+            Some(generation(0x52))
+        );
+        let before = row(&md, &ctx, r);
+        reset_reads(&md);
+        assert_eq!(retire_reuser(&md, &ctx), 0, "dedup {dedup}");
+        assert_eq!(row(&md, &ctx, r), before, "dedup {dedup}");
+        let (owners, pins) = (
+            family_reads(&md, FAMILY_RECORD_OWNER),
+            family_reads(&md, FAMILY_RECORD_PIN),
+        );
+        if dedup {
+            assert_eq!(owners, 1, "the reuser's retire follows the owner row");
+            assert!(pins >= 1, "{pins}");
+            assert!(holds(&md, &ctx, &version_pin(r, 0x41)));
+        } else {
+            assert_eq!((owners, pins), (0, 0));
+        }
+    }
+}
+
+/// PRESERVE: a dedup bucket's retire still reads the pins: it releases its own version pin (the hint decremented) and
+/// keeps a record another holder pins `Protected`; once that pin is gone the record retires.
+#[test]
+fn preserve_s49_a_dedup_bucket_retire_still_honours_pins() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
+    let r = record_of(0x41);
+    put_at(&md, &ctx, 0x41, KEY, None);
+    assert_eq!(
+        put_at(&md, &ctx, 0x42, KEY, None).superseded,
+        Some(generation(0x41))
+    );
+    let mut e = row(&md, &ctx, r);
+    e.pin_count_hint = 1;
+    raw_put(&md, &ctx, &dir_key(r), &e);
+    seed_pin(&md, &ctx, &version_pin(r, 0x41));
+    let other = version_pin(r, 0x52);
+    seed_pin(&md, &ctx, &other);
+    reset_reads(&md);
+    assert_eq!(retire_owner(&md, &ctx), 0);
+    assert_eq!(
+        family_reads(&md, FAMILY_RECORD_PIN),
+        2,
+        "own pin + pin prefix"
+    );
+    let e = row(&md, &ctx, r);
+    assert_eq!(e.protection_state, ProtectionState::Protected as i32);
+    assert_eq!(e.pin_count_hint, 0);
+    assert!(!holds(&md, &ctx, &version_pin(r, 0x41)), "own pin released");
+    assert!(holds(&md, &ctx, &other), "the other holder's pin stands");
+    raw_remove::<RecordPin>(&md, &ctx, &other);
+    assert_eq!(retire_owner(&md, &ctx), 1);
+    assert_eq!(state(&md, &ctx, r), ProtectionState::Retiring);
+}
+
+/// FAIL-SAFE: a flip whose bucket has no BucketRecord, or one that does not read, reads the pins and keeps a pinned
+/// record. A version's retire cannot show it (its reachability recheck keeps every version of a bucket with no
+/// BucketRecord, so the flip never runs), so this drives the flip with a staged-chunks recheck, which reads no
+/// BucketRecord: a record of `KEY` pinned by another holder, with no hint. The contrast arms: a dedup bucket keeps it
+/// too, and a non-dedup bucket (where nothing ever pins) retires it with no pin read.
+#[test]
+fn failsafe_s49_a_missing_or_unreadable_bucket_record_keeps_the_pin_reads() {
+    let ctx = context();
+    for case in ["missing", "unreadable", "dedup", "none"] {
+        let md = Mem::default();
+        if case == "dedup" {
+            seed_dedup_bucket(&md, &ctx, Versioning::Unversioned);
+        } else {
+            seed_bucket(&md, &ctx, Versioning::Unversioned);
+        }
+        let r = record_of(0x41);
+        put_at(&md, &ctx, 0x41, KEY, None);
+        let other = version_pin(r, 0x52);
+        seed_pin(&md, &ctx, &other);
+        let bucket = BucketRecordKey {
+            bucket: bucket_ctx().bucket,
+        };
+        match case {
+            "missing" => raw_remove::<BucketRecord>(&md, &ctx, &bucket),
+            "unreadable" => {
+                let k = bucket.encode(&object_io(&ctx)).unwrap();
+                md.0.lock().unwrap().rows.insert(k, (vec![0xFF; 7], 1));
+            }
+            _ => {}
+        }
+        let staged = StagedChunks {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: generation(0x6A),
+            lease: lease(1),
+            chunks: Vec::new(),
+        };
+        reset_reads(&md);
+        let mut m = mint();
+        let n = block_on(flip(
+            &md,
+            &maintenance(&ctx),
+            &[r],
+            RETIRED_AT,
+            &mut m,
+            Recheck::Staged(&staged),
+        ))
+        .unwrap();
+        let pins = family_reads(&md, FAMILY_RECORD_PIN);
+        assert_eq!(family_reads(&md, FAMILY_BUCKET_RECORD), 1, "{case}");
+        if case == "none" {
+            assert_eq!((n, pins), (1, 0), "{case}");
+            assert_eq!(state(&md, &ctx, r), ProtectionState::Retiring);
+        } else {
+            assert_eq!(n, 0, "{case}");
+            assert!(pins >= 1, "{case}: {pins}");
+            assert_eq!(state(&md, &ctx, r), ProtectionState::Protected, "{case}");
+            assert!(holds(&md, &ctx, &other), "{case}");
+        }
+    }
 }

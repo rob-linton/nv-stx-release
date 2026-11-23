@@ -1597,16 +1597,22 @@ struct FlipOne {
 /// record's RecordOwner `0x2B` row. A held row is turned `Retiring` only when no RecordPin `0x23` row remains (a
 /// version's retire first releases its own version pin); a row still pinned is kept, written back only when this
 /// retire released a pin. An absent or unheld row is left as it is.
+///
+/// With `pins` false (the bucket selects no deduplication, [`bucket_may_pin`]) this is the flip before slice 1: the
+/// entry under the object's own group, read locked, and its `Retiring` write; no RecordOwner or RecordPin read.
 async fn flip_one<T: GuardedTxn>(
     txn: &mut T,
     check: Recheck<'_>,
     record: RecordId,
     now_ms: u64,
+    pins: bool,
 ) -> Result<FlipOne, NvStxError> {
     let obj = check.obj();
     let own = obj.directory(record);
     let (key, row) = match txn.get_for_update::<RecordDirectoryEntry>(&own).await? {
         Some(row) => (own, row),
+        // SEAM-05 INV-IO-14: only a dedup PUT reuses a record, so a non-dedup bucket's entry is under its own object
+        None if !pins => return Ok(FlipOne::default()),
         None => {
             // S4.9 slice 1: a reused record has no entry under the reuser's object; its owner row names the group that
             // holds it. SEAM-05 INV-IO-14: only an owner in this object's own bucket (and the scope's namespace) is
@@ -1628,6 +1634,20 @@ async fn flip_one<T: GuardedTxn>(
         return Ok(FlipOne::default());
     }
     let mut entry = row.record;
+    if !pins {
+        // SEAM-05 INV-IO-33: nothing pins a record of a bucket created without deduplication (only a dedup PUT pins,
+        // in its own bucket, and a bucket keeps its creation-time selection), so the entry lock is the whole recheck
+        let retiring = RecordDirectoryEntry {
+            protection_state: ProtectionState::Retiring as i32,
+            retiring_since_ts: Some(now_ms),
+            ..entry
+        };
+        txn.put_if_revision(&key, &retiring, Some(row.revision))?;
+        return Ok(FlipOne {
+            writes: 1,
+            retiring: true,
+        });
+    }
     // SEAM-05 INV-IO-33: the pins are rechecked in the transaction that retires, under the entry lock just taken: the
     // bounded RecordPin read is the proof that nothing holds the record, and `pin_count_hint` only fast-paths "keep"
     // (SEAM-03 L808/L819). A failed pin read fails the retire, so the record is kept, never retired
@@ -1674,7 +1694,8 @@ async fn flip_one<T: GuardedTxn>(
 /// Flips every held row of `records` that no pin holds to `Retiring` at `now_ms` ([`flip_one`]), at most
 /// [`ROWS_PER_TXN`] records (and [`FLIP_WRITE_BUDGET`] row writes) per transaction, each of which runs `check` first and
 /// commits under a fresh `CommitId` from `mint`; a record named twice is flipped once. A transaction that only
-/// released pins commits too. Stops when `check` fails. Returns the rows turned `Retiring`.
+/// released pins commits too. Stops when `check` fails. Returns the rows turned `Retiring`. Whether the records may be
+/// pinned is read once, in the first transaction ([`bucket_may_pin`]): a non-dedup bucket's flip reads no pin.
 async fn flip<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
@@ -1691,6 +1712,7 @@ async fn flip<M: MetadataAuthority>(
         .collect();
     let mut flipped = 0usize;
     let mut next = 0usize;
+    let mut may_pin: Option<bool> = None;
     while next < records.len() {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -1707,14 +1729,23 @@ async fn flip<M: MetadataAuthority>(
                 return Err(e);
             }
         }
+        let pins = match may_pin {
+            Some(p) => p,
+            None => {
+                let p = bucket_may_pin(&mut txn, check.obj().bucket).await;
+                may_pin = Some(p);
+                p
+            }
+        };
+        let per_record = if pins { FLIP_WRITES_PER_RECORD } else { 1 };
         let (mut n, mut writes, mut taken) = (0usize, 0usize, 0usize);
         while let Some(&r) = records.get(next) {
-            if taken == ROWS_PER_TXN || writes + FLIP_WRITES_PER_RECORD > FLIP_WRITE_BUDGET {
+            if taken == ROWS_PER_TXN || writes + per_record > FLIP_WRITE_BUDGET {
                 break;
             }
             next += 1;
             taken += 1;
-            match flip_one(&mut txn, check, r, now_ms).await {
+            match flip_one(&mut txn, check, r, now_ms, pins).await {
                 Ok(one) => {
                     writes += one.writes;
                     n += usize::from(one.retiring);
@@ -1741,6 +1772,35 @@ async fn flip<M: MetadataAuthority>(
         flipped += n;
     }
     Ok(flipped)
+}
+
+/// (S4.9 slice 1) Whether `bucket`'s records may hold RecordPin `0x23` rows, from one plain read of its BucketRecord
+/// `0x03` in `txn`: false only for a record whose `BucketContext` selects no deduplication. Only a dedup PUT pins, in
+/// its own bucket, and a bucket keeps the selection it was created with, so one read serves a whole flip. Fail-safe:
+/// an absent record, one that does not read or decode, or any other selection is true (the flip reads the pins).
+async fn bucket_may_pin<T: GuardedTxn>(txn: &mut T, bucket: BucketId) -> bool {
+    match txn.get::<BucketRecord>(&BucketRecordKey { bucket }).await {
+        Ok(Some(b)) => match b.record.bucket_context() {
+            Ok(c) => !matches!(c.deduplication, nv_stx_types::profile::Selection::None),
+            Err(e) => {
+                tracing::warn!(
+                    origin = ORIGIN,
+                    code = e.code(),
+                    "io.reclaim: a bucket context that does not decode; the retire reads the record pins"
+                );
+                true
+            }
+        },
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(
+                origin = ORIGIN,
+                code = %e.code(),
+                "io.reclaim: the bucket record read failed; the retire reads the record pins"
+            );
+            true
+        }
+    }
 }
 
 /// The version just before `version_seq` at `bucket`/`key`, from the version-order index (one read, rolled back).
