@@ -102,6 +102,60 @@ impl NativeAdmission {
         }
     }
 
+    /// CP-012 PR 3 (the SEAM-19 owner's ruling P3): the agent's own keys in storage's configuration for the storage
+    /// release `release`: `ec_provider` from its pinned `cp-012-ec` native-dependency, the library's canonical path in
+    /// the native-dependency store and its FILE digest from the kept manifest (never the pin's artifact digest,
+    /// condition 3); none when the release pins none. Without a packages store, or when the release's kept manifest is
+    /// unreadable (warned), no pin can be read and none is rendered.
+    ///
+    /// # Errors
+    /// A pin that does not resolve (the text names what is missing): the launch is refused, fail closed.
+    pub(crate) fn storage_agent_values(
+        &self,
+        release: &ArtifactDigest,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        use nv_stx_package::admitted_native::{
+            EC_PROVIDER_LIBRARY, EC_PROVIDER_NAME, resolve_library,
+        };
+        let mut out = serde_json::Map::new();
+        let Some(p) = self.packages.as_ref() else {
+            return Ok(out);
+        };
+        let Some(deps) = p.kept_dependencies(release) else {
+            tracing::warn!(release = %release,
+                "ec provider: the storage release's kept manifest is unreadable; no pinned native dependency is rendered");
+            return Ok(out);
+        };
+        let Some(dep) = deps.iter().find(|d| {
+            d.artifact_kind == nv_stx_types::ArtifactKind::NativeDependency
+                && d.name == EC_PROVIDER_NAME
+        }) else {
+            return Ok(out);
+        };
+        let pinned = ArtifactDigest::from_str(&dep.artifact_digest).map_err(|_| {
+            format!("the storage release pins {EC_PROVIDER_NAME} by a digest that does not parse")
+        })?;
+        let (record, manifest) = p
+            .installed_native(&pinned)
+            .map_err(|w| format!("the pinned {EC_PROVIDER_NAME} {pinned} does not resolve: {w}"))?;
+        let lib = resolve_library(
+            &record,
+            &manifest,
+            &self.native_deps_root,
+            EC_PROVIDER_NAME,
+            EC_PROVIDER_LIBRARY,
+        )
+        .map_err(|r| format!("the pinned {EC_PROVIDER_NAME} {pinned} does not resolve: {r}"))?;
+        let sha256: String = lib.sha256.iter().map(|b| format!("{b:02x}")).collect();
+        tracing::info!(release = %release, pinned = %pinned, library = %lib.path, sha256 = %sha256,
+            "ec provider: storage's ec_provider is the release's pinned native dependency");
+        out.insert(
+            crate::mgmt::desired_config::EC_PROVIDER_KEY.to_owned(),
+            serde_json::json!({ "library": lib.path, "sha256": sha256 }),
+        );
+        Ok(out)
+    }
+
     fn unresolved(
         &self,
         dir: &Path,
