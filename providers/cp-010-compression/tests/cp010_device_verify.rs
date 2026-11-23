@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use std::collections::BTreeMap;
-use std::io;
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -215,28 +215,44 @@ fn deny_a_device_error_or_timeout_is_refused_and_no_byte_is_released() {
     }
 }
 
+/// A subscriber that writes each event as `LEVEL name=value ...` (values in their `Debug` form, so a `%` field shows
+/// its `Display` text and a string literal is quoted). tracing-subscriber is confined to the services (INV-WS-57).
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+struct Capture(Arc<Mutex<String>>);
 
-impl io::Write for Captured {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let _ = write!(self.0, " {}={value:?}", field.name());
     }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
     }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = event.metadata().level().to_string();
+        event.record(&mut Fields(&mut line));
+        line.push('\n');
+        self.0.lock().unwrap().push_str(&line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// Runs `f` under a subscriber that captures every event's text.
 fn captured(f: impl FnOnce()) -> String {
-    let buf = Captured::default();
-    let w = buf.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || w.clone())
-        .finish();
+    let sub = Capture::default();
+    let text = sub.0.clone();
     tracing::subscriber::with_default(sub, f);
-    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    text.lock().unwrap().clone()
 }
 
 /// Each refusal is logged at WARN with the caller's locator and the device status; an honest decode logs nothing.

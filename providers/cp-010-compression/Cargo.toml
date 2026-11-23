@@ -18,8 +18,6 @@ tracing       = { workspace = true }
 [dev-dependencies]
 # tests/cp010_golden_vectors.rs reads the SEAM-02 representation-code registry JSON (the lz4 versions' oracle)
 serde_json = { workspace = true }
-# tests/cp010_device_verify.rs captures the device decoder's refusal log
-tracing-subscriber = { workspace = true }
 
 [features]
 doca = ["dep:nv-stx-nvidia"]
