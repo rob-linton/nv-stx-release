@@ -1,0 +1,73 @@
+# S3.11 (WP-D2-11 tasks 4-5): the agent-loop scenario set in run order, for WP-D2-12 steps 7-12a (`/nv-dev-test` per
+# entry). The scenario loader reads scenario.toml files only; tests/scenarios/tests/scenario_dev2_agent_loop.rs checks
+# this file against them and against the registries (error codes, S3 codes, failpoints), and that `stale-mode-epoch`
+# is last.
+#
+# Fields: `id`; `status` "built" (a scenario exists) or "not-built" (a finding: what the product lacks, with the grep
+# that shows it); `scenario` (`<code>/<name>`, built only); `run_condition` (what the run needs beyond its own NEEDS);
+# `expected_outcome` (the run record's outcome class when the product behaves as specified); `guards` (the guard
+# every negative step of the scenario expects, or the harness rule that classifies the run); `detail_codes` (the
+# registered error codes those guards carry); `failpoint` (a failpoint the variant arms or would arm); `finding`.
+
+[[variant]]
+id               = "specification"
+status           = "built"
+scenario         = "ext/dev2-agent-loop"
+run_condition    = "the unmodified revision (the dry run) or the demo revision; CP-007 and CP-008 deployed and staged in the session's epoch"
+expected_outcome = "Pass"
+guards           = ["AccessDenied", "NoSuchKey"]
+detail_codes     = []
+
+[[variant]]
+id               = "wrong-card"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-wrong-card"
+run_condition    = "an active session pinned to the registered card; other_card any NodeId the session did not pin"
+expected_outcome = "Pass"
+guards           = ["permission_denied"]
+detail_codes     = ["CON_TARGET_MISMATCH"]
+
+[[variant]]
+id               = "missing-fixture"
+status           = "built"
+scenario         = "ext/dev2-agent-loop"
+run_condition    = "a fresh bucket on a node where the CP-007 release is NOT staged: the bind-cp007 precondition (effective_state active) fails before any S3 request"
+expected_outcome = "HarnessFailure"
+guards           = ["precondition:bind-cp007"]
+detail_codes     = []
+
+[[variant]]
+id               = "expired-debug-grant"
+status           = "not-built"
+expected_outcome = "Unsupported"
+guards           = []
+detail_codes     = []
+finding          = "no debug grant exists to expire: the D/debug-sessions family is retired (q78; services/nv-stx-console/src/api/dev.rs module doc 'Planned rows', src/tests/dev.rs 'debug-sessions family is retired'), and a console relay carries no grant (dev.rs card_read: key 14 'no grant'); grep -rnI 'debug_grant\\|DebugGrant' services crates finds nothing"
+
+[[variant]]
+id               = "partial-upload"
+status           = "not-built"
+expected_outcome = "Unsupported"
+guards           = []
+detail_codes     = []
+failpoint        = "con.channel.drop_mid_op"
+finding          = "the failpoint is not compiled or registered: absent from schemas/records/mgmt/failpoints.v1.json and from the agent's FAILPOINTS table (services/nv-stx-agent/src/mgmt/console/faults.rs); grep -rn drop_mid_op over crates, services, providers, schemas and tools finds nothing, so D/faults would refuse the arm (ERR_UNSUPPORTED)"
+
+[[variant]]
+id               = "capture-scope"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-capture-scope"
+run_condition    = "an active session; own_installation a running hosted provider installation its delegate created; foreign_installation one it did not create"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]
+finding          = "only the installation-ownership half is buildable: the product has no per-session data-sharing permission to refuse or redact a capture under (grep -rniI sharing services crates names none)"
+
+[[variant]]
+id               = "stale-mode-epoch"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-stale-mode-epoch"
+run_condition    = "LAST (WP-D2-12 step 12a): after the operator's development disable then enable on the card (Q6) and a new session started in the new epoch; followed by the restoration check (redeploy, rebind, rerun ext/dev2-agent-loop to Pass)"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]

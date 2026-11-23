@@ -2538,6 +2538,9 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                         NegativePairing::DeniedVsPermittedSameFixture => {
                             Pairing::DeniedVsPermittedSameFixture
                         }
+                        NegativePairing::ExpiredOrRevokedVsValid => {
+                            Pairing::ExpiredOrRevokedVsValid
+                        }
                     }),
                     // the paired step's `id` is its assertion ID (`Step::assertion_id`)
                     paired_positive: Some(neg.paired_positive.clone()),

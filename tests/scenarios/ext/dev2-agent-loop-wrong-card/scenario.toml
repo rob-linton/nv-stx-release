@@ -1,0 +1,52 @@
+# S3.11 (WP-D2-11 task 5), guard-detection variant `wrong-card` of the agent-loop set (order and expected outcomes:
+# ../dev2-agent-loop/variants.toml). Format: tests/scenarios/src/scenario/mod.rs (a development-class mgmt step may
+# name a `/dev/v1/` route of the PDK console).
+#
+# What it shows: a development session is confined to the cards it pinned. A run submitted for the session's own card
+# is recorded; the same submit naming a card the session did not pin is refused by target confinement
+# (CON_TARGET_MISMATCH, kind permission_denied, HTTP 403: services/nv-stx-console/src/api/dev.rs `submit_run`, "target
+# confinement: only the session's cards"), before any run record is built.
+#
+# NEEDS: an active PDK development session {ds} (`/nv-dev-setup`) whose permitted_operations include `runs`, pinned to
+# the registered card {card}; {other_card} is a NodeId text the session did not pin (any other card; it need not be
+# registered). The management binding is the PDK console, with that session's console token (--mgmt).
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <console ca.pem> --mgmt <https://console[:port]>,<0600 token>
+#      --var ds=<ds_...> --var card=<node id> --var other_card=<node id> --probes <probes.toml> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "dev2-agent-loop-wrong-card"
+seed    = 20261123
+purpose = "A development session records a run for the card it pinned and refuses the same run for a card it did not pin (CON_TARGET_MISMATCH, permission_denied)."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+# 1. ALLOW: a run of the specification scenario on the session's own card is recorded `requested`.
+[[step]]
+id     = "run-own-card"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{ds}/runs"
+body   = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{card}"], heartbeat = { source = "driver" } }
+expect = { status = 201, json = { "/state" = "requested", "/cards/0" = "{card}" } }
+save   = { own_run = "/seq" }
+
+# 2. DENY: the same run naming a card the session did not pin.
+[[step]]
+id       = "run-other-card"
+op       = "mgmt"
+method   = "POST"
+path     = "/dev/v1/sessions/{ds}/runs"
+body     = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{other_card}"], heartbeat = { source = "driver" } }
+expect   = { status = 403, json = { "/detail_code" = "CON_TARGET_MISMATCH" } }
+negative = { paired_positive = "run-own-card", pairing = "denied-vs-permitted-same-fixture", guard = "permission_denied", falsified_by = "known-invalid" }
+
+# 3. Clean up: cancel the run step 1 recorded (a run record is never deleted; the refused submit of step 2 returned
+#    before any record was built, `submit_run`).
+[[step]]
+id     = "cancel-own-run"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{ds}/runs/{own_run}/cancel"
+expect = { status = 200, json = { "/state" = "cancelled", "/seq" = "{own_run}" } }
