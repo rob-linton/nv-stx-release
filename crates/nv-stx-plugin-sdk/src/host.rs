@@ -289,6 +289,18 @@ pub struct CatalogEntry {
     pub storage_class: u32,
 }
 
+/// What the host made of a [`CatalogSnapshot::propose_delete`] (S4.25 task 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    /// The version is deleted.
+    Applied,
+    /// Nothing to delete: the key had no current object at the snapshot, or that version is already gone.
+    Absent,
+    /// Refused for good, nothing deleted, with the refusal's code (for example `IO_PRECONDITION_FAILED`: the key was
+    /// written since the snapshot; `LK_LEGAL_HOLD_ACTIVE`; `LK_RETENTION_ACTIVE`; `EXT_CAPABILITY_DENIED`).
+    Refused(String),
+}
+
 /// An open snapshot of the job's bucket ([`JobHandle::catalog_open`]). It means something only during the invocation
 /// that opened it; an author cannot build one.
 pub struct CatalogSnapshot {
@@ -322,6 +334,25 @@ impl CatalogSnapshot {
             })
             .collect();
         Ok((rows, done))
+    }
+
+    /// (S4.25 task 2, capability `mutation.propose:delete`) Proposes deleting the object `key` (method 0x000E). Today
+    /// the host deletes only the job's event's own object (its key, the version the event names) in a bucket that never
+    /// kept versions; another key, or a versioned bucket, is [`Proposal::Refused`] with `EXT_UNSUPPORTED`. It deletes
+    /// permanently, only while that version is still the key's current one, and after rechecking, at that moment, legal
+    /// hold, retention, the job's fence, its grant (which must name `nvstx:mutation.delete`) and your binding's rights.
+    /// Scan at least one page first (`ERR_SNAPSHOT_EXPIRED` before that, and past the
+    /// snapshot's lease). [`Proposal::Applied`]: deleted; [`Proposal::Absent`]: nothing to delete (also the answer when a
+    /// redelivered job proposes again); [`Proposal::Refused`]: nothing deleted, with the reason's code. `Err` with code
+    /// `EXT_DEPENDENCY_UNAVAILABLE` when the host cannot decide now: nothing was deleted and the job is delivered again
+    /// later, whatever your handler returns. `EXT_CAPABILITY_DENIED` without the capability; a key outside 1..=1024
+    /// bytes is refused before sending.
+    pub fn propose_delete(&self, key: &[u8]) -> Result<Proposal, HostError> {
+        match rt::propose_delete(&self.job, &self.handle, key).map_err(HostError::from_rt)? {
+            rt::Proposal::Applied => Ok(Proposal::Applied),
+            rt::Proposal::Absent => Ok(Proposal::Absent),
+            rt::Proposal::Refused(code) => Ok(Proposal::Refused(code)),
+        }
     }
 
     /// Closes the snapshot (the host drops it). A snapshot still open when the handler returns is closed by the host.
