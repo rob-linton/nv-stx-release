@@ -316,9 +316,75 @@ impl CompressionDefaultBody {
     }
 }
 
+/// (S4.10b2-2) A selected encryption default as a forwarded update names it, before CP-019 binds it to the namespace's
+/// SecurityDomainRegistration `0xC3` ([`EncryptionDefaultBody::requested`]): the stored body's fields, with the key
+/// authority optional.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestedEncryption {
+    /// The provider release.
+    pub provider: ProviderRef,
+    /// The payload suite (AES-256-GCM v1).
+    pub suite: PayloadSuite,
+    /// The provider settings.
+    pub settings: CanonicalSettings,
+    /// Their digest.
+    pub settings_digest: [u8; 32],
+    /// The key authority the caller named, `None` when it named none.
+    pub key_authority: Option<KeyAuthorityRef>,
+    /// The security domain new buckets join.
+    pub security_domain: SecurityDomainId,
+}
+
 impl EncryptionDefaultBody {
+    /// (S4.10b) The SEAM-02 default and, when selected, its security domain, under every rule of the body (what the
+    /// record's reader applies); for a writer's admission check of a forwarded default.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for any rule of the body broken.
+    pub fn selection(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
+        self.decode()
+    }
+
+    /// (S4.10b2-2) A forwarded default as its update names it: `None` for kind none, otherwise the selection under every
+    /// rule of the stored body except that `key_authority` may be absent. CP-019 fills an absent one from the
+    /// namespace's SecurityDomainRegistration `0xC3` before anything is written, so a stored body always carries it.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for any other rule of the body broken.
+    pub fn requested(&self) -> Result<Option<RequestedEncryption>, MdCodecError> {
+        self.decode_request()
+    }
+
+    /// (S4.10b2-2) This default with `k` as its key authority (a selected default bound to its registration).
+    #[must_use]
+    pub fn with_key_authority(mut self, k: &KeyAuthorityRef) -> Self {
+        self.key_authority = Some(KeyAuthorityRefBody::of(k));
+        self
+    }
+
     /// The SEAM-02 default and, when selected, its security domain; every rule of the body, no defaults.
     fn decode(&self) -> Result<(EncryptionDefault, Option<SecurityDomainId>), MdCodecError> {
+        let Some(r) = self.decode_request()? else {
+            return Ok((EncryptionDefault::None, None));
+        };
+        // SEAM-03 INV-MD-38: a stored default always names its key authority, never a defaulted one
+        let key_authority = r
+            .key_authority
+            .ok_or_else(|| bad("a selected encryption default has no key_authority"))?;
+        Ok((
+            EncryptionDefault::Selected(Box::new(EncryptedProfile {
+                provider: r.provider,
+                suite: r.suite,
+                settings: r.settings,
+                settings_digest: r.settings_digest,
+                key_authority,
+            })),
+            Some(r.security_domain),
+        ))
+    }
+
+    /// Every rule of the body, the key authority optional (`None`: kind none).
+    fn decode_request(&self) -> Result<Option<RequestedEncryption>, MdCodecError> {
         match self.kind {
             ENCRYPTION_KIND_NONE => {
                 // SEAM-03 INV-MD-38: an explicit none carries no selection, never a half-written one
@@ -334,7 +400,7 @@ impl EncryptionDefaultBody {
                         "an encryption default of kind none carries selection fields",
                     ));
                 }
-                Ok((EncryptionDefault::None, None))
+                Ok(None)
             }
             ENCRYPTION_KIND_SELECTED => {
                 let provider = self
@@ -373,26 +439,25 @@ impl EncryptionDefaultBody {
                     .as_slice()
                     .try_into()
                     .map_err(|_| bad("settings_digest is not 32 bytes"))?;
+                // (S4.10b2-2) a present key authority is checked in full; an absent one is the registration's to fill
                 let key_authority = self
                     .key_authority
                     .as_ref()
-                    .ok_or_else(|| bad("a selected encryption default has no key_authority"))?
-                    .key_authority_ref()?;
-                let sd = SecurityDomainId::from_bytes(id16(
+                    .map(KeyAuthorityRefBody::key_authority_ref)
+                    .transpose()?;
+                let security_domain = SecurityDomainId::from_bytes(id16(
                     &self.security_domain_id,
                     "security_domain_id is not a 16-byte non-zero id",
                 )?)
                 .map_err(|_| bad("security_domain_id is not a SecurityDomainId"))?;
-                Ok((
-                    EncryptionDefault::Selected(Box::new(EncryptedProfile {
-                        provider,
-                        suite,
-                        settings,
-                        settings_digest,
-                        key_authority,
-                    })),
-                    Some(sd),
-                ))
+                Ok(Some(RequestedEncryption {
+                    provider,
+                    suite,
+                    settings,
+                    settings_digest,
+                    key_authority,
+                    security_domain,
+                }))
             }
             // SEAM-03 INV-MD-38: kind 0 (unset) and unknown kinds are refused, never read as none (nv-stx's rule)
             _ => Err(bad(
@@ -406,7 +471,9 @@ impl EncryptionDefaultBody {
 /// (ii-a1); nv-stx5's ruling of 13 November 2026), exactly as [`super::publication::decode_body`] decodes the record
 /// it goes into: wire decode, the canonical re-encode check (R4), then the same rules [`Body::check`] applies to the
 /// record's `defaults.encryption`. The default is not a record of its own (it has no `schema_id`), so it is not a
-/// [`Body`]; the writer's `encode_body` runs `Body::check` on the whole row again before it is stored.
+/// [`Body`]; the writer's `encode_body` runs `Body::check` on the whole row again before it is stored. (S4.10b2-2) The
+/// one rule it does not apply is the key authority's presence ([`EncryptionDefaultBody::requested`]): a forwarded
+/// selected default may name none, and CP-019 fills it from the registration before the row is built.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for bytes that do not decode, are not canonical or break a rule.
@@ -418,7 +485,7 @@ pub fn decode_encryption_default(bytes: &[u8]) -> Result<EncryptionDefaultBody, 
     if prost::Message::encode_to_vec(&e) != bytes {
         return Err(bad("encryption default is not in canonical form"));
     }
-    e.decode()?;
+    e.decode_request()?;
     Ok(e)
 }
 
@@ -482,7 +549,7 @@ pub fn decode_defaults_update(bytes: &[u8]) -> Result<DefaultsUpdate, MdCodecErr
             "a defaults update does not name both its encryption and its compression",
         ));
     };
-    encryption.decode()?;
+    encryption.decode_request()?;
     compression.selection()?;
     Ok(DefaultsUpdate {
         encryption,

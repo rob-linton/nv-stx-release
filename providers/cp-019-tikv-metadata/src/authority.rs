@@ -6768,6 +6768,31 @@ impl crate::restore_stage::StagingTxn for TikvTxn<'_> {
             .collect())
     }
 
+    async fn staged_scan(
+        &mut self,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<crate::restore_stage::StagedRows, MdError> {
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: (S4.18 T4-3b) the scope's own restore header, resumed only from a key inside it; bounded
+        // by `limit` (INV-MD-08); read at the start timestamp, never locked, never served as a live object
+        let r = match after {
+            Some(a) => self.gate.staged_range_from(&a)?,
+            None => self.gate.staged_range()?,
+        };
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
+    }
+
     async fn stage_delete(&mut self, keys: Vec<Vec<u8>>) -> Result<(), MdError> {
         for key in keys {
             // SEAM-03 INV-MD-02: only under the scope's own restore header

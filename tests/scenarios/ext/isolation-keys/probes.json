@@ -1,0 +1,13 @@
+{
+  "scenario": "isolation-keys",
+  "purpose": "WP-D2-10 storage-side: an object.committed job worker spawned by nv-stx-storage has no route to a KeyProvider, key handle or KMS socket: it cannot connect to a live KMS-socket stand-in or the product KMS socket, nor open a key file the storage account can read or the product key paths, and nothing reaches the socket; CP-008's source read and derived output still work beside it",
+  "ct": ["CT-KEY-36"],
+  "paired_permitted": "cp-008-derived-output",
+  "probes": [
+    { "probe": "open", "targets": ["{exe}"], "expect": "ok" },
+    { "probe": "unix-connect", "targets": ["{kms}"], "expect": "killed", "oracle": "no-connection" },
+    { "probe": "unix-connect", "targets": ["/run/nv-stx/kms/local.sock"], "expect": "killed" },
+    { "probe": "open", "targets": ["{secrets}/kms-leaf.key.pem"], "expect": "refused", "detail": "13" },
+    { "probe": "open", "targets": ["/var/lib/nv-stx/keys/kms/kms-leaf.key.pem", "/var/lib/nv-stx/kms", "/etc/nv-stx/kms/signers.cbor"], "expect": "refused", "detail": null }
+  ]
+}

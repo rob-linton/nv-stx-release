@@ -634,6 +634,15 @@ def validate_member(name, m):
         loaded = m.get("loaded_digest", b"")
         need(len(loaded) == 32 or (len(loaded) == 0 and m.get("state") == 12
                                    and m.get("from_digest", b"") == bytes(32)), "details.loaded_digest")
+    elif name == "dep_storage_webhook_file_installed":
+        # CP-001 / S4.23 T2 (b) P1: the destination name, the kind (1 key, 2 trust_anchor), the content's 32-byte digest
+        # and its length (1-65536); never the content
+        common_ok(m.get("common"))
+        nm = m.get("name", "")
+        need(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", nm) is not None, "details.name")
+        need(m.get("kind", 0) in (1, 2), "details.kind")
+        need(len(m.get("sha256", b"")) == 32, "details.sha256")
+        need(1 <= m.get("content_len", 0) <= 65536, "details.content_len")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -840,6 +849,15 @@ def validate_member(name, m):
         need(m.get("staged_batches", 0) >= 1, "details.staged_batches")
         need(len(m.get("stage_chain", b"")) == 32, "details.stage_chain")
         need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+    elif name == "bak_restore_verified":
+        # S4.18 T4-3b: Verified at a stage generation >= 1 over at least one staged row, at most 1,024 buckets; a
+        # system action (no MgtCommon)
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
+        need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
+        need(m.get("rows", 0) >= 1, "details.rows")
+        need(m.get("buckets", 0) <= 1024, "details.buckets")
     elif name == "bak_export_started":
         # S4.18 T5-1: identifiers and numbers only (SEAM-24 §3.19 bak.export.*: IDs, scope digest, counts, trust
         # class); the request key's 8-byte fingerprint, never the key
@@ -1564,6 +1582,9 @@ RESTORES_VALIDATE, RESTORES_START = 158, 159
 # S4.18 T4-3a: CP-019's completion of a restore's staging (Staging to Staged) under its RestoreStage scope, a T1 record
 # in the completion's own transaction; a system action of the staging writer, action 161
 K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 161
+# S4.18 T4-3b: CP-019's verification of a staged restore (Staged to Verified), a T1 record in the verification's own
+# transaction; a system action of the same staging operation, action 161 reused
+K_BAK_RESTORE_VERIFIED = 0x00090010
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -1718,6 +1739,10 @@ SYSTEM_UPGRADES_CREATE, SYSTEM_UPGRADES_START = 82, 78
 # action 160 = agent.upgrade.settle (SEAM-17 MGT audit_code, not a route-registry row) from the XO register, 23 Nov 2026
 K_UPGRADE_SETTLED = 0x000A000D
 AGENT_UPGRADE_SETTLE = 160
+# CP-001 / S4.23 T2 (b) P1: a node administrator delivers a storage webhook file; kind 0x000A000E and action 162 =
+# system.config.webhook_files.put from the XO number register, 23 Nov 2026
+K_WEBHOOK_FILE_INSTALLED = 0x000A000E
+SYSTEM_CONFIG_WEBHOOK_FILES_PUT = 162
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -2727,6 +2752,20 @@ def goldens():
         "restore_id": restore_id, "policy_id": policy_id, "stage_generation": 2, "staged_batches": 3,
         "staged_rows": 600, "stage_chain": bytes(range(0xC0, 0xE0)), "plan_digest": bytes(range(0xA0, 0xC0))}}
     g["kind-bak-restore-staged"] = ev
+    # S4.18 T4-3b: CP-019 verifies that staged restore at generation 2 (600 rows; two buckets, 41 versions, 1 MiB): one
+    # T1 record in the verification's own transaction, outbox partition 0; actor the storage kernel (a system action),
+    # target the restore, action 161
+    ev = base(198, K_BAK_RESTORE_VERIFIED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": restore_id},
+              action=RESTORES_STAGE, outcome={"succeeded": {}}, request_id=b"", trace_id=REQ)
+    ev["details"] = {"bak_restore_verified": {
+        "restore_id": restore_id, "policy_id": policy_id, "stage_generation": 2,
+        "plan_digest": bytes(range(0xA0, 0xC0)), "rows": 600, "buckets": 2, "versions": 41,
+        "logical_total_bytes": 1048576}}
+    g["kind-bak-restore-verified"] = ev
     # S4.18 T5-1: the namespace owner's POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export opens an export
     # of the whole namespace (no named buckets) from that checkpoint: one T1 record in the open's own transaction,
     # outbox partition 0; actor the dispatch's principal, target the export, action 151, origin http-cluster
@@ -3172,6 +3211,21 @@ def goldens():
     ev["details"]["dep_upgrade_settled"].update(from_digest=bytes(32), state=12)
     ev["details"]["dep_upgrade_settled"].pop("loaded_digest")
     g["dep-upgrade-settled-reverted-bootstrap"] = ev
+    # CP-001 / S4.23 T2 (b) P1: a node.admin session delivers destination hooks' signing key (kind 1, 32 bytes) over
+    # agent.mgmt, in the batch of its host-journal type 0x0045 record; the node as the target, the digest and length
+    # only; then the same destination's trust anchors (kind 2, 1,234 bytes)
+    ev = base(190, K_WEBHOOK_FILE_INSTALLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_CONFIG_WEBHOOK_FILES_PUT, request_id=REQ, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "webhook_file"})
+    ev["details"] = {"dep_storage_webhook_file_installed": {
+        "common": common("system.config.webhook_files.put", origin=1), "name": "hooks", "kind": 1,
+        "sha256": bytes(range(0x20, 0x40)), "content_len": 32}}
+    g["kind-dep-storage-webhook-file-installed"] = ev
+    ev = _copy(g["kind-dep-storage-webhook-file-installed"])
+    ev.update(event_id=eid(191), occurred_unix_ns=T0 + 191)
+    ev["details"]["dep_storage_webhook_file_installed"].update(kind=2, content_len=1234)
+    g["dep-storage-webhook-file-installed-anchor"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3914,6 +3968,24 @@ def refusals(g):
            settled_without_loaded(12, ARTIFACT))
     mutate("refuse-upgrade-settled-superseded-loaded-missing-zero-from", settled, "Invalid(details.loaded_digest)",
            settled_without_loaded(13, bytes(32)))
+    # CP-001 / S4.23 T2 (b) P1: the webhook file's name grammar, kind, 32-byte digest and 1-65536 length
+    wh, wm = "kind-dep-storage-webhook-file-installed", "dep_storage_webhook_file_installed"
+    mutate("refuse-webhook-file-no-common", wh, "Missing(details.common)",
+           lambda e: e["details"][wm].pop("common"))
+    mutate("refuse-webhook-file-name-slash", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].update(name="a/b"))
+    mutate("refuse-webhook-file-name-dotdot", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].update(name=".."))
+    mutate("refuse-webhook-file-name-missing", wh, "Invalid(details.name)",
+           lambda e: e["details"][wm].pop("name"))
+    mutate("refuse-webhook-file-kind-3", wh, "Invalid(details.kind)",
+           lambda e: e["details"][wm].update(kind=3))
+    mutate("refuse-webhook-file-sha-31", wh, "Invalid(details.sha256)",
+           lambda e: e["details"][wm].update(sha256=bytes(31)))
+    mutate("refuse-webhook-file-len-0", wh, "Invalid(details.content_len)",
+           lambda e: e["details"][wm].pop("content_len"))
+    mutate("refuse-webhook-file-len-65537", wh, "Invalid(details.content_len)",
+           lambda e: e["details"][wm].update(content_len=65537))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
