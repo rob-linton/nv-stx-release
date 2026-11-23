@@ -2362,10 +2362,12 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--release", "hex64"),
             Arg::opt("--source-bucket", "bucket_name"),
             Arg::opt("--grantee", "principal_id"),
+            Arg::switch("--allow-delete"),
             S3_OUTPUT,
         ],
         "Creates a destination grant on a bucket (its owner only); --source-bucket names the one bucket of the namespace \
-         whose jobs it serves, and needs --grantee (pr_…) when that is another bucket.",
+         whose jobs it serves, and needs --grantee (pr_…) when that is another bucket; --allow-delete also lets the \
+         release's jobs delete.",
     )
     .ex(s3_ex!(
         ["grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"],

@@ -58,6 +58,7 @@ fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> 
             grant_id: vec![],
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_delete: false,
             grant_source_bucket: vec![],
             grant_grantee: vec![],
         })),
@@ -407,6 +408,7 @@ fn lock_configuration_targets_name_their_bucket_and_operation() {
             release_digest: vec![],
             grant_id: vec![],
             object_lock_enabled: false,
+            grant_delete: false,
             grant_source_bucket: vec![],
             grant_grantee: vec![],
         };

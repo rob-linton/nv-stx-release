@@ -51,7 +51,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::{
-    ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    ACTION_DERIVED_CREATE, ACTION_MUTATION_DELETE, DestinationGrant, GrantState,
 };
 use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfile;
 use nv_stx_metadata::records::policy_state::{
@@ -1571,6 +1571,9 @@ pub struct CreateDestinationGrantRequest<'a> {
     pub grant: DestinationGrantId,
     /// The extension release the grant names.
     pub release_digest: [u8; 32],
+    /// (S4.25) The grant also names `nvstx:mutation.delete`, so the release's jobs may propose deletes in the bucket;
+    /// false for a write-only grant (`nvstx:derived.create` alone).
+    pub allow_delete: bool,
     /// The creation time in Unix milliseconds (the caller's bed clock), at least 1.
     pub created_ms: u64,
     /// The storage-minted commit identity the publication marker carries.
@@ -1658,6 +1661,11 @@ async fn stage_create_grant<T: BucketAdminTxn>(
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
     }
+    // S4.25: a write-only grant never names the delete action; the owner opts in per grant
+    let mut actions = vec![ACTION_DERIVED_CREATE.to_owned()];
+    if req.allow_delete {
+        actions.push(ACTION_MUTATION_DELETE.to_owned());
+    }
     let grant = DestinationGrant {
         grant_id: req.grant.as_bytes().to_vec(),
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
@@ -1665,7 +1673,7 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         release_digest: req.release_digest.to_vec(),
         binding_id: Vec::new(),
         binding_generation: 0,
-        actions: vec![ACTION_DERIVED_CREATE.to_owned()],
+        actions,
         granted_by: granted_by.as_bytes().to_vec(),
         created_ms: req.created_ms,
         expires_at_ms: 0,
@@ -1690,8 +1698,8 @@ async fn stage_create_grant<T: BucketAdminTxn>(
 }
 
 /// Writes one new DestinationGrant `0x44` in one guarded transaction (WP-D2-05 task 2 PR-2): `Active`, generation 1,
-/// action `nvstx:derived.create`, no expiry, no binding, granted by the scope's principal, for the request's bucket of
-/// the scope's namespace.
+/// action `nvstx:derived.create` (and `nvstx:mutation.delete` when `allow_delete`, S4.25), no expiry, no binding,
+/// granted by the scope's principal, for the request's bucket of the scope's namespace.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateDestinationGrant`, before anything is
