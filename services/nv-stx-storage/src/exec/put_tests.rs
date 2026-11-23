@@ -16664,6 +16664,52 @@ mod bed_rerun {
                 }
             }
 
+            /// S6.21 gap 3e DENY (the SEAM-05 owner's ruling on review M1, a HIGH: "a cluster stays two-sync"). A
+            /// conditional PUT admitted on a single-holder start (its gate taken at admit) whose start is demoted after
+            /// its permit view and before its decision (a second holder appeared: `BenchAck::demote_lifted`) is never
+            /// answered one-sync: no carrier, nothing held in the background (so no conditional publication can meet a
+            /// moved head and raise the integrity alarm), and it is published two-sync before its answer under G3
+            /// If-None-Match. PRESERVE: the same PUT with no demotion is held one-sync (the ALLOW test below).
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_deny_a_conditional_put_demoted_before_its_decision_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = conditional_ack(true, 1);
+                assert!(
+                    ack.conditional_one_sync(),
+                    "harness: single holder at admit"
+                );
+                let demote = Arc::clone(&ack);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        demote.demote_lifted("a second storage member joined")
+                    }));
+                });
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                s621_3e_put(
+                    &ack,
+                    &held,
+                    &sync,
+                    &store,
+                    bed_view::store(BucketState::Active),
+                    true,
+                    &rt,
+                )
+                .unwrap_or_else(|f| panic!("refused {f:?}"));
+                assert!(
+                    crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| h.borrow().is_none()),
+                    "harness: the demotion ran between the view and the decision"
+                );
+                assert!(!ack.conditional_one_sync(), "harness: demoted");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!((held.seen().len(), sync.count()), (0, 1), "two-sync");
+                assert!(sync.seen.borrow()[0].if_none_match, "G3 If-None-Match");
+                assert!(store.metas.lock().unwrap().is_empty(), "no carrier");
+            }
+
             /// S6.21 gap 3e ALLOW (the SEAM-05 owner's conditions 2 and 4). With the key ON on a single-holder start, a
             /// PutObject with `If-None-Match: *` of a key with no head row (Unversioned and Enabled buckets) is answered
             /// one-sync: one record carrying its OBJECT_META with the condition section (`ExpectAbsent`), written before

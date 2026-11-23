@@ -938,10 +938,11 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     #[cfg(feature = "data-path")]
     bound_copies: bool,
     /// S6.21 gap 3e: a whole PutObject with `If-None-Match: *` may be held and answered one-sync
-    /// (`object_meta_one_sync_conditional` on and a single-holder start, [`Self::set_conditional_one_sync`]); `false`
-    /// keeps every conditional PUT two-sync, as before.
+    /// (`object_meta_one_sync_conditional` on and a single-holder start, [`Self::set_conditional_one_sync`]); `None`
+    /// keeps every conditional PUT two-sync, as before. `Some` holds the start's `BenchAck`, whose single-holder state
+    /// is read again at the decision ([`Self::still_single_holder`]).
     #[cfg(feature = "data-path")]
-    conditional_one_sync: bool,
+    conditional_one_sync: Option<Arc<super::bench_ack::BenchAck>>,
     /// S3.7 task 4b: where the W5 `object.pre-publish` refusal goes as `ext.hook.denied`; `None` hands none over.
     #[cfg(feature = "data-path")]
     hook_audit: Option<Arc<dyn super::hook_denied::DenialSink>>,
@@ -1253,7 +1254,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             bound_copies: false,
             #[cfg(feature = "data-path")]
-            conditional_one_sync: false,
+            conditional_one_sync: None,
             #[cfg(feature = "data-path")]
             hook_audit: None,
             points: PhaseSet::EMPTY,
@@ -1276,25 +1277,42 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         self.bound_copies = bound;
     }
 
-    /// S6.21 gap 3e (SEAM-05 owner condition 1): `on` is `object_meta_one_sync_conditional` AND one-sync AND a
-    /// single-holder start (`BenchAck::conditional_one_sync`), read at admit before [`Self::defer_for_bench`]. Only then
-    /// may a whole PutObject with `If-None-Match: *` be held and answered one-sync; its decision is taken at its answer
-    /// under the key writer's fence (`route_put::bench_permit`). `If-Match` never reaches storage on a PutObject (CP-021
-    /// refuses it 501), so it is never one-sync.
+    /// S6.21 gap 3e (SEAM-05 owner condition 1): `gate` is the start's `BenchAck` when `object_meta_one_sync_conditional`
+    /// AND one-sync AND a single-holder start (`BenchAck::conditional_one_sync`) hold at admit, before
+    /// [`Self::defer_for_bench`]; `None` otherwise. Only then may a whole PutObject with `If-None-Match: *` be held and
+    /// answered one-sync; its decision is taken at its answer under the key writer's fence (`route_put::bench_permit`),
+    /// where the single-holder state is read again ([`Self::still_single_holder`]). `If-Match` never reaches storage on
+    /// a PutObject (CP-021 refuses it 501), so it is never one-sync.
     #[cfg(feature = "data-path")]
-    pub(crate) fn set_conditional_one_sync(&mut self, on: bool) {
-        self.conditional_one_sync = on;
+    pub(crate) fn set_conditional_one_sync(
+        &mut self,
+        gate: Option<Arc<super::bench_ack::BenchAck>>,
+    ) {
+        self.conditional_one_sync = gate;
     }
 
     /// S6.21 gap 3e: whether this PUT's precondition admits a one-sync answer: none, or `If-None-Match: *` on a whole
-    /// PutObject with [`Self::set_conditional_one_sync`] on.
+    /// PutObject with [`Self::set_conditional_one_sync`] given a gate.
     fn one_sync_condition(&self) -> bool {
         match self.req.conditional {
             PutCondition::None => true,
             #[cfg(feature = "data-path")]
-            PutCondition::IfNoneMatchAny => self.conditional_one_sync && self.part.is_none(),
+            PutCondition::IfNoneMatchAny => {
+                self.conditional_one_sync.is_some() && self.part.is_none()
+            }
             _ => false,
         }
+    }
+
+    /// S6.21 gap 3e (the SEAM-05 owner's ruling on review M1, a HIGH): whether the start is still single-holder with
+    /// the conditional key on, read again at the decision, not only at admit. `BenchAck::demote_lifted` (a second
+    /// member, a drain, a process fallback) can clear it while the body streams; a conditional PUT decided after that is
+    /// never answered one-sync. A PUT with no gate never decides one-sync.
+    #[cfg(feature = "data-path")]
+    fn still_single_holder(&self) -> bool {
+        self.conditional_one_sync
+            .as_ref()
+            .is_some_and(|ack| ack.conditional_one_sync())
     }
 
     /// S6.21 gap 3e: whether this PUT is a conditional one, answered one-sync only after its decision under the key
@@ -3130,6 +3148,10 @@ pub(crate) enum Early {
     /// delete marker, an emptied head, or one that does not read): nothing was prepared or published, and the PUT takes
     /// the two-sync path, whose publication's G3 decides it exactly as before (412 over a current object).
     HeadPresent,
+    /// S6.21 gap 3e (the SEAM-05 owner's ruling on review M1): a conditional PUT admitted on a single-holder start that
+    /// is no longer single-holder at its decision (`BenchAck::demote_lifted` ran while its body streamed): nothing was
+    /// prepared or published, and the PUT takes the two-sync path (a cluster stays two-sync), whose G3 decides it.
+    Demoted,
 }
 
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
@@ -3932,6 +3954,15 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // TEST ONLY: the E3b-2 HIGH-2 DENY tests hold the PUT here, between its view read and its issue
         #[cfg(test)]
         super::bench_ack::after_permit_view();
+        // SEAM-05 INV-IO-01: S6.21 gap 3e (the SEAM-05 owner's ruling on review M1), the single-holder state is read
+        // again here, under the key writer's fence and before the commit time is issued or anything is prepared: a start
+        // demoted since admit (`BenchAck::demote_lifted`) answers this conditional PUT two-sync (a cluster stays
+        // two-sync), never one-sync against this process's local state alone. A demotion after this point meets a PUT
+        // already decided and placed, which the cross-node window orders like any answered one-sync PUT.
+        #[cfg(feature = "data-path")]
+        if self.decides_condition() && !self.still_single_holder() {
+            return Early::Demoted;
+        }
         // E3b-2 HIGH-2 fix: the commit time, from this view's TSO, under the BenchAck lock (the place was taken before
         // the view was read); no TSO, no time
         let committed_at_ns = order_ts.map(issue);

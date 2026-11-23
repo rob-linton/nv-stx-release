@@ -1435,7 +1435,8 @@ where
         put.set_conditional_one_sync(
             a.bench
                 .as_ref()
-                .is_some_and(|b| b.ack.conditional_one_sync()),
+                .filter(|b| b.ack.conditional_one_sync())
+                .map(|b| Arc::clone(&b.ack)),
         );
         put.defer_for_bench(
             a.bench.as_ref().is_some_and(|b| b.ack.multi_record()),
@@ -2198,6 +2199,13 @@ where
             // whose publication's G3 answers it (412 over a current object) before any answer is sent
             Early::HeadPresent => {
                 drop(slot);
+            }
+            // SEAM-05 INV-IO-01: S6.21 gap 3e (the SEAM-05 owner's ruling on review M1), a conditional PUT whose start was
+            // demoted from single-holder before its decision; the slot is dropped (nothing published, its place
+            // released), and the PUT is a key writer on the normal path below (two-sync, a cluster's ack), counted
+            Early::Demoted => {
+                drop(slot);
+                bench.ack.fell_back();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
