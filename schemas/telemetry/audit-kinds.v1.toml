@@ -2060,6 +2060,22 @@ details_schema = "audit-event.v1.proto#BakRestoreStaged"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
 
+# S4.18 T4-3d (the SEAM-18 owner's ruling, nv-stx3, 23 November 2026; 0x00090010 is T4-3b's bak.restore.verified): a
+# restore's staging failed at a step the storage kernel ran (stage 1: a part or batch it read or staged; complete 2: a
+# completion whose report is not the record's cursor; verify 3: T4-3b's verify), Staging to Failed{code}, written by
+# CP-019 under the restore's RestoreStage scope in the same transaction as the Failed record (T1, partition 0). Actor
+# the storage kernel (a system action; SEAM-17 audit code 161 `namespaces.restores.stage`), target the restore, outcome
+# failed with the code. Details the restore, the stage generation, the batches staged, the registered code and the
+# step; identifiers and numbers only (SEAM-24 INV-BAK-10).
+[[kind]]
+code           = 0x00090011
+name           = "bak.restore.stage_failed"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreStageFailed"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

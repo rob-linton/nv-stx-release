@@ -317,6 +317,7 @@ message AuditDetails {
     BakRestoreValidated bak_restore_validated = 589837;               // 0x0009000D, SEAM-24 (S4.18 T4-2)
     BakRestoreStarted bak_restore_started = 589838;                   // 0x0009000E, SEAM-24 (S4.18 T4-2)
     BakRestoreStaged bak_restore_staged = 589839;                     // 0x0009000F, SEAM-24 (S4.18 T4-3a)
+    BakRestoreStageFailed bak_restore_stage_failed = 589841;          // 0x00090011, SEAM-24 (S4.18 T4-3d)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -686,6 +687,18 @@ message BakRestoreStaged {
   uint64 staged_rows = 5;                       // rows staged into 0x31
   bytes stage_chain = 6;                        // 32 B: the cursor's chain digest over every batch digest
   bytes plan_digest = 7;                        // 32 B: the plan staging is bound to
+}
+
+// bak.restore.stage_failed (S4.18 T4-3d; SEAM-24 §3.14.2, §3.19; the SEAM-18 owner's ruling of 23 November 2026): a
+// restore's staging failed at a step the storage kernel ran, Staging to Failed{code}, in the same transaction as the
+// Failed record (T1). A system action. Identifiers and numbers only (SEAM-24 INV-BAK-10).
+message BakRestoreStageFailed {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  uint64 stage_generation = 3;                  // >= 1
+  uint64 batches_staged = 4;                    // batches the record had staged (0 allowed)
+  string code = 5;                              // a registered SEAM-20 code name, [A-Z][A-Z0-9_]{0,63}
+  uint32 step = 6;                              // 1 stage, 2 complete, 3 verify; never 0 or another value
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
