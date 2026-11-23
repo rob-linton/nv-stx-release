@@ -39,6 +39,10 @@ nv-stx-dev-gate = { workspace = true }
 # tests/dev_pdk_probe.rs (WP-D1-08 task 3): a minimal test subscriber that reads the broker's accepted plugin-metric
 # and plugin-log events, the host's own record of what it accepted; a dev edge only, never linked into the tool
 tracing = { workspace = true }
+# S4.23 T2 P4 `pack --release` tests: Ed25519 signing of the produced release with in-memory keys under a fixture-class
+# copy of the pre-release policy (as xtask's package-provider tests sign). Already in this crate's graph through
+# nv-stx-package; no crate enters the lock file
+aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true

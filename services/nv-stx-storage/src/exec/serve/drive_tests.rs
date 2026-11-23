@@ -61,7 +61,7 @@ pub(in crate::exec) mod cp011_e2e;
 
 // S4.32 slice S2: the C4 PEER target over a real CP-014 pool
 #[cfg(test)]
-mod peer_stage_tests;
+pub(crate) mod peer_stage_tests;
 
 // S4.32 slice S4: the C4 coordinator against real S2 targets, two or three storages in process
 #[cfg(test)]
