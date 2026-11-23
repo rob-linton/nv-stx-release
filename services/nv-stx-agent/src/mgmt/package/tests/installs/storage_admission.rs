@@ -49,6 +49,8 @@ fn ds() -> ArtifactDigest {
 struct RolePort {
     seen: Mutex<Vec<HelperRequest>>,
     refuse_activation: AtomicBool,
+    /// `ActivateGeneration` gets no result (the agent stopped before the answer: `activating` stands).
+    silent_activation: AtomicBool,
     silent_launches: AtomicU32,
     on_launch: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
@@ -77,6 +79,11 @@ impl HelperPort for RolePort {
                     "fake helper: expected generation 0, but role storage is at generation 3"
                         .into(),
                 )
+            }
+            HelperAction::ActivateGeneration { .. }
+                if self.silent_activation.load(Ordering::SeqCst) =>
+            {
+                Answered::NoResult("no result within the wait".into())
             }
             HelperAction::UnitControl {
                 instance_token: Some(_),
@@ -739,6 +746,112 @@ fn an_activation_the_preset_cannot_launch_is_never_reported_activated() {
     )));
     assert!(st.scc.holds_launch());
     assert!(!st.launcher.launch_is_owed());
+}
+
+/// #4109 review M1 (q134): the relaunch ticker's owed flag is each launch's own. An earlier launch left a relaunch owed
+/// (here set as a refused restart leaves it, the ticker not yet looking); the next upgrade's launch is not sent (a
+/// preset with no storage row). DENY: that upgrade is `failed` `DEP_PRESET_UNFIT`, never `activated` on the stale flag,
+/// and nothing is owed after it.
+#[test]
+fn a_stale_owed_launch_never_turns_a_launch_not_sent_into_activated() {
+    let d = tmp("storage-stale-owed");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage_preset(
+        &h,
+        &d.0,
+        (None, 0),
+        None,
+        true,
+        Some(preset_rows(&["nv-stx-lb.service"])),
+    );
+    st.launcher.relaunch.owed.store(true, Ordering::SeqCst);
+    let (id, _) = plan_and_start(&h, &admin, 11);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_PRESET_UNFIT", "{v}");
+    assert!(!st.scc.holds_launch());
+    assert!(!st.launcher.launch_is_owed());
+}
+
+/// #4109 review M2 (q134): the agent stops mid-upgrade. Its `ActivateGeneration` got no result, so `activating{1}`
+/// stands and the operation is `awaiting_reconciliation`. A new agent over the same journal, under a preset with no
+/// storage row, starts: its reconciliation finds the activation completed on disk and journals `active{1}`, and its
+/// launch is not sent. DENY: the resumed upgrade settles `failed` `DEP_PRESET_UNFIT`, never `activated`, with no
+/// token held and nothing owed; the journal holds `activating{1}`, `active{1}` and the operation's last rev `failed`.
+#[test]
+fn a_restart_mid_upgrade_whose_launch_is_not_held_settles_failed() {
+    use ActivationState::{Activating, Active};
+    let d = tmp("storage-restart-unfit");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let id = {
+        let h = install_host(&d.0, Duration::from_secs(10));
+        let _helper = FakeHelper::start(&d.0, executes);
+        let (_, admin) = tokens(&h);
+        let st = storage(&h, &d.0, (None, 0), None);
+        st.port.silent_activation.store(true, Ordering::SeqCst);
+        let (id, _) = plan_and_start(&h, &admin, 12);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while revs(&h, &id).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            revs(&h, &id).last().map(|r| r.1),
+            Some(OperationState::AwaitingReconciliation)
+        );
+        assert_eq!(
+            role_records(&h)
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect::<Vec<_>>(),
+            vec![srec(Activating, ds(), 1)]
+        );
+        id
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let admin = login(&h);
+    // the helper's activation did complete on disk before the agent stopped
+    let st = storage_preset(
+        &h,
+        &d.0,
+        (Some(ds()), 1),
+        Some(ds()),
+        false,
+        Some(preset_rows(&["nv-stx-lb.service"])),
+    );
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let at = st
+        .launcher
+        .run_at_start(Some(&p), Duration::from_secs(3600));
+    assert!(
+        matches!(
+            at,
+            AtStart::Reconciled(_, Some(Launched::NotHeld(_)))
+                | AtStart::Launch(Launched::NotHeld(_))
+        ),
+        "{at:?}"
+    );
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_PRESET_UNFIT", "{v}");
+    assert!(!st.scc.holds_launch());
+    assert!(!st.launcher.launch_is_owed());
+    assert_eq!(
+        role_records(&h)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>(),
+        vec![srec(Activating, ds(), 1), srec(Active, ds(), 1)]
+    );
+    assert_eq!(
+        revs(&h, &id).last().map(|r| r.1),
+        Some(OperationState::Failed)
+    );
 }
 
 /// Review L1, the boot race: the launcher is attached to the packages store only after its start has returned

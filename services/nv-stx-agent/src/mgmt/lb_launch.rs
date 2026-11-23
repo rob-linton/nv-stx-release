@@ -448,6 +448,8 @@ impl LbLauncher {
     /// A launch, sent once more after the pause when the helper refused it; one with no helper result is owed to the
     /// relaunch ticker.
     pub(crate) fn launch_retrying(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
+        // owed is this launch's own (q134, #4109 review M1): set again below only when it has no result
+        self.relaunch.owed.store(false, Ordering::SeqCst);
         let (mut launched, mut miss) = self.launch_once(seq, artifact);
         if miss == Miss::Refused {
             tracing::warn!(unit = LB_UNIT, f.journal_seq = seq, release = %artifact,

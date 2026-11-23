@@ -1191,7 +1191,7 @@ fn admit(p: &PackageHost, job: &Job) -> Step {
     match outcome {
         // the role is activated but not started and nothing will start it: the upgrade did not deliver (q134)
         Activated::Active(Launched::NotHeld(why)) if !launch_owed(p, role) => {
-            let code = launch_code(&why);
+            let code = launch_code(p, role, Some(&why));
             tracing::warn!(f.upgrade_id = %id, f.artifact = %job.artifact, role = ?role, code = %code, reason = %why,
                 "service upgrade: the role is activated (active journalled) but not launched and no relaunch is owed; the upgrade fails");
             Step::Refused(code)
@@ -1229,12 +1229,35 @@ fn launch_owed(p: &PackageHost, role: Option<ServiceRole>) -> bool {
     }
 }
 
-/// The registered DEP code a not-launched role's reason starts with (`"DEP_PRESET_UNFIT: ..."`), else `DEP_NOT_READY`.
-fn launch_code(why: &str) -> String {
-    why.split_once(':')
-        .map(|(c, _)| c.trim())
-        .filter(|c| c.starts_with("DEP_") && registry::lookup_name(c).is_some())
-        .map_or_else(|| name(dep::DEP_NOT_READY), str::to_owned)
+/// Whether `role`'s launch stands, when its launcher is attached: a token is held, or a launch is owed to the relaunch
+/// ticker. `None` with no launcher attached (a bed-launched storage, or no launch thread): the journal alone settles.
+fn launch_stands(p: &PackageHost, role: ServiceRole) -> Option<bool> {
+    match role {
+        ServiceRole::Storage => p
+            .storage_launcher()
+            .map(|l| l.scc.holds_launch() || l.launch_is_owed()),
+        ServiceRole::Lb => p
+            .lb_launcher()
+            .map(|l| l.scc.holds_launch() || l.launch_is_owed()),
+        _ => None,
+    }
+}
+
+/// The registered DEP code of a role that is not launched: the one its reason starts with (`"DEP_PRESET_UNFIT: ..."`),
+/// else the storage launcher's last refused step's, else `DEP_NOT_READY`.
+fn launch_code(p: &PackageHost, role: Option<ServiceRole>, why: Option<&str>) -> String {
+    let registered = |c: &str| c.starts_with("DEP_") && registry::lookup_name(c).is_some();
+    why.and_then(|w| w.split_once(':'))
+        .map(|(c, _)| c.trim().to_owned())
+        .filter(|c| registered(c))
+        .or_else(|| match role {
+            Some(ServiceRole::Storage) => p
+                .storage_launcher()
+                .and_then(|l| l.refusal_code())
+                .filter(|c| registered(c)),
+            _ => None,
+        })
+        .unwrap_or_else(|| name(dep::DEP_NOT_READY))
 }
 
 /// The outcome of a resumed data-service `job` from its role's `RoleActivation` records journalled after its
@@ -1262,7 +1285,18 @@ fn settled_activation(p: &PackageHost, job: &Job) -> Option<Step> {
         .ok()?;
     let id = job.upgrade_id.to_text();
     let step = match latest? {
-        (a, ActivationState::Active) if a == job.artifact => Step::Executed,
+        // the agent's start ran before this resume and launched the standing release: `active` is delivered only when
+        // that launch holds its token or is owed (q134, #4109 review M2: a restart mid-upgrade is never a false success)
+        (a, ActivationState::Active) if a == job.artifact => {
+            if launch_stands(p, role) == Some(false) {
+                let code = launch_code(p, Some(role), None);
+                tracing::warn!(f.upgrade_id = %id, f.artifact = %job.artifact, role = ?role, code = %code,
+                    "service upgrade: active is journalled but the start's launch holds no token and owes no relaunch; the upgrade fails");
+                Step::Refused(code)
+            } else {
+                Step::Executed
+            }
+        }
         (a, ActivationState::Failed) if a == job.artifact => {
             Step::Refused(name(dep::DEP_HELPER_REFUSED))
         }

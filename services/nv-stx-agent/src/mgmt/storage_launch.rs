@@ -590,6 +590,9 @@ impl StorageLauncher {
             b.refusal = None;
             b.no_entry = false;
         }
+        // owed is this launch's own: an earlier launch's owed flag never makes a launch that was not sent read as owed
+        // (q134, #4109 review M1); this launch sets it again below when it is refused or has no result
+        self.relaunch.owed.store(false, Ordering::SeqCst);
         let (mut launched, mut miss) = self.launch_once(seq, artifact, purpose);
         if miss == Miss::Refused {
             tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact,
@@ -876,6 +879,12 @@ impl StorageLauncher {
     /// unless it is: `package::service_upgrades`).
     pub(crate) fn launch_is_owed(&self) -> bool {
         self.relaunch.owed.load(Ordering::SeqCst)
+    }
+
+    /// The DEP code of the last launch's refused step, if any (`DEP_PRESET_UNFIT` for a preset with no storage row):
+    /// the code a data-service upgrade whose launch was not sent fails with.
+    pub(crate) fn refusal_code(&self) -> Option<String> {
+        lock(&self.relaunch.retry).refusal.clone()
     }
 
     /// Whether a relaunch on apply is owed to the relaunch ticker.
