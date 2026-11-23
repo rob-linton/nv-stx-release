@@ -4694,6 +4694,101 @@ impl Record for crate::records::record_directory::RecordPin {
     }
 }
 
+impl ScanKey for RecordPinKey {
+    const FAMILY: u8 = FAMILY_RECORD_PIN;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let record =
+            RecordId::from_bytes(r.id()?).map_err(|_| MdCodecError::KeyMalformed("record_id"))?;
+        let kind = crate::records::record_directory::PinKind::try_from(r.byte()?)
+            .map_err(|_| MdCodecError::KeyMalformed("pin_kind"))?;
+        let holder = r.id()?;
+        Ok(Self {
+            record,
+            kind,
+            holder,
+        })
+    }
+}
+
+/// (S4.9 slice 1) The most RecordPin `0x23` rows one [`GuardedTxn::record_pins_locked`] read answers.
+pub const MAX_RECORD_PIN_READ: u32 = 16;
+
+/// The [`GuardedTxn::record_pins_locked`] limit rule: 1..=[`MAX_RECORD_PIN_READ`] (INV-MD-08).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` outside it.
+pub fn check_record_pin_limit(limit: u32) -> Result<(), MdError> {
+    if limit == 0 || limit > MAX_RECORD_PIN_READ {
+        return Err(MdCodecError::KeyMalformed("record pin read limit outside 1..=16").into());
+    }
+    Ok(())
+}
+
+/// The key range of every RecordPin `0x23` row of `record` under `scope`: `[0x23 ‖ record_id, strinc)`, the record's
+/// own prefix and nothing else (S4.9 slice 1, SEAM-03 co-owner nv-stx2's ruling: bounded, own-record prefix only).
+///
+/// # Errors
+/// The key codec's.
+pub fn record_pin_range(
+    scope: &MetadataScope,
+    record: RecordId,
+) -> Result<crate::key::KeyRange, MdError> {
+    let (t, n) = scope.ns_header()?;
+    let mut k = crate::key::KeyBuf::namespace(t.as_bytes(), n.as_bytes(), FAMILY_RECORD_PIN)?;
+    k.id(record.as_bytes())?;
+    let start = k.finish()?;
+    let end = crate::key::strinc(&start)?;
+    Ok(crate::key::KeyRange { start, end })
+}
+
+/// FingerprintIndex family tag (§3.4.4 `0x21`, optional: only when CP-009 deduplication is selected).
+pub const FAMILY_FINGERPRINT_INDEX: u8 = 0x21;
+
+/// FingerprintIndex `0x21` key (§3.4.4; S4.9 slice 1): `0x21 ‖ security_domain ‖ digest ‖ encoding_version`, plain.
+/// `digest` is the keyed CP-009 fingerprint (HMAC-SHA-256 under the namespace's SEAM-15 `fingerprint` key, 32 bytes,
+/// laid as the §3.4.1 `digest` component), never a plain content hash; `encoding_version` names its algorithm (SEAM-02
+/// §3.11 `nvstx-cp009-fp-v1`, 0x0601).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FingerprintIndexKey {
+    pub security_domain: nv_stx_types::id::SecurityDomainId,
+    pub digest: [u8; 32],
+    pub encoding_version: u16,
+}
+
+impl ReadSetKey for FingerprintIndexKey {
+    const FAMILY: u8 = FAMILY_FINGERPRINT_INDEX;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if self.encoding_version == 0 {
+            return Err(MdCodecError::KeyMalformed("encoding_version is 0").into());
+        }
+        k.id(self.security_domain.as_bytes())?;
+        k.digest_sha256(&self.digest);
+        k.u16(self.encoding_version);
+        Ok(())
+    }
+}
+
+read_set_key!(FingerprintIndexKey);
+
+impl Record for crate::records::fingerprint_index::FingerprintIndexEntry {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_FINGERPRINT_INDEX;
+    const SCHEMA_ID: u16 = crate::records::fingerprint_index::FINGERPRINT_INDEX_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::fingerprint_index::FINGERPRINT_INDEX_SCHEMA_VERSION;
+    type Key = FingerprintIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::fingerprint_index::FINGERPRINT_INDEX_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// SupersedingEnvelope family tag (§3.4.4 `0x26`; SEAM-04 OD-PF-18 (b)).
 pub const FAMILY_SUPERSEDING_ENVELOPE: u8 = 0x26;
 
@@ -10912,6 +11007,28 @@ pub trait GuardedTxn: Send {
         let _ = (r, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
+    /// (S4.9 slice 1; SEAM-03 co-owner nv-stx2's ruling of 22 November 2026) At most `limit`
+    /// (1..=[`MAX_RECORD_PIN_READ`]) RecordPin `0x23` rows of `record`, in key order, over [`record_pin_range`] only
+    /// (the record's own prefix, INV-MD-07), read (not locked) at the transaction's LATEST lock timestamp: a caller
+    /// takes the record's RecordDirectory `0x22` entry lock first, so every pin committed before that lock was granted
+    /// is seen (a pin always writes the entry, so a later one conflicts), and none is missed by a read at the start
+    /// timestamp. This read, not `pin_count_hint`, is the proof a record has no pin (SEAM-03 L808, L819). Rows this
+    /// transaction has queued are not reflected: the caller discounts its own. Every row passes the §3.5 owner check.
+    /// Implementors without the read refuse with `ERR_FEATURE_DISABLED`, so a retire there keeps the record.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` outside 1..=16; the store's failure
+    /// class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails
+    /// decode.
+    fn record_pins_locked(
+        &mut self,
+        record: RecordId,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<crate::records::record_directory::RecordPin>, MdError>>
+    + Send {
+        let _ = (record, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
     /// transaction's own namespace, in key order, strictly after object key `after` (from the first for `None`), read
     /// (not locked) at the transaction's read timestamp over [`heads_after_range`] only (INV-MD-07). Every row passes
@@ -11166,6 +11283,9 @@ snapshot_record!(
     // S4.3 slices (a)+(b): a key-rewrap step reads a selected record's RecordOwner intent row (its object and
     // generation) in the census snapshot (the RetireCensus widening to point gets of 0x2B)
     crate::records::record_directory::RecordOwner,
+    // S4.9 slice 1 (CP-009 dedup): a GET of a record another key owns point-reads this version's own RecordPin 0x23
+    // row (record, Version, generation) in its read snapshot before it serves the shared record's bytes
+    crate::records::record_directory::RecordPin,
 );
 
 /// §3.7b (S4.3 PR-B) the key range of a [`ReadSnapshot::scan`] under `scope`, checked as [`snapshot_key`] checks a key:
