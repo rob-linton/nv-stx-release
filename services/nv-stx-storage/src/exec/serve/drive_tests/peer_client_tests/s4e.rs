@@ -34,7 +34,6 @@ use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
 use super::super::peer_stage_tests::Owners;
 use super::super::{CAP, publish_request_default, put_req, real_pool_on};
 use super::*;
-use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 
 // S4.32 S4f: the GET of this module's cross-server stripe, from each holder, through the FetchSource client
 #[cfg(test)]
@@ -42,6 +41,7 @@ mod s4f;
 use crate::exec::audit_sealer::run_tests::Mem;
 use crate::exec::ec::{cluster_pieces, cluster_plan};
 use crate::exec::peer_client::ec::{PeerEcStager, PieceMint, PiecePlan, PieceScope};
+use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 use crate::exec::serve::write_scopes;
 
 /// One storage node with `n` pools, each with the namespace's allocation: its own node, server and C4 target.
