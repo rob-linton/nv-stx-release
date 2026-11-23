@@ -1,8 +1,9 @@
 //! Intake ledger record bodies v1 (SEAM-25 §3.11, §3.12, §3.24): the value bodies of the administrative families
 //! `0x14` IntakeCursor, `0x15` UsageBatch, `0x16` IntervalUsage, `0x17` IntervalStatus, `0x18` LevelCarry, `0x1A`
-//! GapRecord and `0x1B` UsageCorrection, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,
-//! interval-usage,interval-status,level-carry,gap-record,usage-correction}.v1.proto` (field numbers and types are those
-//! files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
+//! GapRecord and `0x1B` UsageCorrection, and (S4.20 P3 prerequisite) the minimal `0x1C` Invoice and `0x1F`
+//! BillingSystem bodies, hand-written with prost from `schemas/records/bil/{intake-cursor,usage-batch,interval-usage,
+//! interval-status,level-carry,gap-record,usage-correction,invoice,billing-system}.v1.proto` (field numbers and types
+//! are those files'), with an `encode_*` and a `decode_*` per body that apply the files' rules.
 //!
 //! - `schema_id`s are this seam's `0x19xx` range (SEAM-25 OD-BIL-12: `0x1900`-`0x19FF`, seam number as high byte), from
 //!   `0x1901` up (the first allocation of a range is `xx01`, as SEAM-03's `0x0301` and SEAM-21's `0x1501`).
@@ -15,7 +16,9 @@
 
 use prost::Message;
 
-use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, ProducerId, UsageCorrectionId};
+use nv_stx_types::id::{
+    BucketId, InvoiceId, NamespaceId, PrincipalId, ProducerId, UsageCorrectionId,
+};
 
 use crate::ledger::{PRINCIPAL_KIND_ANONYMOUS, PRINCIPAL_KIND_PRINCIPAL, PrincipalRef};
 use crate::meter::{Aggregation, MeterOrdinal, by_ordinal};
@@ -36,6 +39,10 @@ pub const INTERVAL_STATUS_SCHEMA_ID: u16 = 0x1905;
 pub const LEVEL_CARRY_SCHEMA_ID: u16 = 0x1906;
 /// `schema_id` of the `UsageCorrection` body (SEAM-25 OD-BIL-12; S4.20 P2-5).
 pub const USAGE_CORRECTION_SCHEMA_ID: u16 = 0x1907;
+/// `schema_id` of the `Invoice` body (SEAM-25 OD-BIL-12; S4.20 P3 prerequisite).
+pub const INVOICE_SCHEMA_ID: u16 = 0x1908;
+/// `schema_id` of the `BillingSystem` body (SEAM-25 OD-BIL-12; S4.20 P3 prerequisite).
+pub const BILLING_SYSTEM_SCHEMA_ID: u16 = 0x1909;
 /// `schema_version` of every body in this module.
 pub const SCHEMA_VERSION: u16 = 1;
 /// The SEAM-03 value bound every body stays under.
@@ -355,6 +362,173 @@ impl UsageCorrectionKey {
                 .map_err(|_| RecordError("correction_id is not a correction ID"))?,
         })
     }
+}
+
+/// `Invoice.state` codes (§3.17 `InvoiceState`).
+pub mod invoice_state {
+    pub const DRAFT: u32 = 1;
+    pub const FINALIZING: u32 = 2;
+    pub const FINALIZED: u32 = 3;
+    pub const DISCARDED: u32 = 4;
+}
+
+/// `BillingSystem.kind` 1: the invoice number counter of one number prefix (§3.17, OD-BIL-10 gap-free).
+pub const BILLING_SYSTEM_KIND_INVOICE_NUMBER: u32 = 1;
+/// The longest `BillingSystem.key` (a number prefix) v1 admits.
+pub const MAX_BILLING_SYSTEM_KEY: usize = 64;
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The bytes a kind-1 `BillingSystem.key` begins with: its tenant's
+/// 16-byte `tenant_id`, the same raw bytes an Invoice key's `01 20 01 ‖ tenant_id` header carries.
+pub const BILLING_SYSTEM_TENANT_LEN: usize = 16;
+
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The tenant a kind-1 `BillingSystem.key` (a number prefix, its
+/// unescaped bytes) is bound to: its first [`BILLING_SYSTEM_TENANT_LEN`] bytes, a non-zero `tenant_id`.
+///
+/// # Errors
+/// A prefix shorter than a tenant ID, or one whose first 16 bytes are zero.
+pub fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], RecordError> {
+    let why = "BillingSystem key does not begin with a tenant_id";
+    let lead = key
+        .get(..BILLING_SYSTEM_TENANT_LEN)
+        .ok_or(RecordError(why))?;
+    nonzero_id(lead, why)?;
+    <[u8; 16]>::try_from(lead).map_err(|_| RecordError(why))
+}
+
+/// `0x1C` Invoice (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, TENANT scope (the key's header
+/// `01 20 01 ‖ tenant_id`), key tuple `invoice_id:id128`. This v1 carries only what the storage host checks (the
+/// tenant and the ID, in key and value, and the state); the P3 invoice fields are added as new field numbers.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct Invoice {
+    /// The key's tenant, 16 bytes, never zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    /// The key's `invoice_id`: a SEAM-02 `InvoiceId` (0x0095), 16 bytes, never zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub invoice_id: Vec<u8>,
+    /// An [`invoice_state`] code.
+    #[prost(uint32, tag = "3")]
+    pub state: u32,
+}
+
+/// The key tuple of a `0x1C` Invoice after the family byte: `invoice_id:id128` (its 16 bytes).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct InvoiceKey {
+    /// The invoice.
+    pub invoice_id: InvoiceId,
+}
+
+impl InvoiceKey {
+    /// Bytes of the tuple.
+    pub const TUPLE_LEN: usize = 16;
+
+    /// The tuple's bytes.
+    #[must_use]
+    pub fn to_tuple(&self) -> [u8; Self::TUPLE_LEN] {
+        *self.invoice_id.as_bytes()
+    }
+
+    /// Parses [`Self::to_tuple`].
+    ///
+    /// # Errors
+    /// A wrong length or a zero ID.
+    pub fn from_tuple(b: &[u8]) -> Result<InvoiceKey, RecordError> {
+        let id: [u8; 16] = b
+            .try_into()
+            .map_err(|_| RecordError("an Invoice key tuple is not 16 bytes"))?;
+        Ok(InvoiceKey {
+            invoice_id: InvoiceId::from_bytes(id)
+                .map_err(|_| RecordError("invoice_id is not an invoice ID"))?,
+        })
+    }
+}
+
+impl Invoice {
+    /// The row's key tuple, from its body.
+    ///
+    /// # Errors
+    /// An `invoice_id` that is not 16 non-zero bytes.
+    pub fn key(&self) -> Result<InvoiceKey, RecordError> {
+        InvoiceKey::from_tuple(&self.invoice_id)
+    }
+
+    /// The body's tenant.
+    ///
+    /// # Errors
+    /// A `tenant_id` that is not 16 non-zero bytes.
+    pub fn tenant(&self) -> Result<[u8; 16], RecordError> {
+        nonzero_id(&self.tenant_id, "tenant_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.tenant_id.as_slice()).map_err(|_| RecordError("tenant_id"))
+    }
+}
+
+/// `0x1F` BillingSystem (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, SYSTEM scope (header
+/// `01 20 00`), key tuple `kind:u8 ‖ key:esc`. v1 defines kind 1 only, the invoice number counter of one prefix.
+/// (XO tenancy ruling of 23 November 2026) A kind-1 prefix begins with its tenant's 16-byte `tenant_id`, which the
+/// value names too, so one tenant's counter is never another's.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BillingSystem {
+    /// The key's kind: [`BILLING_SYSTEM_KIND_INVOICE_NUMBER`].
+    #[prost(uint32, tag = "1")]
+    pub kind: u32,
+    /// The key's `key` component (its unescaped bytes): the number prefix, [`BILLING_SYSTEM_TENANT_LEN`]..=
+    /// [`MAX_BILLING_SYSTEM_KEY`] bytes, beginning with `tenant_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The last number assigned under the prefix, never 0.
+    #[prost(uint64, tag = "3")]
+    pub last_number: u64,
+    /// The counter's tenant, 16 bytes, never zero: the first 16 bytes of `key`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub tenant_id: Vec<u8>,
+}
+
+impl BillingSystem {
+    /// The body's tenant.
+    ///
+    /// # Errors
+    /// A `tenant_id` that is not 16 non-zero bytes.
+    pub fn tenant(&self) -> Result<[u8; 16], RecordError> {
+        nonzero_id(&self.tenant_id, "tenant_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.tenant_id.as_slice()).map_err(|_| RecordError("tenant_id"))
+    }
+}
+
+/// The file's rules on an `Invoice` (S4.20 P3 prerequisite).
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_invoice(v: &Invoice) -> Result<(), RecordError> {
+    // SEAM-25 INV-BIL-17: the tenant and the invoice ID are in the value, so ownership is checked against the key on
+    // write and read
+    v.tenant()?;
+    v.key()?;
+    if !(invoice_state::DRAFT..=invoice_state::DISCARDED).contains(&v.state) {
+        return Err(RecordError("unknown invoice state"));
+    }
+    Ok(())
+}
+
+/// The file's rules on a `BillingSystem` (S4.20 P3 prerequisite).
+///
+/// # Errors
+/// [`RecordError`].
+pub fn check_billing_system(v: &BillingSystem) -> Result<(), RecordError> {
+    if v.kind != BILLING_SYSTEM_KIND_INVOICE_NUMBER {
+        return Err(RecordError("unknown BillingSystem kind"));
+    }
+    if v.key.is_empty() || v.key.len() > MAX_BILLING_SYSTEM_KEY {
+        return Err(RecordError("BillingSystem key is not 1..=64 bytes"));
+    }
+    // SEAM-25 INV-BIL-17: (XO tenancy ruling of 23 November 2026) the counter is its tenant's: the prefix begins with
+    // the value's tenant_id, so the storage host's key and value tenant checks bind one to the other
+    if billing_system_key_tenant(&v.key)? != v.tenant()? {
+        return Err(RecordError("BillingSystem key names another tenant"));
+    }
+    // SEAM-25 INV-BIL-09: (OD-BIL-10) a counter row exists only once a number was assigned
+    if v.last_number == 0 {
+        return Err(RecordError("BillingSystem last_number is 0"));
+    }
+    Ok(())
 }
 
 /// The namespace's closer cursor (`IntakeCursor` kind 3, empty `cursor_key`, §3.12.2): every interval ending at or
@@ -899,6 +1073,20 @@ codec!(
     encode_usage_correction,
     decode_usage_correction,
     "UsageCorrection"
+);
+codec!(
+    Invoice,
+    check_invoice,
+    encode_invoice,
+    decode_invoice,
+    "Invoice"
+);
+codec!(
+    BillingSystem,
+    check_billing_system,
+    encode_billing_system,
+    decode_billing_system,
+    "BillingSystem"
 );
 
 impl UsageBatch {
