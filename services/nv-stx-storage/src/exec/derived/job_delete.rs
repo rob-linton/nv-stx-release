@@ -74,6 +74,8 @@ struct DeleteJobRow {
     /// (S4.25 sweep) The proposal's object key: the job's next delete cursor.
     key: Vec<u8>,
     seen: Mutex<Option<Seen>>,
+    /// (S3.9, CT-EXT-38) The bucket of the job's binding (the job's own bucket), whose generation the delete rechecks.
+    binding_bucket: Option<BucketId>,
 }
 
 impl DeleteJobRow {
@@ -140,6 +142,16 @@ impl DeleteJob for DeleteJobRow {
             Ok(next) => Ok(Some(next)),
             Err(_) => Err(self.refuse(Seen::Behind)),
         }
+    }
+
+    // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the job's binding generation is rechecked in the delete's transaction
+    fn binding_bucket(&self) -> Option<BucketId> {
+        self.binding_bucket
+    }
+
+    // a job whose binding moved past its generation (cancelled) is a fenced job, as a moved fence is
+    fn binding_fenced(&self) -> NvStxError {
+        self.refuse(Seen::Fenced)
     }
 
     fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError> {
@@ -323,6 +335,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             bucket_policy,
             key: object.as_bytes().to_vec(),
             seen: Mutex::new(None),
+            binding_bucket: Some(bucket),
         };
         let req = DeleteRequest {
             ctx: &ctx,
@@ -413,6 +426,7 @@ mod tests {
             bucket_policy: 3,
             key: key.to_vec(),
             seen: Mutex::new(None),
+            binding_bucket: None,
         }
     }
 

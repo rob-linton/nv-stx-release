@@ -41,6 +41,27 @@ fn code(e: &NvStxError) -> ErrorCode {
     e.code()
 }
 
+/// The kernel's backup-policy grant of `ns` on `live` for this instance, living [`TICKET_CALL`] at most: the grant every
+/// `BackupTicket` and (S4.18 T4-3d) `RestoreStage` scope is built from. Any refusal (an instance not admitted now, a
+/// namespace unknown, of another tenant or not `Active`) is the one concealed answer.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND`.
+pub(crate) fn policy_grant(
+    live: &dyn nv_stx_kernel::authority::LiveAuthority,
+    service: &nv_stx_kernel::authority::LocalService,
+    ns: NamespaceScope,
+) -> Result<nv_stx_types::context::BackupPolicyGrant, ErrorCode> {
+    // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view
+    mint_backup_policy_grant(
+        live,
+        service,
+        ns,
+        Deadline::after(Instant::now(), TICKET_CALL),
+    )
+    .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)
+}
+
 impl<S, G> RepositoryWriter<S, G>
 where
     S: PolicyStateStore,
@@ -79,14 +100,7 @@ where
             .as_ref()
             .map(|n| n.policy_generation.get())
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view
-        let grant = mint_backup_policy_grant(
-            &live,
-            &self.service,
-            ns,
-            Deadline::after(Instant::now(), TICKET_CALL),
-        )
-        .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)?;
+        let grant = policy_grant(&live, &self.service, ns)?;
         let commit = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
             .map_err(|e| NvStxError::from(e).code())?;
         Ok((grant, commit, policy_generation))
