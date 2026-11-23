@@ -3710,6 +3710,15 @@ mod bed_view {
         fixture_with(ReadAudit::NotRequired)
     }
 
+    /// `route_put`'s exec reads over `policy` and [`fixture`]: shared, because a PUT's early permit view runs on the
+    /// runtime holding its own reference (S6.28 fix A2), so the stand-ins live as long as the test binary (one small
+    /// fixture leaked per call, harness only).
+    pub(crate) fn shared_reads<S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore>(
+        policy: S,
+    ) -> std::sync::Arc<ExecReads<S, &'static LbAdapterFixture>> {
+        std::sync::Arc::new(ExecReads::new(policy, Box::leak(Box::new(fixture()))))
+    }
+
     /// [`fixture`] with namespace A's read-audit policy `read_audit`.
     fn fixture_with(read_audit: ReadAudit) -> LbAdapterFixture {
         LbAdapterFixture::for_test(parts(read_audit)).unwrap()

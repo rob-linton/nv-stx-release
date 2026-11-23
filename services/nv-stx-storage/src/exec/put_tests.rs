@@ -2610,8 +2610,7 @@ mod bed_rerun {
             keys: &KeyProviderHandle,
             store: &MemStore,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
-            let stand_ins = bed_view::fixture();
-            let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+            let reads = bed_view::shared_reads(bed_view::store(BucketState::Active));
             let mut sp = spec();
             let mut claim = lb_put_claim(A);
             if let Some(b) = bucket {
@@ -2682,8 +2681,7 @@ mod bed_rerun {
             store: &MemStore,
             zero_copy: bool,
         ) -> Result<px::Completed, PutFailure> {
-            let stand_ins = bed_view::fixture();
-            let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+            let reads = bed_view::shared_reads(bed_view::store(BucketState::Active));
             let claim = lb_put_claim(A);
             let mut fx = Fx::from(spec());
             let g = reserve_write(&mut fx, A, 1);
@@ -3888,8 +3886,11 @@ mod bed_rerun {
                 }
             }
 
+            /// Multi-thread, as the product's storage runtime: an eligible PUT's early permit view is a task on it (S6.28
+            /// fix A2), which a current-thread runtime never runs while the PUT waits in `Handle::block_on`.
             fn runtime() -> tokio::runtime::Runtime {
-                tokio::runtime::Builder::new_current_thread()
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
                     .build()
                     .unwrap()
             }
@@ -3966,7 +3967,7 @@ mod bed_rerun {
                 rt: &tokio::runtime::Runtime,
                 limits: EngineLimits,
                 store: &MemStore,
-                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore + 'static,
                 edit: impl FnOnce(&mut px::PutTarget),
             ) -> Result<px::Completed, PutFailure> {
                 serve_bench_wired(script, publisher, bench, rt, limits, policy, edit, |_| {
@@ -3998,7 +3999,7 @@ mod bed_rerun {
                 bench: Option<BenchPut>,
                 rt: &tokio::runtime::Runtime,
                 limits: EngineLimits,
-                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore + 'static,
                 edit: impl FnOnce(&mut px::PutTarget),
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
             ) -> Result<px::Completed, PutFailure> {
@@ -4035,14 +4036,13 @@ mod bed_rerun {
                 bench: Option<BenchPut>,
                 rt: &tokio::runtime::Runtime,
                 limits: EngineLimits,
-                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore + 'static,
                 edit: impl FnOnce(&mut px::PutTarget),
                 keyed: Option<Keyed<'_>>,
                 wire: impl FnOnce(&crate::exec::Admitted) -> Wiring<'w, St>,
                 (seq, generation): (u8, u8),
             ) -> Result<px::Completed, PutFailure> {
-                let stand_ins = bed_view::fixture();
-                let reads = ExecReads::new(policy, &stand_ins);
+                let reads = bed_view::shared_reads(policy);
                 let mut sp = spec();
                 let mut claim = lb_put_claim(A);
                 if let Some(k) = &keyed {
@@ -4547,8 +4547,7 @@ mod bed_rerun {
                 limits: EngineLimits,
                 bucket: Option<BucketContext>,
             ) -> Result<px::Completed, PutFailure> {
-                let stand_ins = bed_view::fixture();
-                let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                let reads = bed_view::shared_reads(bed_view::store(BucketState::Active));
                 let mut sp = spec();
                 if let Some(b) = &bucket {
                     sp.live
@@ -8552,8 +8551,7 @@ mod bed_rerun {
                 .expect("harness: the upload is Initiated");
                 // the part through the exec PUT arm, two-sync (no bench start)
                 let bed = six_pools("c7-paged-part");
-                let stand_ins = bed_view::fixture();
-                let reads = ExecReads::new(policy, &stand_ins);
+                let reads = bed_view::shared_reads(policy);
                 let mut fx = Fx::from(spec());
                 let g = reserve_write(&mut fx, A, 1);
                 let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
@@ -9782,8 +9780,7 @@ mod bed_rerun {
                 for i in refused {
                     let _knob = past_high_water(&mut bed, *i);
                 }
-                let stand_ins = bed_view::fixture();
-                let reads = ExecReads::new(policy, &stand_ins);
+                let reads = bed_view::shared_reads(policy);
                 let mut fx = Fx::from(spec());
                 let g = reserve_write(&mut fx, A, 1);
                 let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
@@ -14873,7 +14870,64 @@ mod bed_rerun {
                     &BenchAck,
                 ) + 'static,
             ) -> (Result<px::Completed, PutFailure>, usize, usize, usize) {
-                let rt = runtime();
+                a_prime_put_on(&runtime(), bound, limits, None, during)
+            }
+
+            /// S6.28 fix A2: what the first snapshot of a [`FirstFault`] store (the early permit view's) does instead of
+            /// reading.
+            #[derive(Clone, Copy, Debug)]
+            enum Fault {
+                Panic,
+                Refuse,
+            }
+
+            /// S6.28 fix A2: a [`Revocable`] whose first snapshot panics or is refused (`MD_AUTHORITY_UNAVAILABLE`)
+            /// when `fault` is set; every later one reads as `Revocable`'s.
+            struct FirstFault {
+                inner: Revocable,
+                fault: Option<Fault>,
+                hit: AtomicBool,
+            }
+
+            impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore for FirstFault {
+                type Snapshot = nv_stx_cp_019_tikv_metadata::test_doubles::MemSnapshot;
+                fn snapshot(
+                    &self,
+                ) -> impl core::future::Future<
+                    Output = Result<Self::Snapshot, nv_stx_metadata::authority::MdError>,
+                > + Send {
+                    let first = !self.hit.swap(true, AtomicOrdering::SeqCst);
+                    let refused = match self.fault.filter(|_| first) {
+                        Some(Fault::Panic) => {
+                            panic!("S6.28 fix A2 test: the early permit view's snapshot panicked")
+                        }
+                        Some(Fault::Refuse) => true,
+                        None => false,
+                    };
+                    let read = (!refused).then(|| self.inner.snapshot());
+                    async move {
+                        match read {
+                            Some(read) => read.await,
+                            None => Err(NvStxError::builder(
+                                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                            )
+                            .build()),
+                        }
+                    }
+                }
+            }
+
+            /// [`a_prime_put`] on `rt`, its store's first snapshot faulted by `fault`.
+            fn a_prime_put_on(
+                rt: &tokio::runtime::Runtime,
+                bound: Duration,
+                limits: EngineLimits,
+                fault: Option<Fault>,
+                during: impl FnOnce(
+                    &Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>,
+                    &BenchAck,
+                ) + 'static,
+            ) -> (Result<px::Completed, PutFailure>, usize, usize, usize) {
                 let held = Arc::new(Held::default());
                 held.release();
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
@@ -14889,11 +14943,15 @@ mod bed_rerun {
                 let r = serve_bench_policy(
                     &mut s,
                     &sync,
-                    Some(bench(&ack, &held, None, &rt)),
-                    &rt,
+                    Some(bench(&ack, &held, None, rt)),
+                    rt,
                     limits,
                     &MemStore::default(),
-                    Revocable(Arc::clone(&policy)),
+                    FirstFault {
+                        inner: Revocable(Arc::clone(&policy)),
+                        fault,
+                        hit: AtomicBool::new(false),
+                    },
                     |_| {},
                 );
                 crate::exec::put::EARLY_VIEW_BOUND.with(|b| b.set(None));
@@ -14964,6 +15022,224 @@ mod bed_rerun {
                     (0, 0),
                     "nothing answered early or published"
                 );
+            }
+
+            /// S6.28 fix A2: the threads this thread's early permit views ran on since the last call, in order
+            /// (`route_put::VIEW_THREADS`, whose rows of other tests' threads are left alone).
+            fn own_view_threads() -> Vec<std::thread::ThreadId> {
+                let me = std::thread::current().id();
+                let mut rows = crate::exec::route_put::VIEW_THREADS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mine = rows.iter().filter(|r| r.0 == me).map(|r| r.1).collect();
+                rows.retain(|r| r.0 != me);
+                mine
+            }
+
+            /// S6.28 fix A2, the spawn: N eligible small PUTs served one after another on one session's thread read
+            /// their early permit views on the runtime's one worker: every view ran on that worker (never on the
+            /// session's thread, so it still overlaps the body), the runtime started no thread beyond it, and each
+            /// PUT was answered early from its view. Forced through the per-PUT thread of before (`FORCE_VIEW_THREAD`),
+            /// the same N PUTs ran their views on N distinct new threads (the oracle discriminates: a `ThreadId` is
+            /// never reused).
+            #[test]
+            fn s628a2_small_puts_on_one_session_start_no_permit_view_thread() {
+                const N: usize = 8;
+                let started = Arc::new(Mutex::new(Vec::new()));
+                let on_start = Arc::clone(&started);
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .on_thread_start(move || {
+                        on_start.lock().unwrap().push(std::thread::current().id());
+                    })
+                    .build()
+                    .unwrap();
+                let me = std::thread::current().id();
+                own_view_threads();
+                for thread in [false, true] {
+                    crate::exec::route_put::FORCE_VIEW_THREAD.with(|f| f.set(thread));
+                    for i in 0..N {
+                        let (r, snapshots, background, sync) = a_prime_put_on(
+                            &rt,
+                            Duration::from_secs(2),
+                            RECORD_PATH,
+                            None,
+                            |_, _| {},
+                        );
+                        assert!(r.is_ok(), "thread {thread}, PUT {i}: {r:?}");
+                        assert_eq!(
+                            (snapshots, background, sync),
+                            (1, 1, 0),
+                            "thread {thread}, PUT {i}: answered early from the view read while its body streamed"
+                        );
+                    }
+                    crate::exec::route_put::FORCE_VIEW_THREAD.with(|f| f.set(false));
+                    let ran_on = own_view_threads();
+                    assert_eq!(ran_on.len(), N, "thread {thread}: one view per PUT");
+                    assert!(
+                        !ran_on.contains(&me),
+                        "thread {thread}: a view ran on the session's thread"
+                    );
+                    let distinct: std::collections::HashSet<_> = ran_on.iter().collect();
+                    let workers = started.lock().unwrap().clone();
+                    if thread {
+                        assert_eq!(distinct.len(), N, "forced: one new thread per PUT");
+                        assert!(ran_on.iter().all(|t| !workers.contains(t)));
+                    } else {
+                        assert_eq!(
+                            distinct.len(),
+                            1,
+                            "every view ran on the one worker: {ran_on:?}"
+                        );
+                        assert!(
+                            ran_on.iter().all(|t| workers.contains(t)),
+                            "{ran_on:?} {workers:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    started.lock().unwrap().len(),
+                    1,
+                    "the runtime started a thread beyond its one worker"
+                );
+            }
+
+            /// S6.28 fix A2: what one eligible PUT's early permit view led to, for comparing the runtime task with the
+            /// per-PUT thread of before: the answer (its ETag, or its status and code), the policy store's snapshots,
+            /// the background and normal-path publications, the Dispatch's span classes (op, calls, failed) and whether
+            /// the view had read its snapshot while the body was held.
+            #[derive(Debug, PartialEq)]
+            struct ViewRun {
+                answer: Result<String, (RpcStatus, ErrorCode)>,
+                snapshots: usize,
+                background: usize,
+                sync: usize,
+                spans: Vec<(&'static str, u32, u32)>,
+                read_during_body: bool,
+            }
+
+            /// One [`a_prime_put_on`] PUT with the view's first snapshot faulted by `fault`, through the per-PUT
+            /// thread when `thread` is set, else as `route_put` runs it; the body is held until the view's snapshot
+            /// was taken (at most 2 s) when `wait` is set, then `during` runs.
+            fn view_run(
+                thread: bool,
+                bound: Duration,
+                fault: Option<Fault>,
+                wait: bool,
+                during: impl FnOnce(&Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>)
+                + 'static,
+            ) -> ViewRun {
+                let rt = runtime();
+                let read = Arc::new(AtomicBool::new(false));
+                let seen = Arc::clone(&read);
+                crate::exec::route_put::FORCE_VIEW_THREAD.with(|f| f.set(thread));
+                crate::exec::spans::open();
+                let (r, snapshots, background, sync) =
+                    a_prime_put_on(&rt, bound, RECORD_PATH, fault, move |m, _| {
+                        if wait {
+                            let until = Instant::now() + Duration::from_secs(2);
+                            while m.lock().unwrap().snapshots() == 0 && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            seen.store(m.lock().unwrap().snapshots() > 0, AtomicOrdering::SeqCst);
+                        }
+                        during(m);
+                    });
+                let spans = crate::exec::spans::close()
+                    .into_iter()
+                    .map(|c| (c.op, c.calls, c.failed))
+                    .collect();
+                crate::exec::route_put::FORCE_VIEW_THREAD.with(|f| f.set(false));
+                ViewRun {
+                    answer: r
+                        .map(|c| format!("{:?}", committed_put(&c).etag))
+                        .map_err(|f| (f.status, f.error.code())),
+                    snapshots,
+                    background,
+                    sync,
+                    spans,
+                    read_during_body: read.load(AtomicOrdering::SeqCst),
+                }
+            }
+
+            /// S6.28 fix A2, PRESERVE: the early permit view as a runtime task and on the per-PUT thread of before give
+            /// the same answer, the same snapshots, the same publications on the same port and the same span classes
+            /// (with `cp019.permit_view`), for a view used early, a view past its bound (read again after the body), a
+            /// revoke while the body streams past the bound (refused), a view whose read panics (no view, as the
+            /// thread's join answered: read again after the body) and a view whose read is refused. Order: the view is
+            /// asked for before the body and runs while it is held (its snapshot is taken during the body, both ways);
+            /// it is waited for before the permit.
+            #[test]
+            fn s628a2_the_runtime_task_answers_as_the_view_thread_does() {
+                type During = fn(&Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>);
+                let idle: During = |_| {};
+                let revoked: During = |m| {
+                    revoke(m);
+                    std::thread::sleep(Duration::from_millis(60));
+                };
+                let two = Duration::from_secs(2);
+                let cases: [(&str, Duration, Option<Fault>, bool, During); 5] = [
+                    ("used early", two, None, true, idle),
+                    ("past the bound", Duration::ZERO, None, true, idle),
+                    (
+                        "revoked past the bound",
+                        Duration::from_millis(20),
+                        None,
+                        true,
+                        revoked,
+                    ),
+                    ("read panics", two, Some(Fault::Panic), false, idle),
+                    ("read refused", two, Some(Fault::Refuse), false, idle),
+                ];
+                for (what, bound, fault, wait, during) in cases {
+                    let task = view_run(false, bound, fault, wait, during);
+                    let thread = view_run(true, bound, fault, wait, during);
+                    assert_eq!(task, thread, "{what}");
+                    if wait {
+                        assert!(
+                            task.read_during_body,
+                            "{what}: the view did not run while the body was held"
+                        );
+                    }
+                    // the early view's span (when its read did not panic) and the after-body read's share one class
+                    let view_span = task
+                        .spans
+                        .iter()
+                        .find(|s| s.0 == "cp019.permit_view")
+                        .map(|s| (s.1, s.2));
+                    match what {
+                        "used early" => {
+                            assert!(task.answer.is_ok(), "{what}: {task:?}");
+                            assert_eq!(
+                                (task.snapshots, task.background, task.sync),
+                                (1, 1, 0),
+                                "{what}"
+                            );
+                            assert_eq!(view_span, Some((1, 0)), "{what}");
+                        }
+                        "past the bound" => {
+                            assert!(task.answer.is_ok(), "{what}: {task:?}");
+                            assert_eq!(task.snapshots, 2, "{what}");
+                            assert_eq!(view_span, Some((2, 0)), "{what}");
+                        }
+                        "revoked past the bound" => {
+                            assert!(task.answer.is_err(), "{what}: {task:?}");
+                            assert_eq!((task.background, task.sync), (0, 0), "{what}");
+                            assert_eq!(view_span, Some((2, 0)), "{what}");
+                        }
+                        "read panics" => {
+                            // no early view (the panic lost it): the view was read after the body
+                            assert_eq!(task.snapshots, 1, "{what}: {task:?}");
+                            assert_eq!(view_span, Some((1, 0)), "{what}");
+                        }
+                        _ => {
+                            // the refused early view is the permit's view, as before: nothing read after the body
+                            assert_eq!(task.snapshots, 0, "{what}: {task:?}");
+                            assert_eq!(view_span, Some((1, 1)), "{what}");
+                        }
+                    }
+                }
+                own_view_threads();
             }
 
             /// S6.28 A′ review MED-1 (XO, 12 Nov 2026). DENY: an overwrite larger than one held record takes no early

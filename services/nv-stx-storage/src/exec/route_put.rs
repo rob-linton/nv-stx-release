@@ -908,8 +908,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) lb: proto::InstanceRef,
     /// The session peer's HELLO-verified admission, for the permit's fresh view.
     pub(crate) lb_admission: AdmissionRef,
-    /// The exec reads: one fresh view per permit, never the admission's.
-    pub(crate) reads: &'a ExecReads<S, G>,
+    /// The exec reads: one fresh view per permit, never the admission's. Shared (S6.28 fix A2): an early permit view
+    /// holds its own reference while it runs on the runtime.
+    pub(crate) reads: &'a Arc<ExecReads<S, G>>,
     /// The opened pool's store.
     pub(crate) store: &'a St,
     /// The pool's store scope.
@@ -1008,8 +1009,9 @@ pub(crate) fn route_put<St, S, G, Pb>(
 ) -> Result<px::Completed, PutFailure>
 where
     St: EncodedStore,
-    S: PolicyStateStore,
-    G: GuardStandIns,
+    // S6.28 fix A2: the early permit view runs on the runtime, owning its reads (`PermitViewRead`)
+    S: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
     Pb: Publish,
 {
     route_put_with(a, io, OsEntropy::new())
@@ -1023,8 +1025,8 @@ pub(crate) fn route_put_with<St, S, G, Pb, E>(
 ) -> Result<px::Completed, PutFailure>
 where
     St: EncodedStore,
-    S: PolicyStateStore,
-    G: GuardStandIns,
+    S: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
     Pb: Publish,
     // the ingest thread draws record IDs (D9-4h)
     E: IdEntropy + Send,
@@ -1479,7 +1481,7 @@ fn release_on<St: EncodedStore>(
 /// What the event loop reads from the session and the node.
 struct Drive<'a, S, G, Pb> {
     session: &'a ExecSession,
-    reads: &'a ExecReads<S, G>,
+    reads: &'a Arc<ExecReads<S, G>>,
     lb_admission: AdmissionRef,
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
@@ -1852,6 +1854,109 @@ where
     }
 }
 
+/// S6.28 A′: what the early permit view's read answers: the view, and its `cp019.permit_view` span for the Dispatch.
+type ViewRead = (super::put::EarlyView, super::spans::Child);
+
+/// S6.28 A′: a PUT's early permit view read (`ExecReads::view_for_put` over `scope`, `bucket` and `key`, for `peer`
+/// under `admission`), as one future that owns what it reads with, so it runs on the runtime and not on a thread the
+/// PUT starts. Its `read_at` and span are taken when it starts running, as the thread's were.
+async fn permit_view_read<S, G>(
+    reads: Arc<ExecReads<S, G>>,
+    peer: nv_stx_kernel::authority::AuthenticatedPeer,
+    admission: AdmissionRef,
+    (scope, bucket, key): (
+        nv_stx_types::NamespaceScope,
+        BucketId,
+        nv_stx_types::name::ObjectKey,
+    ),
+) -> ViewRead
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let mut span = super::spans::Child::new("cp019.permit_view");
+    let read_at = Instant::now();
+    let timer = super::spans::Timer::start();
+    let view = reads
+        .view_for_put(&peer, admission, scope, bucket, &key)
+        .await;
+    span.add(timer, view.is_ok());
+    (super::put::EarlyView { read_at, view }, span)
+}
+
+/// S6.28 fix A2 (operator ruling q191, 23 Nov 2026 card capture): the early permit view read while a PUT's body
+/// streams. It used to run on a scoped thread the PUT started (`std::thread::scope` + `spawn`, unnamed, so it shows
+/// its parent's name): one OS thread per eligible PUT. The card capture shows about one `storage-rpc-session` thread
+/// per PUT, alive ~41 ms (the permit view's span is ~37 ms), whose stack mmap/munmap and sigaltstack setup wait on the
+/// process `mmap_lock`; this spawn is the likeliest source. It is now a task on the storage runtime (the `storage-rt`
+/// workers, a multi-thread runtime, `nv_stx_runtime::service::build_runtime`): no OS thread is started. The semantics
+/// are the thread's: it is started after the early place and before the body (the same order), runs while the body
+/// streams, and is waited for after the body whatever the body's outcome; a panic in it answers no view (`None`), as
+/// the thread's join did, and the permit then reads its view after the body as before.
+enum PermitViewRead {
+    /// On the runtime's workers.
+    Task(tokio::task::JoinHandle<ViewRead>),
+    /// TEST ONLY: the per-PUT thread of before fix A2 ([`FORCE_VIEW_THREAD`]), the A/B tests' reference.
+    #[cfg(test)]
+    Thread(std::thread::JoinHandle<ViewRead>),
+}
+
+impl PermitViewRead {
+    /// Starts `read` on `rt`.
+    fn start(
+        rt: &tokio::runtime::Handle,
+        read: impl Future<Output = ViewRead> + Send + 'static,
+    ) -> Self {
+        #[cfg(test)]
+        let read = {
+            let session = std::thread::current().id();
+            async move {
+                VIEW_THREADS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((session, std::thread::current().id()));
+                read.await
+            }
+        };
+        #[cfg(test)]
+        if FORCE_VIEW_THREAD.with(std::cell::Cell::get) {
+            let rt = rt.clone();
+            return Self::Thread(std::thread::spawn(move || rt.block_on(read)));
+        }
+        // TEST ONLY: a current-thread runtime runs no spawned task while its caller is in `Handle::block_on`, so the
+        // join below would wait forever; the product runtime is always multi-thread
+        #[cfg(test)]
+        assert_eq!(
+            rt.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread,
+            "harness: a PUT with an early permit view needs a multi-thread runtime"
+        );
+        Self::Task(rt.spawn(read))
+    }
+
+    /// Waits for the read; `None` when it panicked (or the runtime dropped it while shutting down).
+    fn join(self, rt: &tokio::runtime::Handle) -> Option<ViewRead> {
+        match self {
+            Self::Task(h) => rt.block_on(h).ok(),
+            #[cfg(test)]
+            Self::Thread(h) => h.join().ok(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: every early permit view this thread starts runs on a thread of its own, as before fix A2
+    /// ([`PermitViewRead::Thread`]), so a test runs one PUT both ways.
+    pub(crate) static FORCE_VIEW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: for every early permit view read, the thread that started it (the PUT's session thread) and the thread it
+/// began running on; a test keeps the rows of its own thread.
+#[cfg(test)]
+pub(crate) static VIEW_THREADS: Mutex<Vec<(std::thread::ThreadId, std::thread::ThreadId)>> =
+    Mutex::new(Vec::new());
+
 /// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
 fn serve_put<St, S, G, Pb, E>(
     put: &mut PutExec<'_, St, E>,
@@ -1860,8 +1965,8 @@ fn serve_put<St, S, G, Pb, E>(
 ) -> Result<px::Completed, PutFailure>
 where
     St: EncodedStore,
-    S: PolicyStateStore,
-    G: GuardStandIns,
+    S: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
     Pb: Publish,
     E: IdEntropy + Send,
 {
@@ -1903,35 +2008,32 @@ where
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
     // S6.28 A′ (XO ruling, 12 Nov 2026): under an active bench start a one-sync candidate takes its early place now,
-    // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view on a thread of its own
-    // while the body streams; the permit uses it only within `put::early_view_bound`
+    // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view while the body streams
+    // (S6.28 fix A2: as a task on the runtime, [`PermitViewRead`]); the permit uses it only within
+    // `put::early_view_bound`
     let mut early = a.bench.and_then(|bench| early_place(put, bench));
-    let read = early.as_ref().map(|_| {
+    let view = early.as_ref().map(|_| {
         let (scope, bucket) = put.read_scope();
-        (scope, bucket, put.object_key().clone())
+        PermitViewRead::start(
+            a.rt,
+            permit_view_read(
+                Arc::clone(a.reads),
+                a.session.peer.clone(),
+                a.lb_admission,
+                (scope, bucket, put.object_key().clone()),
+            ),
+        )
     });
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
     let t = super::spans::Timer::start();
-    let (ingested, early_view) = std::thread::scope(|sc| {
-        let view = read.map(|(scope, bucket, key)| {
-            let (reads, rt, peer, admission) = (a.reads, a.rt, &a.session.peer, a.lb_admission);
-            sc.spawn(move || {
-                let mut span = super::spans::Child::new("cp019.permit_view");
-                let read_at = Instant::now();
-                let timer = super::spans::Timer::start();
-                let view = rt.block_on(reads.view_for_put(peer, admission, scope, bucket, &key));
-                span.add(timer, view.is_ok());
-                (super::put::EarlyView { read_at, view }, span)
-            })
-        });
-        // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
-        #[cfg(test)]
-        during_body();
-        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, a.put_zero_copy);
-        t.end("exec.body", ingested.is_ok());
-        (ingested, view.and_then(|h| h.join().ok()))
-    });
+    // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
+    #[cfg(test)]
+    during_body();
+    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, a.put_zero_copy);
+    t.end("exec.body", ingested.is_ok());
+    // the view is waited for after the body whatever the body's outcome, as the scoped thread was joined
+    let early_view = view.and_then(|v| v.join(a.rt));
     let mut early = early.take().map(|slot| {
         let view = early_view.map(|(view, span)| {
             super::spans::merge(span);
