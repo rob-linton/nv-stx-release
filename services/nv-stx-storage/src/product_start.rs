@@ -154,8 +154,8 @@ impl RestoreHandleClock {
         use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
         // SEAM-06 OD-LK-25: widened to restore-handle issuance and expiry only (XO, 23 Nov 2026), refuse-only
         let (lower, upper) = interval_ms((self.read)())?;
-        // generation 1 and evidence 1, as nv-stx-lb's synced producer: the policy and evidence records arrive with
-        // SEAM-26
+        // generation 1 and evidence 1, as nv-stx-lb's synced producer (the policy and evidence records arrive later,
+        // with the SEAM-26 time source)
         QualifiedNow::new(
             UnixMillis::from_millis(i64::try_from(lower).ok()?),
             UnixMillis::from_millis(i64::try_from(upper).ok()?),
