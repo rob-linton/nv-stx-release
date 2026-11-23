@@ -2492,6 +2492,62 @@ fn m4_candidates_tie_break_by_node_id_ascending_and_cap_at_4() {
     );
 }
 
+/// S4.32 S4f (design §3.6 item 2): data-member holders come first. A parity-only holder never leads a data holder,
+/// however many bytes it holds, and is the first to drop out at the cap of 4; within each tier more bytes lead, ties
+/// by node ID ascending (whatever the input order); a holder of both counts as a data holder. With data holders only
+/// (today's ResolveRead), the order is M4's.
+#[test]
+fn s432_s4f_candidate_order_puts_data_member_holders_first() {
+    let held = |data, parity| HeldBytes { data, parity };
+    let order = |input: Vec<(u8, HeldBytes)>| {
+        let mut c: Vec<(NodeId, u8, HeldBytes)> =
+            input.into_iter().map(|(n, b)| (node(n), n, b)).collect();
+        order_candidates(&mut c);
+        c.into_iter().map(|(_, n, _)| n).collect::<Vec<u8>>()
+    };
+    // a 3-server E3 stripe: 0x51 holds data members 0-1, 0x52 data 2-3, 0x53 parity 4-5 (more bytes than either)
+    assert_eq!(
+        order(vec![
+            (0x53, held(0, 90_000)),
+            (0x52, held(80_000, 0)),
+            (0x51, held(80_000, 0)),
+        ]),
+        vec![0x51, 0x52, 0x53],
+        "the parity-only holder is last; the data holders tie and break by node ID"
+    );
+    // a converted member's second copy makes its holder a data holder, ahead of a parity-only one; more data leads
+    assert_eq!(
+        order(vec![
+            (0x54, held(0, 1_000_000)),
+            (0x55, held(40_000, 80_000)),
+            (0x56, held(120_000, 0)),
+        ]),
+        vec![0x56, 0x55, 0x54]
+    );
+    // at the cap, parity-only holders drop out first, the larger parity holder kept
+    assert_eq!(
+        order(vec![
+            (0x61, held(0, 5)),
+            (0x62, held(0, 7)),
+            (0x63, held(1, 0)),
+            (0x64, held(2, 0)),
+            (0x65, held(3, 0)),
+        ]),
+        vec![0x65, 0x64, 0x63, 0x62]
+    );
+    // PRESERVE: data holders only, M4's order (bytes descending, ties by node ID ascending, cap 4)
+    assert_eq!(
+        order(vec![
+            (0x55, held(1_500, 0)),
+            (0x54, held(1_000, 0)),
+            (0x53, held(1_500, 0)),
+            (0x52, held(1_000, 0)),
+            (0x51, held(1_000, 0)),
+        ]),
+        vec![0x53, 0x55, 0x51, 0x52]
+    );
+}
+
 /// L8: one instance serving two nodes is one candidate, holding both nodes' bytes.
 #[test]
 fn l8_two_nodes_on_one_instance_are_one_candidate_with_the_summed_bytes() {

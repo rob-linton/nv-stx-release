@@ -285,8 +285,8 @@ pub(crate) struct Values {
     #[serde(default)]
     rebalance: RebalanceValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
-    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
-    /// `ec_layout` (the library is loaded only when the EC profile is selected).
+    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it. Without `ec_layout` it is the
+    /// read/repair-only decoder of the stripes the node holds (S4.32 S4e-3, SEAM-04 OD-PF-14 (b)).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_provider: Option<EcProviderValues>,
@@ -1152,21 +1152,16 @@ struct EcProviderValues {
     sha256: String,
 }
 
-/// The validated `[ec_provider]` table: absent unless `layout_set`, where it is refused (exit 78), so the library is
-/// named, and loaded, only when the EC profile is selected (S4.12 slice 2, XO condition 3).
+/// The validated `[ec_provider]` table, with or without `ec_layout`. S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21
+/// November 2026) lifts S4.12 slice 2's refusal without `ec_layout` (XO condition 3): a node keeps the decoder of the
+/// stripes it holds after a switch back to copies, so the table alone names the read/repair-only decoder
+/// ([`crate::ec::read_coder_at_start`]) and writes stay copies. Absent, nothing is loaded.
 #[cfg(feature = "data-path")]
 fn ec_provider(
     v: Option<&EcProviderValues>,
-    layout_set: bool,
 ) -> Result<Option<crate::ec::EcProviderConfig>, StorageConfigError> {
     const KEY: &str = crate::ec::EC_PROVIDER_KEY;
     let Some(v) = v else { return Ok(None) };
-    if !layout_set {
-        return Err(field(
-            KEY,
-            "is only read with ec_layout set: the provider is loaded only for the EC profile",
-        ));
-    }
     let library = PathBuf::from(&v.library);
     if !library.is_absolute() {
         return Err(field(KEY, "library must be an absolute path"));
@@ -2609,7 +2604,8 @@ pub(crate) struct StorageConfig {
     /// S4.4 task 5b: the rebalance's bytes per reclaimer pass (`[rebalance] bytes_per_pass`); 1 GiB by default, 0 off.
     #[cfg(feature = "data-path")]
     pub(crate) rebalance_bytes_per_pass: u64,
-    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
+    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); with `ec_layout` the write coder, without
+    /// it the read/repair-only decoder (S4.32 S4e-3).
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
     /// WP-M0-20 task 4c: the data-KMS storage's key provider dials ([`KMS_KEY`]); `None` keeps the provider `Absent`.
@@ -3278,9 +3274,9 @@ fn parse_inner(
                 .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
         ),
     };
-    // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
+    // S4.12 slice 2: the provider library; S4.32 S4e-3: without `ec_layout` too, as the read/repair-only decoder
     #[cfg(feature = "data-path")]
-    let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
+    let ec_provider = ec_provider(v.ec_provider.as_ref())?;
     // S6.27 (q116): refused above one hour at start, never clamped silently
     #[cfg(feature = "data-path")]
     if v.idle_trim_after_s > MAX_IDLE_TRIM_AFTER_S {

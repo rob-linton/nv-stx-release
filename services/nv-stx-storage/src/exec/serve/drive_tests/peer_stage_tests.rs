@@ -294,13 +294,18 @@ struct Bed {
 /// S2f: the bed's RecordOwner `0x2B` rows, (namespace, record) → the `InternalGenerationId` it was written under, as
 /// CP-019's point read answers them (a record with no row answers `None`).
 #[derive(Default)]
-struct Owners(std::sync::Mutex<Vec<OwnerRow>>);
+pub(in crate::exec::serve::drive_tests) struct Owners(std::sync::Mutex<Vec<OwnerRow>>);
 
 /// One RecordOwner row of the bed: namespace, record, the generation it was written under.
 type OwnerRow = ([u8; 16], [u8; 16], InternalGenerationId);
 
 impl Owners {
-    fn insert(&self, scope: &NamespaceScope, record: RecordId, g: InternalGenerationId) {
+    pub(in crate::exec::serve::drive_tests) fn insert(
+        &self,
+        scope: &NamespaceScope,
+        record: RecordId,
+        g: InternalGenerationId,
+    ) {
         let mut m = self.0.lock().unwrap();
         let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
         m.retain(|(n, id, _)| (*n, *id) != (ns, r));

@@ -339,6 +339,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     package,
                     bin: flag(args, "--bin"),
                     example: flag(args, "--example"),
+                    cdylib: has("--cdylib"),
                     target: flag(args, "--target")
                         .unwrap_or_else(|| "aarch64-unknown-linux-gnu".into()),
                     profile: flag(args, "--profile").unwrap_or_else(|| "release".into()),

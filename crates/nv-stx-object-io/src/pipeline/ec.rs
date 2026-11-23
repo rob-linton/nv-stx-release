@@ -11,7 +11,7 @@
 //!
 //! The parity arithmetic is CP-012's, which this crate never links (SEAM-01 INV-WS-60: the core names no EC library):
 //! it reaches the engine as a [`ParityCoder`] the host injects. The one coding scheme is 0x8001, software Cauchy over
-//! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
+//! GF(2^8)/0x11D, v1: registered, SEAM-04 owner ruling 21 Nov (readable forever; pinned by CP-012's 4+2 KAT).
 //!
 //! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
 //! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256` (zero
@@ -42,9 +42,9 @@ use std::sync::Arc;
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::StoreScope;
 use nv_stx_errors::NvStxError;
-use nv_stx_types::id::EcGroupId;
+use nv_stx_types::id::{AllocationId, EcGroupId, NodeId};
 
-use super::drive_io::{DriveId, DynDriveIo};
+use super::drive_io::{DriveId, DynDriveIo, OwnedRecord};
 use super::engine::{EngineLimits, MAX_CHUNKED_RECORDS, MAX_INLINE_RECORDS};
 
 /// Buffers a PUT or GET lends to one [`ParityCoder`] call and gets back with its result: the fragments the coder reads
@@ -103,16 +103,79 @@ pub trait ParityCoder: Send + Sync {
     ) -> Result<CoderBufs, NvStxError>;
 }
 
+/// S4.32 S4e: where one member of a stripe is written.
+#[derive(Clone)]
+pub enum EcMember {
+    /// One of this node's pools, under its kernel-minted WRITE scope (written on the pool's own writer threads, as every
+    /// member of an S4.12 stripe is).
+    Local { pool: DriveId, scope: StoreScope },
+    /// A peer storage node's allocation of the namespace: the member is staged there over SEAM-08 C4 `PEER` (role
+    /// Fragment) by the host's [`PeerPieces`], which answers its durable receipt.
+    Peer {
+        node: NodeId,
+        allocation: AllocationId,
+    },
+}
+
+impl core::fmt::Debug for EcMember {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Local { pool, .. } => f.debug_tuple("Local").field(pool).finish(),
+            Self::Peer { node, allocation } => {
+                f.debug_tuple("Peer").field(node).field(allocation).finish()
+            }
+        }
+    }
+}
+
+/// S4.32 S4e: one peer member of a stripe as the session hands it to the host: its index in the stripe, its target
+/// (node and that node's allocation) and its record, framed exactly as a local member's.
+#[derive(Debug)]
+pub struct PeerPiece {
+    /// The member's index in the stripe (data `0..k`, parity `k..k + m`).
+    pub member: u8,
+    pub node: NodeId,
+    pub allocation: AllocationId,
+    pub record: OwnedRecord,
+}
+
+/// S4.32 S4e: a peer member made durable: the node that holds it (the planned one, or the one the host re-placed it on
+/// within the layout's caps) and the SEAM-04 receipt that node issued after its `fdatasync` (INV-PF-11), already
+/// checked by the host against the session's verified peer and the digest of the bytes it sent.
+#[derive(Clone, Debug)]
+pub struct PeerDurable {
+    pub node: NodeId,
+    pub receipt: DurabilityReceipt,
+    /// Microseconds from the stage's send to its receipt (logged at debug per piece, S4.32 S5k).
+    pub durable_us: u64,
+}
+
+/// S4.32 S4e: the host's C4 coordinator for a stripe's peer members, injected like [`ParityCoder`] (this crate never
+/// links the RPC crate). Blocks its thread for at most `budget_ms`.
+pub trait PeerPieces: Send + Sync {
+    /// Stages each of `pieces` (one stripe's peer members) on its node as an EC fragment, re-placing a failed piece at
+    /// most once on an eligible target that keeps the layout's caps (at most `max_slots_per_domain` members per server,
+    /// distinct pools), and answers one result per piece, in order. A piece with no receipt answers its error (a
+    /// retryable `IO_ADMISSION_REJECTED` when no target was left): the session then fails the stripe, and nothing of
+    /// the PUT is ever acknowledged (SEAM-05 INV-IO-01).
+    fn stage(&self, pieces: Vec<PeerPiece>, budget_ms: u64)
+    -> Vec<Result<PeerDurable, NvStxError>>;
+}
+
 /// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments (S4.12 D1:
 /// `k` is this stripe's own, narrower than the layout's on a node with fewer write pools; `m` never is), the injected
-/// coder, and `k + m` distinct pools with each its kernel-minted WRITE scope (member `i` on `pools[i]`).
+/// coder, and `k + m` members (member `i` on `members[i]`). S4.12's node-local plan has every member
+/// [`EcMember::Local`], on `k + m` distinct pools with each its kernel-minted WRITE scope; S4.32 S4e's cross-server plan
+/// has [`EcMember::Peer`] members too, staged through `peers`.
 pub struct EcPlan<'s> {
     pub k: u8,
     pub m: u8,
     pub coder: Arc<dyn ParityCoder>,
     pub drives: &'s dyn DynDriveIo,
-    /// `(pool, scope)` of members `0..k + m`, all distinct and open in `drives`.
-    pub pools: Vec<(DriveId, StoreScope)>,
+    /// Members `0..k + m`: the local ones on distinct pools open in `drives`, the peer ones on distinct targets.
+    pub members: Vec<EcMember>,
+    /// S4.32 S4e: the host's coordinator for the `Peer` members; required when any member is one, else unused.
+    pub peers: Option<&'s dyn PeerPieces>,
     /// The topology (placement) generation the stripe is written under (SEAM-11); never 0.
     pub topology_generation: u64,
 }
@@ -122,7 +185,7 @@ impl core::fmt::Debug for EcPlan<'_> {
         f.debug_struct("EcPlan")
             .field("k", &self.k)
             .field("m", &self.m)
-            .field("pools", &self.pools.len())
+            .field("members", &self.members)
             .finish_non_exhaustive()
     }
 }

@@ -49,9 +49,9 @@ serde_json    = { workspace = true }
 # (INV-WS-15). Never on by default.
 [features]
 test-doubles = []
-# S4.12 slice 1 (XO approval, 12 November 2026, option (a); SEAM-04 OD-PF-14 provisional): R11 accepts a
-# RecordDirectory `stripe` reference, and the StripeDescriptor `0x25` record (the SEAM-04 §3.12 bytes verbatim) is
-# written and read. Without it R11 still refuses `stripe` ("EC is M2"). In no default set; enabled by
+# S4.12 slice 1 (XO approval, 12 November 2026, option (a); SEAM-04 scheme 0x8001 registered, owner ruling 21 Nov):
+# R11 accepts a RecordDirectory `stripe` reference, and the StripeDescriptor `0x25` record (the SEAM-04 §3.12 bytes
+# verbatim) is written and read. Without it R11 still refuses `stripe` ("EC is M2"). In no default set; enabled by
 # nv-stx-object-io's `ec-provisional`, which nv-stx-storage's `data-path` enables.
 ec-provisional = []
 # S4.20 slice 1 (SEAM-03 owner nv-stx5's ruling Q2): the sealed door of the LB adapter's one write,

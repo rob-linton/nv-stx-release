@@ -3601,6 +3601,55 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
     }
 }
 
+/// S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21 November 2026): `[ec_provider]` no longer needs `ec_layout`.
+/// - ALLOW: `[ec_provider]` alone loads (formerly exit 78) with `ec_layout` off: the read/repair-only decoder, writes
+///   copies ([`crate::ec::read_coder_at_start`]); with `ec_layout` it loads as before.
+/// - DENY: a malformed `[ec_provider]` without `ec_layout` is still refused (exit 78), never ignored.
+/// - PRESERVE: the default configuration names neither key, so no library is named or loaded.
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s4e3_ec_provider_without_ec_layout_is_the_read_only_decoder() {
+    let d = parse_t(&file(values("s4e3-default"), ROLE)).expect("the default config starts");
+    assert!(d.ec_layout.is_none() && d.ec_provider.is_none());
+    let lib = "/opt/nv-stx/lib/libnv_stx_cp_012_ec.so";
+    let mut v = values("s4e3-read");
+    v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": lib, "sha256": "5a".repeat(32) });
+    let c = parse_t(&file(v, ROLE)).expect("[ec_provider] without ec_layout loads");
+    assert!(c.ec_layout.is_none(), "writes stay copies");
+    assert_eq!(
+        c.ec_provider,
+        Some(crate::ec::EcProviderConfig {
+            library: std::path::PathBuf::from(lib),
+            sha256: [0x5A; 32],
+        })
+    );
+    let mut v = values("s4e3-both");
+    v["pools"] = json!((0..6).map(|i| format!("/srv/p{i}")).collect::<Vec<_>>());
+    v[DRIVE_WRITERS_KEY] = json!(true);
+    v[crate::ec::EC_LAYOUT_KEY] = json!("4+2");
+    v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": lib, "sha256": "5a".repeat(32) });
+    let c = parse_t(&file(v, ROLE)).expect("ec_layout with [ec_provider] loads");
+    assert_eq!(c.ec_layout, Some(crate::ec::EcLayout { k: 4, m: 2 }));
+    assert!(c.ec_provider.is_some());
+    for (i, (library, sha)) in [
+        ("libnv_stx_cp_012_ec.so", "5a".repeat(32)),
+        (lib, "5A".repeat(32)),
+        (lib, "5a".repeat(31)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("s4e3-deny-{i}"));
+        v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": library, "sha256": sha });
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => {
+                assert_eq!(key, crate::ec::EC_PROVIDER_KEY, "case {i}");
+            }
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+}
+
 /// S5.6-3a slice 1a, ALLOW: `[net]` with the declared compat profile gives the TCP `storage.rpc` listener (the
 /// registry port unless overridden); a config without `[net]` has none, as before (PRESERVE).
 #[test]
