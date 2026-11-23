@@ -168,9 +168,11 @@ pub(crate) fn serve(l: &LocalListener, console: &Arc<Console>, rt: &tokio::runti
         };
         let console = Arc::clone(console);
         rt.spawn(async move {
-            let _ = tokio::time::timeout(
-                REQUEST_DEADLINE,
-                super::respond_from(&mut s, LOCAL_SOURCE.to_vec(), &console),
+            // the connection's deadline, fixed at accept: the request's hash-permit wait ends before it
+            let deadline = tokio::time::Instant::now() + REQUEST_DEADLINE;
+            let _ = tokio::time::timeout_at(
+                deadline,
+                super::respond_from(&mut s, LOCAL_SOURCE.to_vec(), &console, deadline.into_std()),
             )
             .await;
         });
