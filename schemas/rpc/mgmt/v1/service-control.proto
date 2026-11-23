@@ -289,11 +289,15 @@ message HostOrigin {}
 
 // A forwarded provider REQUEST. `provider_code` is the host method's code (0x0101 `metadata.dispatch`), `provider` the
 // admitted provider instance (`cp-023`) and `release_digest` its admitted release digest (32 bytes, not all zero). A
-// handler keys its allowlist by (provider_code, provider), never by the digest, which it logs.
+// handler keys its allowlist by (provider_code, provider), never by the digest, which it logs. `route_operation`
+// (S4.20 P4a) is the outer DISPATCH's operation name when the agent relays a provider's nested `metadata.dispatch`
+// for that route (1..=128 bytes of a-z, 0-9, `.` and `_`), empty otherwise (a tick, a repository.get); the agent sets
+// it, never the provider, and storage ties a route's transition to it.
 message ProviderOrigin {
   uint32 provider_code = 1;
   string provider = 2;
   bytes release_digest = 3;
+  string route_operation = 4;
 }
 
 // One fragment of an encoded DispatchResponse, role -> agent (§3.2.1 rule 1).

@@ -252,6 +252,54 @@ pub const ACTION_TENANTS_BILLING_INVOICES_GET: &str = "mgmt:tenants.billing.invo
 /// closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
 pub const ACTION_TENANTS_BILLING_INVOICES_FINALIZE: &str = "mgmt:tenants.billing.invoices.finalize";
 
+/// (S4.20 P4a; SEAM-25 §3.17 and §3.25) The issue of one credit note against a finalized invoice, `POST
+/// /v1/tenants/{tenant_id}/billing/credit-notes`: `mgmt:` + SEAM-17's generated `tenants.billing.credit_notes.create`
+/// (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
+/// [`ACTION_TENANTS_BILLING_INVOICES_CREATE`]: `system.billing-admin` is later; super administrator targets it today.
+/// Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home principal
+/// (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE: &str =
+    "mgmt:tenants.billing.credit_notes.create";
+
+/// (S4.20 P4a; SEAM-25 §3.17 and §3.25) The read of one credit note, `GET
+/// /v1/tenants/{tenant_id}/billing/credit-notes/{credit_note_id}`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.credit_notes.get` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_GET`]: `system.billing-admin` and the tenant's
+/// own billing reads are later. Held by the built-in `system.super-admin` alone, through an Active System-scope
+/// binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home
+/// root's closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_CREDIT_NOTES_GET: &str = "mgmt:tenants.billing.credit_notes.get";
+
+/// (S4.20 P4a; SEAM-25 §3.17 and §3.25) The record of one payment, refund or reversal against a finalized invoice,
+/// `POST /v1/tenants/{tenant_id}/billing/payment-records`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.payment_records.create` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling
+/// against it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_CREATE`]: `system.billing-admin` is
+/// later; super administrator targets it today. Held by the built-in `system.super-admin` alone, through an Active
+/// System-scope binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the
+/// system-home root's closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE: &str =
+    "mgmt:tenants.billing.payment_records.create";
+
+/// (S4.20 P4a; SEAM-25 §3.17 and §3.25) The read of one payment record, `GET
+/// /v1/tenants/{tenant_id}/billing/payment-records/{payment_record_id}`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.payment_records.get` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling
+/// against it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_GET`]: `system.billing-admin` and the
+/// tenant's own billing reads are later. Held by the built-in `system.super-admin` alone, through an Active
+/// System-scope binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the
+/// system-home root's closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET: &str =
+    "mgmt:tenants.billing.payment_records.get";
+
+/// (S4.20 P4b1; SEAM-25 §3.17 and §3.25) The discard of one draft invoice, `POST
+/// /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.invoices.discard` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_FINALIZE`]: `system.billing-admin` is later.
+/// Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home principal
+/// (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_INVOICES_DISCARD: &str = "mgmt:tenants.billing.invoices.discard";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -530,6 +578,57 @@ pub static ACTIONS: &[ActionRow] = &[
     // (S4.20 P3) the same fields; no reason is ruled
     ActionRow {
         id: ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P4a, SEAM-25 §3.25) the invoice create's fields: the path names the tenant, the body the namespace and
+    // invoice
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P4a) the same fields: the path names the tenant and credit note, the query the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_CREDIT_NOTES_GET,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P4a) the same fields: the path names the tenant, the body the namespace and invoice
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P4a) the same fields: the path names the tenant and payment record, the query the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P4b1) the finalize's fields: the path names the tenant and invoice, the query the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_INVOICES_DISCARD,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -846,6 +945,13 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_TENANTS_BILLING_INVOICES_CREATE,
             ACTION_TENANTS_BILLING_INVOICES_GET,
             ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
+            // (S4.20 P4a, SEAM-25 §3.25) a finalized invoice's credit notes and payment records, issue and read
+            ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE,
+            ACTION_TENANTS_BILLING_CREDIT_NOTES_GET,
+            ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
+            ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET,
+            // (S4.20 P4b1, SEAM-25 §3.17) a draft invoice's discard
+            ACTION_TENANTS_BILLING_INVOICES_DISCARD,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

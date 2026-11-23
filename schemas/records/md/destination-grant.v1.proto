@@ -27,4 +27,10 @@ message DestinationGrant {
   uint64 generation = 11;         // >= 1; + 1 on every rewrite (a revoke)
   uint32 state = 12;              // 1 active, 2 revoked; nothing else
   uint64 revoked_ms = 13;         // Unix ms of the revoke; 0 exactly when state is active
+  // S3.9 1b (append-only; an older reader refuses a body with these fields at its R4 re-encode, MD_VALUE_MALFORMED):
+  // written once at create, never updated.
+  bytes source_bucket = 14;       // the source BucketId, 16 B, never all-zero, or empty for none; a bucket of this
+                                  // namespace, by ID (a bucket re-created under the same name never matches)
+  bytes grantee = 15;             // the grantee PrincipalId, 16 B, never all-zero, or empty for none; required when
+                                  // source_bucket is set and differs from bucket
 }

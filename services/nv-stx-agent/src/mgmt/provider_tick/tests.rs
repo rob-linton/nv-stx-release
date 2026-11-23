@@ -185,6 +185,7 @@ fn s420_p1b2b_relay_allows_a_ticks_granted_consumer_read() {
             provider_code: HOST_METHOD_METADATA_DISPATCH,
             provider: CP023.into(),
             release_digest: DIGEST.to_vec(),
+            route_operation: String::new(),
         }
     );
 }
@@ -1108,4 +1109,33 @@ fn s420_p2_5_two_ticks_lend_disjoint_correction_ids() {
         .collect();
     assert_eq!(all.len(), 48);
     assert!(!all.contains(&[0u8; 16]));
+}
+
+// ---- S4.20 P4a: nv-stx6's SEAM-16 L2 on #4059
+
+/// SEAM-16 INV-EXT-14 DENY/ALLOW: only the agent lends: a granted nested read carrying field 16 (`lent_ids`, here a
+/// copy of one the tick itself was lent) is a protocol violation with nothing forwarded; the same read without it is
+/// relayed, its origin naming no route operation (a tick is no route).
+#[test]
+fn s420p4a_the_tick_relay_refuses_a_nested_request_carrying_lent_ids() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let storage = Storage::default();
+    let mut carrying = nested_of(&t, "outbox.consumer_read");
+    carrying.lent_ids = vec![dispatch::LentIds {
+        kind: u32::from(lent[0].0.kind),
+        ids: vec![lent[0].1[0].to_vec()],
+    }];
+    let carrying = carrying.encode_to_vec();
+    let plain = nested_of(&t, "outbox.consumer_read").encode_to_vec();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let a = relay(&DIGEST, relay_nested(&carrying));
+    assert!(matches!(a, NestedAnswer::Violation(_)), "{a:?}");
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    relayed(&mut relay, &plain);
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, plain);
+    assert!(f[0].3.route_operation.is_empty());
 }

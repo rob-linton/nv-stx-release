@@ -5512,4 +5512,258 @@ mod policy_state {
             assert!(hinted_keys(&hints, &ns(NS_A), &head_a).unwrap().is_empty());
         }
     }
+
+    // --- q192 (i): namespace_owner from the stored NamespaceOwnership 0x02 and TenantRecord 0x01 rows -----------------
+
+    mod q192_namespace_owner {
+        use super::*;
+        use nv_stx_metadata::authority::{MetadataScope, NamespaceOwnershipKey, TenantRecordKey};
+        use nv_stx_metadata::records::namespace_create::{
+            NAMESPACE_OWNERSHIP_ACTIVE, NamespaceOwnership,
+        };
+        use nv_stx_metadata::records::tenant_record::{
+            TENANT_ACTIVE, TENANT_SUSPENDED, TenantRecord,
+        };
+
+        /// Namespace A's tenant root as the rows name it (the catalog stand-in `Stand` lists 0x5B for A).
+        const ROOT: u8 = 0x5C;
+
+        fn pid(b: u8) -> PrincipalId {
+            PrincipalId::from_bytes([b; 16]).unwrap()
+        }
+
+        /// `Stand` with its namespace owner replaced by `.1` for every namespace (`None`: the product path's, no
+        /// catalog row).
+        struct Owner<'a>(&'a Stand, Option<PrincipalId>);
+
+        impl crate::lb_adapter::seal::Sealed for &Owner<'_> {}
+
+        impl GuardStandIns for &Owner<'_> {
+            fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
+                self.0.principal_mirror(s, p)
+            }
+            fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
+                self.0.tenant_mirror(s)
+            }
+            fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> {
+                self.1
+            }
+            fn namespace_authority(&self, s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+                self.0.namespace_authority(s)
+            }
+        }
+
+        /// The writers' own keys (independent of the adapter's builder): the NamespaceOwnership key as the read-only
+        /// namespace-authority scope encodes it, and the TenantRecord key's bytes.
+        fn ownership_key(s: NamespaceScope) -> Vec<u8> {
+            let read = MetadataScope::for_test_namespace_authz_read(
+                s.tenant,
+                s.namespace,
+                pid(0x01),
+                nv_stx_errors::Deadline::after(
+                    std::time::Instant::now(),
+                    std::time::Duration::from_secs(5),
+                ),
+            );
+            nv_stx_metadata::authority::RecordKey::encode(
+                &NamespaceOwnershipKey { scope: s },
+                &read,
+            )
+            .unwrap()
+        }
+        fn tenant_key(s: NamespaceScope) -> Vec<u8> {
+            TenantRecordKey { tenant: s.tenant }.key_bytes().unwrap()
+        }
+
+        /// Stores `body` at `key` with the owner stamp `(tenant, namespace)`, read back through CP-019's decoder.
+        fn put_stamped<R: Record>(
+            m: &mut Mem,
+            key: Vec<u8>,
+            body: &R,
+            tenant: [u8; 16],
+            namespace: [u8; 16],
+        ) {
+            let (kh, _) = validate_key(&key).unwrap();
+            let mut b = Vec::new();
+            body.encode_body(&mut b).unwrap();
+            let h = ValueHeader {
+                domain: R::DOMAIN,
+                family: R::FAMILY,
+                protection: ValueProtection::None,
+                schema_id: R::SCHEMA_ID,
+                schema_version: R::SCHEMA_VERSION,
+                flags: 0,
+                owner_tenant: tenant,
+                owner_namespace: namespace,
+                record_revision: 1,
+                required_caps: Vec::new(),
+                ext: Vec::new(),
+            };
+            m.map.insert(key, encode_value(&kh, &h, &b).unwrap());
+        }
+
+        /// The ownership row of `at` naming the pair `named`, as `create_namespace` writes it (infrastructure: no owner
+        /// stamp).
+        fn plant_ownership(m: &mut Mem, at: NamespaceScope, named: NamespaceScope) {
+            put_stamped(
+                m,
+                ownership_key(at),
+                &NamespaceOwnership {
+                    namespace_id: named.namespace.as_bytes().to_vec(),
+                    tenant_id: named.tenant.as_bytes().to_vec(),
+                    created_unix_ms: 1_800_000_000_000,
+                    state: NAMESPACE_OWNERSHIP_ACTIVE,
+                },
+                [0; 16],
+                [0; 16],
+            );
+        }
+
+        /// `at`'s tenant's TenantRecord, root `root`, in `state`, as `create_tenant` writes it (stamped with its tenant).
+        fn plant_tenant(m: &mut Mem, at: NamespaceScope, root: u8, state: u32) {
+            put_stamped(
+                m,
+                tenant_key(at),
+                &TenantRecord {
+                    tenant_id: at.tenant.as_bytes().to_vec(),
+                    root_principal: vec![root; 16],
+                    state,
+                    state_generation: 1,
+                    name: "tenant-a".into(),
+                },
+                *at.tenant.as_bytes(),
+                [0; 16],
+            );
+        }
+
+        /// `seeded()` plus namespace A's two rows as the API writes them, with root [`ROOT`].
+        fn api_created() -> Mem {
+            let mut m = seeded();
+            plant_ownership(&mut m, ns(NS_A), ns(NS_A));
+            plant_tenant(&mut m, ns(NS_A), ROOT, TENANT_ACTIVE);
+            m
+        }
+
+        fn owner_of<G: GuardStandIns>(m: &Mem, stand: G, e: u8, g: u64) -> Option<PrincipalId> {
+            let r = req(e, g, vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+            call(&adapter_both(), m, stand, &lb(), &r)
+                .unwrap()
+                .namespace_owner
+        }
+
+        /// ALLOW: an API-created namespace (its rows, no catalog owner) answers its tenant root, read in the answer's one
+        /// snapshot and its two round trips, each owner row read once; with a catalog owner that agrees, the same root.
+        #[test]
+        fn ct_md_65_q192_policy_state_answers_the_stored_tenant_root_in_its_one_snapshot() {
+            let m = api_created();
+            let stand = Stand { tenant: true };
+            let r = req(0x45, 7, all_kinds(), Some(b"photos"));
+            let a = call(&adapter_both(), &m, &Owner(&stand, None), &lb(), &r).unwrap();
+            assert_eq!(a.namespace_owner, Some(pid(ROOT)));
+            assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
+            assert_eq!(m.trips.load(Ordering::SeqCst), 2, "D37's two rounds");
+            assert_eq!(m.reads_of(&ownership_key(ns(NS_A))), 1);
+            assert_eq!(m.reads_of(&tenant_key(ns(NS_A))), 1);
+            // the rest of the answer is unchanged by the rows
+            let before = call(&adapter_both(), &seeded(), &stand, &lb(), &r).unwrap();
+            assert_eq!(
+                (a.guards, a.bucket, a.bucket_owner),
+                (before.guards, before.bucket, before.bucket_owner)
+            );
+            // a catalog owner naming the same root answers it
+            assert_eq!(
+                owner_of(&m, &Owner(&stand, Some(pid(ROOT))), 0x45, 7),
+                Some(pid(ROOT))
+            );
+        }
+
+        /// DENY (mismatch): the rows and the catalog both name an owner and they differ: no owner, never either one.
+        #[test]
+        fn ct_md_65_q192_a_stored_root_and_a_differing_catalog_owner_answer_none() {
+            let m = api_created();
+            let stand = Stand { tenant: true };
+            assert_eq!(
+                owner_of(&m, &stand, 0x45, 7),
+                None,
+                "catalog 0x5B, rows 0x5C"
+            );
+            // PRESERVE: the bed's catalog namespace with no rows keeps its stand-in owner
+            assert_eq!(owner_of(&seeded(), &stand, 0x45, 7), Some(pid(0x5B)));
+        }
+
+        /// DENY (tenancy): rows that do not prove the endpoint's pair belongs to an Active tenant answer no owner, and
+        /// the catalog stand-in never stands in for them: an ownership row naming another tenant or namespace, a
+        /// suspended tenant, an ownership row with no tenant record. A sibling namespace of the same tenant with no
+        /// ownership row of its own is not owned through A's.
+        #[test]
+        fn ct_md_65_q192_deny_rows_of_another_tenant_or_namespace_answer_none_never_the_stand_in() {
+            let stand = Stand { tenant: true };
+            let listed = Owner(&stand, Some(pid(ROOT)));
+            let other_tenant = scope(0x12, NS_A.1);
+            let other_ns = ns(NS_B);
+            for (what, named) in [
+                ("another tenant", other_tenant),
+                ("another namespace", other_ns),
+            ] {
+                let mut m = seeded();
+                plant_ownership(&mut m, ns(NS_A), named);
+                plant_tenant(&mut m, ns(NS_A), ROOT, TENANT_ACTIVE);
+                assert_eq!(owner_of(&m, &listed, 0x45, 7), None, "{what}");
+            }
+            let mut suspended = seeded();
+            plant_ownership(&mut suspended, ns(NS_A), ns(NS_A));
+            plant_tenant(&mut suspended, ns(NS_A), ROOT, TENANT_SUSPENDED);
+            assert_eq!(owner_of(&suspended, &listed, 0x45, 7), None, "suspended");
+            let mut no_tenant = seeded();
+            plant_ownership(&mut no_tenant, ns(NS_A), ns(NS_A));
+            assert_eq!(
+                owner_of(&no_tenant, &listed, 0x45, 7),
+                None,
+                "no tenant record"
+            );
+            // B (same tenant 0x11, endpoint 0x46) has no ownership row: A's rows never answer for it
+            let m = api_created();
+            assert_eq!(owner_of(&m, &Owner(&stand, None), 0x46, 1), None, "sibling");
+            // PRESERVE on the same fixture: A's own endpoint answers its root
+            assert_eq!(owner_of(&m, &Owner(&stand, None), 0x45, 7), Some(pid(ROOT)));
+        }
+
+        /// DENY (unlisted): no rows and no catalog owner is no owner; the fallback invents none.
+        #[test]
+        fn ct_md_65_q192_deny_no_rows_and_no_catalog_owner_answer_none() {
+            let stand = Stand { tenant: true };
+            assert_eq!(owner_of(&seeded(), &Owner(&stand, None), 0x45, 7), None);
+            // Stand lists no owner for B
+            assert_eq!(owner_of(&seeded(), &stand, 0x46, 1), None);
+        }
+
+        /// DENY (integrity): an owner row that fails the §3.5 checks is the answer's error (its existing mapping),
+        /// never a silent `None` and never the stand-in.
+        #[test]
+        fn ct_md_65_q192_a_malformed_owner_row_is_the_answers_error_never_none() {
+            let _guard = callsite_lock();
+            let stand = Stand { tenant: true };
+            let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 3 }], None);
+            // tenant 0x12's TenantRecord value (stamped for 0x12) stored under A's tenant key
+            let other = scope(0x12, NS_A.1);
+            let mut scratch = Mem::default();
+            plant_tenant(&mut scratch, other, ROOT, TENANT_ACTIVE);
+            let foreign = scratch.map.remove(&tenant_key(other)).unwrap();
+            let mut m = seeded();
+            plant_ownership(&mut m, ns(NS_A), ns(NS_A));
+            m.map.insert(tenant_key(ns(NS_A)), foreign);
+            assert_eq!(
+                call(&adapter_both(), &m, &stand, &lb(), &r),
+                Err(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH)
+            );
+            // an ownership row that is not a value (its CRC and header fail)
+            let mut m = seeded();
+            m.map
+                .insert(ownership_key(ns(NS_A)), b"not a value".to_vec());
+            assert_eq!(
+                call(&adapter_both(), &m, &stand, &lb(), &r),
+                Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+            );
+        }
+    }
 }

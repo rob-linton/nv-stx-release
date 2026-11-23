@@ -41,6 +41,27 @@ fn code(e: &NvStxError) -> ErrorCode {
     e.code()
 }
 
+/// The kernel's backup-policy grant of `ns` on `live` for this instance, living [`TICKET_CALL`] at most: the grant every
+/// `BackupTicket` and (S4.18 T4-3d) `RestoreStage` scope is built from. Any refusal (an instance not admitted now, a
+/// namespace unknown, of another tenant or not `Active`) is the one concealed answer.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND`.
+pub(crate) fn policy_grant(
+    live: &dyn nv_stx_kernel::authority::LiveAuthority,
+    service: &nv_stx_kernel::authority::LocalService,
+    ns: NamespaceScope,
+) -> Result<nv_stx_types::context::BackupPolicyGrant, ErrorCode> {
+    // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view
+    mint_backup_policy_grant(
+        live,
+        service,
+        ns,
+        Deadline::after(Instant::now(), TICKET_CALL),
+    )
+    .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)
+}
+
 impl<S, G> RepositoryWriter<S, G>
 where
     S: PolicyStateStore,
@@ -48,6 +69,27 @@ where
 {
     /// A `BackupTicket` scope of `ns` (module docs).
     async fn ticket_scope(&self, ns: NamespaceScope) -> Result<Scoped, ErrorCode> {
+        let (grant, commit, policy_generation) = self.live_grant(ns).await?;
+        Ok(Scoped {
+            scope: MetadataScope::for_backup_ticket(grant, commit, None),
+            commit,
+            policy_generation,
+        })
+    }
+
+    /// The kernel's backup-policy grant of `ns` on the live view, a fresh self-marking CommitId and the namespace's
+    /// policy generation.
+    async fn live_grant(
+        &self,
+        ns: NamespaceScope,
+    ) -> Result<
+        (
+            nv_stx_types::context::BackupPolicyGrant,
+            nv_stx_types::id::CommitId,
+            u64,
+        ),
+        ErrorCode,
+    > {
         let live = self
             .reads
             .recovery_live(self.service, &*self.admitted, ns, &[])
@@ -58,21 +100,32 @@ where
             .as_ref()
             .map(|n| n.policy_generation.get())
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        // SEAM-03 INV-MD-02: the scope comes only from the kernel's grant on the live view
-        let grant = mint_backup_policy_grant(
-            &live,
-            &self.service,
-            ns,
-            Deadline::after(Instant::now(), TICKET_CALL),
-        )
-        .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)?;
+        let grant = policy_grant(&live, &self.service, ns)?;
         let commit = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new())
             .map_err(|e| NvStxError::from(e).code())?;
-        Ok(Scoped {
-            scope: MetadataScope::for_backup_ticket(grant, commit, None),
-            commit,
-            policy_generation,
-        })
+        Ok((grant, commit, policy_generation))
+    }
+
+    /// (S4.18 T4-3d) A `RestoreStage` scope of `restore` in `ns` (`MetadataScope::for_restore_stage`), from the kernel's
+    /// grant on the live view as [`Self::ticket_scope`], and where its audit rows are written.
+    pub(crate) async fn restore_stage_scope(
+        &self,
+        ns: NamespaceScope,
+        restore: nv_stx_types::id::RestoreId,
+    ) -> Result<(MetadataScope, AuditAt), ErrorCode> {
+        let (grant, commit, policy_generation) = self.live_grant(ns).await?;
+        let now_ns = self.stamp.unix_ns().ok_or(err::ERR_INTERNAL)?;
+        // SEAM-03 INV-MD-02: the staging scope of this one restore, from the kernel's grant on the live view only
+        Ok((
+            MetadataScope::for_restore_stage(grant, restore, commit),
+            AuditAt {
+                node: self.node,
+                boot_epoch: self.boot_epoch,
+                now_ns,
+                commit,
+                policy_generation,
+            },
+        ))
     }
 
     /// The `audit.required` draft of `details` (kind `kind_code`) about `checkpoint` in `ns`.
@@ -266,7 +319,33 @@ pub(crate) fn checkpoint_audit(
     checkpoint: &[u8; 16],
     details: Details,
 ) -> Result<OutboxEventDraft, MdError> {
-    use proto::{actor::Actor as ActorForm, audit_outcome::Outcome, audit_source::Source};
+    kernel_audit(
+        at,
+        ns,
+        kind_code,
+        ("checkpoint", checkpoint),
+        0,
+        proto::audit_outcome::Outcome::Succeeded(proto::Succeeded {}),
+        details,
+    )
+}
+
+/// The T1 `audit.required` draft (partition 0) of `details` (kind `kind_code`, `action`, `outcome`) about the resource
+/// `(kind, id)` in `ns`, actor `nv-stx-storage`: [`checkpoint_audit`]'s rows and (S4.18 T4-3d) the kernel's restore
+/// staging rows.
+///
+/// # Errors
+/// `ERR_INTERNAL` when an ID cannot be drawn or the codec refuses the event: nothing commits.
+pub(crate) fn kernel_audit(
+    at: &AuditAt,
+    ns: NamespaceScope,
+    kind_code: u32,
+    resource: (&str, &[u8; 16]),
+    action: u32,
+    outcome: proto::audit_outcome::Outcome,
+    details: Details,
+) -> Result<OutboxEventDraft, MdError> {
+    use proto::{actor::Actor as ActorForm, audit_source::Source};
     let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
     let mut e = OsEntropy::new();
     let event_id = ids::mint::<Storage, AuditEventKind>(&mut e).map_err(|_| internal())?;
@@ -310,11 +389,12 @@ pub(crate) fn checkpoint_audit(
         }),
         target: Some(proto::AuditTarget {
             scope: Some(tscope),
-            resource_kind: "checkpoint".into(),
-            resource_id: checkpoint.to_vec(),
+            resource_kind: resource.0.into(),
+            resource_id: resource.1.to_vec(),
         }),
+        action,
         outcome: Some(proto::AuditOutcome {
-            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+            outcome: Some(outcome),
         }),
         request_id: request.as_bytes().to_vec(),
         mode: Some(proto::ModeStamp {
