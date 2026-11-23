@@ -357,7 +357,14 @@ fn read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorC
                     .as_ref()
                     .is_none_or(|p| unhex(p).unwrap().len() == 26))
     );
-    let header = KeyBuf::administrative(AdminScope::Tenant(t), b.family)
+    // (S4.20 P5a) BillingSystem 0x1F is SYSTEM-scoped (the correction sequence and index rows), read by key only
+    let scope = if b.family == 0x1F {
+        assert!(b.keys.is_some(), "BillingSystem by key only");
+        AdminScope::System
+    } else {
+        AdminScope::Tenant(t)
+    };
+    let header = KeyBuf::administrative(scope, b.family)
         .unwrap()
         .as_bytes()
         .to_vec();
@@ -458,6 +465,107 @@ fn consumer_read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_error
     })
 }
 
+/// (S4.20 P5a) The namespace a whole BillingSystem `0x1F` key names (a correction sequence or index row).
+fn system_key_namespace(key: &[u8]) -> Option<[u8; 16]> {
+    let (_, mut r) = read_header(key).ok()?;
+    let kind = r.byte().ok()?;
+    let prefix = r.esc().ok()?;
+    nv_stx_billing::records::billing_system_key_namespace(u32::from(kind), &prefix)
+}
+
+/// (S4.20 P5a, XO G1/G2) Storage's `correction_seq` rule on a tick commit, a defect of the code under test when broken
+/// (it panics): n UsageCorrection inserts move the namespace's sequence by exactly n (an insert at n when absent, else
+/// a compare-and-set from the stored value) with one index row per correction at (old, new], field for field; no
+/// correction, no sequence or index write.
+fn sequence_rule(m: &Model, r: &DispatchRequest, c: &RecordsCommit) {
+    let (t, n) = chain_of(r);
+    let body = |w: &nv_stx_mgmt_api::provider_records::RecordWrite| {
+        let key = unhex(&w.key).unwrap();
+        let (h, _) = validate_key(&key).unwrap();
+        decode_value(&h, &unhex(&w.value).unwrap(), &[])
+            .unwrap()
+            .body
+    };
+    let corrections: Vec<_> = c
+        .writes
+        .iter()
+        .filter(|w| w.family == 0x1B)
+        .map(|w| nv_stx_billing::records::decode_usage_correction(&body(w)).unwrap())
+        .collect();
+    let systems: Vec<_> = c
+        .writes
+        .iter()
+        .filter(|w| w.family == 0x1F)
+        .map(|w| {
+            (
+                w,
+                nv_stx_billing::records::decode_billing_system(&body(w)).unwrap(),
+            )
+        })
+        .collect();
+    let seq_key = nv_stx_billing::records::correction_sequence_key(&t, &n);
+    let seqs: Vec<_> = systems.iter().filter(|(_, b)| b.key == seq_key).collect();
+    let index: Vec<_> = systems
+        .iter()
+        .filter(|(_, b)| b.kind == nv_stx_billing::records::BILLING_SYSTEM_KIND_CORRECTION_INDEX)
+        .collect();
+    assert_eq!(
+        seqs.len() + index.len(),
+        systems.len(),
+        "the tick writes no other 0x1F row"
+    );
+    let k = u64::try_from(corrections.len()).unwrap();
+    if k == 0 {
+        assert!(
+            systems.is_empty(),
+            "a sequence or index write without corrections"
+        );
+        return;
+    }
+    assert_eq!(seqs.len(), 1, "one sequence move");
+    let (sw, sb) = seqs[0];
+    let stored = m.rows.get(&unhex(&sw.key).unwrap()).map(|(b, rev)| {
+        (
+            nv_stx_billing::records::decode_billing_system(b)
+                .unwrap()
+                .last_number,
+            *rev,
+        )
+    });
+    let from = match (sw.expected_revision, stored) {
+        (None, None) => 0,
+        (Some(e), Some((v, rev))) if e == rev => v,
+        // stale: the store's MD_CONFLICT already refused it above
+        _ => panic!("a sequence write the store would refuse got past its precondition"),
+    };
+    assert_eq!(
+        sb.last_number,
+        from + k,
+        "the sequence moves by the corrections"
+    );
+    let mut want: Vec<_> = corrections
+        .iter()
+        .map(nv_stx_billing::records::CorrectionIndexEntry::of)
+        .collect();
+    let mut at: Vec<u64> = Vec::new();
+    for (iw, ib) in &index {
+        assert_eq!(iw.kind, WriteKind::Insert, "an index row is inserted");
+        let e = ib.correction.as_ref().unwrap();
+        let p = want
+            .iter()
+            .position(|x| x == e)
+            .expect("an index row naming a correction");
+        want.swap_remove(p);
+        at.push(ib.last_number);
+    }
+    at.sort_unstable();
+    assert_eq!(
+        at,
+        ((from + 1)..=(from + k)).collect::<Vec<_>>(),
+        "seqs (old, new]"
+    );
+}
+
 fn commit(m: &mut Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorCode> {
     let (_, n) = chain_of(r);
     let c: RecordsCommit = serde_json::from_slice(&r.body).unwrap();
@@ -490,10 +598,16 @@ fn commit(m: &mut Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::
             return Err(nv_stx_errors::md::MD_CONFLICT);
         }
     }
+    sequence_rule(m, r, &c);
     for w in &c.writes {
         let key = unhex(&w.key).unwrap();
         let (h, _) = validate_key(&key).unwrap();
-        assert_eq!(tuple_id(&key, "namespace_id").unwrap(), Some(n));
+        if w.family == 0x1F {
+            // (S4.20 P5a) a namespaced BillingSystem key names the chain's namespace
+            assert_eq!(system_key_namespace(&key), Some(n));
+        } else {
+            assert_eq!(tuple_id(&key, "namespace_id").unwrap(), Some(n));
+        }
         let v = decode_value(&h, &unhex(&w.value).unwrap(), &[]).unwrap();
         m.revision += 1;
         let rev = m.revision;

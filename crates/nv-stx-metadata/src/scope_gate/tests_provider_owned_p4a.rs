@@ -328,8 +328,9 @@ fn correction_row(scope: AdminScope, n: u8) -> Vec<u8> {
 
 /// (S4.20 P4b2) ALLOW: a ROUTE commit inserts its own tenant's adjustment (doc_kind 1) and reconciliation (doc_kind 4),
 /// and a UsageCorrection 0x1B of its own namespace (a reconciliation accept's; storage's `route_audit` ties which).
-/// DENY: either kind as a Replace; a 0x1B of another namespace or as a Replace; a 0x1B from a route scope whose table
-/// row does not list it.
+/// DENY: either kind as a Replace; a 0x1B of another namespace; a 0x1B from a route scope whose table row does not list
+/// it. (S4.20 P5a) A 0x1B compare-and-set or Replace is denied by
+/// `s420p5a_a_usage_correction_is_inserted_only_and_a_tick_reads_its_sequence`, not here.
 #[test]
 fn s420p4b2_adjustments_and_reconciliations_are_a_routes_inserts() {
     let s = route_with_corrections();
@@ -372,5 +373,105 @@ fn s420p4b2_adjustments_and_reconciliations_are_a_routes_inserts() {
             Some(None),
         ),
         "a correction outside the scope's table row",
+    );
+}
+
+type Carry = ProviderOwnedBody<0x18, 0x1906>;
+type Status = ProviderOwnedBody<0x17, 0x1905>;
+
+/// (S4.20 P5a) A tick scope (no actor) of storage's `families_of(cp-023, Tick)` now: the intake and closer families,
+/// UsageCorrection 0x1B and BillingSystem 0x1F (the correction sequence and its index).
+fn tick_with_sequence() -> MetadataScope {
+    MetadataScope::for_test_provider_owned_records(
+        scope_of(own_tenant(), 2),
+        CommitId::from_bytes([0x47; 16]).unwrap(),
+        OWN,
+        &[0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1F],
+        deadline(),
+    )
+    .unwrap()
+}
+
+/// The namespace `n`'s correction sequence counter: 0x1F kind 1 `tenant ‖ "INV-UC" ‖ namespace`.
+fn sequence_row(t: [u8; 16], n: u8) -> Vec<u8> {
+    counter_row(&[&t[..], b"INV-UC", ns(n).as_bytes()].concat())
+}
+
+fn carry_row(n: u8) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(own_tenant()), 0x18).unwrap();
+    k.id(ns(n).as_bytes())
+        .unwrap()
+        .id_or_zero(Some(&[0xB1; 16]))
+        .unwrap()
+        .id_or_zero(None)
+        .unwrap()
+        .u16(1);
+    k.finish().unwrap()
+}
+
+/// (S4.20 P5a; nv-stx5's MED on #4107, SEAM-25 INV-BIL-32) DENY: a UsageCorrection 0x1B compare-and-set (a Replace at a
+/// revision) from a ROUTE scope, and from a tick scope; a tick commit's point read of another BillingSystem row (an
+/// invoice counter, the credit-note counter, another namespace's or tenant's sequence counter), of another namespace's
+/// LevelCarry, or of an IntervalStatus 0x17. ALLOW: the 0x1B insert from both; a tick commit's point read of its own
+/// namespace's correction sequence counter and of its own LevelCarry 0x18 (storage judges the sequence move and the
+/// carry fold from them in the same transaction).
+#[test]
+fn s420p5a_a_usage_correction_is_inserted_only_and_a_tick_reads_its_sequence() {
+    let own = AdminScope::Tenant(own_tenant());
+    let s = route_with_corrections();
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        g.put(
+            &correction_row(own, 2),
+            &Correction::new(vec![]),
+            Some(Some(1)),
+        ),
+        "a route's 0x1B compare-and-set",
+    );
+    g.put(
+        &correction_row(own, 2),
+        &Correction::new(vec![]),
+        Some(None),
+    )
+    .unwrap();
+    let t = tick_with_sequence();
+    let mut tg = ScopeGate::new(&t).unwrap();
+    scope_violation(
+        tg.put(
+            &correction_row(own, 2),
+            &Correction::new(vec![]),
+            Some(Some(4)),
+        ),
+        "a tick's 0x1B compare-and-set",
+    );
+    tg.put(
+        &correction_row(own, 2),
+        &Correction::new(vec![]),
+        Some(None),
+    )
+    .unwrap();
+    // the tick's reads inside its commit
+    tg.get::<Counter>(&sequence_row(own_tenant(), 2)).unwrap();
+    tg.get::<Carry>(&carry_row(2)).unwrap();
+    for (key, what) in [
+        (counter_row(b"INV"), "an invoice counter"),
+        (
+            counter_row(&[&own_tenant()[..], b"INV-CN"].concat()),
+            "the credit-note counter",
+        ),
+        (
+            sequence_row(own_tenant(), 3),
+            "another namespace's sequence",
+        ),
+        (sequence_row([0x99; 16], 2), "another tenant's sequence"),
+    ] {
+        scope_violation(tg.get::<Counter>(&key), what);
+    }
+    scope_violation(tg.get::<Carry>(&carry_row(3)), "another namespace's carry");
+    let mut k = KeyBuf::administrative(own, 0x17).unwrap();
+    k.id(ns(2).as_bytes()).unwrap().u64(3_600_000);
+    scope_violation(
+        tg.get::<Status>(&k.finish().unwrap()),
+        "a tick reading an interval status",
     );
 }

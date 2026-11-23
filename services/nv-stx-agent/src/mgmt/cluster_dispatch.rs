@@ -188,19 +188,25 @@ pub(crate) const ROUTE_LEND: [(&str, Lend); 6] = [
         system::OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT,
         // up to 16 UsageCorrectionIds (SEAM-02 0x009C) per accept, the only correction_ids a nested 0x1B insert may
         // carry inside it, all in its one commit ([`per_commit`])
-        Lend {
-            kind: <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE,
-            count: ACCEPT_CORRECTIONS,
-            family: 0x1B,
-            component: "correction_id",
-        },
+        RECONCILIATION_ACCEPT_LEND,
     ),
 ];
 
-/// (S4.20 P4b2; the XO's ruling of 24 November 2026) How many lent IDs of `kind` one relayed commit may use: the
-/// accept's UsageCorrectionIds (0x009C) all of its at most 16, every other kind one.
-fn per_commit(kind: u16) -> usize {
-    if kind == <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE {
+/// (S4.20 P5a, nv-stx6's LOW on #4107) The reconciliation accept's lend row: the one row whose lent IDs all ride one
+/// commit ([`per_commit`]).
+const RECONCILIATION_ACCEPT_LEND: Lend = Lend {
+    kind: <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE,
+    count: ACCEPT_CORRECTIONS,
+    family: 0x1B,
+    component: "correction_id",
+};
+
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026) How many lent IDs of the dispatch's lend `row` one relayed commit
+/// may use: (S4.20 P5a, nv-stx6's LOW on #4107) the reconciliation accept's row ([`RECONCILIATION_ACCEPT_LEND`]: its
+/// kind, count, family and key component, all four) all of its at most 16, every other row one. Keyed on the route's
+/// row, not on the ID kind, so another row lending the same kind (a tick's, a later route's) still writes one per commit.
+fn per_commit(row: &Lend) -> usize {
+    if *row == RECONCILIATION_ACCEPT_LEND {
         ACCEPT_CORRECTIONS
     } else {
         1
@@ -245,9 +251,9 @@ fn check_route_lent(
                 })
                 .flatten()
                 .filter(|id| ids.contains(id))
-                .map(|id| (row.kind, id))
+                .map(|id| ((row.kind, id), row))
         });
-        let Some(k) = found else {
+        let Some((k, row)) = found else {
             return Err("an ID this dispatch did not lend");
         };
         // SEAM-16 INV-EXT-14: a lent ID is written once per dispatch
@@ -260,7 +266,7 @@ fn check_route_lent(
         // SEAM-16 INV-EXT-14: (S4.20 P4a) a route creates one row per commit: a dispatch lent several IDs of a kind
         // (one per retry) still writes at most one of them in any one commit; (S4.20 P4b2) a reconciliation accept's
         // UsageCorrectionIds are the one exception, all of them in its one commit ([`per_commit`])
-        if used.iter().filter(|(kind, _)| *kind == k.0).count() > per_commit(k.0) {
+        if used.iter().filter(|(kind, _)| *kind == k.0).count() > per_commit(row) {
             return Err("more lent IDs of a kind in one commit than its row admits");
         }
     }

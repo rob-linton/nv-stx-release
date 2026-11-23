@@ -628,3 +628,105 @@ pub(crate) fn closer_steps() -> (Vec<CloserStep>, [u8; 16], [u8; 16]) {
     steps.push(snap(&f, "production re-close"));
     (steps, TA, NA)
 }
+
+/// Every LevelCarry with its principal (`None`: the anonymous carry): (bucket, principal, meter) -> body.
+type CarriesByPrincipal = BTreeMap<([u8; 16], Option<[u8; 16]>, u16), LevelCarry>;
+
+fn carries_by_principal(m: &Model) -> CarriesByPrincipal {
+    m.family(0x18)
+        .into_iter()
+        .map(|(k, (b, _))| {
+            let (_, mut r) = read_header(k).unwrap();
+            assert_eq!(r.id().unwrap(), NA);
+            let bucket = r.id().unwrap();
+            let principal = r.id_or_zero().unwrap();
+            let meter = r.u16().unwrap();
+            (
+                (bucket, principal, meter),
+                records::decode_level_carry(b).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// (S4.20 P5a, XO G2; SEAM-25 §3.12.3, INV-BIL-39) The closer folds a level correction into the carry: with a stored
+/// correction of B's `storage.logical_retained` linked to the closed T0 (δ = +40, index seq 1, the sequence at 1), the
+/// close of T0 + 1 min carries it into B's anonymous carry (level 40) and records `corrections_seq` 1 on every carry it
+/// writes; the correction enters the closing level, not this interval's integral (100 × 60 s). The next close
+/// integrates it as part of the opening level ((100 + 40) × 60 s) and folds nothing again (still 40).
+#[test]
+fn s420p5a_the_closer_folds_a_level_correction_into_the_carry_once() {
+    use nv_stx_billing::records::{
+        BILLING_SYSTEM_KIND_CORRECTION_INDEX, BILLING_SYSTEM_KIND_INVOICE_NUMBER, BillingSystem,
+        CorrectionIndexEntry, correction_index_key, correction_sequence_key, encode_billing_system,
+    };
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut()
+        .push(NA, 1, lifecycle_at(BUCKET, 100, T0 + 1_000));
+    let mut i = intake();
+    qualified(&f, barrier(T0));
+    assert_eq!(run(&f, &mut i, &lent(1, 16)).closed, 1);
+    {
+        // an accepted correction (route side, not this harness): its index row and the sequence it moved
+        let mut m = f.m.borrow_mut();
+        let system = |body_key: &[u8], kind: u8| {
+            let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
+            k.u8(kind).esc(body_key);
+            k.finish().unwrap()
+        };
+        let ix = encode_billing_system(&BillingSystem {
+            kind: BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+            key: correction_index_key(&TA, &NA, 1),
+            last_number: 1,
+            tenant_id: TA.to_vec(),
+            correction: Some(CorrectionIndexEntry {
+                interval_start_ms: u64::try_from(T0).unwrap(),
+                correction_id: vec![0x0C; 16],
+                meter_ordinal: STORAGE,
+                bucket_id: BUCKET.to_vec(),
+                level_delta: 40,
+            }),
+        })
+        .unwrap();
+        let sq = encode_billing_system(&BillingSystem {
+            kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+            key: correction_sequence_key(&TA, &NA),
+            last_number: 1,
+            tenant_id: TA.to_vec(),
+            correction: None,
+        })
+        .unwrap();
+        m.revision += 1;
+        let rev = m.revision;
+        m.rows
+            .insert(system(&correction_index_key(&TA, &NA, 1), 2), (ix, rev));
+        m.rows
+            .insert(system(&correction_sequence_key(&TA, &NA), 1), (sq, rev));
+    }
+    qualified(&f, barrier(T0 + MS));
+    assert_eq!(run(&f, &mut i, &lent(2, 16)).closed, 1);
+    {
+        let m = f.m.borrow();
+        let c = carries_by_principal(&m);
+        let owner = &c[&(BUCKET, Some(OWNER), 1)];
+        let anon = &c[&(BUCKET, None, 1)];
+        assert_eq!((owner.level, owner.corrections_seq), (100, 1));
+        assert_eq!((anon.level, anon.corrections_seq), (40, 1), "folded once");
+        assert_eq!(
+            anon.through_interval_start_ms,
+            u64::try_from(T0 + MS).unwrap()
+        );
+        assert_eq!(
+            m.usage_at(T0 + MS, STORAGE),
+            100 * 60_000,
+            "the fold enters the closing level, not this integral"
+        );
+    }
+    qualified(&f, barrier(T0 + 2 * MS));
+    assert_eq!(run(&f, &mut i, &lent(3, 16)).closed, 1);
+    let m = f.m.borrow();
+    assert_eq!(m.usage_at(T0 + 2 * MS, STORAGE), (100 + 40) * 60_000);
+    let c = carries_by_principal(&m);
+    assert_eq!(c[&(BUCKET, None, 1)].level, 40, "not folded twice");
+    assert!(c.values().all(|x| x.corrections_seq == 1));
+}

@@ -51,6 +51,14 @@
 //!   re-reads the row and refuses the whole commit unless it is still production-closed ([`correction_allowed`]:
 //!   production closures are monotonic, so the check-then-write has no race; Open, Closing, a development-clock closure
 //!   and an absent row are refused). Too few lent correction IDs cut the page before the event, as a hold (below).
+//! - (S4.20 P5a, XO G1/G2 of 24 November 2026) [`NamespaceRun::correction_inserts`] is the ONE correction writer, for
+//!   the tick and for the reconciliation accept alike: a commit inserting n corrections also inserts one BillingSystem
+//!   `0x1F` kind-2 index row `tenant ‖ namespace ‖ seq` per correction (its interval, ID, meter, bucket and level δ, for
+//!   the closer's fold and the reconciliation's ledger level) at the seqs (s, s + n], and moves the namespace's kind-1
+//!   sequence `tenant ‖ "INV-UC" ‖ namespace` from s to s + n by compare-and-set from the value it read in the same
+//!   commit (an insert when absent). Storage refuses any other move, a move without its rows and rows without the move
+//!   (`provider_records::correction_seq`); two writers in one namespace CAS the same row, so one commits. Corrections
+//!   stored before P5a have no index row and are not counted (development data only).
 //! - A development-clock closure off production time, a production closure past the tick's lent correction IDs, or
 //!   level-meter evidence for a production closure ([`level_late`]: its carry into later intervals is P3) **holds** its
 //!   interval: the page is cut, as for a gap past the lent IDs, before the first event whose plan touches
@@ -74,10 +82,12 @@ use nv_stx_billing::ledger::{
 };
 use nv_stx_billing::meter::{Aggregation, MeterOrdinal, by_ordinal};
 use nv_stx_billing::records::{
-    self, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, CloserCursor, CursorKey,
-    GAP_RECORD_SCHEMA_ID, GapRecord, INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID,
-    INTERVAL_USAGE_SCHEMA_ID, IntakeCursor, IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID,
-    USAGE_CORRECTION_SCHEMA_ID, UsageBatch, UsageCorrection, UsageKey, interval_state,
+    self, BILLING_SYSTEM_KIND_CORRECTION_INDEX, BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+    BILLING_SYSTEM_SCHEMA_ID, BillingSystem, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER,
+    CloserCursor, CorrectionIndexEntry, CursorKey, GAP_RECORD_SCHEMA_ID, GapRecord,
+    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor,
+    IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageBatch,
+    UsageCorrection, UsageKey, correction_index_key, correction_sequence_key, interval_state,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
@@ -125,6 +135,9 @@ pub(super) const FAMILY_GAP: u8 = 0x1A;
 /// [`NamespaceRun::correction_write`] (through [`NamespaceRun::correction_inserts`], which the intake and (S4.20 P4b2)
 /// the reconciliation accept route share), read by the usage route.
 pub(super) const FAMILY_CORRECTION: u8 = 0x1B;
+/// (S4.20 P5a) BillingSystem (system scope): the namespace's correction sequence counter and index rows, written only
+/// beside their corrections by [`NamespaceRun::correction_inserts`].
+pub(super) const FAMILY_SYSTEM: u8 = super::invoice_route::FAMILY_SYSTEM;
 
 /// The intake's state across ticks: the namespace cursor and the interval.
 #[derive(Debug)]
@@ -515,6 +528,55 @@ pub(super) fn correction_allowed(row: Option<&IntervalStatus>) -> bool {
     row.is_some_and(|s| closed_state(s) && !s.development_clock)
 }
 
+/// (S4.20 P5a, XO G1) The namespace's correction sequence (BillingSystem kind 1 `tenant ‖ "INV-UC" ‖ namespace`) as a
+/// writer read it: its value, 0 when absent, and the row's revision (`None`: absent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SequenceRead {
+    pub(super) value: u64,
+    pub(super) revision: Option<u64>,
+}
+
+/// (S4.20 P5a) The value of a stored correction sequence counter `s` of `namespace` in `tenant`.
+///
+/// # Errors
+/// A row of another kind or key (`SEAM-03 INV-MD-05`).
+pub(super) fn sequence_of(
+    s: &BillingSystem,
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+) -> Result<u64, &'static str> {
+    // SEAM-03 INV-MD-05: the value names its key
+    if s.kind != BILLING_SYSTEM_KIND_INVOICE_NUMBER
+        || s.key != correction_sequence_key(tenant, namespace)
+        || s.correction.is_some()
+    {
+        return Err("a correction sequence of another key");
+    }
+    Ok(s.last_number)
+}
+
+/// (S4.20 P5a) The entry of the stored index row `body` at `seq` of `namespace` in `tenant`.
+///
+/// # Errors
+/// A body that does not decode, or of another kind, key or seq (`SEAM-03 INV-MD-05`).
+pub(super) fn index_entry(
+    body: &[u8],
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    seq: u64,
+) -> Result<CorrectionIndexEntry, &'static str> {
+    let s = records::decode_billing_system(body).map_err(|_| "a correction index body")?;
+    // SEAM-03 INV-MD-05: the value names its key
+    if s.kind != BILLING_SYSTEM_KIND_CORRECTION_INDEX
+        || s.key != correction_index_key(tenant, namespace, seq)
+        || s.last_number != seq
+    {
+        return Err("a correction index row of another key");
+    }
+    s.correction
+        .ok_or("a correction index row without its entry")
+}
+
 /// The stored cursors of a namespace and each one's revision.
 #[derive(Default)]
 pub(super) struct StoredCursors {
@@ -533,7 +595,15 @@ struct Group {
     bytes: usize,
     /// (S4.20 P2-5) The intervals its UsageCorrection writes correct (re-checked at commit).
     corrected: BTreeSet<u64>,
+    /// (S4.20 P5a) Its UsageCorrections: written at commit through [`NamespaceRun::correction_inserts`], with their index
+    /// rows and the sequence move from the value that commit reads.
+    corrections: Vec<UsageCorrection>,
 }
+
+/// (S4.20 P5a) What one UsageCorrection costs of [`COMMIT_BYTES`]: its own row and its index row, hex, with overhead.
+const CORRECTION_WRITE_BYTES: usize = 2048;
+/// (S4.20 P5a) What a commit's correction sequence move costs of [`COMMIT_BYTES`].
+const SEQUENCE_WRITE_BYTES: usize = 512;
 
 impl Group {
     fn push(&mut self, w: RecordWrite) {
@@ -543,6 +613,20 @@ impl Group {
             .saturating_add(w.value.len())
             .saturating_add(WRITE_OVERHEAD);
         self.writes.push(w);
+    }
+
+    /// (S4.20 P5a) Adds correction `c`, costed as its two rows.
+    fn push_correction(&mut self, c: UsageCorrection) {
+        self.bytes = self.bytes.saturating_add(CORRECTION_WRITE_BYTES);
+        self.corrections.push(c);
+    }
+
+    /// (S4.20 P5a) The writes its corrections add at commit: two per correction, and the sequence move.
+    fn correction_writes(&self) -> usize {
+        match self.corrections.len() {
+            0 => 0,
+            n => n.saturating_mul(2).saturating_add(1),
+        }
     }
 }
 
@@ -619,14 +703,22 @@ impl NamespaceRun<'_> {
         call(self.forward, &nested(self.request, op, self.chain(), body))
     }
 
-    /// `header ‖ family` of `family` under the namespace's tenant.
+    /// The administrative scope `family`'s keys sit under: the system's for BillingSystem (S4.20 P5a: the correction
+    /// sequence and its index), the namespace's tenant's for every other.
+    fn scope_of(&self, family: u8) -> AdminScope {
+        if family == FAMILY_SYSTEM {
+            AdminScope::System
+        } else {
+            AdminScope::Tenant(self.tenant)
+        }
+    }
+
+    /// `header ‖ family` of `family` under the namespace's tenant (or, for BillingSystem, the system).
     pub(super) fn header(&self, family: u8) -> Result<Vec<u8>, Halt> {
-        Ok(
-            KeyBuf::administrative(AdminScope::Tenant(self.tenant), family)
-                .map_err(|_| Halt::Failed("a key header"))?
-                .as_bytes()
-                .to_vec(),
-        )
+        Ok(KeyBuf::administrative(self.scope_of(family), family)
+            .map_err(|_| Halt::Failed("a key header"))?
+            .as_bytes()
+            .to_vec())
     }
 
     pub(super) fn key(
@@ -634,7 +726,7 @@ impl NamespaceRun<'_> {
         family: u8,
         build: impl FnOnce(&mut KeyBuf) -> Result<(), Halt>,
     ) -> Result<Vec<u8>, Halt> {
-        let mut k = KeyBuf::administrative(AdminScope::Tenant(self.tenant), family)
+        let mut k = KeyBuf::administrative(self.scope_of(family), family)
             .map_err(|_| Halt::Failed("a key header"))?;
         build(&mut k)?;
         k.finish().map_err(|_| Halt::Failed("a key"))
@@ -757,13 +849,141 @@ impl NamespaceRun<'_> {
 
     /// (S4.20 P4b2) THE 0x1B write path of CP-023, shared by the intake's late evidence and the reconciliation accept
     /// route: one insert per correction of `corrections`, each of this namespace, under its own lent ID and key.
+    /// (S4.20 P5a, XO G1/G2) With them, in the same commit: one insert-only index row per correction at the next seqs
+    /// after `seq` (the namespace's correction sequence as the caller read it), and the sequence's move to `seq.value +
+    /// n` (an insert at n when absent, else a compare-and-set at the revision read). A commit of corrections never
+    /// travels without the move, so two writers racing on one namespace's corrections serialize on its counter.
     pub(super) fn correction_inserts(
         &self,
         corrections: &[UsageCorrection],
+        seq: SequenceRead,
     ) -> Result<Vec<RecordWrite>, Halt> {
-        corrections
+        let mut out = Vec::with_capacity(corrections.len().saturating_mul(2).saturating_add(1));
+        let mut at = seq.value;
+        for c in corrections {
+            out.push(self.correction_write(c)?);
+            at = at
+                .checked_add(1)
+                .ok_or(Halt::Failed("a correction sequence past u64"))?;
+            out.push(self.index_write(at, c)?);
+        }
+        if !corrections.is_empty() {
+            out.push(self.sequence_write(at, seq.revision)?);
+        }
+        Ok(out)
+    }
+
+    /// (S4.20 P5a) The whole BillingSystem key of `kind ‖ esc(body_key)` (system scope).
+    fn system_key(&self, kind: u32, body_key: &[u8]) -> Result<Vec<u8>, Halt> {
+        let kind = u8::try_from(kind).map_err(|_| Halt::Failed("a BillingSystem kind"))?;
+        self.key(FAMILY_SYSTEM, |k| {
+            k.u8(kind).esc(body_key);
+            Ok(())
+        })
+    }
+
+    /// (S4.20 P5a) The namespace's correction sequence counter's whole key (kind 1, `tenant ‖ "INV-UC" ‖ namespace`).
+    pub(super) fn sequence_key(&self) -> Result<Vec<u8>, Halt> {
+        self.system_key(
+            BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+            &correction_sequence_key(&self.tenant, &self.namespace),
+        )
+    }
+
+    /// (S4.20 P5a) The `seq`-th correction's index row's whole key (kind 2, `tenant ‖ namespace ‖ seq`).
+    pub(super) fn index_key(&self, seq: u64) -> Result<Vec<u8>, Halt> {
+        self.system_key(
+            BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+            &correction_index_key(&self.tenant, &self.namespace, seq),
+        )
+    }
+
+    /// (S4.20 P5a) The insert of correction `c`'s index row at `seq`.
+    fn index_write(&self, seq: u64, c: &UsageCorrection) -> Result<RecordWrite, Halt> {
+        let body = records::encode_billing_system(&BillingSystem {
+            kind: BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+            key: correction_index_key(&self.tenant, &self.namespace, seq),
+            last_number: seq,
+            tenant_id: self.tenant.to_vec(),
+            correction: Some(CorrectionIndexEntry::of(c)),
+        })
+        .map_err(|_| Halt::Failed("a correction index body"))?;
+        // SEAM-25 INV-BIL-32: (XO G2) an index row is inserted once, never replaced
+        Self::write(
+            &self.index_key(seq)?,
+            BILLING_SYSTEM_SCHEMA_ID,
+            &body,
+            WriteKind::Insert,
+            None,
+        )
+    }
+
+    /// (S4.20 P5a) The sequence counter's move to `to`: an insert when it was absent, else a compare-and-set at
+    /// `revision`.
+    fn sequence_write(&self, to: u64, revision: Option<u64>) -> Result<RecordWrite, Halt> {
+        let body = records::encode_billing_system(&BillingSystem {
+            kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+            key: correction_sequence_key(&self.tenant, &self.namespace),
+            last_number: to,
+            tenant_id: self.tenant.to_vec(),
+            correction: None,
+        })
+        .map_err(|_| Halt::Failed("a correction sequence body"))?;
+        // SEAM-25 INV-BIL-12: (XO G1) the counter moves only by compare-and-set from the value read
+        Self::cas(
+            &self.sequence_key()?,
+            BILLING_SYSTEM_SCHEMA_ID,
+            &body,
+            revision,
+        )
+    }
+
+    /// (S4.20 P5a) The namespace's correction sequence as stored now: its value (0 when absent) and revision.
+    pub(super) fn read_sequence(&self) -> Result<SequenceRead, Halt> {
+        let key = self.sequence_key()?;
+        let row = self
+            .point_read(FAMILY_SYSTEM, std::slice::from_ref(&key))?
+            .pop()
+            .ok_or(Halt::Failed("a named key unanswered"))?;
+        if row.absent {
+            return Ok(SequenceRead::default());
+        }
+        let body = unhex(&row.value).ok_or(Halt::Failed("a sequence value that is not hex"))?;
+        let s = records::decode_billing_system(&body)
+            .map_err(|_| Halt::Failed("a correction sequence body"))?;
+        sequence_of(&s, &self.tenant, &self.namespace)
+            .map(|value| SequenceRead {
+                value,
+                revision: Some(row.revision),
+            })
+            .map_err(Halt::Failed)
+    }
+
+    /// (S4.20 P5a) The index entries of seqs `(after, through]`, read by key in order; a missing one (a hole in the
+    /// index) halts. The caller bounds `through − after`.
+    pub(super) fn read_index(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> Result<Vec<(u64, CorrectionIndexEntry)>, Halt> {
+        let seqs: Vec<u64> = (after.saturating_add(1)..=through).collect();
+        let keys: Vec<Vec<u8>> = seqs
             .iter()
-            .map(|c| self.correction_write(c))
+            .map(|s| self.index_key(*s))
+            .collect::<Result<_, Halt>>()?;
+        let rows = self.point_read(FAMILY_SYSTEM, &keys)?;
+        seqs.into_iter()
+            .zip(rows)
+            .map(|(s, row)| {
+                if row.absent {
+                    return Err(Halt::Failed("a hole in the correction index"));
+                }
+                let body =
+                    unhex(&row.value).ok_or(Halt::Failed("an index value that is not hex"))?;
+                index_entry(&body, &self.tenant, &self.namespace, s)
+                    .map(|e| (s, e))
+                    .map_err(Halt::Failed)
+            })
             .collect()
     }
 
@@ -788,7 +1008,8 @@ impl NamespaceRun<'_> {
         )
     }
 
-    /// The whole SEAM-03 value of `body` under `key`, owned as the key's (the tenant, no namespace).
+    /// The whole SEAM-03 value of `body` under `key`, owned as the key's (the tenant, no namespace; (S4.20 P5a) a
+    /// system key's BillingSystem row: nobody, as the invoice routes' `write`).
     pub(super) fn write(
         key: &[u8],
         schema_id: u16,
@@ -797,7 +1018,10 @@ impl NamespaceRun<'_> {
         revision: Option<u64>,
     ) -> Result<RecordWrite, Halt> {
         let (h, _) = validate_key(key).map_err(|_| Halt::Failed("a key the registry refuses"))?;
-        let tenant = h.tenant.ok_or(Halt::Failed("a key without its tenant"))?;
+        let tenant = match h.admin_scope {
+            Some(AdminScope::System) => [0; 16],
+            _ => h.tenant.ok_or(Halt::Failed("a key without its tenant"))?,
+        };
         let value = encode_value(
             &h,
             &ValueHeader {
@@ -1359,9 +1583,8 @@ impl NamespaceRun<'_> {
                 }
                 let id = corr_ids.remove(0);
                 let c = self.intake_correction(id, r, key, batch, part)?;
-                for w in self.correction_inserts(&[c])? {
-                    g.push(w);
-                }
+                // (S4.20 P5a) written at its commit through the ONE writer, with its index row and the sequence move
+                g.push_correction(c);
                 g.corrected.insert(r.interval_start_ms);
             }
             let body = records::encode_usage_batch(&b)
@@ -1428,7 +1651,7 @@ impl NamespaceRun<'_> {
         let mut commits: Vec<Group> = Vec::new();
         let mut open = Group::default();
         for g in groups {
-            if g.writes.is_empty() && g.ack.is_none() {
+            if g.writes.is_empty() && g.ack.is_none() && g.corrections.is_empty() {
                 continue;
             }
             let fits = |into: &Group, g: &Group| {
@@ -1444,8 +1667,15 @@ impl NamespaceRun<'_> {
                     .collect::<BTreeSet<_>>()
                     .len();
                 let rows = keys.len() + intervals;
-                into.writes.len() + g.writes.len() + rows <= MAX_COMMIT_WRITES
-                    && into.bytes + g.bytes + rows * USAGE_WRITE_BYTES <= COMMIT_BYTES
+                // (S4.20 P5a) and two rows per correction with one sequence move
+                let n = into.corrections.len() + g.corrections.len();
+                let (seq_writes, seq_bytes) = if n == 0 {
+                    (0, 0)
+                } else {
+                    (2 * n + 1, SEQUENCE_WRITE_BYTES)
+                };
+                into.writes.len() + g.writes.len() + rows + seq_writes <= MAX_COMMIT_WRITES
+                    && into.bytes + g.bytes + rows * USAGE_WRITE_BYTES + seq_bytes <= COMMIT_BYTES
             };
             if !fits(&Group::default(), &g) {
                 return Err(Halt::Failed("one cursor's records exceed one commit"));
@@ -1456,6 +1686,7 @@ impl NamespaceRun<'_> {
             open.bytes = open.bytes.saturating_add(g.bytes);
             open.writes.extend(g.writes);
             open.corrected.extend(g.corrected);
+            open.corrections.extend(g.corrections);
             for (k, (q, l)) in g.usage {
                 add_usage(&mut open.usage, k, q, l)?;
             }
@@ -1463,7 +1694,7 @@ impl NamespaceRun<'_> {
                 open.ack = g.ack;
             }
         }
-        if !open.writes.is_empty() || open.ack.is_some() {
+        if !open.writes.is_empty() || open.ack.is_some() || !open.corrections.is_empty() {
             commits.push(open);
         }
         for c in commits {
@@ -1476,7 +1707,21 @@ impl NamespaceRun<'_> {
     /// One commit: its IntervalUsage and IntervalStatus rows read by key, then the transaction. `unqualified` is the
     /// plan's `evidence_unqualified` per interval.
     fn commit(&self, c: Group, unqualified: &BTreeMap<u64, bool>) -> Result<(), Halt> {
+        let extra = c.correction_writes();
         let mut writes = c.writes;
+        // SEAM-25 INV-BIL-32: (S4.20 P5a, XO G1/G2) the commit's corrections through the ONE writer, with their index
+        // rows and the sequence move from the value read now: a concurrent accept or tick that moved it since makes
+        // this commit lose its compare-and-set (MD_CONFLICT), nothing applied, and the next tick re-plans
+        if !c.corrections.is_empty() {
+            let seq = self.read_sequence()?;
+            let rows = self.correction_inserts(&c.corrections, seq)?;
+            if rows.len() != extra {
+                return Err(Halt::Failed(
+                    "the writer's rows and the plan's count disagree",
+                ));
+            }
+            writes.extend(rows);
+        }
         let keys: Vec<(UsageKey, Vec<u8>)> = c
             .usage
             .keys()

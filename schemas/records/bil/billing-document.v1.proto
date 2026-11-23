@@ -70,9 +70,9 @@ message ReconciliationBody {
   uint32 buckets_compared = 3;               // buckets compared (the ledger's and the counters' together)
   repeated ProposedCorrection proposals = 4; // at most 64; none: no discrepancy
   int64 created_at_ms = 5;                   // storage's trusted time of the creating read, Unix ms
-  uint64 corrections_folded = 6;             // (S4.20 P5a) the namespace's UsageCorrection rows create read and folded
-  bytes corrections_digest = 7;              // (S4.20 P5a) SHA-256 of those rows' (interval_start_ms, correction_id) in
-                                             // key order, 32 bytes; empty only in a P4b2 body (its accept is refused)
+  uint64 corrections_seq = 6;                // (S4.20 P5a) the namespace's correction sequence (BillingSystem kind 1
+                                             // `tenant ‖ "INV-UC" ‖ namespace`, 0 if absent) the create read; the accept
+                                             // compare-and-sets that counter from exactly this value (0 in a P4b2 body)
 }
 
 message ProposedCorrection {

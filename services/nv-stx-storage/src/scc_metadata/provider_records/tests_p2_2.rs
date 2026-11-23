@@ -97,6 +97,7 @@ fn carry_body(namespace: &NamespaceId) -> Vec<u8> {
         principal_kind: nv_stx_billing::ledger::PRINCIPAL_KIND_ANONYMOUS,
         through_interval_start_ms: 0,
         namespace_id: namespace.as_bytes().to_vec(),
+        corrections_seq: 0,
     })
     .unwrap()
 }

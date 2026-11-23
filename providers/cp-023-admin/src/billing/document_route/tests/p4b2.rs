@@ -409,6 +409,7 @@ fn put_carry(s: &Stand, bucket: u8, meter_id: &str, level: i64) {
             principal_kind: PRINCIPAL_KIND_ANONYMOUS,
             through_interval_start_ms: u64::try_from(P0).unwrap(),
             namespace_id: NS3.to_vec(),
+            corrections_seq: 0,
         })
         .unwrap(),
     );
@@ -482,6 +483,8 @@ fn accept_req(fp: u8, id: [u8; 16], if_match: u64) -> DispatchRequest {
 /// discrepancy").
 #[test]
 fn s420p4b2_allow_a_reconciliation_proposes_the_adm_delta_and_accept_writes_exactly_those_rows() {
+    // (S4.20 P5a) the accept past its interim refusal (the test seam; the refusal itself: p5a's interim test)
+    let _accept = reconcile_route::test_seam::AcceptOn::new();
     let s = Stand::default();
     *s.read_time.lock().unwrap() = Some(rt(NOW));
     seed_production(&s, false);
@@ -579,7 +582,12 @@ fn s420p4b2_allow_a_reconciliation_proposes_the_adm_delta_and_accept_writes_exac
         rows.iter()
             .all(|c| c.interval_start_ms == u64::try_from(P0).unwrap())
     );
-    assert_eq!(w[0].writes.len(), 3, "two corrections and the marker");
+    // (S4.20 P5a, XO G1/G2) each correction's index row and the sequence's one move ride the same commit
+    assert_eq!(
+        w[0].writes.len(),
+        6,
+        "two corrections, their index rows, the sequence and the marker"
+    );
     let get = DispatchRequest {
         path_params: vec![PathParam {
             name: reconcile_route::PARAM_RECONCILIATION_ID.to_owned(),
@@ -621,6 +629,8 @@ fn s420p4b2_allow_a_reconciliation_proposes_the_adm_delta_and_accept_writes_exac
 /// than the 16 corrections one accept may write: `ERR_LIMIT_EXCEEDED`, nothing written, no correction committed.
 #[test]
 fn s420p4b2_deny_an_accept_of_more_than_16_corrections_writes_nothing() {
+    // (S4.20 P5a) past the interim refusal, so the 16-correction limit is what refuses
+    let _accept = reconcile_route::test_seam::AcceptOn::new();
     let s = Stand::default();
     *s.read_time.lock().unwrap() = Some(rt(NOW));
     seed_production(&s, false);

@@ -976,6 +976,7 @@ impl Run<'_> {
             key: self.counter_prefix(),
             last_number: counter.last(),
             tenant_id: self.tenant.to_vec(),
+            correction: None,
         })
         .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         let (_, key) = self.counter_key()?;

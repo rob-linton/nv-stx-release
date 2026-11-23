@@ -701,3 +701,45 @@ fn s420p4b2_deny_any_principal_but_a_super_admin_on_every_row() {
         }
     }
 }
+
+/// (S4.20 P5a, nv-stx6's LOW on #4107) The relay's per-commit exception is keyed on the accept route's lend row, not on
+/// the UsageCorrectionId kind. ALLOW: the accept's row lets all sixteen ride one commit. DENY: a row lending the same
+/// kind (0x009C) that is not the accept's (another count, family or key component), and every other route's row, let
+/// one per commit.
+#[test]
+fn s420p5a_the_per_commit_exception_is_the_accept_rows_not_the_kinds() {
+    use super::super::super::per_commit;
+    let accept = ROUTE_LEND
+        .iter()
+        .find(|(op, _)| *op == OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT)
+        .unwrap()
+        .1;
+    assert_eq!(accept.kind, CORRECTION_KIND);
+    assert_eq!(per_commit(&accept), ACCEPT_LEND);
+    for (other, what) in [
+        (provider_tick::Lend { count: 4, ..accept }, "another count"),
+        (
+            provider_tick::Lend {
+                family: 0x1E,
+                ..accept
+            },
+            "another family",
+        ),
+        (
+            provider_tick::Lend {
+                component: "doc_id",
+                ..accept
+            },
+            "another component",
+        ),
+    ] {
+        assert_eq!(other.kind, CORRECTION_KIND, "{what}: the same kind");
+        assert_eq!(per_commit(&other), 1, "{what}");
+    }
+    for (op, row) in ROUTE_LEND
+        .iter()
+        .filter(|(op, _)| *op != OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT)
+    {
+        assert_eq!(per_commit(row), 1, "{op}");
+    }
+}

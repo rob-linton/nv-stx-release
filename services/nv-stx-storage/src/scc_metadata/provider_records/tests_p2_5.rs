@@ -12,7 +12,10 @@
 //!   concealed; a stored row whose value names another key never released.
 
 use nv_stx_billing::records::{
-    CURSOR_KIND_PRODUCER, USAGE_CORRECTION_SCHEMA_ID, UsageCorrection, encode_usage_correction,
+    BILLING_SYSTEM_KIND_CORRECTION_INDEX, BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+    BILLING_SYSTEM_SCHEMA_ID, BillingSystem, CURSOR_KIND_PRODUCER, CorrectionIndexEntry,
+    USAGE_CORRECTION_SCHEMA_ID, UsageCorrection, correction_index_key, correction_sequence_key,
+    decode_usage_correction, encode_billing_system, encode_usage_correction,
 };
 use nv_stx_metadata::records::provider_owned::{ProviderOwnedBody, ProviderOwnedKey};
 use nv_stx_mgmt_api::provider_records::{RecordsReadAnswer, hex};
@@ -32,7 +35,7 @@ fn header_len() -> usize {
 }
 
 /// A UsageCorrection key of `scope` at `interval` with correction ID `[id; 16]`.
-fn uc_key(scope: NamespaceScope, interval: u64, id: u8) -> Vec<u8> {
+pub(super) fn uc_key(scope: NamespaceScope, interval: u64, id: u8) -> Vec<u8> {
     let mut k = KeyBuf::administrative(AdminScope::Tenant(*scope.tenant.as_bytes()), 0x1B).unwrap();
     k.id(scope.namespace.as_bytes()).unwrap().u64(interval);
     k.id(&[id; 16]).unwrap();
@@ -40,7 +43,7 @@ fn uc_key(scope: NamespaceScope, interval: u64, id: u8) -> Vec<u8> {
 }
 
 /// A correction body naming `namespace`, `interval` and `[id; 16]`.
-fn uc_body(namespace: &NamespaceId, interval: u64, id: u8) -> Vec<u8> {
+pub(super) fn uc_body(namespace: &NamespaceId, interval: u64, id: u8) -> Vec<u8> {
     encode_usage_correction(&UsageCorrection {
         namespace_id: namespace.as_bytes().to_vec(),
         interval_start_ms: interval,
@@ -104,6 +107,100 @@ fn commit(d: &Deps, writes: Vec<serde_json::Value>) -> DispatchResponse {
     )
 }
 
+/// (S4.20 P5a, XO G1) `scope`'s correction sequence key: BillingSystem `0x1F` kind 1 `tenant ‖ "INV-UC" ‖ namespace`,
+/// SYSTEM scope.
+pub(super) fn seq_key(scope: NamespaceScope) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
+    k.u8(1).esc(&correction_sequence_key(
+        scope.tenant.as_bytes(),
+        scope.namespace.as_bytes(),
+    ));
+    k.finish().unwrap()
+}
+
+/// (S4.20 P5a, XO G1) `scope`'s sequence counter body at `n`.
+pub(super) fn seq_body(scope: NamespaceScope, n: u64) -> Vec<u8> {
+    encode_billing_system(&BillingSystem {
+        kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+        key: correction_sequence_key(scope.tenant.as_bytes(), scope.namespace.as_bytes()),
+        last_number: n,
+        tenant_id: scope.tenant.as_bytes().to_vec(),
+        correction: None,
+    })
+    .unwrap()
+}
+
+/// (S4.20 P5a, XO G1) The move of `scope`'s sequence to `to`: an insert (`rev` none) or a compare-and-set at `rev`.
+pub(super) fn seq_write(scope: NamespaceScope, to: u64, rev: Option<u64>) -> serde_json::Value {
+    let k = seq_key(scope);
+    write(
+        0x1F,
+        &k,
+        &super::p3::val(&k, BILLING_SYSTEM_SCHEMA_ID, &seq_body(scope, to)),
+        if rev.is_some() { "replace" } else { "insert" },
+        rev,
+    )
+}
+
+/// (S4.20 P5a, XO G2) `scope`'s correction index key at `seq`: BillingSystem `0x1F` kind 2 `tenant ‖ namespace ‖ seq`.
+pub(super) fn index_key(scope: NamespaceScope, seq: u64) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
+    k.u8(2).esc(&correction_index_key(
+        scope.tenant.as_bytes(),
+        scope.namespace.as_bytes(),
+        seq,
+    ));
+    k.finish().unwrap()
+}
+
+/// (S4.20 P5a, XO G2) The index row body of `scope` at `seq` naming `entry`.
+pub(super) fn index_body(scope: NamespaceScope, seq: u64, entry: CorrectionIndexEntry) -> Vec<u8> {
+    encode_billing_system(&BillingSystem {
+        kind: BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+        key: correction_index_key(scope.tenant.as_bytes(), scope.namespace.as_bytes(), seq),
+        last_number: seq,
+        tenant_id: scope.tenant.as_bytes().to_vec(),
+        correction: Some(entry),
+    })
+    .unwrap()
+}
+
+/// (S4.20 P5a, XO G2) The insert of `scope`'s index row at `seq` naming the correction encoded in `correction`.
+pub(super) fn index_write(scope: NamespaceScope, seq: u64, correction: &[u8]) -> serde_json::Value {
+    let entry = CorrectionIndexEntry::of(&decode_usage_correction(correction).unwrap());
+    let k = index_key(scope, seq);
+    write(
+        0x1F,
+        &k,
+        &super::p3::val(&k, BILLING_SYSTEM_SCHEMA_ID, &index_body(scope, seq, entry)),
+        "insert",
+        None,
+    )
+}
+
+/// (S4.20 P5a, XO G1/G2) The writes of `scope`'s correction inserts `(key, body)`: each insert, its index row at the
+/// seqs (to − n, to], and the sequence's move to `to` (an insert at n when `rev` is none, else a CAS at `rev`).
+pub(super) fn sequenced(
+    scope: NamespaceScope,
+    corrections: &[(Vec<u8>, Vec<u8>)],
+    to: u64,
+    rev: Option<u64>,
+) -> Vec<serde_json::Value> {
+    let n = u64::try_from(corrections.len()).unwrap();
+    let mut w = Vec::new();
+    for (i, (k, body)) in corrections.iter().enumerate() {
+        let v = value(k, USAGE_CORRECTION_SCHEMA_ID, body);
+        w.push(write(0x1B, k, &v, "insert", None));
+        w.push(index_write(
+            scope,
+            to - n + 1 + u64::try_from(i).unwrap(),
+            body,
+        ));
+    }
+    w.push(seq_write(scope, to, rev));
+    w
+}
+
 /// Seeds `key` with `body` at `revision`, as a committed row.
 fn seed(d: &Deps, key: &[u8], body: Vec<u8>, revision: u64) {
     d.put_row(
@@ -115,14 +212,14 @@ fn seed(d: &Deps, key: &[u8], body: Vec<u8>, revision: u64) {
 
 // ---- records.commit --------------------------------------------------------------------------------------------------
 
-/// ALLOW (nv-stx5's Q4 (1), (2)): an insert-if-absent whose value names its whole key is written.
+/// ALLOW (nv-stx5's Q4 (1), (2)): an insert-if-absent whose value names its whole key is written, (S4.20 P5a) with
+/// its index row and the sequence's move (XO G1/G2).
 #[test]
 fn s420_p2_5_allow_a_correction_insert() {
     let d = Deps::new();
     let k = uc_key(ns(), INTERVAL, 1);
     let body = uc_body(&ns().namespace, INTERVAL, 1);
-    let v = value(&k, USAGE_CORRECTION_SCHEMA_ID, &body);
-    let r = commit(&d, vec![write(0x1B, &k, &v, "insert", None)]);
+    let r = commit(&d, sequenced(ns(), &[(k.clone(), body.clone())], 1, None));
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(d.raw(&k), Some((body, 1)));
 }
@@ -134,17 +231,20 @@ fn s420_p2_5_deny_a_second_insert_a_replace_and_a_delete() {
     let d = Deps::new();
     let k = uc_key(ns(), INTERVAL, 1);
     let first = uc_body(&ns().namespace, INTERVAL, 1);
-    let v = value(&k, USAGE_CORRECTION_SCHEMA_ID, &first);
     assert_eq!(
-        commit(&d, vec![write(0x1B, &k, &v, "insert", None)]).status,
+        commit(&d, sequenced(ns(), &[(k.clone(), first.clone())], 1, None)).status,
         200
     );
-    // the same key again, with another delta: refused, never overwritten
+    // the same key again, with another delta: refused, never overwritten ((S4.20 P5a) with a well-formed sequence move
+    // from the stored counter, so the store's insert-if-absent is what refuses it)
     let mut other = nv_stx_billing::records::decode_usage_correction(&first).unwrap();
     other.quantity = "9".into();
     let other = encode_usage_correction(&other).unwrap();
     let v2 = value(&k, USAGE_CORRECTION_SCHEMA_ID, &other);
-    let r = commit(&d, vec![write(0x1B, &k, &v2, "insert", None)]);
+    let r = commit(
+        &d,
+        sequenced(ns(), &[(k.clone(), other.clone())], 2, Some(1)),
+    );
     assert_eq!(detail_code(&r), "MD_CONFLICT", "a second insert");
     for (kind, rev) in [
         ("replace", Some(1)),
@@ -166,22 +266,25 @@ fn s420_p2_5_deny_a_second_insert_a_replace_and_a_delete() {
 fn s420_p2_5_deny_a_correction_off_its_key_or_namespace() {
     let d = Deps::new();
     let k = uc_key(ns(), INTERVAL, 1);
+    // (S4.20 P5a) each with its index row and sequence move, so the key/value link is the only defect
     for (why, body) in [
         ("namespace", uc_body(&other_ns().namespace, INTERVAL, 1)),
         ("interval", uc_body(&ns().namespace, INTERVAL * 2, 1)),
         ("correction id", uc_body(&ns().namespace, INTERVAL, 2)),
     ] {
-        let v = value(&k, USAGE_CORRECTION_SCHEMA_ID, &body);
-        let r = commit(&d, vec![write(0x1B, &k, &v, "insert", None)]);
+        let r = commit(&d, sequenced(ns(), &[(k.clone(), body)], 1, None));
         assert_eq!(detail_code(&r), "MD_OWNERSHIP_MISMATCH", "another {why}");
     }
     let foreign = uc_key(other_ns(), INTERVAL, 1);
-    let fv = value(
-        &foreign,
-        USAGE_CORRECTION_SCHEMA_ID,
-        &uc_body(&other_ns().namespace, INTERVAL, 1),
+    let r = commit(
+        &d,
+        sequenced(
+            ns(),
+            &[(foreign.clone(), uc_body(&other_ns().namespace, INTERVAL, 1))],
+            1,
+            None,
+        ),
     );
-    let r = commit(&d, vec![write(0x1B, &foreign, &fv, "insert", None)]);
     assert_eq!(
         detail_code(&r),
         "MD_SCOPE_VIOLATION",
@@ -189,13 +292,17 @@ fn s420_p2_5_deny_a_correction_off_its_key_or_namespace() {
     );
     assert_eq!(d.counts().2, 0);
     assert_eq!((d.raw(&k), d.raw(&foreign)), (None, None));
-    let v = value(
-        &k,
-        USAGE_CORRECTION_SCHEMA_ID,
-        &uc_body(&ns().namespace, INTERVAL, 1),
-    );
     assert_eq!(
-        commit(&d, vec![write(0x1B, &k, &v, "insert", None)]).status,
+        commit(
+            &d,
+            sequenced(
+                ns(),
+                &[(k.clone(), uc_body(&ns().namespace, INTERVAL, 1))],
+                1,
+                None
+            )
+        )
+        .status,
         200
     );
 }

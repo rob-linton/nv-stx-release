@@ -208,6 +208,7 @@ pub(super) fn ctr_body(prefix: &[u8], n: u64) -> Vec<u8> {
         key: prefix.to_vec(),
         last_number: n,
         tenant_id: prefix[..16].to_vec(),
+        correction: None,
     })
     .unwrap()
 }
