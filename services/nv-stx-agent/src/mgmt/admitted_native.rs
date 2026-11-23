@@ -130,9 +130,10 @@ impl NativeAdmission {
                      pinned native dependencies cannot be read"
                 ));
             }
+            // the XO's wording (23 Nov), findable by grep: the release and "no kept manifest: EC provider not pinned"
             tracing::warn!(release = %release,
-                "ec provider: the storage release was never staged (adopted): it has no manifest to pin a native \
-                 dependency; none is rendered");
+                "ec provider: storage release {release}: no kept manifest: EC provider not pinned (never staged, \
+                 adopted)");
             return Ok(out);
         };
         let Some(dep) = deps.iter().find(|d| {
