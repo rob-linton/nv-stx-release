@@ -140,7 +140,7 @@ pub(crate) fn cluster_pieces(
     me: NodeId,
     allocation_of: &dyn Fn(&NodeId, &DriveId) -> Option<AllocationId>,
 ) -> Option<PiecePlan> {
-    // SEAM-11 INV-TOP-11 (S4.32 S4e): only select_layout's cross-server EC layout leaves main's path
+    // SEAM-11 INV-TOP-11: only select_layout's cross-server EC layout leaves main's path (S4.32 S4e)
     let Layout::Ec(ec) = &selected.layout else {
         return None;
     };

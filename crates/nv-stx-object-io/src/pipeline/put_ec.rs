@@ -186,7 +186,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     }
                 }
                 EcMember::Peer { node, allocation } => {
-                    // SEAM-05 INV-IO-16 (S4.32 S4e): two members never name one peer allocation (one pool); the
+                    // SEAM-05 INV-IO-16: two members never name one peer allocation (one pool, S4.32 S4e); the
                     // pools of the receipts are checked distinct again once the stripe is durable
                     let again = before.iter().any(|b| {
                         matches!(b, EcMember::Peer { node: n, allocation: a } if n == node && a == allocation)
@@ -665,7 +665,7 @@ async fn write_across(
     let mut failed: Option<NvStxError> = None;
     for (res, (i, record_id, len, crc)) in staged.into_iter().zip(expect) {
         match res {
-            // SEAM-05 INV-IO-01 (S4.32 S4e): a peer receipt counts only as this member's record, written whole and
+            // SEAM-05 INV-IO-01: a peer receipt (S4.32 S4e) counts only as this member's record, written whole and
             // byte-equal (its stored CRC-32C is the CRC of the bytes sent) by the node that answered
             Ok(d)
                 if d.receipt.record_id == record_id

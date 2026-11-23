@@ -17,6 +17,7 @@ use super::*;
 use crate::drives::DriveSet;
 
 // S4.32 S4e PRESERVE: the node-local PUT paths digested against main's (golden)
+#[cfg(test)]
 mod s4e_preserve;
 
 /// 10 MiB and 12345 bytes: one 4+2 stripe of four records of `ceil(LEN / 4)` bytes.

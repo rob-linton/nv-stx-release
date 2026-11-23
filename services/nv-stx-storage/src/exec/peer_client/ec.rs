@@ -416,8 +416,8 @@ fn stage_piece(
         let durable_us = u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX);
         match result {
             Ok(receipt) => {
-                // checked by `validate_stage_receipt` against the session's verified peer and the digest sent; its
-                // SEAM-04 form must name that peer
+                // checked by `validate_stage_receipt` against the session's verified peer and the digest sent; the
+                // decoded receipt must name that peer too
                 let Some(d) = receipt
                     .receipts
                     .first()
