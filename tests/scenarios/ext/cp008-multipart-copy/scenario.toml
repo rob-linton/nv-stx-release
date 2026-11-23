@@ -1,0 +1,159 @@
+# S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 11 of 11: multipart and COPY sources. CT-IO-50 (the CP-008 half:
+# CP-008 against multipart replacement and COPY). The set, its bed and its gaps: ../cp008-single-put/README.md. Format:
+# tests/scenarios/src/scenario/mod.rs ("Multipart steps").
+#
+# What it shows (the multipart half): a CompleteMultipartUpload writes its version's object.committed event as a
+# PutObject does (services/nv-stx-storage/src/exec/committed_feed.rs module docs), so CP-008 writes one summary for
+# the completed object at the per-version key; a second multipart upload of the same key (a replacement) gets the
+# version-2 summary. The parts are 12288 and 8192 bytes (two parts, the sizes the lk and s3 multipart scenarios use).
+#
+# NOT_AVAILABLE (scenario format, README "Gaps" H4 and H1):
+# - the COPY half: the format has no CopyObject step (`x-amz-copy-source`), so a COPY source cannot be committed;
+# - "outputs correct": each summary is checked on its status only; its `size` (20480) and `sha256` (of the parts'
+#   concatenation) cannot be compared, and the completed object's GET cannot be checked against its parts (a positive
+#   `mpu-complete` publishes other bytes than any put, so `same-as-put` never names it).
+#
+# NEEDS: as cp008-single-put, and a VERSIONED bucket (the replacement must be version 2 of the key).
+# Vars and run: as cp008-single-put.
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "cp008-multipart-copy"
+seed    = 20261203
+purpose = "A completed multipart upload, and a second one replacing it, each get one CP-008 summary at the version's key (CT-IO-50, the CP-008 multipart half; the COPY half needs a CopyObject step the format lacks)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id              = "install-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant_id}/plugin-installations"
+idempotency_key = "s39-cp008-mpu-install-{bucket_id}"
+body            = { release_digest = "{cp008_release}", allowed_hooks = ["object.committed"], automatic_bucket_activation = false }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation_id = "/installation_id" }
+
+[[step]]
+id              = "bind-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings"
+idempotency_key = "s39-cp008-mpu-bind-{bucket_id}"
+body            = { installation_id = "{installation_id}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }], output = { destination_grant = "{destination_grant}" } }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding_id = "/binding_id" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-008 binding not active or its release not installed on the node" }
+
+# 1. The first multipart upload: two parts, completed.
+[[step]]
+id   = "mpu1-create"
+op   = "mpu-create"
+key  = "scenarios/ext/cp008-multipart-copy/mpu-1"
+save = { upload1 = "UploadId" }
+
+[[step]]
+id          = "mpu1-part1"
+op          = "mpu-part"
+key         = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id   = "{upload1}"
+part_number = 1
+size        = 12288
+save        = { u1_etag1 = "ETag" }
+
+[[step]]
+id          = "mpu1-part2"
+op          = "mpu-part"
+key         = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id   = "{upload1}"
+part_number = 2
+size        = 8192
+save        = { u1_etag2 = "ETag" }
+
+[[step]]
+id        = "mpu1-complete"
+op        = "mpu-complete"
+key       = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id = "{upload1}"
+parts     = ["{u1_etag1}", "{u1_etag2}"]
+
+[[step]]
+op = "wait"
+ms = 15000
+
+# 2. ALLOW: the completed object reads and has its summary.
+[[step]]
+id     = "get-mpu1"
+op     = "get"
+key    = "scenarios/ext/cp008-multipart-copy/mpu-1"
+expect = { status = 200 }
+
+[[step]]
+id     = "get-summary-v1"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-multipart-copy/mpu-1/v1.summary.json"
+expect = { status = 200 }
+
+# 3. The replacement: a second multipart upload of the same key (version 2).
+[[step]]
+id   = "mpu2-create"
+op   = "mpu-create"
+key  = "scenarios/ext/cp008-multipart-copy/mpu-1"
+save = { upload2 = "UploadId" }
+
+[[step]]
+id          = "mpu2-part1"
+op          = "mpu-part"
+key         = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id   = "{upload2}"
+part_number = 1
+size        = 12288
+save        = { u2_etag1 = "ETag" }
+
+[[step]]
+id          = "mpu2-part2"
+op          = "mpu-part"
+key         = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id   = "{upload2}"
+part_number = 2
+size        = 8192
+save        = { u2_etag2 = "ETag" }
+
+[[step]]
+id        = "mpu2-complete"
+op        = "mpu-complete"
+key       = "scenarios/ext/cp008-multipart-copy/mpu-1"
+upload_id = "{upload2}"
+parts     = ["{u2_etag1}", "{u2_etag2}"]
+
+[[step]]
+op = "wait"
+ms = 15000
+
+# 4. ALLOW: the replacement's summary; version 1's stays.
+[[step]]
+id     = "get-summary-v2"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-multipart-copy/mpu-1/v2.summary.json"
+expect = { status = 200 }
+
+[[step]]
+id     = "get-summary-v1-after"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-multipart-copy/mpu-1/v1.summary.json"
+expect = { status = 200 }
+
+# 5. DENY: two completed uploads, two summaries: no third.
+[[step]]
+id       = "get-summary-v3"
+op       = "get"
+key      = ".nvstx-derived/cp-008/scenarios/ext/cp008-multipart-copy/mpu-1/v3.summary.json"
+expect   = { status = 404 }
+negative = { paired_positive = "get-summary-v2", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+# NOT_AVAILABLE: the COPY source half (header; scenario-format gap H4).
+
+[[step]]
+id  = "delete-mpu"
+op  = "delete"
+key = "scenarios/ext/cp008-multipart-copy/mpu-1"

@@ -1,0 +1,90 @@
+# S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 6 of 11: job failure. CT-EXT-29. The set, its bed and its gaps:
+# ../cp008-single-put/README.md. Format: tests/scenarios/src/scenario/mod.rs.
+#
+# What it shows: a CP-008 job that fails never alters the acknowledged PUT (SEAM-16 INV-EXT-24). The failure is made
+# through product APIs only: the binding is created WITHOUT `output`, so the job names no destination grant and CP-008
+# answers the author error "the job names no destination grant" (CP-008 README section 2, step 2), which the host
+# retries on SEAM-20's `ext.job` profile and then dead-letters; the storage sink also refuses any output of a job
+# whose binding names no grant before any work (services/nv-stx-storage/src/exec/derived.rs module docs,
+# "Authority"). The source PUT is answered 200 before the job runs, reads back byte-identical after the job failed,
+# and no summary exists.
+#
+# The failure itself (the job's attempts and its dead-letter) is read from storage's log, captured with the run; the
+# format has no step that reads a job's state (no /v1 job read route is used here).
+#
+# NEEDS: as cp008-single-put, but NO destination grant (the binding names none). A FRESH bucket per run.
+# Vars (--var): tenant_id, namespace_id, bucket_id, cp008_release. Run: as cp008-single-put without destination_grant.
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "cp008-job-failure"
+seed    = 20261128
+purpose = "A CP-008 job that fails (its binding names no destination grant) is retried and dead-lettered without altering the acknowledged source PUT, which reads back byte-identical, and no summary is written (CT-EXT-29)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id              = "install-cp008"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant_id}/plugin-installations"
+idempotency_key = "s39-cp008-fail-install-{bucket_id}"
+body            = { release_digest = "{cp008_release}", allowed_hooks = ["object.committed"], automatic_bucket_activation = false }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { installation_id = "/installation_id" }
+
+# 1. The binding names no `output`: every CP-008 job under it fails.
+[[step]]
+id              = "bind-cp008-no-output"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings"
+idempotency_key = "s39-cp008-fail-bind-{bucket_id}"
+body            = { installation_id = "{installation_id}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }] }
+expect          = { status = 201, json = { "/generation" = "1" } }
+save            = { binding_id = "/binding_id" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-008 binding not active or its release not installed on the node" }
+
+# 2. The PUT is acknowledged before its job runs.
+[[step]]
+id     = "put-source"
+op     = "put"
+key    = "scenarios/ext/cp008-job-failure/src-1"
+size   = 65536
+expect = { status = 200 }
+
+[[step]]
+id     = "get-source"
+op     = "get"
+key    = "scenarios/ext/cp008-job-failure/src-1"
+expect = { status = 200, body = "same-as-put" }
+
+# 3. The job's attempts fail and back off.
+[[step]]
+op = "wait"
+ms = 30000
+
+# 4. After the failure: the acknowledged source is unchanged (GET byte-identical, HEAD present).
+[[step]]
+id     = "get-source-after"
+op     = "get"
+key    = "scenarios/ext/cp008-job-failure/src-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+id     = "head-source-after"
+op     = "head"
+key    = "scenarios/ext/cp008-job-failure/src-1"
+expect = { status = 200 }
+
+# 5. The failed job wrote no summary.
+[[step]]
+id     = "get-summary"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-job-failure/src-1/v1.summary.json"
+expect = { status = 404 }
+
+[[step]]
+id  = "delete-source"
+op  = "delete"
+key = "scenarios/ext/cp008-job-failure/src-1"
