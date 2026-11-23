@@ -7899,7 +7899,7 @@ mod tests {
             }
         }
 
-        /// (S4.10 P2 (b); purpose 62, nv-stx7's condition M2) ALLOW: CP-019's dispatch on an admitted storage instance
+        /// (S4.10 P2 (b); purpose 62, nv-stx7's condition M2) ALLOW: CP-023's dispatch on an admitted storage instance
         /// mints the issue grant of the path's tenant and user, and its scope is an ISSUE scope (purpose 62) of the
         /// dispatch's actor, never a redeem scope. DENY: another origin, an lb instance, a stale admission, a spent
         /// deadline.

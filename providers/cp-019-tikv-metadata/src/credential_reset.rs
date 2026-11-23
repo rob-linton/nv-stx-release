@@ -21,6 +21,11 @@
 //!   commit: condition (a1)); a reset sets the new verifier on the `0x25` row by compare-and-set and bumps its
 //!   generation. Both move the `0x27` row Outstanding -> Consumed by compare-and-set at the revision read (single use),
 //!   in the same transaction.
+//! - **One live reset per target** (P2 (b), the XO's MED2 fix). An issue moves every other Outstanding `0x27` row of
+//!   the same target (read over its tenant's `0x27` prefix, [`ScopedRange::issue_tenant_resets`]) to Superseded by
+//!   compare-and-set at the revision read, in its own transaction, so an earlier token (a first credential's included,
+//!   which is keyed by its own fresh credential) is refused at redeem like a consumed one. A reset of the same
+//!   credential is replaced in place, as before.
 //! - **Serialisation** (review HIGH). Both calls lock the target's Principal `0x04` row first; the redeem's "no
 //!   credential yet" check then reads the target's `0x25` prefix at that lock's timestamp
 //!   (`GuardedTxn::reset_target_credentials_locked`), so of two first-credential redeems for one target under
@@ -49,7 +54,7 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::credential_reset::{
-    CredentialReset, MAX_RESET_TTL_MS, RESET_CONSUMED, RESET_OUTSTANDING,
+    CredentialReset, MAX_RESET_TTL_MS, RESET_CONSUMED, RESET_OUTSTANDING, RESET_SUPERSEDED,
 };
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::local_account::{
@@ -505,6 +510,8 @@ async fn stage_issue<T: GuardedTxn>(
         return Ok(Err(IssueRefusal::Principal));
     }
     let prior = got.map(|v| v.revision);
+    // (the XO's MED2 fix) one live reset per target: every other Outstanding reset of it is superseded here
+    supersede_earlier(txn, tenant, target, credential, commit).await?;
     let body = CredentialReset {
         credential_id: credential.as_bytes().to_vec(),
         target_principal_id: target.as_bytes().to_vec(),
@@ -523,6 +530,54 @@ async fn stage_issue<T: GuardedTxn>(
     };
     txn.put_if_revision(&key, &body, prior)?;
     Ok(Ok(credential))
+}
+
+/// The rows of the tenant's `0x27` prefix one page of [`supersede_earlier`] reads.
+const RESET_PAGE: u32 = 64;
+
+/// (P2 (b), the XO's MED2 fix) Moves every Outstanding `0x27` reset of `target` under `tenant` other than the one of
+/// `keep` (the issue's own, replaced in place by the caller) to Superseded, naming `commit`, each by compare-and-set at
+/// the revision read: a concurrent redeem or issue of one of them conflicts the commit. Rows of other principals are
+/// read (the tenant's prefix is the only index) and never written; the gate refuses a write of one.
+///
+/// # Errors
+/// The scan's (a row that fails its checks included: never skipped, so no live reset is missed) and the store's.
+async fn supersede_earlier<T: GuardedTxn>(
+    txn: &mut T,
+    tenant: TenantId,
+    target: PrincipalId,
+    keep: CredentialId,
+    commit: CommitId,
+) -> Result<(), MdError> {
+    let mut after: Option<CredentialResetKey> = None;
+    loop {
+        let range = match after {
+            None => ScopedRange::<CredentialReset>::issue_tenant_resets(),
+            Some(k) => ScopedRange::<CredentialReset>::issue_tenant_resets().after(k),
+        };
+        let rows = txn.scan(&range, RESET_PAGE).await?;
+        for (k, v) in &rows {
+            let r = &v.record;
+            let live_earlier = k.credential != keep
+                && r.state == RESET_OUTSTANDING
+                && r.target_principal_id.as_slice() == target.as_bytes()
+                && r.home_tenant_id.as_slice() == tenant.as_bytes();
+            if !live_earlier {
+                continue;
+            }
+            let superseded = CredentialReset {
+                state: RESET_SUPERSEDED,
+                consumed_commit_id: commit.as_bytes().to_vec(),
+                ..r.clone()
+            };
+            txn.put_if_revision(k, &superseded, Some(v.revision))?;
+        }
+        let full = u32::try_from(rows.len()).is_ok_and(|n| n >= RESET_PAGE);
+        match rows.last() {
+            Some((k, _)) if full => after = Some(*k),
+            _ => return Ok(()),
+        }
+    }
 }
 
 /// Redeems one reset for the scope's target, setting its password to `req.verifier` (module docs).

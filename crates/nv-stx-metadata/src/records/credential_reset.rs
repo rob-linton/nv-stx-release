@@ -23,6 +23,9 @@ pub const CREDENTIAL_RESET_SCHEMA_VERSION: u16 = 1;
 pub const RESET_OUTSTANDING: u32 = 1;
 /// `state` Consumed: redeemed once; never redeemable again.
 pub const RESET_CONSUMED: u32 = 2;
+/// `state` Superseded (S4.10 P2 (b), the XO's MED2 fix; a compatible new value, v1 unchanged): a later issue for the
+/// same target replaced it in its own transaction; never redeemable again.
+pub const RESET_SUPERSEDED: u32 = 3;
 /// The longest lifetime of a reset (SEAM-14 §3.4: default 1 h, max 24 h).
 pub const MAX_RESET_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// The longest login name (SEAM-14 §3.3 grammar: 1-64 bytes).
@@ -62,13 +65,13 @@ pub struct CredentialReset {
     /// Empty: reset the existing credential; else the first credential's canonical login name (1-64 bytes).
     #[prost(string, tag = "10")]
     pub login_name: String,
-    /// [`RESET_OUTSTANDING`] or [`RESET_CONSUMED`].
+    /// [`RESET_OUTSTANDING`], [`RESET_CONSUMED`] or [`RESET_SUPERSEDED`].
     #[prost(uint32, tag = "11")]
     pub state: u32,
     /// 16 B CommitId, non-zero: the issuing transaction's.
     #[prost(bytes = "vec", tag = "12")]
     pub commit_id: Vec<u8>,
-    /// Consumed: the redeeming transaction's 16 B CommitId; Outstanding: empty.
+    /// Consumed: the redeeming transaction's 16 B CommitId; Superseded: the superseding issue's; Outstanding: empty.
     #[prost(bytes = "vec", tag = "13")]
     pub consumed_commit_id: Vec<u8>,
 }
@@ -123,7 +126,7 @@ impl Body for CredentialReset {
         }
         match self.state {
             RESET_OUTSTANDING if self.consumed_commit_id.is_empty() => Ok(()),
-            RESET_CONSUMED => id(
+            RESET_CONSUMED | RESET_SUPERSEDED => id(
                 &self.consumed_commit_id,
                 "credential reset consumed_commit_id is malformed",
             ),
@@ -180,18 +183,24 @@ mod tests {
             |m: &mut CredentialReset| m.secret_hash = vec![1; 31],
             |m: &mut CredentialReset| m.single_use = false,
             |m: &mut CredentialReset| m.login_name = "a".repeat(65),
-            |m: &mut CredentialReset| m.state = 3,
+            |m: &mut CredentialReset| m.state = 0,
+            |m: &mut CredentialReset| m.state = 4,
             |m: &mut CredentialReset| m.consumed_commit_id = vec![0xC1; 16],
             |m: &mut CredentialReset| m.state = RESET_CONSUMED,
+            |m: &mut CredentialReset| m.state = RESET_SUPERSEDED,
         ] {
             let mut m = reset();
             f(&mut m);
             assert!(encode_body(&m).is_err());
         }
-        let mut consumed = reset();
-        consumed.state = RESET_CONSUMED;
-        consumed.consumed_commit_id = vec![0xC1; 16];
-        assert!(encode_body(&consumed).is_ok());
+        // (P2 (b)) Consumed and Superseded each name the transaction that ended the reset
+        for state in [RESET_CONSUMED, RESET_SUPERSEDED] {
+            let mut ended = reset();
+            ended.state = state;
+            ended.consumed_commit_id = vec![0xC1; 16];
+            let bytes = encode_body(&ended).unwrap();
+            assert_eq!(decode_body::<CredentialReset>(&bytes).unwrap(), ended);
+        }
         // R4: an unknown field (14, varint 1) appended to a valid body is refused, never stripped
         let mut extra = encode_body(&reset()).unwrap();
         extra.extend_from_slice(&[0x70, 0x01]);

@@ -50,7 +50,7 @@ pub(crate) const OP_CREDENTIAL_RESET_ISSUE: &str = "metadata.tenant_user.credent
 /// The route's registry operation (SEAM-17), recorded in the AdminIdempotency record and the audit details.
 const OPERATION: &str = "tenants.users.credential_resets.create";
 /// The route's registry `audit_code` (the T2 event's `action`).
-pub(super) const ACTION: u32 = 166;
+pub(super) const ACTION: u32 = 173;
 /// The longest lifetime, seconds (SEAM-14 §3.4: 24 h).
 const MAX_TTL_SECONDS: u32 = 86_400;
 
@@ -116,7 +116,7 @@ pub(super) fn issue_input(request: &DispatchRequest) -> Result<IssueInput, Error
 }
 
 /// Everything of the issue's `auz.credential_reset.issued` event but what only the transaction knows (kind
-/// `0x0001000A`, T2 in the System administrative stream).
+/// `0x0001000B`, T2 in the System administrative stream).
 pub(super) struct ResetEvent {
     pub(super) event_id: [u8; 16],
     pub(super) node: [u8; 16],

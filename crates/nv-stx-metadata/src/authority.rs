@@ -7279,6 +7279,33 @@ impl RecordKey for CredentialResetKey {
     }
 }
 
+impl ScanKey for CredentialResetKey {
+    const FAMILY: u8 = FAMILY_CREDENTIAL_RESET;
+    /// A `0x27` key's home is its header's, which only [`Self::decode_under`] can prove against the scope.
+    fn decode_tail(_: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Err(MdCodecError::KeyMalformed("a credential reset key's home is its header's").into())
+    }
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        // SEAM-03 INV-MD-02: (S4.10 P2 (b)) a scanned reset key is under the scope's own tenant's 0x27 header only
+        let Some((home, _)) = reset_target(scope).filter(|(t, _)| {
+            h.admin_scope == Some(crate::key::AdminScope::Tenant(*t.as_bytes()))
+                && h.domain == DomainClass::Administrative
+                && h.family == FAMILY_CREDENTIAL_RESET
+                && h.record_family == FAMILY_CREDENTIAL_RESET
+        }) else {
+            return Err(MdCodecError::KeyMalformed(
+                "scanned key outside the reset tenant's 0x27 header",
+            )
+            .into());
+        };
+        let credential = CredentialId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("credential_id is not a CredentialId"))?;
+        r.finish()?;
+        Ok(Self { home, credential })
+    }
+}
+
 impl Record for crate::records::credential_reset::CredentialReset {
     const DOMAIN: DomainClass = DomainClass::Administrative;
     const FAMILY: u8 = FAMILY_CREDENTIAL_RESET;
@@ -10143,6 +10170,9 @@ pub struct ScopedRange<R: Record> {
     /// (S4.10 P2 (a)) A CredentialReset scope's one range: its target's LocalCredential `0x25` prefix
     /// ([`ScopedRange::reset_target_credentials`]).
     reset_credentials: bool,
+    /// (S4.10 P2 (b), the XO's MED2 fix) A CredentialResetIssue scope's one reset range: its own tenant's
+    /// CredentialReset `0x27` prefix ([`ScopedRange::issue_tenant_resets`]).
+    issue_resets: bool,
     _record: core::marker::PhantomData<fn() -> R>,
 }
 
@@ -10154,6 +10184,19 @@ impl ScopedRange<crate::records::local_account::LocalCredentialBody> {
     pub fn reset_target_credentials() -> Self {
         Self {
             reset_credentials: true,
+            ..Self::family()
+        }
+    }
+}
+
+impl ScopedRange<crate::records::credential_reset::CredentialReset> {
+    /// (S4.10 P2 (b), the XO's MED2 fix) The CredentialReset `0x27` rows of a `CredentialResetIssue` scope's tenant,
+    /// `01 20 01 ‖ tenant ‖ 27 ‖ …`, so an issue finds and supersedes its target's earlier Outstanding resets: the
+    /// tenant is the scope's own, never a caller's; a resume point inside that prefix pages it ([`Self::bounds`]).
+    #[must_use]
+    pub fn issue_tenant_resets() -> Self {
+        Self {
+            issue_resets: true,
             ..Self::family()
         }
     }
@@ -10269,6 +10312,7 @@ impl<R: Record> ScopedRange<R> {
             after: None,
             tenant_budgets: false,
             reset_credentials: false,
+            issue_resets: false,
             _record: core::marker::PhantomData,
         }
     }
@@ -10334,6 +10378,42 @@ impl<R: Record> ScopedRange<R> {
             k.id(p.as_bytes())?;
             let start = k.as_bytes().to_vec();
             let end = crate::key::strinc(&start)?;
+            return Ok(crate::key::KeyRange { start, end });
+        }
+        // SEAM-03 INV-MD-07: (S4.10 P2 (b), the XO's MED2 fix) a CredentialResetIssue scope's one reset range, its own
+        // tenant's 0x27 prefix, built from the scope alone, paged by a resume key inside it; any other scope or a lead
+        // is refused
+        if self.issue_resets {
+            let Some((t, _)) = reset_target(scope).filter(|_| {
+                scope.purpose == ScopePurpose::CredentialResetIssue
+                    && R::FAMILY == FAMILY_CREDENTIAL_RESET
+                    && self.lead.is_none()
+                    && self.lead_byte.is_none()
+            }) else {
+                return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+            };
+            let prefix = KeyBuf::administrative(
+                crate::key::AdminScope::Tenant(*t.as_bytes()),
+                FAMILY_CREDENTIAL_RESET,
+            )?
+            .as_bytes()
+            .to_vec();
+            let end = crate::key::strinc(&prefix)?;
+            let start = match &self.after {
+                None => prefix,
+                Some(k) => {
+                    let mut s = k.encode(scope)?;
+                    if !s.starts_with(&prefix) {
+                        return Err(MdCodecError::KeyMalformed(
+                            "scan resume key outside its range",
+                        )
+                        .into());
+                    }
+                    // the least key above `s`: `s` itself is the previous page's last row
+                    s.push(0x00);
+                    s
+                }
+            };
             return Ok(crate::key::KeyRange { start, end });
         }
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,

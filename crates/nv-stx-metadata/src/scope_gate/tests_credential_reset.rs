@@ -271,7 +271,7 @@ fn reset(state: u32) -> CredentialReset {
         login_name: String::new(),
         state,
         commit_id: vec![0xC1; 16],
-        consumed_commit_id: if state == 2 {
+        consumed_commit_id: if state == 2 || state == 3 {
             vec![0xC2; 16]
         } else {
             Vec::new()
@@ -286,7 +286,7 @@ fn idem_key(actor: [u8; 16]) -> Vec<u8> {
 
 #[test]
 fn p2b_the_issue_scope_never_redeems_and_the_redeem_scope_never_issues() {
-    use crate::records::credential_reset::{RESET_CONSUMED, RESET_OUTSTANDING};
+    use crate::records::credential_reset::{RESET_CONSUMED, RESET_OUTSTANDING, RESET_SUPERSEDED};
     assert_eq!(ScopePurpose::CredentialResetIssue as u8, 62);
     assert!(restricts(ScopePurpose::CredentialResetIssue));
     let admin = DomainClass::Administrative;
@@ -303,6 +303,7 @@ fn p2b_the_issue_scope_never_redeems_and_the_redeem_scope_never_issues() {
         (0x06, Scan),
         (0x20, Put),
         (0x21, Get),
+        (0x27, Scan),
     ] {
         assert!(
             !family_admitted(ScopePurpose::CredentialReset, admin, family, op),
@@ -320,6 +321,30 @@ fn p2b_the_issue_scope_never_redeems_and_the_redeem_scope_never_issues() {
         "62 consumes a reset",
     );
     scope_violation(g.put(&r27, &reset(RESET_OUTSTANDING), None), "62 plain put");
+    // (the XO's MED2 fix) 62 moves its target's earlier reset to Superseded by compare-and-set only, and never writes a
+    // reset of another target or tenant
+    g.put(&r27, &reset(RESET_SUPERSEDED), Some(Some(3)))
+        .unwrap();
+    for (expected, what) in [
+        (Some(None), "62 inserts a superseded reset"),
+        (None, "62 supersedes by a plain put"),
+    ] {
+        scope_violation(g.put(&r27, &reset(RESET_SUPERSEDED), expected), what);
+    }
+    for state in [RESET_OUTSTANDING, RESET_SUPERSEDED] {
+        let mut other = reset(state);
+        other.target_principal_id = OTHER.to_vec();
+        scope_violation(
+            g.put(&r27, &other, Some(Some(3))),
+            "62 writes another target's reset",
+        );
+        let mut foreign = reset(state);
+        foreign.home_tenant_id = TB.to_vec();
+        scope_violation(
+            g.put(&r27, &foreign, Some(Some(3))),
+            "62 writes another home's reset",
+        );
+    }
     let body = LocalCredentialBody {
         credential_id: CRED.to_vec(),
         principal_id: TARGET.to_vec(),
@@ -341,6 +366,7 @@ fn p2b_the_issue_scope_never_redeems_and_the_redeem_scope_never_issues() {
         (RESET_OUTSTANDING, Some(Some(3)), "61 re-arms a reset"),
         (RESET_CONSUMED, Some(None), "61 inserts a consumed reset"),
         (RESET_CONSUMED, None, "61 plain put"),
+        (RESET_SUPERSEDED, Some(Some(3)), "61 supersedes a reset"),
     ] {
         scope_violation(r.put(&r27, &reset(v), expected), what);
     }
@@ -409,5 +435,32 @@ fn p2b_the_issue_scope_reads_its_decision_and_writes_its_own_system_rows_only() 
     scope_violation(
         g.scan_range::<RoleBinding>(&r(ten)),
         "a tenant's 0x06 range",
+    );
+    // (the XO's MED2 fix) the issue's one reset range: its own tenant's 0x27 prefix, from its start or a resume point
+    // inside it; never another tenant's, the System header's or a narrowed one; the redeem scope has none
+    let resets = |t: AdminScope| KeyBuf::administrative(t, 0x27).unwrap().as_bytes().to_vec();
+    let own = resets(AdminScope::Tenant(TA));
+    g.scan_range::<CredentialReset>(&r(own.clone())).unwrap();
+    let mut resumed = key(Some(TA), 0x27, &[CRED]);
+    resumed.push(0);
+    g.scan_range::<CredentialReset>(&crate::key::KeyRange {
+        start: resumed,
+        end: crate::key::strinc(&own).unwrap(),
+    })
+    .unwrap();
+    for (range, what) in [
+        (
+            r(resets(AdminScope::Tenant(TB))),
+            "another tenant's 0x27 range",
+        ),
+        (r(resets(AdminScope::System)), "the System 0x27 range"),
+        (r(key(Some(TA), 0x27, &[CRED])), "a narrowed 0x27 range"),
+    ] {
+        scope_violation(g.scan_range::<CredentialReset>(&range), what);
+    }
+    let redeem = ScopeGate::new(&rscope(Some(TA))).unwrap();
+    scope_violation(
+        redeem.scan_range::<CredentialReset>(&r(own)),
+        "61 range-reads 0x27",
     );
 }

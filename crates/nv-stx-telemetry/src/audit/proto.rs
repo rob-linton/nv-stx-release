@@ -570,8 +570,8 @@ pub mod audit_details {
         /// 0x00010009 `auz.s3_credential.revoked` (SEAM-14; S3.6 slice 4).
         #[prost(message, tag = "65545")]
         AuzS3CredentialRevoked(super::AuzS3CredentialRevoked),
-        /// 0x0001000A `auz.credential_reset.issued` (SEAM-14; S4.10 P2 (b)).
-        #[prost(message, tag = "65546")]
+        /// 0x0001000B `auz.credential_reset.issued` (SEAM-14; S4.10 P2 (b)).
+        #[prost(message, tag = "65547")]
         AuzCredentialResetIssued(super::AuzCredentialResetIssued),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]

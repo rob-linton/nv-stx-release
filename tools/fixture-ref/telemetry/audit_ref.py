@@ -1705,9 +1705,9 @@ ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
 # S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke's T1 record, action
 # 148 (SEAM-17 MGT audit_code)
 K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 148
-# S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets's T2 record, action 166 (SEAM-17 MGT
+# S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets's T2 record, action 173 (SEAM-17 MGT
 # audit_code)
-K_AUZ_CREDENTIAL_RESET_ISSUED, TENANTS_USERS_CREDENTIAL_RESETS_CREATE = 0x0001000A, 166
+K_AUZ_CREDENTIAL_RESET_ISSUED, TENANTS_USERS_CREDENTIAL_RESETS_CREATE = 0x0001000B, 173
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -3185,7 +3185,7 @@ def goldens():
         g[name] = ev
     # S4.10 P2 (b): CP-019 issues a first-credential reset of a tenant user for a super administrator's POST
     # /v1/tenants/{tenant_id}/users/{user_id}/credential-resets, its T2 record appended in the issue's transaction (the
-    # system's stream, partition 0); actor the issuer, target the user (its tenant scope), action 166, the actor key
+    # system's stream, partition 0); actor the issuer, target the user (its tenant scope), action 173, the actor key
     # digest in field 15; the details name the user, the credential, the expiry and the kind, never the token
     ev = base(201, K_AUZ_CREDENTIAL_RESET_ISSUED)
     ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},

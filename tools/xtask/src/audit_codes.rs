@@ -271,8 +271,9 @@ pub const CODES: &[(u32, &str)] = &[
     (164, "tenants.billing.invoices.create"),
     (165, "tenants.billing.invoices.finalize"),
     // S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets, the action of CP-019's
-    // auz.credential_reset.issued T2 record; the next free code (none above 165 on main, re-scan of 24 November 2026)
-    (166, "tenants.users.credential_resets.create"),
+    // auz.credential_reset.issued T2 record; code 173 granted by the XO in the number register (24 November 2026: 166 is
+    // S4.20 P4a's, 167-172 are taken)
+    (173, "tenants.users.credential_resets.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

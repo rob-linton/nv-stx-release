@@ -290,7 +290,7 @@ message AuditDetails {
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
     AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
     AuzS3CredentialRevoked auz_s3_credential_revoked = 65545;        // 0x00010009, SEAM-14 (S3.6 slice 4)
-    AuzCredentialResetIssued auz_credential_reset_issued = 65546;    // 0x0001000A, SEAM-14 (S4.10 P2 (b))
+    AuzCredentialResetIssued auz_credential_reset_issued = 65547;    // 0x0001000B, SEAM-14 (S4.10 P2 (b))
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)

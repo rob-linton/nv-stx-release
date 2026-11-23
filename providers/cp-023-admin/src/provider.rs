@@ -398,11 +398,11 @@ pub fn route_full(
         }
         // (S3.6 slice 2) a tenant user and its first S3 key: a system-home pre-check, then storage's System decision
         crate::tenant_users::OPERATION => crate::tenant_users::create(&request, forward),
-        // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision
         // (S4.10 P2 (b)) a tenant user's credential reset: a system-home pre-check, then CP-019's decision
         crate::credential_reset_issue::OPERATION => {
             crate::credential_reset_issue::create(&request, forward)
         }
+        // (S3.6 slice 3) one more S3 key of an existing tenant user: a system-home pre-check, then storage's decision
         crate::tenant_user_credentials::OPERATION => {
             crate::tenant_user_credentials::create(&request, forward)
         }

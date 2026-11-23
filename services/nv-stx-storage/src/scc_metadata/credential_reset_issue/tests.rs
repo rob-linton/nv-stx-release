@@ -341,7 +341,7 @@ fn p2b_every_refusal_is_its_problem_and_never_names_the_token() {
     assert!(String::from_utf8_lossy(&ambiguous.body).contains(&commit().to_text()));
 }
 
-/// The T2 event the issue commits: kind `auz.credential_reset.issued`, the System T2 stream, action 166, actor the
+/// The T2 event the issue commits: kind `auz.credential_reset.issued`, the System T2 stream, action 173, actor the
 /// issuer, target the user in its tenant, details the IDs, expiry and kind; it passes the SEAM-18 codec and holds no
 /// byte of the token's hash.
 #[test]

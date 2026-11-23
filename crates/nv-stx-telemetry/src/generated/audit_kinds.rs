@@ -32,7 +32,7 @@ pub const AUZ_S3_CREDENTIAL_CREATED: u32 = 0x0001_0008;
 pub const AUZ_S3_CREDENTIAL_REVOKED: u32 = 0x0001_0009;
 
 /// `auz.credential_reset.issued` (owner SEAM-14).
-pub const AUZ_CREDENTIAL_RESET_ISSUED: u32 = 0x0001_000A;
+pub const AUZ_CREDENTIAL_RESET_ISSUED: u32 = 0x0001_000B;
 
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;

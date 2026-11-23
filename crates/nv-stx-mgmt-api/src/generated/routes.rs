@@ -2285,7 +2285,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: Some(166),
+        audit_code: Some(173),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("namespaces.limits.get"),

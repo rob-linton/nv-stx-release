@@ -634,6 +634,88 @@ fn p2b_the_routes_token_redeems_once_and_a_system_home_user_is_refused() {
     );
 }
 
+/// (P2 (b), the XO's MED2 fix) DENY: after a re-issue for the same target, the earlier (leaked) first-credential token,
+/// keyed by its own fresh credential, is refused at redeem like a consumed one, writing nothing; its row is Superseded
+/// naming the re-issue's commit. ALLOW: the new token redeems; another target's Outstanding reset is untouched and
+/// still redeems. The existing-credential path keeps its behaviour: a re-issue replaces the one row in place, the
+/// earlier token refused, the newer redeeming.
+#[test]
+fn p2b_a_reissue_supersedes_the_earlier_token_of_the_same_target_only() {
+    let mem = store(false);
+    let name = login("acme.root");
+    let other = login("b.root");
+    let first = issued(
+        &mem,
+        &scope(TA, A, 0xC1),
+        &ask(Some(&name), 0x31, 0x31, HOUR),
+    );
+    let b = issued(
+        &mem,
+        &scope(TA, B, 0xC2),
+        &ask(Some(&other), 0x33, 0x33, HOUR),
+    );
+    let second = issued(
+        &mem,
+        &scope(TA, A, 0xC3),
+        &ask(Some(&name), 0x32, 0x32, HOUR),
+    );
+    assert_ne!(first, second);
+    let old = reset_row(&mem, &scope(TA, A, 0xC4), first).record;
+    assert_eq!(
+        (old.state, old.consumed_commit_id),
+        (RESET_SUPERSEDED, vec![0xC3; 16])
+    );
+    assert_eq!(
+        reset_row(&mem, &scope(TA, B, 0xC4), b).record.state,
+        RESET_OUTSTANDING
+    );
+    // DENY: the leaked earlier token
+    let before = mem.snapshot();
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC4), first, 0x31, T0 + 1),
+        Redeem::Refused
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: the new token, and the other target's own
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC5), second, 0x32, T0 + 1),
+        Redeem::Redeemed {
+            credential: second,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        present(&mem, &scope(TA, B, 0xC6), b, 0x33, T0 + 1),
+        Redeem::Redeemed {
+            credential: b,
+            generation: 1
+        }
+    );
+    // the existing-credential path: one row, replaced in place
+    let mem = store(true);
+    let s = scope(TA, A, 0xC1);
+    assert_eq!(issued(&mem, &s, &ask(None, 0x25, 0x41, HOUR)), cid(OLD));
+    assert_eq!(
+        issued(&mem, &scope(TA, A, 0xC2), &ask(None, 0x25, 0x42, HOUR)),
+        cid(OLD)
+    );
+    assert_eq!(
+        reset_row(&mem, &s, cid(OLD)).record.state,
+        RESET_OUTSTANDING
+    );
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC3), cid(OLD), 0x41, T0 + 1),
+        Redeem::Refused
+    );
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC4), cid(OLD), 0x42, T0 + 1),
+        Redeem::Redeemed {
+            credential: cid(OLD),
+            generation: 5
+        }
+    );
+}
+
 #[test]
 fn a_second_redeem_and_an_unknown_wrong_or_expired_token_answer_alike_and_write_nothing() {
     let mem = store(false);
@@ -724,14 +806,36 @@ fn a_login_taken_after_the_issue_refuses_the_redeem() {
 
 /// (review HIGH) One principal, two first-credential resets under different names, both redeems started before either
 /// commits: the second's "no credential" check reads at its 0x04 lock and sees the first's credential, so exactly one
-/// commits; the principal keeps one 0x25 and one 0x05, and a later reset of that credential works.
+/// commits; the principal keeps one 0x25 and one 0x05, and a later reset of that credential works. (P2 (b)) Since an
+/// issue supersedes its target's earlier reset, two live first-credential resets of one principal no longer come from
+/// two issues; the second is planted as such a row (a pre-fix store), so the redeem's own serialisation stays held.
 #[test]
 fn two_first_credential_redeems_of_one_principal_under_different_names_commit_exactly_once() {
     let mem = store(false);
-    let (alice, bob) = (login("alice"), login("bob"));
+    let alice = login("alice");
     let s = scope(TA, A, 0xC1);
     let c1 = issued(&mem, &s, &ask(Some(&alice), 0x25, 0x77, HOUR));
-    let c2 = issued(&mem, &s, &ask(Some(&bob), 0x26, 0x78, HOUR));
+    let c2 = cid([0x26; 16]);
+    let planted = CredentialReset {
+        credential_id: c2.as_bytes().to_vec(),
+        target_principal_id: A.to_vec(),
+        home_tenant_id: TA.to_vec(),
+        issued_by: ADMIN.to_vec(),
+        issued_at_ms: T0,
+        expires_at_ms: T0 + HOUR,
+        secret_hash: vec![0x78; 32],
+        single_use: true,
+        realm_id: REALM.to_vec(),
+        login_name: "bob".into(),
+        state: RESET_OUTSTANDING,
+        commit_id: vec![0xC0; 16],
+        consumed_commit_id: Vec::new(),
+    };
+    let planted_key = CredentialResetKey {
+        home: tid(TA),
+        credential: c2,
+    };
+    plant(&mem, planted_key.key_bytes().unwrap(), &planted, TA);
     // both redeems start before either commits: their unlocked reads see no credential and both names free
     mem.freeze();
     let first = present(&mem, &scope(TA, A, 0xC2), c1, 0x77, T0 + 1);

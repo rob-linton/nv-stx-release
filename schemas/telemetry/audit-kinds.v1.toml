@@ -379,16 +379,16 @@ details_schema = "audit-event.v1.proto#AuzS3CredentialRevoked"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential revocation is audited, the secret never)"
 
-# S4.10 P2 (b) (the XO's rulings of 23 November 2026, nv-stx7's SEAM-14 conditions (a3) and M2; the next free code of
-# the SEAM-18 ledger): `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets` (cluster authority, MGT
-# audit_code 166) issued one single-use, expiring credential reset of a tenant user. Written by CP-019 into the SYSTEM's
+# S4.10 P2 (b) (the XO's rulings of 23 November 2026, nv-stx7's SEAM-14 conditions (a3) and M2; code 0x0001000B
+# granted by the XO in the number register, 24 November 2026, 0x0001000A being CT-AUZ-34's):
+# `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets` (cluster authority, MGT audit_code 173) issued one single-use, expiring credential reset of a tenant user. Written by CP-019 into the SYSTEM's
 # T2 administrative stream (partition 0) by `append_admin_audit`, in the issue's own transaction with the CredentialReset
 # 0x27 row and its AdminIdempotency record; never sampled. Actor the issuing super administrator, target the user
 # (`resource_kind` "principal", its tenant scope), the request key's binding the field 15 `idempotency_digest`. Details:
 # the user's and the reset's credential's 16-byte IDs, the expiry and whether it is a first credential; never the token,
 # its hash or the login name.
 [[kind]]
-code           = 0x0001000A
+code           = 0x0001000B
 name           = "auz.credential_reset.issued"
 stream         = "administrative"
 requirement    = "A1"

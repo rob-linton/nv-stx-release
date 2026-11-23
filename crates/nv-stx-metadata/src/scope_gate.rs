@@ -537,7 +537,7 @@ use crate::records::cluster_session::{
     ClusterSessionRecord, KIND_ACCESS_TOKEN, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED,
 };
 use crate::records::credential::{CredentialState, S3CredentialBody};
-use crate::records::credential_reset::{RESET_CONSUMED, RESET_OUTSTANDING};
+use crate::records::credential_reset::{RESET_CONSUMED, RESET_OUTSTANDING, RESET_SUPERSEDED};
 use crate::records::idempotency::IdempotencyRecord;
 use crate::records::idempotency::METER_CHECKPOINT_OPERATION;
 use crate::records::infra_audit::{
@@ -919,7 +919,8 @@ pub fn family_admitted(
     if purpose == ScopePurpose::CredentialResetIssue {
         // SEAM-03 INV-MD-02: (S4.10 P2 (b), nv-stx7's condition M2) the issue's rows: the target's 0x04 and the actor's
         // system-home 0x04 read, the System 0x06 rows read for the decision, the target's 0x25 prefix range-read, a
-        // 0x05 point get, the tenant's 0x27 read and written, the actor's 0x0B and the T2 append's rows as AdminAudit
+        // 0x05 point get, the tenant's 0x27 range-read, read and written (the target's rows only, `ScopeGate::put`), the
+        // actor's 0x0B and the T2 append's rows as AdminAudit
         // has them (`ScopeGate` pins every key and narrows every write); never a 0x25 or 0x05 write, no delete
         return domain == DomainClass::Administrative
             && (admin_audit_rights(family, op)
@@ -928,6 +929,7 @@ pub fn family_admitted(
                     (FAMILY_PRINCIPAL | FAMILY_PRINCIPAL_BY_LOGIN_NAME, Get)
                         | (FAMILY_ROLE_BINDING, Get | Scan)
                         | (FAMILY_LOCAL_CREDENTIAL, Scan)
+                        | (FAMILY_CREDENTIAL_RESET, Scan)
                         | (
                             FAMILY_CREDENTIAL_RESET | FAMILY_ADMIN_IDEMPOTENCY,
                             Get | Put
@@ -4349,6 +4351,24 @@ impl ScopeGate {
                 && range.start < range.end;
             return if within { Ok(()) } else { Err(violation()) };
         }
+        if issue && R::FAMILY == FAMILY_CREDENTIAL_RESET {
+            // SEAM-03 INV-MD-07: (S4.10 P2 (b), the XO's MED2 fix) the issue's one reset range: its own tenant's 0x27
+            // prefix, from its start or from a resume point inside it, to its end; another tenant, the System header, a
+            // narrowed end or a widened range never reaches the store (the redeem scope has no 0x27 range at all)
+            let Some(r) = self.reset_target.as_deref() else {
+                return Err(violation());
+            };
+            let prefix = crate::key::KeyBuf::administrative(
+                AdminScope::Tenant(r.tenant),
+                FAMILY_CREDENTIAL_RESET,
+            )?
+            .as_bytes()
+            .to_vec();
+            let exact = range.start.starts_with(prefix.as_slice())
+                && range.end == crate::key::strinc(&prefix)?
+                && range.start < range.end;
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         if self.purpose == ScopePurpose::CredentialReset
             || (issue && R::FAMILY != FAMILY_ADMIN_AUDIT_BATCH)
         {
@@ -4856,13 +4876,23 @@ impl ScopeGate {
             ScopePurpose::CredentialReset | ScopePurpose::CredentialResetIssue
         ) {
             let issue = self.purpose == ScopePurpose::CredentialResetIssue;
+            // (the XO's MED2 fix) a reset body names the gate's own target and tenant, whichever scope writes it
+            let state = self.reset_target.as_deref().and_then(|r| {
+                reset_of(v)
+                    .filter(|(_, target, home)| *target == r.target && *home == r.tenant)
+                    .map(|(s, _, _)| s)
+            });
             let ok = match R::FAMILY {
                 FAMILY_PRINCIPAL_BY_LOGIN_NAME => expected == Some(None),
-                FAMILY_CREDENTIAL_RESET if issue => {
-                    expected.is_some() && reset_state_of(v) == Some(RESET_OUTSTANDING)
-                }
+                // an Outstanding reset inserted or replaced at the revision read; (the XO's MED2 fix) an earlier
+                // reset of the same target moved to Superseded by compare-and-set only
+                FAMILY_CREDENTIAL_RESET if issue => match state {
+                    Some(RESET_OUTSTANDING) => expected.is_some(),
+                    Some(RESET_SUPERSEDED) => matches!(expected, Some(Some(_))),
+                    _ => false,
+                },
                 FAMILY_CREDENTIAL_RESET => {
-                    matches!(expected, Some(Some(_))) && reset_state_of(v) == Some(RESET_CONSUMED)
+                    matches!(expected, Some(Some(_))) && state == Some(RESET_CONSUMED)
                 }
                 FAMILY_ADMIN_AUDIT_HEAD => expected.is_some(),
                 FAMILY_ADMIN_IDEMPOTENCY | FAMILY_ADMIN_AUDIT_EVENT => expected == Some(None),
@@ -5763,18 +5793,25 @@ struct ResetPins {
     issuer: Option<[u8; 16]>,
 }
 
-/// (S4.10 P2 (b)) The state of a CredentialReset `0x27` body, through its own codec (`None` for any other record or a
-/// body that fails it).
-fn reset_state_of<R: Record>(v: &R) -> Option<u32> {
+/// (S4.10 P2 (b)) The state, target principal and home tenant of a CredentialReset `0x27` body, through its own codec
+/// (`None` for any other record, a body that fails it or a System home).
+fn reset_of<R: Record>(v: &R) -> Option<(u32, [u8; 16], [u8; 16])> {
     use crate::records::credential_reset::CredentialReset;
     if R::DOMAIN != DomainClass::Administrative || R::FAMILY != FAMILY_CREDENTIAL_RESET {
         return None;
     }
     let mut body = Vec::new();
     v.encode_body(&mut body).ok()?;
-    <CredentialReset as Record>::decode_body(&body, <CredentialReset as Record>::SCHEMA_VERSION)
-        .ok()
-        .map(|r| r.state)
+    let r = <CredentialReset as Record>::decode_body(
+        &body,
+        <CredentialReset as Record>::SCHEMA_VERSION,
+    )
+    .ok()?;
+    Some((
+        r.state,
+        <[u8; 16]>::try_from(r.target_principal_id.as_slice()).ok()?,
+        <[u8; 16]>::try_from(r.home_tenant_id.as_slice()).ok()?,
+    ))
 }
 
 /// Under `CredentialReset` (S4.10 P2 (a)): `key` is exactly one row of `family` the scope may name. A `0x04` key is
