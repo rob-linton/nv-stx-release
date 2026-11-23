@@ -1042,9 +1042,12 @@ pub(crate) fn ec_stager(
 /// `pool` of `drives`, written exactly as the PUT path writes the coordinator's own EC members (object-io `put_ec`'s
 /// member job: the record alone on the pool's own writer threads, lane `LargeSequential`, media `Nvme`, the pool's
 /// `WriteIo::Pool` path) under the kernel's WRITE `scope` of the namespace there. The future answers the store's SEAM-04
-/// receipt after the pool's `fdatasync` (INV-PF-11), or its refusal. Named only from
-/// `exec::reprotect::ec_rebuild::stage_local`, which pins the record against this node's sweep before calling it.
+/// receipt after the pool's `fdatasync` (INV-PF-11), or its refusal. Callable only with a
+/// [`LocalCopyKey`](crate::exec::reprotect::ec_rebuild::LocalCopyKey), which only
+/// `exec::reprotect::ec_rebuild::stage_local` can build, from the pin it takes on the record against this node's sweep
+/// before calling it (#4113 review M1).
 pub(crate) fn local_copy<'a>(
+    _key: crate::exec::reprotect::ec_rebuild::LocalCopyKey<'_>,
     drives: &'a dyn DynDriveIo,
     pool: DriveId,
     scope: StoreScope,

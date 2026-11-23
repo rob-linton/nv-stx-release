@@ -803,6 +803,21 @@ impl LocalStage {
     }
 }
 
+/// (#4113 review M1) The only key to `exec::copier::local_copy`, the re-protect write of one record to this node's
+/// own pool. It is built only here, by [`stage_local`], from the reclaim pin that step already holds on the record, so
+/// that write is reachable only on the guarded path: pinned before any byte is written, under the step's deadline, its
+/// receipt checked against the record, node, pool, allocation and namespace. Its one field is private to this module,
+/// so no other module can build a key (the compiler refuses it); `local_copy_key_is_minted_only_by_stage_local` holds
+/// the field private and the call sites to this file and copier.rs.
+pub(crate) struct LocalCopyKey<'p>(std::marker::PhantomData<&'p RecordPin>);
+
+impl<'p> LocalCopyKey<'p> {
+    /// The key for a write under `pin` (held for at least the write: the key borrows it).
+    fn of(_pin: &'p RecordPin) -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
 /// What [`stage_local`] writes: member `member`'s stored `payload` with header `tlvs` under `staging_lease`, as ONE
 /// record on this node's (`me`) pool `pool` under the WRITE `scope` of the unit's namespace there.
 pub(super) struct LocalOne {
@@ -855,7 +870,8 @@ pub(super) async fn stage_local(
     // SEAM-05 INV-IO-23: pinned before any byte is written, so the sweep never takes the copy before its CAS
     let pin = local.pins.pin(&[record_id], STAGE_PIN_TTL);
     // the PUT path's own member write (`exec::copier::local_copy`), never a new record writer
-    let done = crate::exec::copier::local_copy(&*local.drives, pool, scope, record).await;
+    let key = LocalCopyKey::of(&pin);
+    let done = crate::exec::copier::local_copy(key, &*local.drives, pool, scope, record).await;
     let receipts = done.receipts.map_err(|e| {
         tracing::warn!(
             ec.step = ?kind,
