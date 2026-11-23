@@ -47,6 +47,13 @@
 //! `bak.restore.aborted` T1 row and the 0x0B record; a terminal restore `BAK_RESTORE_STATE_CONFLICT`, 409), answered
 //! `200` with the restore's view.
 //!
+//! (S4.18 T4-3a, ruling Q5) A restore that staged `0x31` rows is aborted with `discard_pending` and keeps the
+//! namespace's head; after the abort commits, storage runs up to [`DISCARD_STEPS`] bounded discard steps
+//! (`restore_discard_step`, each its own transaction under the kernel's `RestoreStage` scope of that restore); the last
+//! one frees the head. The answer stays `200` aborted, its view's `discard_pending` saying whether rows are still owed. A
+//! create first drains the namespace's owed discard the same way (after the owner check, before any repository read);
+//! one still owed afterwards is `BAK_RESTORE_STATE_CONFLICT` (409), nothing planned.
+//!
 //! **`metadata.restore.validate`** (S4.18 T4-2; `POST .../restores/{restore_id}/validate`, audit code 158), in this
 //! order: the request, the audit boot epoch and storage's own admission (V6, the SEAM-24 owner's ruling R-d: without it
 //! 403 `BAK_TARGET_NOT_ADMITTED`, nothing read or written), the deadline; the owner's read of the restore (concealed
@@ -77,6 +84,7 @@ use nv_stx_cp_019_tikv_metadata::restore::{
     AbortedFacts, CODE_REPOSITORY_INTEGRITY, CreatedFacts, RestoreWritten, StartedFacts,
     ValidateAsk, ValidateOutcome, ValidatedFacts,
 };
+use nv_stx_cp_019_tikv_metadata::restore_stage::DiscardStep;
 use nv_stx_errors::{Deadline, ErrorCode, auz, bak, err, io, md};
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
 use nv_stx_metadata::records::restore::{
@@ -713,6 +721,98 @@ pub(crate) trait RestoreOps {
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError>;
+    /// (S4.18 T4-3a) CP-019's `restore_discard_step` of `restore` in `scope` under the kernel's `RestoreStage` scope of
+    /// that restore, self-marked with `commit`: one bounded step of an aborted or failed restore's `0x31` discard.
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error (the step wrote nothing; the next one resumes).
+    fn discard_step(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        restore: RestoreId,
+    ) -> Result<DiscardStep, MdError>;
+    /// (S4.18 T4-3a) CP-019's `restore_pending_discard` of `scope` under the `RestoreAdmin` scope (as
+    /// [`RestoreOps::create`], read only): the namespace's open restore when it still owes a discard.
+    ///
+    /// # Errors
+    /// The grant's or CP-019's error.
+    fn pending_discard(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: nv_stx_types::id::PrincipalId,
+    ) -> Result<Option<RestoreId>, MdError>;
+}
+
+/// (S4.18 T4-3a) The most discard steps one abort or create runs (each at most
+/// `nv_stx_cp_019_tikv_metadata::restore_stage::DISCARD_PAGE` rows): a larger discard is resumed by the next abort
+/// replay or create of the namespace.
+pub(crate) const DISCARD_STEPS: u32 = 16;
+
+/// A fresh self-marking CommitId for one transaction.
+fn mint_commit(entropy: &mut impl nv_stx_types::id::IdEntropy) -> Option<CommitId> {
+    use nv_stx_kernel::ids::{self, Storage};
+    ids::mint::<Storage, nv_stx_types::id::CommitKind>(entropy).ok()
+}
+
+/// (S4.18 T4-3a, ruling Q5) Runs up to [`DISCARD_STEPS`] discard steps of `restore`, each its own transaction with a
+/// fresh CommitId: `Ok(true)` once no discard is owed.
+///
+/// # Errors
+/// A step's error (what earlier steps deleted stays deleted; the next drain resumes).
+fn drain_discard<O: RestoreOps>(
+    ops: &O,
+    scope: NamespaceScope,
+    deadline: Deadline,
+    restore: RestoreId,
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+) -> Result<bool, MdError> {
+    for _ in 0..DISCARD_STEPS {
+        let commit = mint_commit(entropy)
+            .ok_or_else(|| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())?;
+        if ops.discard_step(scope, commit, deadline, restore)?.done {
+            return Ok(true);
+        }
+    }
+    tracing::info!(
+        restore = %restore.to_text(),
+        steps = DISCARD_STEPS,
+        "SCC restore: the discard is not finished in this request; the next one resumes it"
+    );
+    Ok(false)
+}
+
+/// (S4.18 T4-3a) A create's drain of the namespace's owed discard, if any.
+///
+/// # Errors
+/// `BAK_RESTORE_STATE_CONFLICT` when a discard is still owed after [`DISCARD_STEPS`] steps; a step's or the read's
+/// registered code.
+fn drain_pending<O: RestoreOps>(
+    ops: &O,
+    scope: NamespaceScope,
+    deadline: Deadline,
+    actor: nv_stx_types::id::PrincipalId,
+    entropy: &mut impl nv_stx_types::id::IdEntropy,
+) -> Result<(), ErrorCode> {
+    let code = |e: MdError| {
+        tracing::warn!(code = %e.code(), "SCC restore create: the owed discard did not run");
+        store_code(&e)
+    };
+    let commit = mint_commit(entropy).ok_or(err::ERR_INTERNAL)?;
+    let Some(restore) = ops
+        .pending_discard(scope, commit, deadline, actor)
+        .map_err(code)?
+    else {
+        return Ok(());
+    };
+    if drain_discard(ops, scope, deadline, restore, entropy).map_err(code)? {
+        Ok(())
+    } else {
+        Err(bak::BAK_RESTORE_STATE_CONFLICT)
+    }
 }
 
 /// A response with no problem document (the renderer refused even `ERR_INTERNAL`).
@@ -962,6 +1062,11 @@ pub(crate) fn create<O: RestoreOps>(
         (Selector::Latest, None) => return refusal(err::ERR_CONCEALED_NOT_FOUND, id),
         (Selector::Seq(n), _) => n,
     };
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3a, ruling Q5) a restore still owed a discard holds the namespace's slot: the owner's
+    // create drains it first, before any repository object is read; one still owed afterwards plans nothing
+    if let Err(code) = drain_pending(ops, input.scope, deadline, input.caller.principal, entropy) {
+        return refusal(code, id);
+    }
     let Ok(ids) = draw_ids(entropy) else {
         tracing::error!("SCC restore create: the kernel drew no IDs");
         return refusal(err::ERR_INTERNAL, id);
@@ -1153,6 +1258,8 @@ pub(crate) fn view(r: &RestoreRecord) -> Result<serde_json::Value, ErrorCode> {
         "trust_anchor_fingerprint": hex(&r.trust_anchor_sha256),
         // (S4.18 T4-2) a decimal string: 0 until started, then the generation the last start wrote
         "stage_generation": r.stage_generation.to_string(),
+        // (S4.18 T4-3a, ruling Q5) whether an aborted or failed restore's staged rows are still owed a discard
+        "discard_pending": r.discard_pending,
     });
     if !r.plan_digest.is_empty() {
         v["plan_digest"] = hex(&r.plan_digest).into();
@@ -1272,6 +1379,22 @@ pub(crate) fn abort<O: RestoreOps>(
         Ok(w) => {
             let mut now = held;
             now.state = w.state as i32;
+            // SEAM-24 INV-BAK-12: (S4.18 T4-3a, ruling Q5) the aborted restore's staged rows are discarded after the
+            // abort committed, in bounded steps; a step that fails leaves the rest owed (the answer stays aborted)
+            if now.staged_batches > 0 {
+                now.discard_pending =
+                    match drain_discard(ops, ask.scope, deadline, ask.restore, entropy) {
+                        Ok(done) => !done,
+                        Err(e) => {
+                            tracing::warn!(
+                                restore = %ask.restore.to_text(),
+                                code = %e.code(),
+                                "SCC restore abort: a discard step failed; the rest stays owed"
+                            );
+                            true
+                        }
+                    };
+            }
             match view(&now) {
                 Ok(v) => {
                     tracing::info!(
@@ -1662,6 +1785,35 @@ impl super::ProductHandler {
         deadline: Deadline,
         actor: nv_stx_types::id::PrincipalId,
     ) -> Result<(nv_stx_metadata::authority::MetadataScope, u64), MdError> {
+        let (grant, policy_generation) = self.restore_grant(scope, deadline)?;
+        Ok((
+            nv_stx_metadata::authority::MetadataScope::for_restore_admin(
+                grant,
+                commit,
+                Some(actor),
+            ),
+            policy_generation,
+        ))
+    }
+
+    /// (S4.18 T4-3a) The `RestoreStage` scope of `restore` in `scope`, from the same grant as [`Self::restore_scope`].
+    fn restore_stage_scope(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        restore: RestoreId,
+    ) -> Result<nv_stx_metadata::authority::MetadataScope, MdError> {
+        let (grant, _) = self.restore_grant(scope, deadline)?;
+        Ok(nv_stx_metadata::authority::MetadataScope::for_restore_stage(grant, restore, commit))
+    }
+
+    /// The kernel's backup-policy grant of `scope` on the live view, and the namespace's policy generation.
+    fn restore_grant(
+        &self,
+        scope: NamespaceScope,
+        deadline: Deadline,
+    ) -> Result<(nv_stx_types::context::BackupPolicyGrant, u64), MdError> {
         let fail = |c: ErrorCode| nv_stx_errors::NvStxError::builder(c).build();
         let live = self.live(scope).map_err(fail)?;
         let policy_generation = live
@@ -1685,14 +1837,7 @@ impl super::ProductHandler {
                 return Err(fail(err::ERR_DEPENDENCY_UNAVAILABLE));
             }
         };
-        Ok((
-            nv_stx_metadata::authority::MetadataScope::for_restore_admin(
-                grant,
-                commit,
-                Some(actor),
-            ),
-            policy_generation,
-        ))
+        Ok((grant, policy_generation))
     }
 
     /// (S4.18 T4-1c) The admitted `metadata.restore.create` (module docs).
@@ -1936,6 +2081,32 @@ impl RestoreOps for super::ProductHandler {
             idem,
             |f: &StartedFacts| audit.start_draft(f, policy_generation),
         ))
+    }
+    fn discard_step(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        restore: RestoreId,
+    ) -> Result<DiscardStep, MdError> {
+        // SEAM-03 INV-MD-02: the staging scope of this one restore, from the kernel's grant only
+        let md_scope = self.restore_stage_scope(scope, commit, deadline, restore)?;
+        self.rt
+            .block_on(self.authority.authority().restore_discard_step(&md_scope))
+    }
+    fn pending_discard(
+        &self,
+        scope: NamespaceScope,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: nv_stx_types::id::PrincipalId,
+    ) -> Result<Option<RestoreId>, MdError> {
+        let (md_scope, _) = self.restore_scope(scope, commit, deadline, actor)?;
+        self.rt.block_on(
+            self.authority
+                .authority()
+                .restore_pending_discard(&md_scope),
+        )
     }
 }
 
