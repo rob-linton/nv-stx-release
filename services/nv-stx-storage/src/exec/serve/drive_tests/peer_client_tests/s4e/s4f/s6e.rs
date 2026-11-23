@@ -195,6 +195,8 @@ struct KitIo {
     wire: Arc<Wire>,
     /// (S4.32 S6e (c) part 2) The coordinator's reclaim pins (its own drives are `c.coord.set`).
     local_pins: StagePins,
+    /// (S4.32 S6e (c) part 2) The coordinator offers its local write (`false`: a node without one).
+    local: bool,
 }
 
 impl RebuildIo for KitIo {
@@ -269,6 +271,7 @@ impl RebuildIo for KitIo {
     }
 
     fn local_drives(&self) -> Option<LocalDrives> {
+        self.local.then_some(())?;
         Some(LocalDrives {
             drives: Arc::clone(&self.c.coord.set) as Arc<dyn DynDriveIo>,
             pins: self.local_pins.clone(),
@@ -535,8 +538,17 @@ impl Bed6 {
         }
     }
 
-    /// The coordinator's rebuild IO, fetching under `ctx`'s namespace.
+    /// The coordinator's rebuild IO, fetching under `ctx`'s namespace, with its local write.
     fn io(&self, ctx: Arc<nv_stx_types::context::RequestContext>) -> Arc<dyn RebuildIo> {
+        self.io_local(ctx, true)
+    }
+
+    /// (S4.32 S6e (c) part 2) [`Self::io`], with the coordinator's local write offered only when `local`.
+    fn io_local(
+        &self,
+        ctx: Arc<nv_stx_types::context::RequestContext>,
+        local: bool,
+    ) -> Arc<dyn RebuildIo> {
         let calls = self
             .c
             .nodes()
@@ -585,6 +597,7 @@ impl Bed6 {
             fetcher: Arc::new(fetcher),
             wire: Arc::clone(&self.wire),
             local_pins: self.pins_of(COORD).stage_pins(),
+            local,
         })
     }
 

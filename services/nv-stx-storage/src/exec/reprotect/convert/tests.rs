@@ -227,13 +227,14 @@ fn s432_s6e_convert_copy_target_rules() {
     assert_eq!(t.pool, pool(3, 2));
 }
 
-/// S4.32 S6e (c) part 2 (XO ruling of 24 November 2026): with this node's local write, its OWN server is a candidate
-/// when no peer node of it qualifies, through one of its own Active pools holding no placement of the stripe.
+/// S4.32 S6e (c) part 2 (XO rulings of 24 November 2026): with this node's local write, its OWN server is a candidate
+/// when no peer node of it qualifies, through one of its own Active pools by the peer rule.
 /// - ALLOW: one node per server, a lost member already copied to server 3: its second copy goes to this node (node 1),
-///   on its lowest pool holding no placement of the stripe; the first copy's rotation spreads over both survivors.
+///   on its lowest pool holding no placement of the stripe, else (every pool holds another member's record) its
+///   lowest Active pool; the first copy's rotation spreads over both survivors.
 /// - PRESERVE: a peer node of this node's server (node 4) is still taken first; without the local write, nothing.
-/// - DENY: every pool of this node holds a placement of the stripe, or is not Active (Failed), or this node already
-///   holds a placement of the member, or this node is not a ready member: no target.
+/// - DENY: every pool of this node not Active (Failed), or this node already holding a placement of the member (a
+///   second copy of one member on one pool or node), or this node not a ready member: no target.
 #[test]
 fn s432_s6e_convert_copy_target_local_rules() {
     let none = BTreeSet::new();
@@ -270,14 +271,14 @@ fn s432_s6e_convert_copy_target_local_rules() {
     )
     .unwrap();
     assert_eq!(t.node, node(4));
-    // DENY: both own pools hold a placement of the stripe
+    // ALLOW: both own pools hold another member's record: the lowest of them (counted per server)
     let full: BTreeSet<[u8; 16]> = [pool(1, 1), pool(1, 2)].into_iter().collect();
     assert_eq!(
-        copy_to(&lost_once, &full, (node(1), true), &v, 5),
-        None,
-        "no free pool"
+        copy_to(&lost_once, &full, (node(1), true), &v, 5).map(|t| (t.node, t.pool)),
+        Some((node(1), pool(1, 1))),
+        "no free pool: a pool holding another member's record"
     );
-    // DENY: the free pool is not Active
+    // the free pool is not Active: the other, though it holds another member's record
     let mut failed = Facts::new(&[1, 2, 3], Some).lose(2);
     for p in failed.snapshot.pools.iter_mut() {
         if p.node == node(1) && *p.pool.as_bytes() == pool(1, 2) {
@@ -285,9 +286,21 @@ fn s432_s6e_convert_copy_target_local_rules() {
         }
     }
     assert_eq!(
-        copy_to(&lost_once, &busy, (node(1), true), &failed.view(), 5),
+        copy_to(&lost_once, &busy, (node(1), true), &failed.view(), 5).map(|t| t.pool),
+        Some(pool(1, 1)),
+        "never a Failed pool"
+    );
+    // DENY: every own pool Failed
+    let mut all_failed = Facts::new(&[1, 2, 3], Some).lose(2);
+    for p in all_failed.snapshot.pools.iter_mut() {
+        if p.node == node(1) {
+            p.state = PoolState::Failed;
+        }
+    }
+    assert_eq!(
+        copy_to(&lost_once, &none, (node(1), true), &all_failed.view(), 5),
         None,
-        "a Failed pool"
+        "every own pool Failed"
     );
     // DENY: this node already named by the member's row (its placement on a Failed pool is not live, still named)
     let named = failed.held(&[(1, 2), (3, 1)]);

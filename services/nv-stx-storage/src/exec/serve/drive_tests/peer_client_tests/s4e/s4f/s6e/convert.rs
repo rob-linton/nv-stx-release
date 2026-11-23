@@ -15,9 +15,9 @@
 //!
 //! The 3-server case runs twice: with a second node on the coordinator's server ([`SIB`], a C4 peer there), and with ONE
 //! node per server (S4.32 S6e (c) part 2), where the copy that must land on the owner's own server is written on one of
-//! the owner's own pools holding no placement of the stripe ([`bed1`]), through its drive set, pinned against its
-//! reclaim sweep until the CAS. With no such pool the parity is kept
-//! ([`s432_s6e_convert_deny_no_qualifying_local_pool_keeps_the_parity`]). A placement counts as live only on a live node
+//! the owner's own pools by the peer rule ([`bed1`]: one holding no placement of the stripe first, else one holding no
+//! placement of the member), through its drive set, pinned against its reclaim sweep until the CAS. With no qualifying
+//! target the parity is kept ([`s432_s6e_convert_deny_no_qualifying_local_pool_keeps_the_parity`]). A placement counts as live only on a live node
 //! AND an Active pool of the view (M2), in the step and in the oracle below alike.
 
 use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
@@ -434,8 +434,20 @@ fn convert_all(
     w: &mut Watch,
     crash: Option<(usize, Boundary)>,
 ) -> Vec<Did> {
+    convert_all_with(b, f, u, w, crash, true)
+}
+
+/// [`convert_all`] with the coordinator's local write offered only when `local`.
+fn convert_all_with(
+    b: &Bed6,
+    f: &Facts,
+    u: &mut Unit,
+    w: &mut Watch,
+    crash: Option<(usize, Boundary)>,
+    local: bool,
+) -> Vec<Did> {
     let srt = step_rt();
-    let mut s = converter(b.io(ctx()));
+    let mut s = converter(b.io_local(ctx(), local));
     let mut crash = crash;
     let mut done: Vec<Did> = Vec::new();
     w.check(b, f, u, "start");
@@ -454,7 +466,8 @@ fn convert_all(
             ConvertStaged::Copy(c) => {
                 let t = *c.target.node.as_bytes();
                 // the target: a live node, never a lost one, on a server without a live copy; this node only through
-                // its own write, on one of its pools holding no placement of the stripe
+                // its own write, on an Active pool of it holding no placement of the member, one holding no placement
+                // of the stripe whenever it has one (the peer rule)
                 assert!(f.live.contains(&node(t)), "{label}: target {t:?}");
                 assert_eq!(
                     t == COORD,
@@ -462,12 +475,29 @@ fn convert_all(
                     "{label}: local exactly on this node"
                 );
                 if t == COORD {
+                    let used: BTreeSet<Vec<u8>> = u
+                        .rows
+                        .iter()
+                        .flat_map(|r| &r.row.placements)
+                        .map(|p| p.pool_id.clone())
+                        .collect();
+                    let tp = c.target.pool.to_vec();
                     assert!(
-                        u.rows
+                        u.rows[c.member]
+                            .row
+                            .placements
                             .iter()
-                            .flat_map(|r| &r.row.placements)
-                            .all(|p| p.pool_id.as_slice() != c.target.pool.as_slice()),
-                        "{label}: a pool holding no placement of the stripe"
+                            .all(|p| node_of_p(p) != COORD && p.pool_id != tp),
+                        "{label}: never a second copy of the member on this node"
+                    );
+                    let free_left = f.snapshot.pools.iter().any(|p| {
+                        p.node == node(COORD)
+                            && p.state == PoolState::Active
+                            && !used.contains(p.pool.as_bytes().as_slice())
+                    });
+                    assert!(
+                        !free_left || !used.contains(&tp),
+                        "{label}: a pool holding no placement of the stripe while there is one"
                     );
                 }
                 let (_, servers) = Watch::live_of(b, f, u, c.member);
@@ -495,7 +525,7 @@ fn convert_all(
         if hit(&crash, Boundary::Staged) {
             drop(staged);
             restart(b);
-            s = converter(b.io(ctx()));
+            s = converter(b.io_local(ctx(), local));
             crash = None;
             // the crashed coordinator's copy is named by no row, and no longer pinned: its target's sweep may take it
             if let (Some(t), Some(m)) = (target, copy_of) {
@@ -539,7 +569,7 @@ fn convert_all(
         if hit(&crash, Boundary::Probed) {
             drop(staged);
             restart(b);
-            s = converter(b.io(ctx()));
+            s = converter(b.io_local(ctx(), local));
             crash = None;
             w.check(b, f, u, &format!("{label}: crashed after the probe"));
             continue;
@@ -573,7 +603,7 @@ fn convert_all(
         if hit(&crash, Boundary::Committed) {
             drop(staged);
             restart(b);
-            s = converter(b.io(ctx()));
+            s = converter(b.io_local(ctx(), local));
             crash = None;
             w.check(b, f, u, &format!("{label}: crashed after the commit"));
         }
@@ -769,6 +799,88 @@ fn s432_s6e_convert_allow_3_servers_one_node_each_the_owner_copies_locally() {
         w.body,
         "coordinator's server down"
     );
+}
+
+/// ALLOW (S4.32 S6e (c) part 2, the XO's required case at a realistic pool count): E3 on 3 servers with ONE node per
+/// server, the coordinator with 3 pools (one beyond its two members), then with only its 2: the data server dies and
+/// the stripe converts FULLY. Members 0 and 1 get a copy on the parity server; members 2 and 3, decoded once, land on
+/// the parity server and on the owner's own pools by the peer rule (a pool holding no placement of the stripe while
+/// there is one, then one holding another member's record: a converted stripe is counted per server). Parity retired
+/// last; field 16 distinct 2, tolerating 1, below policy; GET sha256-equal at every step and with either survivor down;
+/// no pin left.
+#[test]
+fn s432_s6e_convert_allow_3_servers_one_node_each_3_or_2_pools_converts_fully() {
+    for pools in [3u8, 2] {
+        let b = bed1(&format!("s6ec-local{pools}"), pools);
+        let free = free_pools(&b);
+        assert_eq!(free.len(), usize::from(pools - 2), "harness: {pools} pools");
+        let lost = b.holder_of(2);
+        let parity = b.holder_of(4);
+        let f = b.lose(lost);
+        let mut u = b.unit();
+        assert!(
+            !rebuilder(&b).applies(&u, &f.view(5)),
+            "{pools}: the rebuild has no target"
+        );
+        let mut w = Watch::new(&b, COORD);
+        let done = convert_all(&b, &f, &mut u, &mut w, None);
+        assert_eq!(done.len(), 7, "{pools}: {done:?}");
+        assert_eq!(done[6], Did::Retire, "{pools}: the parity is retired last");
+        for m in [2, 3] {
+            let to: BTreeSet<[u8; 16]> = done
+                .iter()
+                .filter_map(|d| match d {
+                    Did::Copy { member, to, .. } if *member == m => Some(*to),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                to,
+                [COORD, parity].into_iter().collect(),
+                "{pools}: member {m} on both survivors"
+            );
+        }
+        // with a free pool, the first local copy took it
+        let local: Vec<Vec<u8>> = done
+            .iter()
+            .filter_map(|d| match d {
+                Did::Copy { member, to, .. } if *to == COORD => Some(
+                    u.rows[*member]
+                        .row
+                        .placements
+                        .iter()
+                        .find(|p| node_of_p(p) == COORD)
+                        .unwrap()
+                        .pool_id
+                        .clone(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(local.len(), 2, "{pools}: two local copies");
+        if let Some(fp) = free.first() {
+            assert_eq!(local[0], fp.to_vec(), "{pools}: the free pool first");
+        }
+        assert_converted(&b, &f, &u, (true, 2, 1));
+        assert_eq!(
+            b.pins_of(COORD).stage_pins().pinned(),
+            0,
+            "{pools}: no pin left"
+        );
+        b.wire.dead.lock().unwrap().push(parity);
+        assert_eq!(
+            sha(&get_at(&b, COORD, &u).unwrap()),
+            w.body,
+            "{pools}: parity server down"
+        );
+        b.wire.dead.lock().unwrap().retain(|n| *n != parity);
+        b.wire.dead.lock().unwrap().push(COORD);
+        assert_eq!(
+            sha(&get_at(&b, parity, &u).unwrap()),
+            w.body,
+            "{pools}: coordinator's server down"
+        );
+    }
 }
 
 /// CRASH (XO MAJOR: durability), the one-node-per-server case, crashed at each boundary of EACH local copy (between its
@@ -972,7 +1084,10 @@ fn s432_s6e_convert_local_copy_is_kept_from_the_sweep_until_its_cas_and_taken_on
     };
     b.probes();
     let (m2, pool2, r2) = local(&second).unwrap();
-    assert_ne!(pool2, pool1, "a pool holding no placement of the stripe");
+    assert_ne!(
+        pool2, pool1,
+        "a pool holding no placement of the stripe, while there is one"
+    );
     // DENY: the pin lapses before the commit: refused, nothing written, no probe
     let ConvertStaged::Copy(c) = &second else {
         panic!("a local copy")
@@ -1188,9 +1303,10 @@ fn facts4(b: &Bed6) -> (Facts, [u8; 16]) {
 
 /// ALLOW (DESIGN §3.7 step 4 (c), "4 servers with pools 2, 2, 1, 1 losing a 2-pool server"): the peer holding data
 /// members 2 and 3 is lost and the one-member survivors have no spare pool, so the rebuild has no target (PRESERVE:
-/// with the spare pools Active it has one, and the convert step does not apply). The coordinator converts: members 0
-/// and 1 get a copy on a one-member survivor; 2 and 3, decoded, land on both one-member survivors; the parity is
-/// retired last. Field 16: the data on 3 distinct servers, tolerating 1, below policy. GET sha256-equal at every step,
+/// with the spare pools Active it has one, and the convert step does not apply). The coordinator converts: its own
+/// members get a copy on a one-member survivor; 2 and 3, decoded, land on two of the survivors without a live copy (the
+/// one-member survivors through C4, or the owner's own server through its local write on a pool holding no placement
+/// of the member: S6e (c) part 2's peer rule); the parity is retired last. Field 16: the data on 3 distinct servers, tolerating 1, below policy. GET sha256-equal at every step,
 /// and with one more survivor down.
 #[test]
 fn s432_s6e_convert_allow_4_servers_2_2_1_1_losing_a_2_pool_server() {
@@ -1213,14 +1329,26 @@ fn s432_s6e_convert_allow_4_servers_2_2_1_1_losing_a_2_pool_server() {
     assert_eq!(done.len(), 7, "{done:?}");
     assert_eq!(done[6], Did::Retire);
     let (x, y) = singles(&b);
+    let own = b.members_on(COORD);
     for d in &done[..6] {
         let Did::Copy { member, to, .. } = d else {
             panic!("{done:?}")
         };
+        // the owner's own members onto a one-member survivor; a lost member also onto the owner's server (locally)
         assert!(
-            *to == x || *to == y,
-            "member {member}: onto a one-member survivor"
+            *to == x || *to == y || (*to == COORD && !own.contains(member)),
+            "member {member}: onto a survivor without a live copy, got {to:?}"
         );
+    }
+    for m in [2, 3] {
+        let to: BTreeSet<[u8; 16]> = done
+            .iter()
+            .filter_map(|d| match d {
+                Did::Copy { member, to, .. } if *member == m => Some(*to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(to.len(), 2, "member {m}: two copies on two survivors");
     }
     assert_converted(&b, &f, &u, (true, 3, 1));
     b.wire.dead.lock().unwrap().push(x);
@@ -1378,38 +1506,26 @@ fn s432_s6e_convert_deny_retire_while_a_data_member_has_one_live_server() {
     assert_eq!(retired, vec![4, 5], "exactly the parity rows");
 }
 
-/// DENY (the owner's own server with NO qualifying local pool; part 2 converts the case with one: [`bed1`]): E3 on 3
-/// servers with ONE node per server, the data server lost. The owner converts what C4 can reach: members 0 and 1 get
-/// their copy on the parity server, members 2 and 3 their first (decoded) copy there too; their second copy could only
-/// go to the owner's own server, where no peer node qualifies and no pool of the owner does, so the step stops applying
-/// with the parity NOT retired, every member at or above its live count and the GET sha256-equal. Cases: the owner's
-/// two pools both hold a member; its two free pools are Failed in the view; a second node on the owner's server whose
-/// server binding is UNKNOWN (never a target, SEAM-11 INV-TOP-04) and the owner's pools full.
+/// DENY (the owner's own server with NO qualifying target; part 2 converts every case with one: [`bed1`]): E3 on 3
+/// servers with ONE node per server, the data server lost.
+/// - Without a local write (a node that offers none), and with a second node on the owner's server whose server binding
+///   is UNKNOWN (never a target, SEAM-11 INV-TOP-04): the owner converts what C4 can reach (members 0 and 1 on the
+///   parity server, members 2 and 3 their first, decoded copy there too); their second copy could only go to the
+///   owner's own server, so the step stops applying with the parity NOT retired, every member at or above its live
+///   count and the GET sha256-equal at every step.
+/// - A local copy landed (3 pools: on the free one), then its pool is Failed in the view: the member it holds is on one
+///   live server again, and the owner is named by its row (never a second copy of one member on one node), so it has
+///   no target: the step converts what else it can and keeps the parity; the retire is refused.
 #[test]
 fn s432_s6e_convert_deny_no_qualifying_local_pool_keeps_the_parity() {
-    for (tag, sib, pools) in [
-        ("s6ec-own", false, 2),
-        ("s6ec-own-failed", false, 4),
-        ("s6ec-own-unknown", true, 2),
-    ] {
-        let b = if pools == 2 {
-            bed3(tag, sib)
-        } else {
-            bed1(tag, pools)
-        };
+    for (tag, sib) in [("s6ec-own-nolocal", false), ("s6ec-own-unknown", true)] {
+        let b = bed3(tag, sib);
         let lost = b.holder_of(2);
         let parity = b.holder_of(4);
-        let mut f = bind_sib(b.lose(lost), None);
-        let free = free_pools(&b);
-        assert_eq!(free.len(), usize::from(pools - 2), "{tag}: harness");
-        for p in f.snapshot.pools.iter_mut() {
-            if free.contains(p.pool.as_bytes()) {
-                p.state = PoolState::Failed;
-            }
-        }
+        let f = bind_sib(b.lose(lost), None);
         let mut u = b.unit();
         let mut w = Watch::new(&b, COORD);
-        let done = convert_all(&b, &f, &mut u, &mut w, None);
+        let done = convert_all_with(&b, &f, &mut u, &mut w, None, false);
         assert_eq!(done.len(), 4, "{tag}: {done:?}");
         assert!(
             done.iter()
@@ -1429,6 +1545,52 @@ fn s432_s6e_convert_deny_no_qualifying_local_pool_keeps_the_parity() {
             );
         }
     }
+    // a local copy's pool Failed after its CAS
+    let b = bed1("s6ec-own-failed", 3);
+    let lost = b.holder_of(2);
+    let f = b.lose(lost);
+    let mut u = b.unit();
+    let s = converter(b.io(ctx()));
+    let srt = step_rt();
+    let (m, pool) = loop {
+        let v = f.view(5);
+        let staged = srt.block_on(s.stage(&u, &v)).expect("staged");
+        s.recheck(&u, &staged, &f.view(5)).expect("recheck");
+        let writes = s.writes(&u, &staged, &f.view(5)).expect("writes");
+        apply(&mut u, &writes);
+        if let ConvertStaged::Copy(c) = &staged
+            && c.is_local()
+        {
+            break (c.member, c.target.pool);
+        }
+    };
+    b.probes();
+    assert_eq!(free_pools(&b), vec![pool], "harness: on the free pool");
+    let mut failed = b.lose(lost);
+    for p in failed.snapshot.pools.iter_mut() {
+        if p.node == node(COORD) && *p.pool.as_bytes() == pool {
+            p.state = PoolState::Failed;
+        }
+    }
+    let mut w = Watch::new(&b, COORD);
+    let done = convert_all(&b, &failed, &mut u, &mut w, None);
+    assert!(!done.contains(&Did::Retire), "{done:?}");
+    assert!(
+        u.rows[4..]
+            .iter()
+            .all(|r| r.row.protection_state == ProtectionState::Protected as i32),
+        "the parity is kept"
+    );
+    assert_eq!(
+        Watch::live_of(&b, &failed, &u, m).1.len(),
+        1,
+        "member {m} on one live server"
+    );
+    assert!(
+        s.recheck(&u, &ConvertStaged::Retire, &failed.view(5))
+            .is_err()
+    );
+    assert!(b.probes().is_empty());
 }
 
 /// DENY (SEAM-11 INV-TOP-41, #4068): a staged copy whose target's placement epoch moved, or one of the member's

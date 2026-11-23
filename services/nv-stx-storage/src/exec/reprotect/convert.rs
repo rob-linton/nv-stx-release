@@ -44,7 +44,8 @@
 //! rotation; on it, an Active pool of an eligible live PEER node the member's row does not name (staged through C4, never
 //! an unknown-server or absent node, SEAM-11 INV-TOP-12), or, only when no peer node of that server qualifies and that
 //! server is THIS node's own (the owner's, with one node per server: the 3-server E3 case), one of this node's own
-//! Active pools holding no placement of the stripe (S6e (c) part 2, XO ruling of 24 November 2026). A local copy is the
+//! Active pools by the peer rule: one holding no placement of the stripe first, else any holding no placement of this
+//! member (S6e (c) part 2, XO rulings of 24 November 2026: a converted stripe is counted per server). A local copy is the
 //! same record (id, header TLVs, bytes) written through the drive job the PUT path writes the coordinator's own EC
 //! members with ([`super::ec_rebuild::stage_local`]: the pool's writer threads, the store's receipt after its
 //! `fdatasync`), pinned against this node's reclaim sweep from before the write until its CAS or abandon (to the sweep
@@ -206,9 +207,10 @@ fn local_ok(me: NodeId, view: &ReprotectView<'_>) -> bool {
 /// Where member `placements`' next copy goes in `view`, by `rotation` (the member row's, DESIGN §3.3 `H(..) mod S`, as
 /// `copy_target`): the candidate servers (bound, holding no LIVE placement of the member, with an Active pool of an
 /// eligible live PEER node that the member's row does not name, or, with `local`, `me`'s own server through one of its
-/// own Active pools holding no placement of the stripe), sorted by server id, the one at `rotation mod S`; on it, a
-/// peer's pool holding no placement of the stripe (`stripe_pools`) first, then the lowest peer `(node, pool)`, and only
-/// with no peer node there, `me`'s lowest such pool. `None` when there is none (module doc).
+/// own Active pools, when the row does not name `me`), sorted by server id, the one at `rotation mod S`; on it, a peer's
+/// pool holding no placement of the stripe (`stripe_pools`) first, then the lowest peer `(node, pool)`, and only with no
+/// peer node there, `me`'s pool by the same rule: one holding no placement of the stripe first, else its lowest Active
+/// pool holding no placement of this member. `None` when there is none (module doc).
 pub(crate) fn copy_to(
     placements: &[Held],
     stripe_pools: &BTreeSet<DriveId>,
@@ -238,8 +240,10 @@ pub(crate) fn copy_to(
         let best = free.entry(server).or_insert(cand);
         *best = (*best).min(cand);
     }
-    // S6e (c) part 2: this node's own server, when no peer node of it qualifies: one of its own Active pools holding
-    // no placement of the stripe (a member's copy never beside another member's record on this node)
+    // S6e (c) part 2 (XO, 24 November 2026): this node's own server, when no peer node of it qualifies, by the peer
+    // rule: a converted stripe is counted per SERVER (each data member on two live servers), so a pool holding another
+    // member's record may take this member's copy; never a second copy of this member on one pool or node
+    let mine: BTreeSet<DriveId> = placements.iter().map(|h| h.pool).collect();
     if local
         && !named.contains(&me)
         && local_ok(me, view)
@@ -252,8 +256,10 @@ pub(crate) fn copy_to(
             .iter()
             .filter(|p| p.node == me && p.state == PoolState::Active)
             .map(|p| *p.pool.as_bytes())
-            .filter(|p| !stripe_pools.contains(p))
+            .filter(|p| !mine.contains(p))
+            .map(|p| (stripe_pools.contains(&p), p))
             .min()
+            .map(|(_, p)| p)
     {
         free.insert(server, (false, me, pool));
     }
