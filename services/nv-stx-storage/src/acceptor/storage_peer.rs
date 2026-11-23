@@ -740,8 +740,8 @@ fn serve_peer_frames<S: Wire>(
                     }
                 }
                 let answered = match env {
-                    // SEAM-08 §3.12: a frame the machine accepted that is not a REQUEST (a STREAM_CREDIT above all) may
-                    // have returned the event credit a queued EVENT waits for, so the queue flushes here too
+                    // SEAM-08 INV-RPC-16: (§3.12) a frame the machine accepted that is not a REQUEST (a STREAM_CREDIT
+                    // above all) may have returned the event credit a queued EVENT waits for, so the queue flushes here too
                     None => {
                         if !ready.out.is_empty() && !flush(conn, ready) {
                             return;
@@ -796,7 +796,8 @@ fn route_event<S: Wire>(
     ev: Result<px::StreamEvent, prost::DecodeError>,
     end: bool,
 ) -> bool {
-    // SEAM-08 §3.12: the event is consumed, its credit goes back (none after the peer's END_STREAM: its half is closed)
+    // SEAM-08 INV-RPC-16: (§3.12) the event is consumed, its credit goes back (none after the peer's END_STREAM: its
+    // half is closed)
     if !end
         && let Ok(a) = conn.session.grant_credit(id, 1)
         && conn.exec(vec![a])
