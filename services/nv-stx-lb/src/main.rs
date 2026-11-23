@@ -30,6 +30,8 @@ mod log;
 mod nofile;
 // XO, 12 November 2026: the S3 responses the lb answered, by status class, as one summary log line, every build
 mod status_count;
+// SEAM-09 §3.17 (S5.10 task 3): the payload pool bytes gauge, one log line per change, every build
+mod registered_bytes;
 // WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
@@ -919,6 +921,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 tracing::info!(?sent, "READY=1");
                 // serving: the response status counts are written every SUMMARY_EVERY from here on
                 status_count::spawn_summary();
+                // and the registered payload pool bytes, on change
+                registered_bytes::spawn();
                 // S6.29-AIS-L1 option C: and the PUT placement counts, on the same period
                 #[cfg(feature = "provider-cp-021")]
                 pipeline::exec::place::spawn_summary();
