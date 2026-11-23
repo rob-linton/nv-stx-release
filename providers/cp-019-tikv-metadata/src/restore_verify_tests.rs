@@ -6,7 +6,7 @@
 //!   the staged rows byte-identical and no live object row written; a replay writes nothing.
 //! - DENY, nothing written: a restore that is not `Staged` at the fence (Validated, Staging, Aborted, another generation
 //!   or plan) and a scope of another purpose or restore.
-//! - Refusals: a foreign owner, a `0x41` row, an orphan version and a row count that is not the record's each fail the
+//! - Refusals: a foreign owner, a `0x41` row CP-018's parse refuses, an orphan version and a row count that is not the record's each fail the
 //!   restore with its code, `discard_pending` and the head kept, with the failure's row.
 //! - Condition (5): no live read serves a staged row; the `0x31` range is refused to every other scope.
 //! - The T4-3e hook runs once inside the transaction; its refusal, like a failed commit, writes nothing.
@@ -449,7 +449,10 @@ type RefusalCase = (&'static str, Box<dyn Fn(&Mem)>, StageCode);
 fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
     let foreign = version_row(B, BKT, b"a", G1, 1, Kind::Object);
     let orphan = version_row(A, [0x77; 16], b"k", G1, 1, Kind::Object);
-    let acl = (0x41u8, [0x41u8; 16].to_vec(), bucket_row().2);
+    // (S4.18 T4-3f) a well-formed descriptor row whose descriptor CP-018's parse refuses (revision 2)
+    let mut unsupported = hex(OWNER_GROUP_DACL);
+    unsupported[0] = 2;
+    let acl = descriptor_row(A, [0x41; 16], [0x41; 16], unsupported);
     let gone = name_row();
     let cases: Vec<RefusalCase> = vec![
         (
@@ -460,7 +463,7 @@ fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
             StageCode::ScopeMismatch,
         ),
         (
-            "an ACL row (ruling Q10)",
+            "an ACL row CP-018's parse refuses (ruling Q10)",
             Box::new(move |m: &Mem| m.insert_value(staged_at(acl.0, &acl.1), acl.2.clone())),
             StageCode::SchemaUnsupported,
         ),
@@ -821,6 +824,148 @@ fn ct_bak_28_t43f_deny_grouped_orphan_fails_and_foreign_grouped_row_refused() {
     let e = staged(&mem, A, R, 1, 0, &frames_of(&foreign)).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::bak::BAK_SCOPE_MISMATCH);
     assert_eq!(staged_snapshot(&mem), before);
+}
+
+/// `nv-stx-auth`'s vector `accept owner-group-dacl` (crates/nv-stx-auth/tests/vectors/windows-sd-v1.txt): a canonical
+/// descriptor CP-018 accepts.
+const OWNER_GROUP_DACL: &str = "01000480540000007000000000000000140000000200400002000000000014008900120001010000000000010000000001002400020000000105000000000005150000006f000000de0000004d010000eb0300000105000000000005150000006f000000de0000004d010000e90300000105000000000005150000006f000000de0000004d010000ea030000";
+/// The same file's `reject dacl-protected-without-present` (`FlagWithoutPresent`).
+const DACL_PROTECTED_WITHOUT_PRESENT: &str = "01000090140000003000000000000000000000000105000000000005150000006f000000de0000004d010000e90300000105000000000005150000006f000000de0000004d010000ea030000";
+const DSC: [u8; 16] = [0xD5; 16];
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// A SecurityDescriptor `0x41` row of namespace `owner`, keyed `key_id`, its body naming `body_id`.
+fn descriptor_row(owner: u8, key_id: [u8; 16], body_id: [u8; 16], canonical: Vec<u8>) -> SourceRow {
+    row_of(
+        owner,
+        0x41,
+        |k| {
+            k.id(&key_id).unwrap();
+        },
+        &SecurityDescriptorBody {
+            descriptor_id: body_id.to_vec(),
+            generation: 1,
+            canonical,
+        },
+    )
+}
+
+/// A FolderSecurity `0x40` row of bucket [`BKT`] at prefix `a/`, naming descriptor `d` at generation 1.
+fn folder_row(d: [u8; 16]) -> SourceRow {
+    row_of(
+        A,
+        0x40,
+        |k| {
+            k.id(&BKT).unwrap().esc(b"a/");
+        },
+        &FolderSecurity {
+            descriptor_id: d.to_vec(),
+            descriptor_generation: 1,
+            guard_generation: 1,
+        },
+    )
+}
+
+/// Stages `rows` (sorted) as restore `R`'s one batch and completes it.
+fn stage_and_complete(mem: &Mem, mut rows: Vec<SourceRow>) {
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let batch = frames_of(&rows);
+    staged(mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+}
+
+/// CT-BAK-20 ALLOW (S4.18 T4-3f, ruling Q10): a folder ACL and the canonical descriptor it names (CP-018 accepts it)
+/// stage byte-identical beside the namespace rows and verify; the levels are the namespace's.
+#[test]
+fn ct_bak_20_t43f_allow_acl_pair_stages_and_verifies() {
+    let mut rows = namespace_rows();
+    rows.push(folder_row(DSC));
+    rows.push(descriptor_row(A, DSC, DSC, hex(OWNER_GROUP_DACL)));
+    let (mem, s) = staging_restore();
+    stage_and_complete(&mem, rows.clone());
+    let staged_now = staged_snapshot(&mem);
+    for (f, t, v) in &rows {
+        assert_eq!(staged_now.get(&staged_at(*f, t)), Some(v));
+    }
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(
+        (w.written.state, w.refused),
+        (RestoreRecordState::Verified, None)
+    );
+    assert_eq!(w.levels, vec![expected_level()]);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().state(),
+        RestoreRecordState::Verified
+    );
+    assert_eq!(staged_snapshot(&mem), staged_now);
+}
+
+/// CT-BAK-20 DENY (S4.18 T4-3f, ruling Q10; SEAM-14 INV-AUZ-25), nothing staged: a descriptor CP-018's parse refuses
+/// (revision 2, a protected flag without its ACL) is `BAK_SCHEMA_UNSUPPORTED`, refused as it is and never repaired; a
+/// key naming another descriptor than its body is `BAK_REPOSITORY_INTEGRITY`; a descriptor of another namespace is
+/// `BAK_SCOPE_MISMATCH`.
+#[test]
+fn ct_bak_20_t43f_deny_acl_rows_at_staging() {
+    let mut revision2 = hex(OWNER_GROUP_DACL);
+    revision2[0] = 2;
+    let cases = [
+        (
+            "revision 2",
+            descriptor_row(A, DSC, DSC, revision2),
+            nv_stx_errors::bak::BAK_SCHEMA_UNSUPPORTED,
+        ),
+        (
+            "protected without present",
+            descriptor_row(A, DSC, DSC, hex(DACL_PROTECTED_WITHOUT_PRESENT)),
+            nv_stx_errors::bak::BAK_SCHEMA_UNSUPPORTED,
+        ),
+        (
+            "key and body ids differ",
+            descriptor_row(A, DSC, [0xD6; 16], hex(OWNER_GROUP_DACL)),
+            nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY,
+        ),
+        (
+            "another namespace's descriptor",
+            descriptor_row(B, DSC, DSC, hex(OWNER_GROUP_DACL)),
+            nv_stx_errors::bak::BAK_SCOPE_MISMATCH,
+        ),
+    ];
+    for (what, row, code) in cases {
+        let (mem, _) = staging_restore();
+        let before = staged_snapshot(&mem);
+        let e = staged(&mem, A, R, 1, 0, &frames_of(&[row])).unwrap_err();
+        assert_eq!(e.code(), code, "{what}");
+        assert_eq!(staged_snapshot(&mem), before, "{what}");
+    }
+}
+
+/// CT-BAK-28 DENY (S4.18 T4-3f): a folder ACL whose descriptor is not staged stages (pairs are checked at
+/// verification) and then fails the restore `BAK_REPOSITORY_INTEGRITY`, `discard_pending`, the head kept.
+#[test]
+fn ct_bak_28_t43f_deny_folder_without_its_descriptor_fails() {
+    let mut rows = namespace_rows();
+    rows.push(folder_row(DSC));
+    let (mem, s) = staging_restore();
+    stage_and_complete(&mem, rows);
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.refused, Some(StageCode::Integrity));
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(
+        (r.state(), r.failure_code.as_str(), r.discard_pending),
+        (RestoreRecordState::Failed, "BAK_REPOSITORY_INTEGRITY", true)
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
 }
 
 // S4.18 T4-3e: the V7 restore reservation, reusing the staging and verify fixtures

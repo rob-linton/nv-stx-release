@@ -401,6 +401,112 @@ fn ct_bak_28_t43b_deny_acl_0x40_0x41_q10() {
     }
 }
 
+/// A parse that passes every ACL row (CP-019's real CP-018 parse is tested in CP-019's own tests).
+#[derive(Debug)]
+struct PassAcl;
+
+impl AclParse for PassAcl {
+    fn check(
+        &self,
+        _: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &TenantId,
+        _: &NamespaceId,
+    ) -> Result<(), StageCode> {
+        Ok(())
+    }
+}
+
+const D1: [u8; 16] = [0xD1; 16];
+const D2: [u8; 16] = [0xD2; 16];
+
+fn folder(b: [u8; 16], prefix: &[u8], d: [u8; 16], g: u64) -> R {
+    (
+        0x40,
+        tuple(&[&b, prefix]),
+        own(0x40),
+        Fact::Folder {
+            bucket: b,
+            descriptor_id: d,
+            descriptor_generation: g,
+        },
+    )
+}
+
+fn descriptor(d: [u8; 16], g: u64) -> R {
+    (
+        0x41,
+        d.to_vec(),
+        own(0x41),
+        Fact::Descriptor {
+            descriptor_id: d,
+            generation: g,
+        },
+    )
+}
+
+fn run_acl(mut rows: Vec<R>) -> Result<Verified, StageCode> {
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut f = VerifyFold::with_acl(
+        TenantId::from_bytes(T).unwrap(),
+        NamespaceId::from_bytes(N).unwrap(),
+        u64::try_from(rows.len()).unwrap(),
+        &PassAcl,
+    )?;
+    for (family, t, v, fact) in &rows {
+        f.push_row(*family, t, v, || Ok(*fact))?;
+    }
+    f.finish()
+}
+
+/// S4.18 T4-3f ALLOW: with a parse that passes them, folder `0x40` and descriptor `0x41` rows verify when every folder
+/// names a staged descriptor at its generation on a staged bucket; the levels are the clean fixture's.
+#[test]
+fn ct_bak_28_t43f_allow_acl_pairs_verify() {
+    let mut rows = clean();
+    rows.extend([
+        folder(B1, b"a/", D1, 2),
+        descriptor(D1, 2),
+        folder(B2, b"x", D2, 1),
+        descriptor(D2, 1),
+    ]);
+    let v = run_acl(rows).unwrap();
+    assert_eq!(v.rows, 16);
+    assert_eq!(v.levels, run(&clean()).unwrap().levels);
+}
+
+/// S4.18 T4-3f DENY: a folder whose descriptor is not staged, or staged at another generation, an orphan descriptor,
+/// a folder on a bucket the restore does not restore and an ACL row whose fact is not its family's each fail
+/// `BAK_REPOSITORY_INTEGRITY`.
+#[test]
+fn ct_bak_28_t43f_deny_acl_pairs() {
+    let cases: [(&str, Vec<R>); 5] = [
+        (
+            "folder without its descriptor",
+            vec![folder(B1, b"a/", D1, 1)],
+        ),
+        (
+            "descriptor at another generation",
+            vec![folder(B1, b"a/", D1, 2), descriptor(D1, 1)],
+        ),
+        ("orphan descriptor", vec![descriptor(D1, 1)]),
+        (
+            "folder on an unrestored bucket",
+            vec![folder([0xB3; 16], b"a/", D1, 1), descriptor(D1, 1)],
+        ),
+        (
+            "an ACL row with a plain fact",
+            vec![(0x41, D1.to_vec(), own(0x41), Fact::Plain)],
+        ),
+    ];
+    for (what, extra) in cases {
+        let mut rows = clean();
+        rows.extend(extra);
+        assert_eq!(run_acl(rows), Err(StageCode::Integrity), "{what}");
+    }
+}
+
 #[test]
 fn ct_bak_28_t43b_deny_data_record_rows_and_manifest_root_q10() {
     for family in [0x20, 0x22, 0x26] {

@@ -2,8 +2,9 @@
 //!
 //! - [`check_batch`] judges one staging batch: the SnapshotPart rows (§3.10.3 kind 4 frames, [`crate::snapshot`]) a
 //!   staging writer copies verbatim under `0x31 ‖ tenant ‖ namespace ‖ restore_id`. A family §3.7.4 excludes or holds,
-//!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row are
-//!   `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
+//!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row its [`AclParse`]
+//!   refuses (every one, without a parse: [`check_batch`]; S4.18 T4-3f's [`check_batch_with`] takes CP-019's CP-018
+//!   parse) are `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
 //!   over [`MAX_BATCH_ROWS`] or [`MAX_BATCH_BYTES`], rows not strictly ascending and a value that is not an MD value of
 //!   its frame's family are `BAK_REPOSITORY_INTEGRITY`. (S4.18 T4-3f) A row under an ObjectGroup `0xE7` key (every
 //!   ObjectVersion, order, writer-lock and release row on main) is judged by the family it groups, which SEAM-03's key
@@ -43,8 +44,47 @@ const PROTECTION_NONE: u8 = 0x01;
 const PROTECTION_SEALED: u8 = 0x02;
 /// The §3.5 fixed bytes a staged value must carry before its ownership stamp ends (magic .. `owner_namespace`).
 const OWNER_END: usize = 44;
-/// Namespace families §3.7.4 backs up but staging refuses until CP-018's parse lands (ruling Q10, T4-3f).
-const UNPARSED_FAMILIES: [u8; 2] = [0x40, 0x41];
+/// FolderSecurity `0x40` and SecurityDescriptor `0x41`: staged only once an [`AclParse`] passes them (ruling Q10).
+pub const ACL_FAMILIES: [u8; 2] = [0x40, 0x41];
+
+/// (S4.18 T4-3f, ruling Q10) The CP-018 parse a staged ACL row passes before it is staged and again when it is
+/// verified (§3.14.3 "ACL descriptor parse"). This crate cannot parse a descriptor (no edge to SEAM-14's codec); its
+/// caller, CP-019, implements it with `nv_stx_auth::windows`. The row's coverage, order and owner are checked first,
+/// so a row of another owner is never parsed.
+pub trait AclParse: Send + Sync + core::fmt::Debug {
+    /// Whether the staged row of `family` (one of [`ACL_FAMILIES`]) with key `tuple` and §3.5 `value`, of the
+    /// restore of `tenant`/`namespace`, parses.
+    ///
+    /// # Errors
+    /// [`StageCode::SchemaUnsupported`] for a descriptor the parse refuses; [`StageCode::Integrity`] for a body or key
+    /// that is not a well-formed row of its family.
+    fn check(
+        &self,
+        family: u8,
+        tuple: &[u8],
+        value: &[u8],
+        tenant: &TenantId,
+        namespace: &NamespaceId,
+    ) -> Result<(), StageCode>;
+}
+
+/// The parse a caller without one gets: every ACL row is refused, as ruling Q10 had it before T4-3f.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RefuseAcl;
+
+impl AclParse for RefuseAcl {
+    fn check(
+        &self,
+        _: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &TenantId,
+        _: &NamespaceId,
+    ) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-12: (ruling Q10) without a CP-018 parse, an ACL row is never staged
+        Err(StageCode::SchemaUnsupported)
+    }
+}
 
 /// Why a batch is refused; nothing of it is staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,13 +110,9 @@ impl StageCode {
 }
 
 /// Whether a row holding a record of `family` (its [`record_family`]: under an ObjectGroup `0xE7` key the grouped
-/// family, S4.18 T4-3f) with tuple `tuple` is one staging carries: §3.7.4's table, without the unparsed ACL families
-/// (ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
+/// family, S4.18 T4-3f) with tuple `tuple` is one staging carries: §3.7.4's table (an ACL row also needs its
+/// [`AclParse`], ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
 pub(crate) fn check_carried(family: u8, tuple: &[u8]) -> Result<(), StageCode> {
-    // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
-    if UNPARSED_FAMILIES.contains(&family) {
-        return Err(StageCode::SchemaUnsupported);
-    }
     // SEAM-24 INV-BAK-07: only what §3.7.4 backs up is restored (CT-BAK-46's table)
     let carried = match families::coverage(family) {
         Coverage::Included | Coverage::MetadataOnly => true,
@@ -118,7 +154,8 @@ pub(crate) fn check_value(
     }
 }
 
-/// Whether `rows` may be staged as one batch for `tenant`/`namespace` (module docs).
+/// Whether `rows` may be staged as one batch for `tenant`/`namespace` (module docs), with no ACL parse: an ACL row is
+/// refused ([`RefuseAcl`]).
 ///
 /// # Errors
 /// The first [`StageCode`] a row breaks; nothing of the batch is staged.
@@ -126,6 +163,19 @@ pub fn check_batch(
     rows: &[Row<'_>],
     tenant: &TenantId,
     namespace: &NamespaceId,
+) -> Result<(), StageCode> {
+    check_batch_with(rows, tenant, namespace, &RefuseAcl)
+}
+
+/// [`check_batch`] with `acl`, the CP-018 parse every ACL row must pass (S4.18 T4-3f, ruling Q10).
+///
+/// # Errors
+/// The first [`StageCode`] a row breaks, or `acl`'s; nothing of the batch is staged.
+pub fn check_batch_with(
+    rows: &[Row<'_>],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+    acl: &dyn AclParse,
 ) -> Result<(), StageCode> {
     if rows.is_empty() || rows.len() > MAX_BATCH_ROWS {
         return Err(StageCode::Integrity);
@@ -146,6 +196,10 @@ pub fn check_batch(
         }
         prev = Some((family, tuple));
         check_value(record, value, tenant, namespace)?;
+        // SEAM-24 INV-BAK-12: (ruling Q10, S4.18 T4-3f) an ACL row is staged only once the CP-018 parse passes it
+        if ACL_FAMILIES.contains(&record) {
+            acl.check(record, tuple, value, tenant, namespace)?;
+        }
     }
     Ok(())
 }

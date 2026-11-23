@@ -164,6 +164,59 @@ fn ct_bak_20_check_refuses_a_sealed_value_and_an_acl_row() {
     }
 }
 
+/// A test parse: refuses (or passes) every ACL row and counts its calls.
+#[derive(Debug, Default)]
+struct CountAcl {
+    refuse: bool,
+    calls: core::sync::atomic::AtomicU32,
+}
+
+impl AclParse for CountAcl {
+    fn check(
+        &self,
+        family: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &TenantId,
+        _: &NamespaceId,
+    ) -> Result<(), StageCode> {
+        assert!(ACL_FAMILIES.contains(&family));
+        self.calls
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if self.refuse {
+            Err(StageCode::SchemaUnsupported)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// S4.18 T4-3f ALLOW and DENY: with a parse, ACL rows stage when it passes them (and only ACL rows reach it); a parse
+/// refusal refuses the batch; a foreign-owned ACL row is `BAK_SCOPE_MISMATCH` before the parse ever sees it.
+#[test]
+fn ct_bak_20_t43f_check_with_acl_parse() {
+    let (b, f, d) = (own(0x03), own(0x40), own(0x41));
+    let rows: Vec<Row<'_>> = vec![(0x03, b"a", &b), (0x40, b"f", &f), (0x41, b"d", &d)];
+    let pass = CountAcl::default();
+    assert_eq!(check_batch_with(&rows, &t(), &n(), &pass), Ok(()));
+    assert_eq!(pass.calls.into_inner(), 2);
+    let refuse = CountAcl {
+        refuse: true,
+        ..CountAcl::default()
+    };
+    assert_eq!(
+        check_batch_with(&rows, &t(), &n(), &refuse),
+        Err(StageCode::SchemaUnsupported)
+    );
+    let foreign = value(0x41, 1, [0x99; 16], N);
+    let pass = CountAcl::default();
+    assert_eq!(
+        check_batch_with(&[(0x41, b"d", &foreign)], &t(), &n(), &pass),
+        Err(StageCode::ScopeMismatch)
+    );
+    assert_eq!(pass.calls.into_inner(), 0, "never parsed");
+}
+
 #[test]
 fn ct_bak_20_check_refuses_unsorted_duplicate_empty_oversized_and_malformed() {
     let (a, b) = (own(0x03), own(0x03));

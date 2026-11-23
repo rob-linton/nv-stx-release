@@ -5,7 +5,8 @@
 //! [`Fact`] the caller (CP-019, which owns the MD body codecs) decoded from it, and [`VerifyFold::finish`] answers the
 //! levels or the first refusal, as a [`StageCode`] (the kernel maps it to the registered code):
 //! - `BAK_SCOPE_MISMATCH`: a value stamped for another tenant or namespace.
-//! - `BAK_SCHEMA_UNSUPPORTED`: a family §3.7.4 does not carry; (ruling Q10) a `0x40`/`0x41` ACL row, or a staged data
+//! - `BAK_SCHEMA_UNSUPPORTED`: a family §3.7.4 does not carry; (ruling Q10) a `0x40`/`0x41` ACL row the fold's
+//!   [`AclParse`] refuses (every one under [`VerifyFold::new`]; CP-019 passes CP-018's parse, S4.18 T4-3f), or a staged data
 //!   record (a `0x20`/`0x22`/`0x26` row, grouped or not, or an Object version that is not inline) until T4-3f-2's
 //!   record staging; more rows than [`MAX_VERIFY_ROWS`] or buckets than [`MAX_RESTORED_LEVELS`].
 //! - `BAK_REPOSITORY_INTEGRITY`: rows out of key order, a row count that is not the record's `staged_rows`, a fact that
@@ -35,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nv_stx_metadata::key::FAMILY_OBJECT_GROUP;
 use nv_stx_types::id::{NamespaceId, TenantId};
 
-use crate::restore_stage::{StageCode, check_carried, check_value, record_family, sha256};
+use crate::restore_stage::{
+    ACL_FAMILIES, AclParse, RefuseAcl, StageCode, check_carried, check_value, record_family, sha256,
+};
 
 /// The most staged rows one verification reads (256 scans of the SEAM-03 256-row bound).
 pub const MAX_VERIFY_ROWS: u64 = 65_536;
@@ -136,6 +139,22 @@ pub enum Fact<'a> {
         /// The group's bucket.
         bucket: [u8; 16],
     },
+    /// (S4.18 T4-3f) FolderSecurity `0x40`, once its row passed the [`AclParse`]: the descriptor it names.
+    Folder {
+        /// The key's bucket.
+        bucket: [u8; 16],
+        /// The body's `descriptor_id`.
+        descriptor_id: [u8; 16],
+        /// The body's `descriptor_generation`.
+        descriptor_generation: u64,
+    },
+    /// (S4.18 T4-3f) SecurityDescriptor `0x41`, once its descriptor passed the CP-018 parse ([`AclParse`]).
+    Descriptor {
+        /// The key's `descriptor_id` (the body's, checked by the parse).
+        descriptor_id: [u8; 16],
+        /// The body's `generation`.
+        generation: u64,
+    },
 }
 
 /// One bucket's restored levels (RestoreRecord field 24).
@@ -206,9 +225,11 @@ fn fact_of_family(family: u8, grouped: bool, fact: &Fact<'_>) -> bool {
             | (0x11, Fact::Version { .. })
             | (0x19, Fact::Order { .. })
             | (0x14 | 0x15 | 0x17, Fact::Child { .. })
+            | (0x40, Fact::Folder { .. })
+            | (0x41, Fact::Descriptor { .. })
     ) || (!matches!(
         family,
-        0x02 | 0x03 | 0x10 | 0x11 | 0x14 | 0x15 | 0x17 | 0x19
+        0x02 | 0x03 | 0x10 | 0x11 | 0x14 | 0x15 | 0x17 | 0x19 | 0x40 | 0x41
     ) && *fact == Fact::Plain)
 }
 
@@ -236,10 +257,17 @@ pub struct VerifyFold {
     /// (S4.18 T4-3f) The versions order, child and release rows name (with the kind an order row names), checked at
     /// the end: top-level child rows (`0x14`, `0x15`, `0x17`) sort BEFORE the grouped versions they name.
     refs: Vec<([u8; 32], Option<EntryKind>)>,
+    /// (S4.18 T4-3f) The CP-018 parse every ACL row passes again here ([`RefuseAcl`] without one, ruling Q10).
+    acl: &'static dyn AclParse,
+    /// (S4.18 T4-3f) Folder rows' (descriptor, generation), checked at the end (`0x40` sorts before `0x41`).
+    folders: Vec<([u8; 16], u64)>,
+    /// (S4.18 T4-3f) Staged descriptors and their generations.
+    descriptors: BTreeMap<[u8; 16], u64>,
 }
 
 impl VerifyFold {
-    /// A fold for the restore of `tenant`/`namespace` whose record counted `expected_rows` staged rows.
+    /// A fold for the restore of `tenant`/`namespace` whose record counted `expected_rows` staged rows, with no ACL
+    /// parse: an ACL row is refused ([`RefuseAcl`], ruling Q10).
     ///
     /// # Errors
     /// [`StageCode::SchemaUnsupported`] when `expected_rows` is above [`MAX_VERIFY_ROWS`]; [`StageCode::Integrity`]
@@ -248,6 +276,20 @@ impl VerifyFold {
         tenant: TenantId,
         namespace: NamespaceId,
         expected_rows: u64,
+    ) -> Result<Self, StageCode> {
+        Self::with_acl(tenant, namespace, expected_rows, &RefuseAcl)
+    }
+
+    /// [`VerifyFold::new`] with `acl`, the CP-018 parse every staged ACL row passes again (S4.18 T4-3f; §3.14.3 "ACL
+    /// descriptor parse").
+    ///
+    /// # Errors
+    /// As [`VerifyFold::new`].
+    pub fn with_acl(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        expected_rows: u64,
+        acl: &'static dyn AclParse,
     ) -> Result<Self, StageCode> {
         // SEAM-24 INV-BAK-12: (ruling Q-C) verification reads a bounded snapshot; past it the restore fails
         if expected_rows > MAX_VERIFY_ROWS {
@@ -269,6 +311,9 @@ impl VerifyFold {
             versions: BTreeMap::new(),
             seqs: BTreeMap::new(),
             refs: Vec::new(),
+            acl,
+            folders: Vec::new(),
+            descriptors: BTreeMap::new(),
         })
     }
 
@@ -304,6 +349,11 @@ impl VerifyFold {
         check_carried(record, tuple)?;
         // SEAM-24 INV-BAK-07: every staged value is still the restore's own (owner fields, §3.14.3)
         check_value(record, value, &self.tenant, &self.namespace)?;
+        // SEAM-24 INV-BAK-12: (ruling Q10, S4.18 T4-3f) every staged ACL row passes the CP-018 parse again here
+        if ACL_FAMILIES.contains(&record) {
+            self.acl
+                .check(record, tuple, value, &self.tenant, &self.namespace)?;
+        }
         // SEAM-24 INV-BAK-12: (ruling Q10) data records wait for T4-3f-2's record staging, grouped or not
         if DATA_RECORD_FAMILIES.contains(&record) {
             return Err(StageCode::SchemaUnsupported);
@@ -417,6 +467,21 @@ impl VerifyFold {
             Fact::Grouped { bucket } => {
                 self.bucket_known(&bucket)?;
             }
+            Fact::Folder {
+                bucket,
+                descriptor_id,
+                descriptor_generation,
+            } => {
+                // SEAM-24 INV-BAK-26: I2, a restored folder ACL sits on a bucket this restore restores, never another
+                self.bucket_known(&bucket)?;
+                self.folders.push((descriptor_id, descriptor_generation));
+            }
+            Fact::Descriptor {
+                descriptor_id,
+                generation,
+            } => {
+                self.descriptors.insert(descriptor_id, generation);
+            }
         }
         Ok(())
     }
@@ -448,6 +513,19 @@ impl VerifyFold {
             .iter()
             .any(|(k, seq)| self.heads.get(k).is_some_and(|last| seq > last))
         {
+            return Err(StageCode::Integrity);
+        }
+        // SEAM-14 INV-AUZ-25: (S4.18 T4-3f) every folder names a staged descriptor at its own generation, and
+        // every staged descriptor is named by a folder: a restored ACL is the pair the source wrote, never half of it
+        if self
+            .folders
+            .iter()
+            .any(|(id, g)| self.descriptors.get(id) != Some(g))
+        {
+            return Err(StageCode::Integrity);
+        }
+        let named: BTreeSet<&[u8; 16]> = self.folders.iter().map(|(id, _)| id).collect();
+        if self.descriptors.keys().any(|id| !named.contains(id)) {
             return Err(StageCode::Integrity);
         }
         Ok(Verified {
