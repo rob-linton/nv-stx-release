@@ -558,8 +558,11 @@ pub enum ScopePurpose {
     /// [`MetadataScope::for_test_restore_admin`]): its own namespace's BackupRecord `0xB0` rows of kinds `0x06`
     /// RestoreRecord and `0x0D` RestoreHead (point get, insert-if-absent or compare-and-set at the revision read) and
     /// of kinds `0x01`, `0x03` and `0x04` (point get only), its Destination `0x0E` rows (point get), its actor's
-    /// Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other family, kind, range read, plain
-    /// overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    /// Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; (S4.18 T4-3e, V7) and its own namespace's
+    /// namespace-scope quota rows: the QuotaReservation `0x60` (point get, insert-if-absent or compare-and-set, delete,
+    /// and the one range read [`ScopedRange::namespace_reservations`]) and the dimension `0x0004` shard 0
+    /// UsageCounterShard `0x61` (point get, compare-and-set); every other family, kind, range read, plain overwrite,
+    /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
     RestoreAdmin = 55,
     /// (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) A key-retirement census of one
     /// namespace under a kernel-minted [`RetireCensusGrant`] ([`MetadataScope::for_retire_census`]): read only, through
@@ -692,8 +695,9 @@ pub enum ScopePurpose {
     /// compare-and-set at the revision read), outbox partition 0 as `emit` writes it, and the NamespaceStaging `0x31`
     /// rows under that restore's own header `0x31 ‖ tenant ‖ namespace ‖ restore_id` only, through the gate's raw staged
     /// path ([`crate::scope_gate::ScopeGate::staged_write`], [`crate::scope_gate::ScopeGate::staged_range`]): insert,
-    /// range read and delete. Every other family, kind, restore, domain, plain overwrite and marker is
-    /// `MD_SCOPE_VIOLATION`. Self-marked. `Restore` (7) is untouched. An in-process tag, not a wire value.
+    /// range read and delete; (S4.18 T4-3e, V7) and RestoreAdmin's own-namespace quota rows. Every other family, kind,
+    /// restore, domain, plain overwrite and marker is `MD_SCOPE_VIOLATION`. Self-marked. `Restore` (7) is untouched. An
+    /// in-process tag, not a wire value.
     RestoreStage = 60,
 }
 
@@ -9812,6 +9816,19 @@ impl ScopedRange<crate::records::quota::UsageCounterShard> {
         Self {
             lead_byte: Some(QUOTA_SCOPE_BUCKET),
             byte_lead_id: Some(*bucket.as_bytes()),
+            ..Self::family()
+        }
+    }
+}
+
+impl ScopedRange<crate::records::quota::QuotaReservation> {
+    /// (S4.18 T4-3e) Every namespace-scope QuotaReservation `0x60` row of `namespace` in the scope (`0x03 ‖
+    /// namespace_id`), in key order: a restore's kind-12 reservation looked up by its anchor, paged with [`Self::after`].
+    #[must_use]
+    pub fn namespace_reservations(namespace: &NamespaceId) -> Self {
+        Self {
+            lead_byte: Some(QUOTA_SCOPE_NAMESPACE),
+            byte_lead_id: Some(*namespace.as_bytes()),
             ..Self::family()
         }
     }

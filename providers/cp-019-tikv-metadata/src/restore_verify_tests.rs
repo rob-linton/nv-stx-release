@@ -591,6 +591,7 @@ impl VerifyTrueUp for Hook {
         &self,
         _: &mut T,
         facts: &VerifiedFacts,
+        _: &mut RestoreRecord,
     ) -> Result<(), MdError> {
         assert_eq!(facts.levels.len(), 1);
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -635,3 +636,7 @@ fn t43b_true_up_hook_runs_once_and_its_refusal_writes_nothing() {
     verify_with(&mem, &sscope(A, R), &fence(R, 1), &passing, &seen).unwrap();
     assert_eq!(passing.calls.load(Ordering::SeqCst), 1);
 }
+
+// S4.18 T4-3e: the V7 restore reservation, reusing the staging and verify fixtures
+#[path = "restore_quota_tests.rs"]
+mod quota;

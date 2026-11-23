@@ -78,6 +78,12 @@ message RestoreRecord {
   bytes stage_chain = 27;          // 32 B when staged_batches >= 1, else empty: the batch digests' hash chain
   bytes last_batch_digest = 28;    // 32 B when staged_batches >= 1, else empty: the last batch's content digest
   bool discard_pending = 29;       // true only when Failed or Aborted with 0x31 rows left to delete (the head is kept)
+  // S4.18 T4-3e (V7; the SEAM-21 owner's shape, no schema_version bump): the ReservationId (16 B) of the restore's
+  // kind-12 QuotaReservation 0x60 (namespace scope 0x03, dimension 0x0004 logical_total_bytes, shard 0), taken at
+  // Validated -> Staging when the namespace has a Max grant. Empty before Staging, when nothing was reserved, and once
+  // the reservation is released. A reader that finds it empty on a Staging-or-later restore looks the reservation up by
+  // its anchor (the restore_id) and never assumes there is none.
+  bytes reservation_id = 30;
 }
 
 // RestoreHead v1 (0x0350): the namespace's one open restore.

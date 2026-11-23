@@ -69,7 +69,8 @@
 //! **`metadata.restore.start`** (S4.18 T4-2; `POST .../restores/{restore_id}/start`, audit code 159): as the abort,
 //! then CP-019's `start_restore` (`Validated` → `Staging` at stage generation 1, `Staging(g)` → `Staging(g + 1)`, the
 //! `bak.restore.started` T1 row and the 0x0B record; another state 409), answered `202` with the restore's view and no
-//! operation (ruling R-h). Nothing is staged before T4-3.
+//! operation (ruling R-h). Nothing is staged before T4-3. (S4.18 T4-3e) The start passes the kernel's fresh
+//! `ReservationId` and the manifest estimate for CP-019's V7 quota reservation (`restore_quota`).
 
 use nv_stx_backup::restore::{
     self as plan, Plan, PlanInput, PlanRefusal, RepositoryObject, Selector, TargetMode,
@@ -84,6 +85,7 @@ use nv_stx_cp_019_tikv_metadata::restore::{
     AbortedFacts, CODE_REPOSITORY_INTEGRITY, CreatedFacts, RestoreWritten, StartedFacts,
     ValidateAsk, ValidateOutcome, ValidatedFacts,
 };
+use nv_stx_cp_019_tikv_metadata::restore_quota::RestoreReserve;
 use nv_stx_cp_019_tikv_metadata::restore_stage::DiscardStep;
 use nv_stx_errors::{Deadline, ErrorCode, auz, bak, err, io, md};
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
@@ -708,16 +710,19 @@ pub(crate) trait RestoreOps {
         idem: &ProfileIdempotency,
         audit: &ValidateEvent,
     ) -> Result<RestoreWritten, MdError>;
-    /// (S4.18 T4-2) CP-019's `start_restore` of `restore` in `scope`, as [`RestoreOps::create`].
+    /// (S4.18 T4-2) CP-019's `start_restore` of `restore` in `scope`, as [`RestoreOps::create`]; (S4.18 T4-3e) taking
+    /// the V7 quota reservation of `reserve` at `Validated → Staging`.
     ///
     /// # Errors
     /// The grant's or CP-019's error (nothing written).
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         scope: NamespaceScope,
         commit: CommitId,
         deadline: Deadline,
         restore: RestoreId,
+        reserve: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError>;
@@ -1756,9 +1761,33 @@ pub(crate) fn start<O: RestoreOps>(
         tracing::error!("SCC restore start: the kernel drew no IDs");
         return refusal(err::ERR_INTERNAL, id);
     };
+    // (S4.18 T4-3e, V7) the reservation's ID is the kernel's, drawn now and used only when the start reserves
+    let Ok(reservation) = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::ReservationKind,
+    >(entropy) else {
+        tracing::error!("SCC restore start: the kernel drew no reservation ID");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    // The estimate is the verified manifest's `inventory.stored_bytes`, which this route cannot see. `check_plan`
+    // (nv-stx-backup, run at create and again at validate) refuses every plan whose inventory has stored bytes (its
+    // V7 interim), so every restore that reaches a start has 0: the start reserves nothing and the verify true-up
+    // reserves the restored levels against the grant. T4-3f carries the manifest's figure here and lifts that refusal.
+    let reserve = RestoreReserve {
+        estimate: 0,
+        reservation,
+    };
     let event = k.event(ops.node(), id, occurred_unix_ns, ids);
     let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
-    match ops.start(k.ask.scope, ids.0, k.deadline, k.ask.restore, &idem, &event) {
+    match ops.start(
+        k.ask.scope,
+        ids.0,
+        k.deadline,
+        k.ask.restore,
+        &reserve,
+        &idem,
+        &event,
+    ) {
         Ok(w) => {
             let mut now = held;
             now.state = w.state as i32;
@@ -2070,6 +2099,7 @@ impl RestoreOps for super::ProductHandler {
         commit: CommitId,
         deadline: Deadline,
         restore: RestoreId,
+        reserve: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError> {
@@ -2078,6 +2108,7 @@ impl RestoreOps for super::ProductHandler {
         self.rt.block_on(self.authority.authority().start_restore(
             &md_scope,
             restore,
+            reserve,
             idem,
             |f: &StartedFacts| audit.start_draft(f, policy_generation),
         ))
