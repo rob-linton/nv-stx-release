@@ -95,6 +95,10 @@ pub enum ArtifactKind {
     Bin,
     /// Test tooling built with `dist --example`: never a product artifact, never packaged.
     Example,
+    /// An in-process provider library built with `dist --cdylib` (a `link-mode = "cdylib"` crate, its declared
+    /// `cdylib-features`): the CP-012 EC coder that nv-stx-storage loads by path and pinned sha256. SEAM-19 packages
+    /// it as a native-dependency (XO slice S4.32 S7g prerequisite, 23 November 2026).
+    Cdylib,
 }
 
 /// `nv-stx.workspace.build-record.v1` (SEAM-01 §3.16).

@@ -74,6 +74,7 @@ fn request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
         path_params: Vec::new(),
         query: Vec::new(),
         kms_admin: None,
+        lent_ids: Vec::new(),
     }
 }
 

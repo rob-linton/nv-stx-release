@@ -1655,6 +1655,8 @@ pub struct ReplaySegmentScan {
     /// never published.
     pub quarantined: Vec<ReplayRegion>,
     pub end: ReplayEnd,
+    /// S6.26: the offset the walk stopped at (the bytes of the segment it read through; 0 when it read no record).
+    pub bytes: u64,
 }
 
 /// Option (A) (S6.20 E5): a byte range of a segment that [`scan_segment_for_replay`] reports.
@@ -2166,6 +2168,7 @@ pub fn scan_segment_for_replay_quarantining(
         damaged: Vec::new(),
         quarantined: Vec::new(),
         end,
+        bytes: 0,
     };
     // SEAM-04 INV-PF-13: a header block shorter than 4 KiB never became durable (Lane::create syncs it before any
     // record), so the segment holds no acknowledged record: absent
@@ -2344,6 +2347,7 @@ pub fn scan_segment_for_replay_quarantining(
         damaged,
         quarantined,
         end,
+        bytes: off,
     })
 }
 

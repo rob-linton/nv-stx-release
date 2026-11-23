@@ -36,7 +36,8 @@ fn body() -> Cursor {
 }
 
 /// The purpose's whole table: any administrative family by put (narrowed by `ScopeGate::put`), and the namespace's
-/// 0x72 get and put and 0x71 get. Nothing else in any domain.
+/// 0x72 get and put and 0x71 get; (S4.20 P3) a route commit's audit rows: 0x71 put (its head moved by compare-and-set),
+/// 0x0B get and put (its actor's idempotency record) and 0x70 put (its T1 event). Nothing else in any domain.
 #[test]
 fn p1b1_the_table_is_written_out() {
     let domains = [
@@ -53,7 +54,10 @@ fn p1b1_the_table_is_written_out() {
                 let want = match d {
                     DomainClass::Administrative => op == Put,
                     DomainClass::Namespace => {
-                        matches!((f, op), (0x72, Get | Put) | (0x71, Get))
+                        matches!(
+                            (f, op),
+                            (0x72, Get | Put) | (0x71, Get | Put) | (0x0B, Get | Put) | (0x70, Put)
+                        )
                     }
                     _ => false,
                 };
@@ -63,7 +67,7 @@ fn p1b1_the_table_is_written_out() {
             }
         }
     }
-    assert_eq!(allowed, 256 + 3);
+    assert_eq!(allowed, 256 + 7);
     assert!(restricts(ScopePurpose::ProviderOwnedRecords));
 }
 

@@ -69,7 +69,9 @@
 //! **`metadata.restore.start`** (S4.18 T4-2; `POST .../restores/{restore_id}/start`, audit code 159): as the abort,
 //! then CP-019's `start_restore` (`Validated` → `Staging` at stage generation 1, `Staging(g)` → `Staging(g + 1)`, the
 //! `bak.restore.started` T1 row and the 0x0B record; another state 409), answered `202` with the restore's view and no
-//! operation (ruling R-h). (S4.18 T4-3d d2) A start that leaves the restore `Staging(g)` records the kernel's stage
+//! operation (ruling R-h). (S4.18 T4-3e) The start passes the kernel's fresh `ReservationId` for CP-019's V7 quota
+//! reservation (`restore_quota`); (S4.18 T4-3f) the estimate is the record's `reserve_estimate`, which the create
+//! recorded with the plan. (S4.18 T4-3d d2) A start that leaves the restore `Staging(g)` records the kernel's stage
 //! lease of `(restore, g)` for the start's verified caller (the restore read path's requester, nv-stx7's Q-6) and hands
 //! `StageRestore` to the recovery session ([`CheckpointStarter::start_restore_stage`]), never waiting for it; a
 //! replayed start dispatches again only when the restore is still `Staging(g)` and no live lease holds `(restore, g)`
@@ -91,6 +93,7 @@ use nv_stx_cp_019_tikv_metadata::restore::{
     AbortedFacts, CODE_REPOSITORY_INTEGRITY, CreatedFacts, RestoreWritten, StartedFacts,
     ValidateAsk, ValidateOutcome, ValidatedFacts,
 };
+use nv_stx_cp_019_tikv_metadata::restore_quota::RestoreReserve;
 use nv_stx_cp_019_tikv_metadata::restore_stage::DiscardStep;
 use nv_stx_errors::{Deadline, ErrorCode, auz, bak, err, io, md};
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
@@ -718,16 +721,19 @@ pub(crate) trait RestoreOps {
         idem: &ProfileIdempotency,
         audit: &ValidateEvent,
     ) -> Result<RestoreWritten, MdError>;
-    /// (S4.18 T4-2) CP-019's `start_restore` of `restore` in `scope`, as [`RestoreOps::create`].
+    /// (S4.18 T4-2) CP-019's `start_restore` of `restore` in `scope`, as [`RestoreOps::create`]; (S4.18 T4-3e) taking
+    /// the V7 quota reservation of `reserve` at `Validated → Staging`.
     ///
     /// # Errors
     /// The grant's or CP-019's error (nothing written).
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         scope: NamespaceScope,
         commit: CommitId,
         deadline: Deadline,
         restore: RestoreId,
+        reserve: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError>;
@@ -1011,6 +1017,9 @@ fn record_of(
             r.manifest_digest = p.manifest_digest.to_vec();
             r.base_seq = p.base_seq;
             r.plan_digest = digest.to_vec();
+            // SEAM-21 INV-ADM-01: (S4.18 T4-3f, V7) the verified manifest's stored bytes, recorded with the plan (an
+            // explicit 0 for an inventory with no records): the estimate CP-019's start reserves from this record
+            r.reserve_estimate = Some(p.stored_bytes);
             r.state = RestoreRecordState::Planned as i32;
             (r, Some(p.checkpoint_id), Some(digest))
         }
@@ -1773,9 +1782,29 @@ pub(crate) fn start<O: RestoreOps>(
         tracing::error!("SCC restore start: the kernel drew no IDs");
         return refusal(err::ERR_INTERNAL, id);
     };
+    // (S4.18 T4-3e, V7) the reservation's ID is the kernel's, drawn now and used only when the start reserves
+    let Ok(reservation) = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::ReservationKind,
+    >(entropy) else {
+        tracing::error!("SCC restore start: the kernel drew no reservation ID");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    // (S4.18 T4-3f) The estimate is not this route's: CP-019's start reads the record's `reserve_estimate` (field 31,
+    // the verified manifest's `inventory.stored_bytes` that create recorded with the plan) in the transaction that
+    // reserves, and refuses a record written without it. Only the fresh ID goes from here.
+    let reserve = RestoreReserve { reservation };
     let event = k.event(ops.node(), id, occurred_unix_ns, ids);
     let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
-    match ops.start(k.ask.scope, ids.0, k.deadline, k.ask.restore, &idem, &event) {
+    match ops.start(
+        k.ask.scope,
+        ids.0,
+        k.deadline,
+        k.ask.restore,
+        &reserve,
+        &idem,
+        &event,
+    ) {
         Ok(w) => {
             // a replay wrote nothing, so the record read before it is the record now
             let held_at = (now_state(&held), held.stage_generation);
@@ -2171,6 +2200,7 @@ impl RestoreOps for super::ProductHandler {
         commit: CommitId,
         deadline: Deadline,
         restore: RestoreId,
+        reserve: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError> {
@@ -2179,6 +2209,7 @@ impl RestoreOps for super::ProductHandler {
         self.rt.block_on(self.authority.authority().start_restore(
             &md_scope,
             restore,
+            reserve,
             idem,
             |f: &StartedFacts| audit.start_draft(f, policy_generation),
         ))

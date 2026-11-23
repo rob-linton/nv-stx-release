@@ -1037,3 +1037,120 @@ fn s432_s2f_deny_the_issuers_refusal_rules() {
         );
     }
 }
+
+/// S4.32 S5 (#3910 M2, SEAM-09 INV-TR-15): a fetch takes the S2b stall bound and the same CANCEL, half-close and
+/// session-end release as a windowed stage, and (#3900 L3) never outlives its REQUEST's 5 s `budget_ms`.
+/// - DENY stall: no grant or release for `PEER_STAGE_STALL_MS` releases the fetch, answered `DEADLINE_EXCEEDED` on its
+///   own stream; PRESERVE: a grant inside the bound re-arms it.
+/// - DENY CANCEL and half-close on the fetch's stream release it (half-close answered as a short stream); PRESERVE: the
+///   same on another stream releases nothing.
+/// - DENY lifetime: progress inside the stall bound does not keep a fetch past its 5 s budget.
+/// - ALLOW: after each release the session fetches again (a second fetch beside one in flight is declined, so the
+///   acceptance proves the first was released).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s5_a_fetch_is_released_by_stall_cancel_half_close_and_lifetime() {
+    use crate::exec::peer_stage::PEER_STAGE_STALL_MS;
+    let bound = u64::from(PEER_STAGE_STALL_MS);
+    let (b, _, locators) = stored_bed("f-release", [0xFC; 16]).await;
+    let mut s = session(ServiceRole::Storage, COORD);
+    let stall = s.stall();
+    let env = || {
+        fetch_env(fetch_body(
+            fetch_token(&FetchGrant::ok(FetchPurpose::Read, &[1, 2, 3])),
+            purpose::READ,
+            1,
+            &refs(&locators),
+        ))
+    };
+    let grant = |seq: u32| px::StreamEvent {
+        event: Some(px::stream_event::Event::WindowGrant(px::WindowGrant {
+            grants: vec![px::WindowGrantEntry {
+                window_seq: seq,
+                remote_window: Vec::new(),
+            }],
+        })),
+    };
+    let deadline = (
+        RpcStatus::DeadlineExceeded,
+        code(err::ERR_DEADLINE_EXCEEDED),
+    );
+
+    // stall: PRESERVE inside the bound, then DENY past it
+    assert!(accepted(&b.target.serve_on(&mut s, 1, &env()).await));
+    stall.advance(bound / 2);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE inside the bound"
+    );
+    let FetchStep::Events { end: false, .. } = b.target.on_fetch_event(&mut s, 1, &grant(0)) else {
+        panic!("the fetch's own grant is progress")
+    };
+    stall.advance(bound / 2 + 1);
+    assert!(
+        b.target.expire_stalled(&mut s).is_none(),
+        "PRESERVE: the bound counts from the last grant"
+    );
+    stall.advance(bound / 2);
+    let (sid, r) = b
+        .target
+        .expire_stalled(&mut s)
+        .expect("DENY: the stalled fetch is released");
+    assert_eq!((sid, refusal(&r)), (1, deadline));
+    assert!(s.fetching_is_none());
+    assert!(b.target.expire_stalled(&mut s).is_none(), "released once");
+
+    // CANCEL: PRESERVE another stream, DENY its own
+    assert!(
+        accepted(&b.target.serve_on(&mut s, 3, &env()).await),
+        "ALLOW: fetches again"
+    );
+    assert!(
+        !b.target.on_cancel(&mut s, 5),
+        "PRESERVE: another stream's CANCEL"
+    );
+    assert!(!s.fetching_is_none());
+    assert!(b.target.on_cancel(&mut s, 3), "DENY: its own CANCEL");
+    assert!(s.fetching_is_none());
+
+    // half-close: PRESERVE another stream, DENY its own (a short stream)
+    assert!(
+        accepted(&b.target.serve_on(&mut s, 5, &env()).await),
+        "ALLOW: fetches again"
+    );
+    assert!(b.target.on_half_close(&mut s, 7).is_none(), "PRESERVE");
+    let r = b
+        .target
+        .on_half_close(&mut s, 5)
+        .expect("DENY: the half-closed fetch is answered");
+    assert_eq!(
+        refusal(&r),
+        (RpcStatus::PayloadInvalid, code(io::IO_INTEGRITY_FAILURE))
+    );
+    assert!(s.fetching_is_none());
+
+    // lifetime: grants inside the stall bound, but past the REQUEST's 5 s budget
+    assert!(
+        accepted(&b.target.serve_on(&mut s, 7, &env()).await),
+        "ALLOW: fetches again"
+    );
+    stall.advance(bound - 1_000);
+    let FetchStep::Events { end: false, .. } = b.target.on_fetch_event(&mut s, 7, &grant(0)) else {
+        panic!("progress")
+    };
+    stall.advance(5_000 - (bound - 1_000) + 1);
+    let (sid, r) = b
+        .target
+        .expire_stalled(&mut s)
+        .expect("DENY: past its lifetime, whatever the stall clock says");
+    assert_eq!((sid, refusal(&r)), (7, deadline));
+    assert!(s.fetching_is_none());
+
+    // session end
+    assert!(
+        accepted(&b.target.serve_on(&mut s, 9, &env()).await),
+        "ALLOW: fetches again"
+    );
+    b.target.end_session(&mut s);
+    assert!(s.fetching_is_none());
+    assert!(b.target.expire_stalled(&mut s).is_none());
+}

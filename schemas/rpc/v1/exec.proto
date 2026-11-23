@@ -273,6 +273,18 @@ message BucketTarget {
   // configuration in the create transaction. Set on any other op it is refused (PROTOCOL_VIOLATION). Sent only on a
   // session that negotiated feature bit 23 exec.object-lock-config.
   bool object_lock_enabled = 8;
+  // S4.25 (pilot; append-only; the SEAM-08 §3.10 row is owed in the daily docs PR): CREATE_GRANT only, S3
+  // x-nv-stx-grant-actions: mutation.delete. The grant also names nvstx:mutation.delete beside nvstx:derived.create.
+  // Set on any other op it is refused (PROTOCOL_VIOLATION); false otherwise.
+  bool grant_delete = 9;
+  // S3.9 1b (append-only; tag 9 is the delete action above): CREATE_GRANT only, refused (PROTOCOL_VIOLATION) on any
+  // other op. nv-stx-lb resolved the signed x-nv-stx-grant-source-bucket name to a BucketId in the target's namespace;
+  // storage writes it as DestinationGrant field 14 after checking, in the grant's transaction, that it is an Active
+  // bucket of that namespace. An older storage drops both and creates a grant naming neither (same-bucket only).
+  bytes grant_source_bucket = 10;             // CREATE_GRANT: the 16-byte source BucketId, or empty for none
+  bytes grant_grantee = 11;                   // CREATE_GRANT: the 16-byte grantee PrincipalId (x-nv-stx-grant-grantee),
+                                              // or empty for none; required by storage when grant_source_bucket names
+                                              // another bucket than `bucket`
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot

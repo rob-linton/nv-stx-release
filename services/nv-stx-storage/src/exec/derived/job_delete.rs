@@ -15,7 +15,8 @@
 //!
 //! In the delete's own transaction (object-io): the namespace epoch and the writer lock (the fenced BucketRecord read;
 //! `LK_*` defers), the job row at its fence and the grant row covering the bucket and release (locked; refused or
-//! fenced; the grant must name `nvstx:mutation.delete`), the bucket policy the decision bound (moved, or a first folder
+//! fenced; the grant must name `nvstx:mutation.delete`), (S4.25 sweep) the key strictly above the job's delete cursor
+//! (Job field 22: else absent, nothing deleted; the row with this key as its cursor is written with the delete), the bucket policy the decision bound (moved, or a first folder
 //! since: deferred), a bucket that never kept versions (else `EXT_UNSUPPORTED`, refused: the feed proposes the event's
 //! own version, and a versioned bucket's expiry is a delete marker, a later kind), the version still the key's current one
 //! (`IO_PRECONDITION_FAILED`, refused), and its legal hold and retention judged at the sink's retention time
@@ -27,9 +28,12 @@ use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
 use nv_stx_metadata::records::destination_grant::{
     ACTION_MUTATION_DELETE, DestinationGrant, GrantDenied,
 };
-use nv_stx_metadata::records::job::{Job, JobState};
+use nv_stx_metadata::records::job::Job;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
-use nv_stx_object_io::pipeline::delete::{DeleteJob, DeleteRequest, JobDelete, delete_job_version};
+use nv_stx_object_io::pipeline::delete::{
+    DeleteJob, DeleteJobRowRefusal, DeleteRequest, JobDelete, admit_delete_job_row,
+    delete_job_version,
+};
 use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::id::{CommitKind, DestinationGrantId, JobId, OutboxEventKind};
 use nv_stx_types::version::VersionToken;
@@ -43,6 +47,8 @@ enum Seen {
     Denied,
     PolicyMoved,
     Versioned,
+    /// (S4.25 sweep) The key is at or below the job's delete cursor: already handled, answered absent.
+    Behind,
 }
 
 /// Why the grant row does not cover a delete.
@@ -65,6 +71,8 @@ struct DeleteJobRow {
     release_digest: [u8; 32],
     now_ms: u64,
     bucket_policy: u64,
+    /// (S4.25 sweep) The proposal's object key: the job's next delete cursor.
+    key: Vec<u8>,
     seen: Mutex<Option<Seen>>,
 }
 
@@ -78,6 +86,7 @@ impl DeleteJobRow {
             Seen::Denied => ext::EXT_CAPABILITY_DENIED,
             Seen::PolicyMoved => nv_stx_errors::io::IO_PUBLISH_CONFLICT,
             Seen::Versioned => ext::EXT_UNSUPPORTED,
+            Seen::Behind => nv_stx_errors::io::IO_NOT_FOUND,
         })
         .build()
     }
@@ -96,14 +105,15 @@ impl DeleteJob for DeleteJobRow {
         DestinationGrantKey { grant: self.grant }
     }
 
-    fn admit(&self, row: Option<&Job>, grant: Option<&DestinationGrant>) -> Result<(), NvStxError> {
+    fn admit(
+        &self,
+        row: Option<&Job>,
+        grant: Option<&DestinationGrant>,
+    ) -> Result<Option<Job>, NvStxError> {
         // SEAM-16 INV-EXT-33: only the lease this proposal runs under deletes; a cancelled or taken-over job deletes
-        // nothing
-        let held = row.is_some_and(|r| {
-            r.fence == self.fence
-                && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
-        });
-        if !held {
+        // nothing. (S4.25 sweep) The same rule gives the row to write, with this key as the job's delete cursor
+        let next = admit_delete_job_row(row, self.fence, &self.key);
+        if matches!(next, Err(DeleteJobRowRefusal::Fenced)) {
             return Err(self.refuse(Seen::Fenced));
         }
         // SEAM-14 INV-AUZ-36: the revocation point, as an output's (the grant row read locked in this transaction); the
@@ -124,7 +134,12 @@ impl DeleteJob for DeleteJobRow {
             );
             return Err(self.refuse(Seen::Denied));
         }
-        Ok(())
+        // (S4.25 sweep) strictly ascending on the locked row: a key at or below the cursor was already handled (a
+        // redelivery's re-scan, even of a client's later write), so nothing is deleted and the proposal is absent
+        match next {
+            Ok(next) => Ok(Some(next)),
+            Err(_) => Err(self.refuse(Seen::Behind)),
+        }
     }
 
     fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError> {
@@ -158,6 +173,8 @@ fn delete_failure(e: &NvStxError, job: &DeleteJobRow) -> PublishFailure {
         Some(Seen::Denied) => return refused(ext::EXT_CAPABILITY_DENIED),
         Some(Seen::PolicyMoved) => return PublishFailure::Retry(io::IO_PUBLISH_CONFLICT),
         Some(Seen::Versioned) => return refused(ext::EXT_UNSUPPORTED),
+        // answered absent by `apply_delete` ([`absent`]) before this; never a retry into a delete
+        Some(Seen::Behind) => return refused(io::IO_NOT_FOUND),
         None => {}
     }
     let c = e.code();
@@ -174,6 +191,12 @@ fn delete_failure(e: &NvStxError, job: &DeleteJobRow) -> PublishFailure {
         // undetermined commit, the store: nothing deleted, decided later
         PublishFailure::Retry(c)
     }
+}
+
+/// Whether a delete's refusal `e` is the proposal's absent answer, nothing deleted: the version is gone (an applied
+/// proposal's replay, or another delete), or (S4.25 sweep) the key is at or below the job's delete cursor.
+fn absent(e: &NvStxError, job: &DeleteJobRow) -> bool {
+    e.code() == nv_stx_errors::io::IO_NOT_FOUND && matches!(job.seen(), None | Some(Seen::Behind))
 }
 
 /// SEAM-06: the qualified time a proposal is decided at; none defers it (`LK_TIME_UNQUALIFIED`), before any read.
@@ -298,6 +321,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             // an expiry that may have passed has: the window's upper bound
             now_ms: window.upper_ms,
             bucket_policy,
+            key: object.as_bytes().to_vec(),
             seen: Mutex::new(None),
         };
         let req = DeleteRequest {
@@ -344,10 +368,9 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
                 }
                 Ok(MutationOutcome::Applied)
             }
-            // the version is gone (an applied proposal's replay, or another delete): nothing to do
-            Err(e) if e.code() == nv_stx_errors::io::IO_NOT_FOUND && row.seen().is_none() => {
-                Ok(MutationOutcome::Absent)
-            }
+            // the version is gone (an applied proposal's replay, or another delete), or the key is at or below the
+            // job's delete cursor: nothing to do
+            Err(e) if absent(&e, &row) => Ok(MutationOutcome::Absent),
             Err(e) => {
                 if e.effect() == nv_stx_errors::Effect::Unknown {
                     // the delete may have committed its gc.handoff: the namespace's T1 reserve is Unknown until
@@ -368,12 +391,18 @@ mod tests {
 
     use super::*;
     use nv_stx_metadata::records::destination_grant::GrantState;
+    use nv_stx_metadata::records::job::JobState;
 
     const BUCKET: [u8; 16] = [0x14; 16];
     const RELEASE: [u8; 32] = [0xD1; 32];
     const NOW: u64 = 5_000;
 
     fn row() -> DeleteJobRow {
+        row_for(b"k/5")
+    }
+
+    /// (S4.25 sweep) [`row`] for a proposal of `key`.
+    fn row_for(key: &[u8]) -> DeleteJobRow {
         DeleteJobRow {
             job: JobId::from_bytes([0x6A; 16]).unwrap(),
             fence: 7,
@@ -382,6 +411,7 @@ mod tests {
             release_digest: RELEASE,
             now_ms: NOW,
             bucket_policy: 3,
+            key: key.to_vec(),
             seen: Mutex::new(None),
         }
     }
@@ -412,6 +442,8 @@ mod tests {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         }
     }
 
@@ -602,5 +634,67 @@ mod tests {
             Err(PublishFailure::Retry(_))
         ));
         assert_eq!(rights(&allowed, false, 9).unwrap(), 3);
+    }
+
+    /// (S4.25 sweep) Job field 22 on the locked row. DENY: a key equal to or below the job's delete cursor (raw byte
+    /// order: a redelivery's re-scan) is answered absent with no row to write, never deferred into a later delete.
+    /// ALLOW: the next key above the cursor is admitted, and the row to write carries it as the cursor, every other
+    /// field kept.
+    #[test]
+    fn s425_sweep_a_key_at_or_below_the_cursor_is_absent_and_the_next_one_moves_it() {
+        let mut held = job(JobState::Running, 7);
+        held.delete_cursor = b"k/5".to_vec();
+        held.output_generation = vec![0x6E; 16];
+        for k in [&b"k/5"[..], &b"k/4"[..], &b"a"[..]] {
+            let j = row_for(k);
+            let e = j.admit(Some(&held), Some(&grant())).unwrap_err();
+            assert!(absent(&e, &j), "{k:?}: absent");
+            assert_eq!(
+                delete_failure(&e, &j),
+                PublishFailure::Refused(nv_stx_errors::io::IO_NOT_FOUND),
+                "{k:?}: never retried"
+            );
+        }
+        let next = row_for(b"k/6")
+            .admit(Some(&held), Some(&grant()))
+            .unwrap()
+            .expect("the row to write");
+        assert_eq!(next.delete_cursor, b"k/6".to_vec());
+        assert_eq!(
+            Job {
+                delete_cursor: held.delete_cursor.clone(),
+                ..next
+            },
+            held,
+            "only the cursor moves"
+        );
+    }
+
+    /// (S4.25 sweep) The cursor is written only under the lease's own fence (SEAM-16 INV-EXT-33), after the grant
+    /// recheck. DENY: a holder at a stale fence (a takeover since) is fenced and gets no row to write, even for a key
+    /// above the cursor; a revoked grant still refuses `EXT_CAPABILITY_DENIED` before the cursor is judged. ALLOW: the
+    /// current fence's holder writes it.
+    #[test]
+    fn s425_sweep_a_stale_fence_holder_never_writes_the_cursor() {
+        let mut taken = job(JobState::Leased, 8);
+        taken.delete_cursor = b"a".to_vec();
+        let j = row_for(b"z");
+        let e = j.admit(Some(&taken), Some(&grant())).unwrap_err();
+        assert_eq!(delete_failure(&e, &j), PublishFailure::Fenced);
+        assert!(!absent(&e, &j));
+        let mut revoked = grant();
+        revoked.state = u32::from(GrantState::Revoked.code());
+        revoked.revoked_ms = 2_000;
+        let mut held = job(JobState::Running, 7);
+        held.delete_cursor = b"z".to_vec();
+        let j = row_for(b"a");
+        let e = j.admit(Some(&held), Some(&revoked)).unwrap_err();
+        assert_eq!(
+            delete_failure(&e, &j),
+            PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)
+        );
+        taken.fence = 7;
+        let next = row_for(b"z").admit(Some(&taken), Some(&grant())).unwrap();
+        assert_eq!(next.map(|r| r.delete_cursor), Some(b"z".to_vec()));
     }
 }

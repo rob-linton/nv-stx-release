@@ -23,12 +23,26 @@
 //! of the namespace); start opens every configured pool or none (`crate::pools`, fail closed).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nv_stx_encoded_store::store::StoreScope;
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
-use nv_stx_object_io::pipeline::ec::{CopyPlan, EcPlain, EcPlan, ec_limits};
+use nv_stx_object_io::pipeline::ec::{
+    CopyPlan, EcMember, EcPlain, EcPlan, ParityCoder, PeerPieces, ec_limits,
+};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
+use nv_stx_topology::layout::{
+    BodyClass, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
+};
+use nv_stx_topology::placement::{
+    NodeLifecycle, OpaquePoolRef, PoolState, ProtectionPolicyId, SlotTarget, TopologySnapshot,
+};
+use nv_stx_topology::protection::{
+    DataVerdict, Infeasibility, ProtectionPolicy, ProtectionScheme, check,
+};
+use nv_stx_types::id::{AllocationId, NodeId};
 
+use super::peer_client::ec::{PiecePlan, PieceSlot};
 use super::{Admitted, AdmittedTarget};
 
 /// The stripe width `k'` a PUT is coded with when `n` pools take the namespace's writes under the layout `k + m`
@@ -86,19 +100,318 @@ pub(crate) fn plan<'a>(
         );
     }
     let need = usize::from(k).saturating_add(usize::from(m));
-    let pools = (0..need)
-        .map(|i| scopes.get(h.checked_add(i)? % n).cloned())
+    let members = (0..need)
+        .map(|i| {
+            let (pool, scope) = scopes.get(h.checked_add(i)? % n)?.clone();
+            Some(EcMember::Local { pool, scope })
+        })
         .collect::<Option<Vec<_>>>()?;
     Some(EcPlan {
         k,
         m,
         coder: Arc::clone(&setup.coder),
         drives,
-        pools,
+        members,
+        // every member is this node's (S4.12): no peer coordinator
+        peers: None,
         // SEAM-08 INV-RPC-24: the stripe descriptor records the worker's one current topology generation, the one the
         // stripe is written under, not the pinned placement generation
         topology_generation: crate::exec::topology_generation().get(),
     })
+}
+
+/// S4.32 S4e: the cross-server members of one PUT's stripe, or `None` for main's path.
+///
+/// THE bound ≥ 3-server rule: only an EC layout across servers counts ([`Layout::Ec`], case E3 or E6), and
+/// `nv_stx_topology::layout::select_layout` returns one only for a cluster whose members have server bindings (never
+/// case U), with at least 3 eligible bound servers (E3: Σ min(2, p_s) ≥ 6; E6: 6), a coded body, the EC gate open and
+/// an EC value of `protection.default_layout`. There the stripe's members are placed by the cluster layout, so this
+/// node's own pool count does not bound the stripe (it replaces `crate::ec::parse_layout`'s per-node pool-root rule,
+/// which applies only to the node-local `ec_layout`). Every other selection (a 1-member `local-dev` cluster, case U,
+/// C3, D2, a closed gate, `replica3`) answers `None` and the caller keeps today's node-local path unchanged.
+///
+/// The members are `selected`'s pieces in index order, each with its node's allocation of the namespace on that pool
+/// (`allocation_of`, the catalog's); the spares are every other `Active` pool of an eligible, ready, bound member
+/// that is not this node, in (server, pool) order.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
+    )
+)]
+pub(crate) fn cluster_pieces(
+    selected: &Selected,
+    snapshot: &TopologySnapshot,
+    eligible: &[NodeId],
+    me: NodeId,
+    allocation_of: &dyn Fn(&NodeId, &DriveId) -> Option<AllocationId>,
+) -> Option<PiecePlan> {
+    // SEAM-11 INV-TOP-11: only select_layout's cross-server EC layout leaves main's path (S4.32 S4e)
+    let Layout::Ec(ec) = &selected.layout else {
+        return None;
+    };
+    let policy = ProtectionPolicy::catalogue(ec.policy.id)?;
+    let ProtectionScheme::Ec { k, m } = policy.scheme else {
+        return None;
+    };
+    let mut pieces = ec.pieces.clone();
+    pieces.sort_by_key(|p| p.index);
+    let members = pieces
+        .iter()
+        .map(|p| {
+            Some(PieceSlot {
+                node: p.node,
+                server: p.server,
+                pool: *p.pool.as_bytes(),
+                allocation: allocation_of(&p.node, p.pool.as_bytes())?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut spares = Vec::new();
+    for n in &snapshot.nodes {
+        // SEAM-11 INV-TOP-04: a spare is an eligible ready member with a server binding, never this node
+        let Some(server) = n.server else { continue };
+        if n.node == me
+            || n.lifecycle != NodeLifecycle::Member
+            || !n.instance_ready
+            || !eligible.contains(&n.node)
+        {
+            continue;
+        }
+        for p in snapshot
+            .pools
+            .iter()
+            .filter(|p| p.node == n.node && p.state == PoolState::Active)
+        {
+            if let Some(allocation) = allocation_of(&n.node, p.pool.as_bytes()) {
+                spares.push(PieceSlot {
+                    node: n.node,
+                    server,
+                    pool: *p.pool.as_bytes(),
+                    allocation,
+                });
+            }
+        }
+    }
+    spares.sort_by_key(|s| (s.server, s.pool));
+    PiecePlan::new(me, (k, m, policy.max_slots_per_domain), members, spares).ok()
+}
+
+/// S4.32 S4e: the EC plan of a cross-server stripe ([`cluster_pieces`]): its members, this node's on their WRITE scopes
+/// in `scopes`, the others staged through `peers` (the C4 stager over a clone of `pieces`), written under
+/// `topology_generation`. `None` when a local member has no scope.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
+    )
+)]
+pub(crate) fn cluster_plan<'a>(
+    pieces: &PiecePlan,
+    coder: &Arc<dyn ParityCoder>,
+    drives: &'a dyn DynDriveIo,
+    scopes: &[(DriveId, StoreScope)],
+    peers: &'a dyn PeerPieces,
+    topology_generation: u64,
+) -> Option<EcPlan<'a>> {
+    let (k, m) = pieces.shape();
+    Some(EcPlan {
+        k,
+        m,
+        coder: Arc::clone(coder),
+        drives,
+        members: pieces.ec_members(scopes)?,
+        peers: Some(peers),
+        topology_generation,
+    })
+}
+
+/// S4.32 S5e (DESIGN §3.2 M3): the closed EC gate's report, one ERROR per EC value of `protection.default_layout` (and
+/// a count of the PUTs it ran as `replica3`). [`GATE_REPORT`] is the process's; a test brings its own.
+#[derive(Default)]
+pub(crate) struct GateReport {
+    ec4p2: AtomicBool,
+    ec4p2_from6: AtomicBool,
+    forced: AtomicU64,
+}
+
+impl GateReport {
+    /// A report with nothing logged yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            ec4p2: AtomicBool::new(false),
+            ec4p2_from6: AtomicBool::new(false),
+            forced: AtomicU64::new(0),
+        }
+    }
+
+    /// How many PUTs the closed gate ran as `replica3`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S4.32 S5e: read by S5's W1 pin once it is on the stack"
+        )
+    )]
+    pub(crate) fn forced(&self) -> u64 {
+        self.forced.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, value: DefaultLayout) {
+        self.forced.fetch_add(1, Ordering::Relaxed);
+        let latch = match value {
+            DefaultLayout::Ec4p2 => &self.ec4p2,
+            DefaultLayout::Ec4p2From6 => &self.ec4p2_from6,
+            // only an EC value is ever forced to copies
+            _ => return,
+        };
+        if !latch.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                key = "protection.default_layout",
+                value = value.as_str(),
+                "S4.32: the EC gate is closed (protection.ec_gate_open false until S7g); PUTs under this EC value run \
+                 as replica3 and are counted"
+            );
+        }
+    }
+}
+
+/// The process's [`GateReport`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5e: read by S5's W1 pin once it is on the stack"
+    )
+)]
+pub(crate) static GATE_REPORT: GateReport = GateReport::new();
+
+/// S4.32 S5e: one PUT's cluster layout (`select_layout`, the single switch point: `default_layout` and `gate_open` are
+/// read there only), with the closed gate's report: an EC value the closed gate runs as `replica3` logs `report`'s one
+/// ERROR for that value and is counted. Pure but for that report.
+///
+/// # Errors
+/// The evaluator's [`Refusal`] (R1: the caller answers a retryable 503 with Retry-After, never places weaker).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
+    )
+)]
+pub(crate) fn select_cluster_layout(
+    report: &GateReport,
+    default_layout: DefaultLayout,
+    gate_open: bool,
+    target: ProtectionPolicyId,
+    body: BodyClass,
+    view: &PutView<'_>,
+) -> Result<Selected, Refusal> {
+    let selected = select_layout(default_layout, gate_open, target, body, view)?;
+    if selected.gate_forced_copies {
+        report.note(default_layout);
+    }
+    Ok(selected)
+}
+
+/// What one PUT's cluster layout asks of the write path (S4.32 S5e).
+#[derive(Debug)]
+pub(crate) enum ClusterWrite {
+    /// Not an EC layout (C3, D2, U, `local-dev`, a closed gate, `replica3`): the copies or main's path, unchanged.
+    NotEc,
+    /// An EC layout across servers (E3 or E6): the stripe's members and spares.
+    Pieces(PiecePlan),
+    /// An EC layout that cannot be written: refused before any byte (503), never written as fewer copies.
+    Refused(&'static str),
+}
+
+/// S4.32 S5e, must-fix 2 (nv-stx7 MED-3): the PUT's write keyed on the CLUSTER LAYOUT `selected` (case E3 or E6 only),
+/// never on whether a parity coder is loaded: a `replica3` cluster whose node holds a coder (S4e-3 loads one for any
+/// node with `[ec_provider]`) writes copies, and an EC layout with no coder is refused, never written as copies.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
+    )
+)]
+pub(crate) fn cluster_write(
+    selected: &Selected,
+    coder: Option<&Arc<dyn ParityCoder>>,
+    snapshot: &TopologySnapshot,
+    eligible: &[NodeId],
+    me: NodeId,
+    allocation_of: &dyn Fn(&NodeId, &DriveId) -> Option<AllocationId>,
+) -> ClusterWrite {
+    // SEAM-11 INV-TOP-11: the layout decides; a coder is a tool of the EC layout, never its trigger
+    if !matches!(selected.layout, Layout::Ec(_)) {
+        return ClusterWrite::NotEc;
+    }
+    if coder.is_none() {
+        return ClusterWrite::Refused("an EC layout with no parity coder loaded");
+    }
+    match cluster_pieces(selected, snapshot, eligible, me, allocation_of) {
+        Some(p) => ClusterWrite::Pieces(p),
+        None => ClusterWrite::Refused("the EC layout's members are not a stripe within its caps"),
+    }
+}
+
+/// S4.32 S5e (DESIGN §3.5 rule 2): the W6 re-check of an erasure-coded stripe's durable members against its layout's
+/// policy `policy`: every member on a ready member node, on distinct pools, at most `max_slots_per_domain` per server,
+/// losing no more than the policy tolerates (`nv_stx_topology::protection::check`). A refusal is a retryable 503 and
+/// nothing is acknowledged.
+///
+/// (S4.32 S5e part 2, #4028 review M3) Two snapshots, never one: each member's placement epoch is the one its node had
+/// in `selected_at`, the W1 snapshot the layout was chosen from (`W1View::snapshot`), and the check runs over `fresh`,
+/// the view read AGAIN at W6 (`W1Source::view()` at commit, as `Copier::w6` reads it). A node whose epoch moved between
+/// the two is refused (`StaleNodeEpoch`); a member whose node is in neither, or no fresh view at all (`None`: nothing to
+/// re-check against), is refused outright.
+///
+/// # Errors
+/// The check's reasons, in step order (empty for an unknown policy or no fresh view).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
+    )
+)]
+pub(crate) fn recheck_pieces(
+    policy: ProtectionPolicyId,
+    members: &[(NodeId, DriveId)],
+    selected_at: &TopologySnapshot,
+    fresh: Option<&TopologySnapshot>,
+) -> Result<(), Vec<Infeasibility>> {
+    let Some(policy) = ProtectionPolicy::catalogue(policy) else {
+        return Err(Vec::new());
+    };
+    // SEAM-05 INV-IO-17: no fresh view, nothing acked on the selection's word alone
+    let Some(fresh) = fresh else {
+        return Err(Vec::new());
+    };
+    let mut slots = Vec::with_capacity(members.len());
+    for (i, (node, pool)) in members.iter().enumerate() {
+        let index = u8::try_from(i).unwrap_or(u8::MAX);
+        // SEAM-11 INV-TOP-41: the member's node at the epoch the layout was SELECTED under (W1), checked against the
+        // fresh W6 view below; a node the selection never saw is refused outright
+        let Some(n) = selected_at.node(node) else {
+            return Err(vec![Infeasibility::UnknownNode { index }]);
+        };
+        slots.push(SlotTarget {
+            index,
+            node: *node,
+            pool: OpaquePoolRef::new(*pool),
+            node_epoch: n.placement_epoch,
+        });
+    }
+    // SEAM-11 INV-TOP-08: one server's loss removes at most the policy's per-server cap; INV-TOP-41: over the FRESH view
+    // (a member gone, fenced, or at another placement epoch since the selection is refused)
+    match check(&policy, &slots, fresh).data {
+        DataVerdict::Pass => Ok(()),
+        DataVerdict::Fail(why) => Err(why),
+    }
 }
 
 /// Rob q125: the `m + 1` copy pools of one PUT, the home pool `h` first and then the next pools of the same rotation

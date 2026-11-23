@@ -29,6 +29,7 @@
     "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+    "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
     "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
     "webhook_file_name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
   },
@@ -1572,6 +1573,31 @@
         "summary": "Renew credential (SEAM-17 §3.17.2, §3.17.1 kind 3; SEAM-23 §3.6.3, §3.6.4; S5.5 slice 2): node-root on agent.mgmt.local re-authorizes an active or revoked binding at the same console, body {recovery} (true exactly after an MK recovery rotation). Journals a reauthorization claim and its J1 con.binding.requested (action 104), sends the device-authorization create with prior_binding (and recovery: true), and answers 202 with the user code and fingerprint to approve; the redeem keeps binding_generation and installs credential_generation + 1 for the current MK. Reserves nothing. An unknown or malformed binding ID is the concealed 404; another binding active, or this one pending, transferring or removed, is 409",
         "success": { "status": 202, "description": "The re-authorization is waiting for the console administrator's approval" },
         "problems": [400, 403, 404, 409, 413, 500, 502, 503]
+      }
+    },
+    {
+      "operation": "system.console_bindings.revoke",
+      "method": "POST",
+      "path_template": "/v1/system/console-bindings/{binding_id}/credentials/revoke",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.revoke" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 13,
+      "response_schema": "ConsoleBindingView",
+      "openapi": {
+        "summary": "Revoke credential (SEAM-17 §3.17.2, SEAM-23 §3.6.2; S5.16 task 5): node-root on agent.mgmt.local moves an active binding to revoked with revoked_credential_floor (key 21) at its current credential_generation, in one teardown-class batch with its J1 con.binding.revoked record (action 13), then sends con.binding.released (reason revoked) if connected and ends the channel. Works with the console offline. A revoked binding whose floor is below its credential_generation has the floor raised to it (the defence edge); one already at it is a no-op with nothing journalled. Answers the binding's view. An unknown or malformed binding ID is the concealed 404; a pending, transferring or removed binding is 409",
+        "success": { "status": 200, "description": "The revoked binding" },
+        "problems": [400, 403, 404, 409, 500, 503]
       }
     },
     {
@@ -3246,6 +3272,98 @@
           { "name": "meter", "required": false, "schema": { "type": "string", "maxLength": 64 } },
           { "name": "after", "required": false, "schema": { "type": "string", "pattern": "^[0-9a-f]{2,1024}$" } },
           { "name": "limit", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100 } }
+        ]
+      }
+    },
+    {
+      "operation": "tenants.billing.invoices.create",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/billing/invoices",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.billing.invoices.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B25",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 164,
+      "request_schema": "BillingInvoiceDraft",
+      "response_schema": "BillingInvoiceView",
+      "openapi": {
+        "summary": "Draft one namespace's invoice for a closed billing period (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant is the concealed 404. The body is {namespace_id, period_start_ms, period_end_ms}: period_start_ms and period_end_ms are canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals apart; any other field is 400. The agent lends exactly one kernel-minted InvoiceId for the dispatch. The draft is rated by the built-in rate plan version pinned to rating-v1 from the namespace's closed IntervalUsage 0x16 rows (an interval of the period not closed is 409 BIL_INTERVAL_NOT_CLOSED, an unresolved gap 409 BIL_UNRESOLVED_GAP) and inserted in one transaction with its T1 audit event (bil.invoice.drafted) and the actor's idempotency record; a same-key replay answers the original draft. Idempotency-Key is required",
+        "success": { "status": 201, "description": "The new draft invoice" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "tenants.billing.invoices.get",
+      "method": "GET",
+      "path_template": "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.billing.invoices.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B25",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "BillingInvoiceView",
+      "openapi": {
+        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision; ETag is the invoice revision, \"r<revision>\"",
+        "success": {
+          "status": 200,
+          "description": "The invoice",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the invoice revision, `\"r<revision>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 421, 422, 500, 503],
+        "query": [
+          { "name": "namespace_id", "required": true, "schema": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" } }
+        ]
+      }
+    },
+    {
+      "operation": "tenants.billing.invoices.finalize",
+      "method": "POST",
+      "path_template": "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "product_admin" },
+      "action": { "fixed": "mgmt:tenants.billing.invoices.finalize" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B25",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 165,
+      "request_schema": "BillingInvoiceFinalize",
+      "response_schema": "BillingInvoiceView",
+      "openapi": {
+        "summary": "Finalize one draft invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.finalize through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. Synchronous 200 (SEAM-25 §3.25's 202 with an operation is a MINOR of this slice). If-Match is the invoice revision, \"r<revision>\" (missing is 428, stale is 412); the body is {} (any field is 400). One transaction compare-and-sets the invoice to finalized with its gap-free number <prefix>-<yyyy>-<seq:06> from the tenant's BillingSystem number counter, with its T1 audit event (bil.invoice.finalized) and the actor's idempotency record. A finalized invoice refuses a finalize under another key, a recalculation or an adjustment with 409 BIL_INVOICE_FINALIZED (correct it with a credit note); a same-key replay answers the identical finalized invoice. If-Match and Idempotency-Key are required",
+        "success": { "status": 200, "description": "The finalized invoice" },
+        "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 503],
+        "query": [
+          { "name": "namespace_id", "required": true, "schema": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" } }
         ]
       }
     },

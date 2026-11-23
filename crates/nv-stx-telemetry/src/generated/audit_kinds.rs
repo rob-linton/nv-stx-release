@@ -187,6 +187,12 @@ pub const MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED: u32 = 0x0007_0024;
 /// `mgt.recovery.reconciled` (owner SEAM-19).
 pub const MGT_RECOVERY_RECONCILED: u32 = 0x0007_0025;
 
+/// `bil.invoice.drafted` (owner SEAM-25).
+pub const BIL_INVOICE_DRAFTED: u32 = 0x0007_0026;
+
+/// `bil.invoice.finalized` (owner SEAM-25).
+pub const BIL_INVOICE_FINALIZED: u32 = 0x0007_0027;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -1025,6 +1031,24 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-19",
     },
     KindRow {
+        code: BIL_INVOICE_DRAFTED,
+        name: "bil.invoice.drafted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilInvoiceDrafted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
+        code: BIL_INVOICE_FINALIZED,
+        name: "bil.invoice.finalized",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilInvoiceFinalized",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
         code: EXT_PACKAGE_VERIFIED,
         name: "ext.package.verified",
         streams: &[Stream::Node],
@@ -1531,7 +1555,7 @@ pub const KINDS: &[KindRow] = &[
     KindRow {
         code: CON_BINDING_REVOKED,
         name: "con.binding.revoked",
-        streams: &[Stream::Console],
+        streams: &[Stream::Node, Stream::Console],
         requirement: Requirement::A1,
         details_schema: "none",
         action_zero_pre_parse_denial: false,

@@ -1090,6 +1090,145 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// S4.32 S5 `storage_peers`, DENY half (XO, operator q134: an interim bed/dev input, no production surface): a build
+/// without `bed-config-source` (default, `generic`) refuses `[[storage_peers]]` as an unknown key (exit 78), with the
+/// loader's own refusal, so a product config can never open a C4 surface. PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s432_s5_storage_peers_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-storage-peers");
+    v["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut empty = values("no-storage-peers-empty");
+    empty["storage_peers"] = json!([]);
+    assert_eq!(
+        refused(empty).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "even an empty list is an unknown key in this build"
+    );
+    assert!(parse_t(&file(values("no-storage-peers-ok"), ROLE)).is_ok());
+}
+
+/// S4.32 S5 `storage_peers`, ALLOW half: a `bed-config-source` build parses `[[storage_peers]]` (node and `tcp://` IP
+/// address); absent is empty. DENY beside it: a short node, a DNS host, port 0, an unknown field and a node listed
+/// twice are refused at load.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s432_s5_the_bed_config_source_build_parses_storage_peers() {
+    let mut v = values("storage-peers");
+    v["storage_peers"] = json!([
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" },
+        { "node": "3e".repeat(16), "addr": "tcp://[fd00::3]:7443" }
+    ]);
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.storage_peers.len(), 2);
+    assert_eq!(*c.storage_peers[0].node.as_bytes(), [0x3d; 16]);
+    assert_eq!(c.storage_peers[0].addr, "10.0.0.2:7443".parse().unwrap());
+    assert_eq!(c.storage_peers[1].addr, "[fd00::3]:7443".parse().unwrap());
+    assert!(
+        parse_t(&file(values("storage-peers-absent"), ROLE))
+            .expect("valid")
+            .storage_peers
+            .is_empty()
+    );
+    for (tag, entry) in [
+        (
+            "short",
+            json!({ "node": "3d".repeat(15), "addr": "tcp://10.0.0.2:7443" }),
+        ),
+        (
+            "dns",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://peer.example:7443" }),
+        ),
+        (
+            "port0",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:0" }),
+        ),
+        (
+            "scheme",
+            json!({ "node": "3d".repeat(16), "addr": "10.0.0.2:7443" }),
+        ),
+        (
+            "unknown",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443", "x": 1 }),
+        ),
+    ] {
+        let mut v = values(tag);
+        v["storage_peers"] = json!([entry]);
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{tag} is refused");
+    }
+    let mut twice = values("twice");
+    twice["storage_peers"] = json!([
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" },
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.3:7443" }
+    ]);
+    assert!(
+        parse_t(&file(twice, ROLE)).is_err(),
+        "a node listed twice is refused"
+    );
+}
+
+/// S4.32 S5 part 3 (item 2), DENY half: a build without `bed-config-source` refuses the node's own `server` key as an
+/// unknown key (exit 78), so a product config can never bind a server from config (production keeps no W1 source).
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s432_s5_a_product_build_refuses_the_server_key() {
+    let mut v = values("no-server");
+    v["server"] = json!("srv-a");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.32 S5 part 3 (item 2), ALLOW half: a bed build takes the node's own `server` label and each `[[storage_peers]]`
+/// entry's; the same label names the same `ServerId` on every node, distinct labels distinct ids. PRESERVE: no label
+/// anywhere is no binding (`server` None, every peer's None: case U). DENY: a label on some but not all, an empty or
+/// over-long label, or one with a byte outside `[A-Za-z0-9._-]`, is refused at load.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s432_s5_the_bed_build_binds_servers_from_labels() {
+    use crate::config::server_of_label;
+    let peers = |b: &str, c: &str| {
+        json!([
+            { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443", "server": b },
+            { "node": "3e".repeat(16), "addr": "tcp://10.0.0.3:7443", "server": c }
+        ])
+    };
+    let mut v = values("servers");
+    v["server"] = json!("srv-a");
+    v["storage_peers"] = peers("srv-b", "srv-a");
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.server, server_of_label("srv-a"));
+    assert_eq!(c.storage_peers[0].server, server_of_label("srv-b"));
+    assert_eq!(
+        c.storage_peers[1].server, c.server,
+        "one label, one server id"
+    );
+    assert_ne!(c.storage_peers[0].server, c.server);
+    // PRESERVE: no label anywhere
+    let mut none = values("servers-none");
+    none["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    let c = parse_t(&file(none, ROLE)).expect("valid");
+    assert_eq!(c.server, None);
+    assert_eq!(c.storage_peers[0].server, None);
+    // DENY: half labelled, either way round
+    let mut own_only = values("servers-own-only");
+    own_only["server"] = json!("srv-a");
+    own_only["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    assert!(parse_t(&file(own_only, ROLE)).is_err(), "own label only");
+    let mut peer_only = values("servers-peer-only");
+    peer_only["storage_peers"] = peers("srv-b", "srv-c");
+    assert!(parse_t(&file(peer_only, ROLE)).is_err(), "peer labels only");
+    for bad in ["", "srv a", "srv/a", &"x".repeat(65)] {
+        let mut v = values("servers-bad");
+        v["server"] = json!(bad);
+        v["storage_peers"] = peers("srv-b", "srv-c");
+        assert!(parse_t(&file(v, ROLE)).is_err(), "own label {bad:?}");
+        let mut v = values("servers-bad-peer");
+        v["server"] = json!("srv-a");
+        v["storage_peers"] = peers(bad, "srv-c");
+        assert!(parse_t(&file(v, ROLE)).is_err(), "peer label {bad:?}");
+    }
+}
+
 /// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
 /// unknown key (exit 78), so the product's write variant never depends on a bed key.
 #[cfg(not(feature = "bed-config-source"))]
@@ -2593,6 +2732,68 @@ fn s34t7_m1_a_product_build_refuses_the_metering_table() {
     assert!(parse_t(&file(values("pmeter-product-ok"), ROLE)).is_ok());
 }
 
+/// S6.23 slice G (H5): the bed's opener of the S6.26 cross-server one-sync gate. ALLOW: `"open"` opens it. PRESERVE:
+/// absent, an empty `[one_sync]` and `"closed"` leave it closed. DENY (exit 78): any other value, a non-string, and an
+/// unknown key inside `[one_sync]`.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_g_the_bed_takes_the_cross_server_gate_opener_closed_by_default() {
+    let absent = parse_t(&file(values("gate-absent"), ROLE)).expect("valid");
+    assert!(!absent.one_sync_cross_server_gate_open, "absent: closed");
+    let mut v = values("gate-empty");
+    v["one_sync"] = json!({});
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open,
+        "empty: closed"
+    );
+    let mut v = values("gate-closed");
+    v["one_sync"] = json!({ "cross_server_gate": "closed" });
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open
+    );
+    let mut v = values("gate-open");
+    v["one_sync"] = json!({ "cross_server_gate": "open" });
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .one_sync_cross_server_gate_open
+    );
+    for bad in ["OPEN", "on", "true", ""] {
+        let mut v = values("gate-bad");
+        v["one_sync"] = json!({ "cross_server_gate": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == ONE_SYNC_CROSS_SERVER_GATE_KEY
+            ),
+            "{bad:?}"
+        );
+    }
+    let mut v = values("gate-bool");
+    v["one_sync"] = json!({ "cross_server_gate": true });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+    let mut v = values("gate-unknown");
+    v["one_sync"] = json!({ "cross_server_gate": "open", "holders": 2 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.23 slice G (H5): a build without `bed-config-source` (`default`, `generic`) has no gate opener: `[one_sync]` is
+/// an unknown key (exit 78), open or closed. PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s623_g_a_product_build_refuses_the_cross_server_gate_opener() {
+    for state in ["open", "closed"] {
+        let mut v = values("gate-product");
+        v["one_sync"] = json!({ "cross_server_gate": state });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{state}");
+    }
+    assert!(parse_t(&file(values("gate-product-ok"), ROLE)).is_ok());
+}
+
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
 #[cfg(feature = "data-path")]
@@ -3294,6 +3495,27 @@ fn dev_gate_optional_names_only_known_gates_once() {
     }
 }
 
+/// q193 (b) (operator ruling, option (b)): `object_meta_group_delete` is a product key (every data-path build), OFF when
+/// absent and on only for an explicit `true`; it leaves the group publication key alone.
+#[cfg(feature = "data-path")]
+#[test]
+fn group_delete_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("delgroup-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_group_delete, "off by default");
+    let mut on = values("delgroup-on");
+    on[OBJECT_META_GROUP_DELETE_KEY] = json!(true);
+    let on = parse_t(&file(on, ROLE)).expect("valid");
+    assert!(on.object_meta_group_delete);
+    assert!(!on.object_meta_group_publication, "the PUT key unchanged");
+    let mut off = values("delgroup-off");
+    off[OBJECT_META_GROUP_DELETE_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_group_delete
+    );
+}
+
 /// S6.28 L1 (XO, 12 November 2026): `object_meta_group_publication` is a product key (every data-path build, the
 /// shipped build included), OFF when absent and on only for an explicit `true`.
 #[cfg(feature = "data-path")]
@@ -3394,6 +3616,55 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
             StorageConfigError::Field { key, rule: r } => {
                 assert_eq!(key, crate::ec::EC_LAYOUT_KEY, "case {i}");
                 assert!(r.contains(rule), "case {i}: {r}");
+            }
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+}
+
+/// S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21 November 2026): `[ec_provider]` no longer needs `ec_layout`.
+/// - ALLOW: `[ec_provider]` alone loads (formerly exit 78) with `ec_layout` off: the read/repair-only decoder, writes
+///   copies ([`crate::ec::read_coder_at_start`]); with `ec_layout` it loads as before.
+/// - DENY: a malformed `[ec_provider]` without `ec_layout` is still refused (exit 78), never ignored.
+/// - PRESERVE: the default configuration names neither key, so no library is named or loaded.
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s4e3_ec_provider_without_ec_layout_is_the_read_only_decoder() {
+    let d = parse_t(&file(values("s4e3-default"), ROLE)).expect("the default config starts");
+    assert!(d.ec_layout.is_none() && d.ec_provider.is_none());
+    let lib = "/opt/nv-stx/lib/libnv_stx_cp_012_ec.so";
+    let mut v = values("s4e3-read");
+    v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": lib, "sha256": "5a".repeat(32) });
+    let c = parse_t(&file(v, ROLE)).expect("[ec_provider] without ec_layout loads");
+    assert!(c.ec_layout.is_none(), "writes stay copies");
+    assert_eq!(
+        c.ec_provider,
+        Some(crate::ec::EcProviderConfig {
+            library: std::path::PathBuf::from(lib),
+            sha256: [0x5A; 32],
+        })
+    );
+    let mut v = values("s4e3-both");
+    v["pools"] = json!((0..6).map(|i| format!("/srv/p{i}")).collect::<Vec<_>>());
+    v[DRIVE_WRITERS_KEY] = json!(true);
+    v[crate::ec::EC_LAYOUT_KEY] = json!("4+2");
+    v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": lib, "sha256": "5a".repeat(32) });
+    let c = parse_t(&file(v, ROLE)).expect("ec_layout with [ec_provider] loads");
+    assert_eq!(c.ec_layout, Some(crate::ec::EcLayout { k: 4, m: 2 }));
+    assert!(c.ec_provider.is_some());
+    for (i, (library, sha)) in [
+        ("libnv_stx_cp_012_ec.so", "5a".repeat(32)),
+        (lib, "5A".repeat(32)),
+        (lib, "5a".repeat(31)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("s4e3-deny-{i}"));
+        v[crate::ec::EC_PROVIDER_KEY] = json!({ "library": library, "sha256": sha });
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => {
+                assert_eq!(key, crate::ec::EC_PROVIDER_KEY, "case {i}");
             }
             other => panic!("case {i}: {other:?}"),
         }

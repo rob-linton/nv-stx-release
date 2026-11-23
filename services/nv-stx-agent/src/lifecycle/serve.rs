@@ -1131,15 +1131,22 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // thread, after the KMS launch. Storage admission PR2: the launcher is kept (an Arc) and attached to the packages
     // store, so a data-service service upgrade activates and launches storage in this process, without an agent
     // restart; after its start the role-launch thread runs its relaunch ticker and settles the data-service upgrades an
-    // earlier process left unsettled
-    let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+    // earlier process left unsettled. q192 G3: the launcher is built and attached on every card, not only one whose
+    // storage account was installed at this start; the launcher reads the account at each use (its start and each
+    // admission), so the install of a first storage release, which creates the account, is admitted without an agent
+    // restart. Never beside a bed token file (the bed has no helper; the bed launcher starts storage)
+    let storage_account = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
     .installed_in(
         &crate::service_admission::ADMISSION_UNITS,
         nv_stx_types::ServiceRole::Storage,
-    )
-    .then(|| {
+    );
+    #[cfg(feature = "bed-probe-root")]
+    let bed_token_file = a.bed_storage_token_file.is_some();
+    #[cfg(not(feature = "bed-probe-root"))]
+    let bed_token_file = false;
+    let storage_launcher = (!bed_token_file).then(|| {
         let mode = devmode.clone();
         std::sync::Arc::new(mgmt::storage_launch::StorageLauncher {
             scc: std::sync::Arc::clone(&storage_scc),
@@ -1182,7 +1189,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if storage_launcher.is_none() {
         tracing::info!(
             unit = mgmt::storage_launch::STORAGE_UNIT,
-            "storage launch: the storage account is not installed; storage is not launched here"
+            "storage launch: a bed token file is given; the agent launches no storage here"
         );
         // no launcher will reconcile a storage activation: an unsettled storage data-service upgrade settles now
         if let Some(p) = &packages {
@@ -1199,15 +1206,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // token bound to the standing active record, holding the token on the lb SCC handle above. No record and no
     // adoptable release launches and stops nothing. In the role-launch thread, after storage's start (the lb's session
     // needs storage); then it is attached to the packages store, so a data-service upgrade of an lb release activates
-    // and launches the lb without an agent restart
-    let lb_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
-        crate::service_admission::PASSWD,
-    ))
-    .installed_in(
-        &crate::service_admission::ADMISSION_UNITS,
-        nv_stx_types::ServiceRole::Lb,
-    )
-    .then(|| {
+    // and launches the lb without an agent restart. q192 G3: as storage's, built and attached on every card; the
+    // launcher reads the lb account at each use, so a first lb release's install is admitted without an agent restart
+    let lb_launcher = Some({
         let mode = devmode.clone();
         let trust: std::sync::Arc<dyn mgmt::lb_launch::LbTrust> = match &packages {
             Some(p) => p.clone(),
@@ -1232,21 +1233,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });
-    if lb_launcher.is_none() {
-        tracing::info!(
-            unit = mgmt::lb_launch::LB_UNIT,
-            "lb launch: the lb account is not installed; the lb is not launched here"
-        );
-        // no launcher will reconcile an lb activation: an unsettled lb data-service upgrade settles now
-        if let Some(p) = &packages {
-            mgmt::package::service_upgrades::resume_activations(p, nv_stx_types::ServiceRole::Lb);
-        }
-    }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
     // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
     #[cfg(feature = "bed-probe-root")]
     if let Some(path) = a.bed_storage_token_file.as_deref() {
-        if storage_launcher.is_some() {
+        if storage_account {
             return terminal(
                 Some(&notifier),
                 exit::CONFIG,
@@ -1277,7 +1268,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let bed_storage = true;
     #[cfg(not(feature = "bed-probe-root"))]
     let bed_storage = false;
-    let storage_role = storage_launcher.is_some() || bed_storage;
+    let storage_role = storage_account || bed_storage;
     if kms_launcher.is_some() || storage_launcher.is_some() || lb_launcher.is_some() {
         let storage_packages = packages.clone();
         let lb_packages = packages.clone();

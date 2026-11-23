@@ -210,9 +210,13 @@ impl PackageHost {
             // manifest a dependent's ActivateGeneration reads to bind it
             let upgrading = rec.kind == ArtifactKind::NativeDependency
                 && super::service_upgrades::pins(frames, &digest.0);
+            // CP-012 PR 3c: the storage release the role's activation names keeps its kept manifest, which a storage
+            // launch reads its pinned native dependencies from (a lost one refuses the launch)
+            let storage = storage_in_use(frames, &digest.0);
             if uploading
                 || mapped
                 || upgrading
+                || storage
                 || (rec.kind == ArtifactKind::Core && self.core_in_use(frames, &digest.0))
             {
                 return Ok((Removed::Referenced(Vec::new()), None));
@@ -482,4 +486,26 @@ fn audit_entry(
     })?;
     let version = u16::try_from(SCHEMA_VERSION).map_err(|_| err::ERR_INTERNAL)?;
     Ok((AUDIT_RECORD, version, bytes))
+}
+
+/// CP-012 PR 3c (review HIGH): whether `digest` is the storage release the role's last `RoleActivation` record or its
+/// last `active` one names (the release a storage launch runs, or is being activated to). A fold that refuses the
+/// frames answers `true` (fail closed: the release may be in use).
+fn storage_in_use(frames: &[Frame], digest: &[u8; 32]) -> bool {
+    use nv_stx_config::role_activation;
+    let folds = role_activation::fold(frames.iter().map(|f| role_activation::Frame {
+        seq: f.seq,
+        record_type: f.record_type,
+        payload_version: f.payload_version,
+        payload: &f.payload,
+    }));
+    let Ok(folds) = folds else { return true };
+    folds
+        .get(&nv_stx_types::topology::ServiceRole::Storage.code())
+        .is_some_and(|f| {
+            f.last.record.artifact.0 == *digest
+                || f.last_active
+                    .as_ref()
+                    .is_some_and(|a| a.record.artifact.0 == *digest)
+        })
 }

@@ -55,6 +55,11 @@ const DATE: &str = "20261109T120000Z";
 const ORACLE_CREATE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
 Signature=fc2b865dd52250a4ba99a7efa03c46bb5ea2f359eabe8b4570ee19dd2b0d034e";
+// S4.25, the same oracle with the header (`h` above plus "x-nv-stx-grant-actions":"mutation.delete", the create's
+// query); it reproduces ORACLE_CREATE without the header
+const ORACLE_CREATE_DELETE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
+SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-nv-stx-grant-actions, \
+Signature=15f6363c0d496d334271289504b297fdc2ad5993c241aa33528083cfacbbe74f";
 const ORACLE_REVOKE: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261109/us-east-1/s3/aws4_request, \
 SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
 Signature=2ff84b608a41c053f7859356117ef18ab4327c422caaf86b82f845f1636f1fd4";
@@ -101,7 +106,99 @@ fn grant(op: GrantOp, port: u16, ca: PathBuf, credentials: PathBuf) -> Grant {
 fn create_op() -> GrantOp {
     GrantOp::Create {
         release: RELEASE.to_owned(),
+        source_bucket: None,
+        grantee: None,
+        allow_delete: false,
     }
+}
+
+/// (S3.9 1b) The example grantee.
+const GRANTEE: &str = "pr_0123456789abcdefghjkmnpqrs";
+
+/// (S3.9 1b) A create naming source bucket `thumbs` and [`GRANTEE`].
+fn cross_op() -> GrantOp {
+    GrantOp::Create {
+        release: RELEASE.to_owned(),
+        source_bucket: Some("thumbs".to_owned()),
+        grantee: Some(PrincipalId::parse_text(GRANTEE).unwrap()),
+        allow_delete: false,
+    }
+}
+
+/// S3.9 1b. ALLOW: `--source-bucket` with `--grantee` parses; the request's own bucket as source needs no grantee.
+/// DENY (usage, nothing sent): an invalid source name, a grantee that is not a canonical `PrincipalId` (uppercase,
+/// another kind), and another source bucket with no grantee.
+#[test]
+fn grant_create_source_bucket_and_grantee_arguments_both_halves() {
+    let with = |extra: &[&str]| {
+        let mut a = argv_create(RELEASE);
+        a.extend(extra.iter().map(|s| (*s).to_owned()));
+        parse(&a)
+    };
+    let g = with(&["--source-bucket", "thumbs", "--grantee", GRANTEE]).unwrap();
+    assert_eq!(g.op, cross_op());
+    let same = with(&["--source-bucket", "photos"]).unwrap();
+    assert_eq!(
+        same.op,
+        GrantOp::Create {
+            release: RELEASE.to_owned(),
+            source_bucket: Some("photos".to_owned()),
+            grantee: None,
+            allow_delete: false,
+        }
+    );
+    let upper = GRANTEE.to_ascii_uppercase();
+    for (what, extra) in [
+        (
+            "an invalid source",
+            vec!["--source-bucket", "Thumbs", "--grantee", GRANTEE],
+        ),
+        (
+            "an uppercase grantee",
+            vec!["--source-bucket", "thumbs", "--grantee", upper.as_str()],
+        ),
+        (
+            "another kind's ID",
+            vec![
+                "--source-bucket",
+                "thumbs",
+                "--grantee",
+                "gt_0123456789abcdefghjkmnpqrs",
+            ],
+        ),
+        (
+            "another source, no grantee",
+            vec!["--source-bucket", "thumbs"],
+        ),
+    ] {
+        assert!(with(&extra).is_err(), "{what}");
+    }
+}
+
+/// S3.9 1b: the create's head carries both headers and lists them in SignedHeaders (the lb refuses an unsigned
+/// `x-nv-stx-*` header); a plain create's head names neither (main's request, byte for byte as before).
+#[test]
+fn grant_create_signs_the_source_bucket_and_grantee_headers() {
+    let g = grant(cross_op(), 9443, "unused".into(), "unused".into());
+    let head = request_head(&g, &creds(), "20261123T000000Z");
+    assert_eq!(
+        header(&head, "x-nv-stx-grant-source-bucket"),
+        Some("thumbs")
+    );
+    assert_eq!(header(&head, "x-nv-stx-grant-grantee"), Some(GRANTEE));
+    let auth = header(&head, "Authorization").unwrap();
+    assert!(
+        auth.contains(
+            "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-nv-stx-grant-grantee;x-nv-stx-grant-source-bucket,"
+        ),
+        "{auth}"
+    );
+    let plain = request_head(
+        &grant(create_op(), 9443, "unused".into(), "unused".into()),
+        &creds(),
+        "20261123T000000Z",
+    );
+    assert!(!plain.contains("x-nv-stx-grant"), "{plain}");
 }
 
 fn revoke_op() -> GrantOp {
@@ -160,6 +257,32 @@ fn sigv4_matches_the_s3obj_oracle_for_create_and_revoke() {
         assert_eq!(header(&head, "Content-Length"), Some("0"));
         assert!(head.ends_with("\r\n\r\n") && !head.contains(SECRET));
     }
+}
+
+/// S4.25: `grant create --allow-delete` sends `x-nv-stx-grant-actions: mutation.delete` and signs it (SEAM-07
+/// INV-S3-25: an unsigned `x-nv-stx-*` header is refused); the signature is the s3obj oracle's. PRESERVE: without the
+/// flag the head carries no such header (`sigv4_matches_the_s3obj_oracle_for_create_and_revoke`).
+#[test]
+fn allow_delete_sends_the_signed_grant_actions_header() {
+    let ca = PathBuf::from("unused");
+    let op = GrantOp::Create {
+        release: RELEASE.to_owned(),
+        source_bucket: None,
+        grantee: None,
+        allow_delete: true,
+    };
+    let head = request_head(&grant(op, 9443, ca.clone(), ca), &creds(), DATE);
+    assert_eq!(
+        header(&head, "x-nv-stx-grant-actions"),
+        Some("mutation.delete")
+    );
+    assert_eq!(header(&head, "Authorization"), Some(ORACLE_CREATE_DELETE));
+    let plain = request_head(
+        &grant(create_op(), 9443, "unused".into(), "unused".into()),
+        &creds(),
+        DATE,
+    );
+    assert_eq!(header(&plain, "x-nv-stx-grant-actions"), None);
 }
 
 /// AWS's published SigV4 suite, `get-vanilla` (credentials AKIDEXAMPLE, 20150830T123600Z), copied from its `.authz`
@@ -254,6 +377,28 @@ fn grant_arguments_deny_bad_forms_and_allow_good_ones() {
     assert!(parse(&json).unwrap().json);
     let g = parse(&argv_revoke(GRANT)).unwrap();
     assert_eq!(g.op, revoke_op());
+    // S4.25: `--allow-delete` on a create sets the flag; absent it stays false (above)
+    let mut del = argv_create(RELEASE);
+    del.push("--allow-delete".to_owned());
+    assert_eq!(
+        parse(&del).unwrap().op,
+        GrantOp::Create {
+            release: RELEASE.to_owned(),
+            source_bucket: None,
+            grantee: None,
+            allow_delete: true,
+        }
+    );
+    // DENY: a revoke does not take it, a value is refused, and twice is refused
+    let mut on_revoke = argv_revoke(GRANT);
+    on_revoke.push("--allow-delete".to_owned());
+    assert!(parse(&on_revoke).is_err());
+    let mut with_value = argv_create(RELEASE);
+    with_value.push("--allow-delete=yes".to_owned());
+    assert!(parse(&with_value).is_err());
+    let mut twice = del.clone();
+    twice.push("--allow-delete".to_owned());
+    assert!(parse(&twice).is_err());
 
     let upper = RELEASE.to_uppercase();
     for bad in [
@@ -611,6 +756,49 @@ fn grant_round_trips_over_verified_tls() {
     for text in [&out, &err] {
         assert!(!text.contains(SECRET) && !text.contains("Signature="));
     }
+}
+
+/// S3.9 1b ALLOW, the CLI round trip: a create naming source bucket `thumbs` and a grantee sends both as signed
+/// headers over verified TLS and shows them with the minted grant (text: one line each; `--output json`: the
+/// `source_bucket` and `grantee` members beside `grant_id`).
+#[test]
+fn grant_create_with_a_source_bucket_round_trips() {
+    let d = tmp("src");
+    let (cfg, ca) = server(&d);
+    let creds_file = write_creds(&d, 0o600);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let g = grant(cross_op(), port, ca, creds_file);
+    let seen = serve_once(&l, &cfg, http("200 OK", &created(GRANT)));
+    let (code, out, err) = run_grant(&g);
+    assert_eq!(
+        (code, out.as_str()),
+        (
+            0,
+            format!("{GRANT}\nsource_bucket thumbs\ngrantee {GRANTEE}\n").as_str()
+        ),
+        "{err}"
+    );
+    let head = String::from_utf8(seen.recv().unwrap()).unwrap();
+    assert_eq!(
+        header(&head, "x-nv-stx-grant-source-bucket"),
+        Some("thumbs")
+    );
+    assert_eq!(header(&head, "x-nv-stx-grant-grantee"), Some(GRANTEE));
+    assert!(
+        header(&head, "Authorization")
+            .unwrap()
+            .contains(";x-nv-stx-grant-grantee;x-nv-stx-grant-source-bucket,")
+    );
+    let seen = serve_once(&l, &cfg, http("200 OK", &created(GRANT)));
+    let (code, out, err) = run_grant(&Grant { json: true, ..g });
+    seen.recv().unwrap();
+    assert_eq!(code, 0, "{err}");
+    let doc: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        doc,
+        serde_json::json!({ "grant_id": GRANT, "source_bucket": "thumbs", "grantee": GRANTEE })
+    );
 }
 
 /// DENY: a CA that did not issue the server's certificate, and the right CA with another name, both fail the
