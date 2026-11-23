@@ -297,6 +297,10 @@ async fn free<T: GuardedTxn + Send>(
 }
 
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the attempt's keys and outputs, one each, plus a job's rechecks"
+)]
 async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
