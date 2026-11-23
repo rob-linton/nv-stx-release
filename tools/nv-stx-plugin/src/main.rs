@@ -5,6 +5,9 @@
 //! directory as an unsigned `dev-local` `.nvx` (WP-D1-05 task 3, SEAM-19 §3.14), and
 //! `pack --dir <project> --target <t> --build-only`, which builds a plugin project
 //! through the one build pipeline into a build record (WP-D1-06 task 4 slice 2b, `build.rs`, SEAM-01 0.15 INV-WS-56).
+//! `pack --dir <project> --release --dist <dir> --trust-policy <f> --out <dir>` (S4.23 T2 P4, `pack.rs`) packs a
+//! prebuilt dist output of the project as the unsigned release `.nvx` plus the `signing-request.json`
+//! `tools/signing/nvx-sign.py` signs, through the request writer `cargo xtask package-provider --nvx` uses.
 //! It never signs, never uses the network and never reads a key. `new` writes a project from the
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
 //! the physical suite separately (WP-D1-06 task 2, `run.rs`). `dev --invoke <hook>` builds the project for the host and
@@ -46,9 +49,13 @@ nv-stx-plugin pack --dist <dir> --kind <artifact_kind> --class <execution_class>
 [--development-only] [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force]\n       \
 nv-stx-plugin pack --dir <project> --check\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-only [--builder-kind <k>] \
-[--builder-image <id>] [--allow-cargo-offline] [-j <n>] [--deployment-profile bluefield|generic-host]\n       \
+[--builder-image <id>] [--allow-cargo-offline] [-j <n>] [--deployment-profile bluefield|generic-host] \
+[--source-revision <40-hex commit>, a `git archive` tree only]\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
+nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --release --dist <dist dir> \
+--trust-policy <policy.json> --out <dir> --kernel-min <maj.min> --memory-bytes <n> --cpu-milli <n> \
+--security-version <n> --license <spdx> [--deployment-profile bluefield|generic-host] [--force]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
 nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--meta <key>=<value>]... [--content-type <type>] \

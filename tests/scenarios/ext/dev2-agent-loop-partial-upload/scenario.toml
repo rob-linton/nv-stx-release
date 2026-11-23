@@ -1,0 +1,74 @@
+# S3.11 (WP-D2-11 task 5), guard-detection variant `partial-upload` of the agent-loop set (order and expected outcomes:
+# ../dev2-agent-loop/variants.toml). Format: tests/scenarios/src/scenario/mod.rs. SEAM-20 §3.28 / CT-ERR-31: channel
+# loss during install.
+#
+# What it shows: the console channel dropped in the middle of an upload never duplicates or half-applies an install.
+# The development-only failpoint `con.channel.drop_mid_op` (schemas/records/mgmt/failpoints.v1.json; compiled only in a
+# `dev-failpoints` agent, services/nv-stx-agent/src/mgmt/console/faults.rs `channel_point`) fires on the card's
+# install and update requests (a non-GET delegated route call in group packages, installations or core_upgrade:
+# `install_or_update`) after the route served them and before the RESPONSE: the card resets the channel's stream and
+# reconnects. Armed `nth {n = 2}`, it fires on the deployment's second such request, its first upload chunk (the first
+# is the upload reserve), so the chunk is stored on the card and its answer is lost. The console's rollout then waits
+# `channel_unavailable` with ERR_OUTCOME_UNKNOWN (services/nv-stx-console/src/api/rollout.rs `call`, never staged or
+# failed on a lost answer), and on the reconnected session replays the reserve under the same keys, reads the
+# session's ranges, sends only the chunks the card does not hold and installs (resume by digest and offset). The job
+# completes in its first attempt, and the fault reports exactly one hit.
+#
+# NEEDS: the card's core built with `dev-failpoints` (a release core answers the arm ERR_UNSUPPORTED, so step 1 fails
+# with 501 and the run is Unsupported); an active PDK development session {ds} (`/nv-dev-setup`) pinned to {card}, whose
+# permitted_operations include `faults` and `deployments`; {release} the `sha256:<hex>` digest of a plugin release the
+# console holds verified in its cache (as `/nv-dev-deploy` imports one) and that is not installed on the card yet. A
+# fresh session per run: the deployment's Idempotency-Key derives from {ds}.
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <console ca.pem> --mgmt <https://console[:port]>,<0600 token>
+#      --var ds=<ds_...> --var card=<node id> --var release=<sha256:...> --probes <probes.toml> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "dev2-agent-loop-partial-upload"
+seed    = 20261123
+purpose = "A plugin deployment whose console channel con.channel.drop_mid_op drops after its first upload chunk is stored resumes on the reconnected channel and completes in its first attempt, the fault hit once."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+# 1. Arm the drop on the card's agent: the second install or update request, once, for at most 10 minutes.
+[[step]]
+id     = "arm-drop-mid-op"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{ds}/faults"
+body   = { failpoint = "con.channel.drop_mid_op", target = { node_id = "{card}", service = "nv-stx-agent" }, action = "drop_connection", trigger = { nth = { n = 2 } }, lifetime = { max_hits = 1, expires_ms = 600000 } }
+expect = { status = 201, json = { "/state" = "armed", "/failpoint" = "con.channel.drop_mid_op" } }
+save   = { drop_seq = "/seq" }
+
+# 2. Deploy (install) the plugin release onto the card: the console's rollout uploads it over the channel.
+[[step]]
+id              = "deploy-install"
+op              = "mgmt"
+method          = "POST"
+path            = "/dev/v1/sessions/{ds}/deployments"
+idempotency_key = "s311-partial-upload-{ds}"
+body            = { artifact_digest = "{release}", artifact_kind = "plugin", target = "{card}", action = "install", create = { release = { artifact_digest = "{release}" }, expected_generation = "0", desired_state = "active" } }
+expect          = { status = 201, json = { "/artifact" = "{release}", "/action" = "install" } }
+save            = { dj = "/deployment_job_id" }
+
+# 3. The drop, the card's reconnect (1 s backoff, jittered) and the rollout's replay.
+[[step]]
+op = "wait"
+ms = 120000
+
+# 4. The job completed in its first attempt: the lost chunk answer was reconciled, never a new attempt or a failure.
+[[step]]
+id     = "deployment-completed"
+op     = "mgmt"
+method = "GET"
+path   = "/dev/v1/sessions/{ds}/deployments/{dj}"
+expect = { status = 200, json = { "/state" = "completed", "/devices/0/node_id" = "{card}", "/devices/0/attempt" = "1" } }
+
+# 5. Disarm: the card reports the drop fired exactly once (its entry ended at max_hits 1).
+[[step]]
+id     = "disarm-drop-mid-op"
+op     = "mgmt"
+method = "DELETE"
+path   = "/dev/v1/sessions/{ds}/faults/{drop_seq}"
+expect = { status = 200, json = { "/state" = "removed", "/hits" = "1", "/card_disarm" = "ended" } }

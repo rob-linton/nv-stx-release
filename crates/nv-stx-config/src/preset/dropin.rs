@@ -321,6 +321,46 @@ mod tests {
         }
     }
 
+    /// XO ruling (23 November 2026): `dev-combined-bf3-b3220@5` renders `@4`'s drop-ins unchanged but for its own name
+    /// and nv-stx-lb's `LimitMEMLOCK`, 192 MiB (`201326592`, was 196 MiB), so lb + storage lock at most the SEAM-09 §8
+    /// 512 MiB hard cap. The oracle is the `@4` rendering and the expected text, by hand.
+    #[test]
+    fn the_dev_combined_at5_lb_dropin_renders_limitmemlock_192_mib() {
+        let (at4, at5) = (
+            shipped("dev-combined-bf3-b3220@4").dropins(),
+            shipped("dev-combined-bf3-b3220@5").dropins(),
+        );
+        assert_eq!(
+            at5.keys().collect::<Vec<_>>(),
+            at4.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            at5["nv-stx-lb.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@5\n[Service]\nAllowedCPUs=6-7\nCPUWeight=100\nCPUQuota=100%\n\
+             MemoryHigh=1610612736\nMemoryMax=2147483648\nLimitMEMLOCK=201326592\nTasksMax=512\nLimitNOFILE=65536\n\
+             IOWeight=100\n"
+        );
+        assert_eq!(
+            at5["nv-stx-storage.service"].render(),
+            "# nv-stx preset=dev-combined-bf3-b3220@5\n[Service]\nAllowedCPUs=5-6\nCPUWeight=100\nCPUQuota=150%\n\
+             MemoryHigh=3221225472\nMemoryMax=4294967296\nLimitMEMLOCK=335544320\nTasksMax=512\nLimitNOFILE=69632\n\
+             IOWeight=100\n"
+        );
+        for (unit, x) in &at5 {
+            assert_eq!(x.check(), Ok(()), "{unit}");
+            if unit != "nv-stx-lb.service" {
+                assert_eq!(
+                    x.render(),
+                    at4[unit].render().replace(
+                        "preset=dev-combined-bf3-b3220@4",
+                        "preset=dev-combined-bf3-b3220@5"
+                    ),
+                    "{unit}"
+                );
+            }
+        }
+    }
+
     /// The shipped `empty-core` presets carry no budget, so they render no drop-in at all.
     #[test]
     fn an_unbudgeted_preset_renders_nothing() {

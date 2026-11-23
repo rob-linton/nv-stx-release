@@ -443,6 +443,134 @@ fn s427_the_at4_preset_is_shipped_schema_valid_and_at3_plus_two_rows() {
     assert_eq!(back, shipped_dev_combined("dev-combined-bf3-b3220@3"));
 }
 
+// ---------------------------------------------- XO ruling 23 Nov 2026: lb + storage memlock within 512 MiB (@5)
+
+const AT5: &str = "dev-combined-bf3-b3220@5";
+const LB: &str = "nv-stx-lb.service";
+const STORAGE: &str = "nv-stx-storage.service";
+
+/// SEAM-09 §8's hard cap on what nv-stx-lb and nv-stx-storage register and pin together: 512 MiB. Written here as a
+/// literal, not read from `REGISTERED_HARD_CAP_BYTES`, so a change to the constant cannot move this test with it.
+const LB_STORAGE_MEMLOCK_CAP: u64 = 536_870_912;
+
+/// Shipped budgeted presets exempt from the lb + storage memlock cap, by name: immutable revisions (SEAM-19 §5) that
+/// predate the XO ruling of 23 November 2026, each at 320 + 196 = 516 MiB, superseded by `@5`. They keep shipping so a
+/// card whose `node.toml` names one still starts; nothing on main selects them by default (`empty-core@2`).
+const MEMLOCK_CAP_EXEMPT: [&str; 3] = [
+    "dev-combined-bf3-b3220@2",
+    "dev-combined-bf3-b3220@3",
+    "dev-combined-bf3-b3220@4",
+];
+
+/// The `memlock_bytes` nv-stx-lb and nv-stx-storage declare together in the plain-JSON preset `v`, `None` when the
+/// preset is unbudgeted (no `slices`). A budgeted preset that lacks either row is a failure naming it.
+fn lb_storage_memlock(v: &Value) -> Option<u64> {
+    v["slices"].as_array()?;
+    Some(memlock_of(v, LB) + memlock_of(v, STORAGE))
+}
+
+/// XO ruling (23 November 2026; SEAM-09 §8, "hard cap 512 MiB across nv-stx-lb and nv-stx-storage"): every shipped
+/// budgeted preset (`packaging/core/share/presets/`, listed, so a preset added later is covered without editing this
+/// test; read as shipped, plain JSON) declares at most 512 MiB of memlock for nv-stx-lb plus nv-stx-storage. The
+/// exemptions are by name and each must still exceed the cap (DENY: the check refuses them) and still ship, so the
+/// test never passes vacuously and an exemption cannot outlive its reason; `@5` must be among the checked.
+#[test]
+fn every_shipped_dev_bf3_preset_keeps_lb_plus_storage_memlock_within_512_mib() {
+    let mut checked = Vec::new();
+    let mut exempted = Vec::new();
+    for (id, v) in presets_in("packaging/core/share/presets", ".json") {
+        let Some(sum) = lb_storage_memlock(&v) else {
+            continue; // unbudgeted: no limits
+        };
+        if MEMLOCK_CAP_EXEMPT.contains(&id.as_str()) {
+            assert!(
+                sum > LB_STORAGE_MEMLOCK_CAP,
+                "{id}: exempt but within the cap ({sum}); drop the exemption"
+            );
+            assert_eq!(sum, 516 * MIB, "{id}");
+            exempted.push(id);
+            continue;
+        }
+        assert!(
+            sum <= LB_STORAGE_MEMLOCK_CAP,
+            "{id}: nv-stx-lb + nv-stx-storage memlock_bytes {sum} exceeds the SEAM-09 §8 hard cap \
+             {LB_STORAGE_MEMLOCK_CAP}"
+        );
+        checked.push(id);
+    }
+    assert!(checked.iter().any(|id| id == AT5), "{AT5} in {checked:?}");
+    assert_eq!(
+        exempted, MEMLOCK_CAP_EXEMPT,
+        "every exemption names a shipped budgeted preset"
+    );
+}
+
+/// ALLOW (XO ruling, 23 November 2026): `@5` fits fsp01 BOM r3 as `@4` does, hosting CP-020, CP-023 and CP-006, with
+/// nv-stx-lb at 192 MiB of memlock (registered pool 188 MiB + secret arena 4 MiB) and storage unchanged at 320 MiB, so
+/// lb + storage is exactly the 512 MiB hard cap. By hand: memlock 320 + 192 + KMS 64 = 576 MiB; registered pools 256 +
+/// 188 = 444 MiB; lb's pool still holds its 32 × 4 MiB = 128 MiB of relay windows (rule 2); memory and CPU as `@4`.
+#[test]
+fn the_at5_preset_fits_fsp01_with_lb_plus_storage_memlock_at_512_mib() {
+    let v = shipped_dev_combined(AT5);
+    let bom = r3();
+    assert_eq!(v["id"], AT5);
+    assert_eq!(v["bom"], bom["bom_digest"]);
+    assert_eq!(v["status"], "proposed", "never presented as measured");
+    assert_eq!(v["profile"], "dev-combined-kms");
+    assert_eq!(memlock_of(&v, STORAGE), 320 * MIB);
+    assert_eq!(memlock_of(&v, LB), 192 * MIB);
+    assert_eq!(memlock_of(&v, LB), 201_326_592);
+    assert_eq!(lb_storage_memlock(&v), Some(LB_STORAGE_MEMLOCK_CAP));
+    let mut w = v.clone();
+    let lb = unit(&mut w, LB);
+    assert_eq!(lb["registered"]["pool_bytes"].as_u64(), Some(188 * MIB));
+    assert_eq!(
+        lb["registered"]["secret_arena_bytes"].as_u64(),
+        Some(4 * MIB)
+    );
+    let windows = lb["registered"]["concurrent_windows"].as_u64().unwrap()
+        * lb["registered"]["bytes_per_window"].as_u64().unwrap();
+    assert_eq!(windows, 128 * MIB);
+    assert!(windows <= 188 * MIB);
+    assert_eq!(
+        fit(&v, Some(&fsp01()), &AT4_HOSTED).unwrap(),
+        FitOutcome::Fits(FitSummary {
+            memory_need_bytes: 29 * GIB + 256 * MIB,
+            memory_have_bytes: 31989 * MIB,
+            memlock_bytes: 576 * MIB,
+            registered_pool_bytes: 444 * MIB,
+            cpu_quota_milli: 6000,
+            cpu_capacity_milli: 6000,
+            hugepages_2m: 0,
+            nic_queues: 0,
+        })
+    );
+    // DENY (rule 2): lowering lb's memlock to 192 MiB without trimming its pool is refused (memlock must equal pool +
+    // arena), which is why the pool moved by the same 4 MiB
+    let mut bad = v.clone();
+    unit(&mut bad, LB)["registered"]["pool_bytes"] = json!(192 * MIB);
+    let e = unfit(&bad, Some(&fsp01()), &AT4_HOSTED);
+    assert_eq!(rules(&e), [FitRule::R2Memlock], "{e}");
+}
+
+/// XO ruling (23 November 2026): `@5` is shipped, schema-valid and `@4` with exactly two values moved: nv-stx-lb's
+/// `memlock_bytes` (196 → 192 MiB) and its registered `pool_bytes` (192 → 188 MiB). With its id and those two set
+/// back it equals `@4` (plain JSON), so no other row moved; `@4` keeps shipping byte-identical (SEAM-19 §5).
+#[test]
+fn the_at5_preset_is_at4_with_only_the_lb_pool_and_memlock_trimmed() {
+    let shipped = presets_in("packaging/core/share/presets", ".json");
+    assert!(shipped.iter().any(|(id, _)| id == AT5), "{AT5} not shipped");
+    assert!(shipped.iter().any(|(id, _)| id == AT4), "{AT4} not shipped");
+    let v = shipped_dev_combined(AT5);
+    assert_eq!(both(&v), (Ok(()), true));
+    let mut back = v.clone();
+    back["id"] = json!(AT4);
+    let lb = unit(&mut back, LB);
+    lb["memlock_bytes"] = json!(196 * MIB);
+    lb["registered"]["pool_bytes"] = json!(192 * MIB);
+    assert_eq!(back, shipped_dev_combined(AT4));
+}
+
 /// S5.6-3a-R1: storage's derived open-file need, `nv_stx_storage::nofile::NEED` (65,536 request path + 2 × 56 lb
 /// sessions + 16 C4 peer sessions + 1,024 reserve). A mirror: this crate cannot see the storage service (layering), so
 /// storage's own test `nofile::tests::s56_3ar1_the_preset_fit_mirror_equals_need` reads this line and asserts it equals
@@ -1126,6 +1254,7 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
         "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@4.json",
+        "packaging/core/share/presets/dev-combined-bf3-b3220@5.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
         GENERIC_AT3,
         GENERIC_AT4,

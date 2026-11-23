@@ -16,14 +16,14 @@
 use crate::package_core::{CORE_BINARIES, DistOutput};
 use crate::util::sha256_hex;
 use anyhow::{Context, Result, bail};
-use nv_stx_package::json::{jcs, parse_strict};
+use nv_stx_package::json::parse_strict;
 use nv_stx_package::manifest::FileMode;
-use nv_stx_package::{ArtifactManifest, ArtifactWriter, FileSource, TrustPolicy, WriterFile};
+use nv_stx_package::{ArtifactManifest, TrustPolicy};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// The `signing-request.json` schema (read by `tools/signing/nvx-sign.py`).
-pub const REQUEST_SCHEMA: &str = "nv-stx.signing-request.v1";
+pub use nv_stx_package::signing_request::REQUEST_SCHEMA;
 /// The in-toto build type the verifier admits for a `cargo xtask dist` build (`nv-stx-package` step 11).
 pub const BUILD_TYPE: &str = nv_stx_package::BUILD_TYPE_XTASK_DIST;
 /// The configless descriptor (SEAM-16 INV-EXT-45 form), as `nv_stx_package::assemble` uses.
@@ -41,30 +41,13 @@ pub struct NvxOpts {
     pub license_spdx: String,
 }
 
-/// The identities the package claims, from the trust policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Identities {
-    pub publisher_id: String,
-    pub builder_id: String,
-    pub source_repository: String,
-}
+/// The identities the package claims, from the trust policy (`nv_stx_package::signing_request`, the one request
+/// writer's home since S4.23 T2 P4).
+pub use nv_stx_package::signing_request::Identities;
 
 /// The policy's one publisher, one builder and one allowed source repository.
 pub fn identities(policy: &TrustPolicy) -> Result<Identities> {
-    let [publisher] = policy.publishers.as_slice() else {
-        bail!("the trust policy must list exactly one publisher");
-    };
-    let [builder] = policy.builders.as_slice() else {
-        bail!("the trust policy must list exactly one builder");
-    };
-    let [repo] = builder.allowed_source_repos.as_slice() else {
-        bail!("the trust policy's builder must allow exactly one source repository");
-    };
-    Ok(Identities {
-        publisher_id: publisher.publisher_id.clone(),
-        builder_id: builder.builder_id.clone(),
-        source_repository: repo.clone(),
-    })
+    nv_stx_package::signing_request::identities(policy).map_err(anyhow::Error::msg)
 }
 
 fn text<'v>(v: &'v Value, path: &[&str]) -> Result<&'v str> {
@@ -240,29 +223,10 @@ pub fn provenance_as(
     build_type: &str,
     internal: Option<&Value>,
 ) -> Result<Vec<u8>> {
-    let mut st = json!({
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [{"name": artifact, "digest": {"sha256": digest_hex}}],
-        "predicateType": "https://slsa.dev/provenance/v1",
-        "predicate": {
-            "buildDefinition": {
-                "buildType": build_type,
-                "externalParameters": {
-                    "source_repository": ids.source_repository,
-                    "source_revision": revision
-                }
-            },
-            "runDetails": {"builder": {"id": ids.builder_id}}
-        }
-    });
-    if let Some(p) = internal {
-        st["predicate"]["buildDefinition"]["internalParameters"] = p.clone();
-    }
-    jcs(&st).map_err(|e| anyhow::anyhow!("provenance: {e}"))
-}
-
-fn b64(data: &[u8]) -> String {
-    nv_stx_package::dsse::b64_encode(data)
+    nv_stx_package::signing_request::provenance(
+        artifact, digest_hex, revision, ids, build_type, internal,
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 /// The identities of the trust policy at `path` ([`identities`]).
@@ -322,56 +286,25 @@ pub fn write_unsigned_as(
     build_type: &str,
     internal: Option<&Value>,
 ) -> Result<String> {
-    let sources: Vec<&dyn FileSource> =
-        files.iter().map(|(_, _, b)| b as &dyn FileSource).collect();
-    let wf = files
-        .iter()
-        .zip(&sources)
-        .map(|((p, m, _), s)| WriterFile {
-            path: p.clone(),
-            mode: *m,
-            source: *s,
-        })
-        .collect();
-    let w = ArtifactWriter::new(template, wf).map_err(|e| anyhow::anyhow!("{tool} .nvx: {e}"))?;
-    let digest = w.artifact_digest().to_string();
-    let hex = digest
-        .strip_prefix("sha256:")
-        .context("artifact digest form")?;
-    let prov = provenance_as(
-        name,
-        hex,
-        &w.manifest().build.source_revision,
-        ids,
-        build_type,
-        internal,
-    )?;
-    let mut buf = Vec::new();
-    w.write_to(&mut buf, &[])
-        .map_err(|e| anyhow::anyhow!("{tool} .nvx: {e}"))?;
-    let request = json!({
-        "schema": REQUEST_SCHEMA,
-        "artifact": name,
-        "artifact_digest": digest,
-        "manifest": b64(w.manifest_bytes()),
-        "provenance": b64(&prov),
-    });
+    // the one request writer (`nv_stx_package::signing_request`, shared with `nv-stx-plugin pack --release`)
+    let r = nv_stx_package::signing_request::unsigned_release(
+        name, template, files, ids, build_type, internal,
+    )
+    .map_err(|e| anyhow::anyhow!("{tool} {e}"))?;
     let put = |n: &str, b: &[u8]| -> Result<()> {
         let tmp = out.join(format!("{n}.tmp"));
         std::fs::write(&tmp, b).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, out.join(n)).with_context(|| format!("renaming {}", tmp.display()))
     };
-    put(name, &buf)?;
-    put(
-        "signing-request.json",
-        serde_json::to_string_pretty(&request)?.as_bytes(),
-    )?;
+    put(name, &r.nvx)?;
+    put("signing-request.json", &r.request)?;
     println!(
-        "{tool}: wrote {} (unsigned, {} bytes, artifact digest {digest}) and signing-request.json",
+        "{tool}: wrote {} (unsigned, {} bytes, artifact digest {}) and signing-request.json",
         out.join(name).display(),
-        buf.len()
+        r.nvx.len(),
+        r.artifact_digest
     );
-    Ok(digest)
+    Ok(r.artifact_digest)
 }
 
 #[cfg(test)]

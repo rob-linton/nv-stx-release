@@ -409,6 +409,42 @@ pub fn removal_gate(
     p.admit_removal_with(lock_bytes(&owner, field64)?.as_deref(), bypass_governance)
 }
 
+/// (S4.25 task 2; SEAM-06 INV-LK-25/26, SEAM-16 §3.15) The destructive gate of a job's proposed version delete: the
+/// version whose field 64 is `field64` is removed only when it has no legal hold and no retention that is not
+/// definitely past at `now` (never early: the earliest the true time can be must have reached its retain-until
+/// instant). A job never bypasses GOVERNANCE. A retention with no qualified time cannot be judged, so it defers.
+///
+/// # Errors
+/// `LK_LEGAL_HOLD_ACTIVE`; `LK_TIME_UNQUALIFIED` (retryable) for a retention with `now` `None`; `LK_RETENTION_ACTIVE`
+/// (GOVERNANCE) or `LK_COMPLIANCE_IMMUTABLE` (COMPLIANCE) for one not definitely past; as [`legal_hold_of`] otherwise.
+pub fn removal_gate_at(
+    policy: Option<&dyn VersionPolicy>,
+    field64: &[u8],
+    now: Option<QualifiedTime>,
+) -> Result<(), NvStxError> {
+    use nv_stx_errors::lk;
+    if field64.is_empty() {
+        return Ok(());
+    }
+    if legal_hold_of(policy, field64)? == LegalHold::On {
+        return Err(refuse(lk::LK_LEGAL_HOLD_ACTIVE));
+    }
+    let Some(r) = retention_of(policy, field64)? else {
+        return Ok(());
+    };
+    let Some(now) = now else {
+        return Err(refuse(lk::LK_TIME_UNQUALIFIED));
+    };
+    let until = u64::try_from(r.retain_until.as_millis()).unwrap_or(0);
+    if now.lower_ms < until {
+        return Err(refuse(match r.mode {
+            RetentionMode::Governance => lk::LK_RETENTION_ACTIVE,
+            RetentionMode::Compliance => lk::LK_COMPLIANCE_IMMUTABLE,
+        }));
+    }
+    Ok(())
+}
+
 /// The legal hold of the version whose field 64 is `field64`.
 ///
 /// # Errors

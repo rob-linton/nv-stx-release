@@ -1053,6 +1053,41 @@ pub struct CatalogSnapshotValue {
     pub extensions: BTreeMap<String, Extension>,
 }
 
+/// `0x000E propose_mutation`'s args (S4.25 task 2; SEAM-16 §3.12.4, `mutation.propose:<kind>`, job context): one
+/// object of the job's own bucket as this invocation's open catalog snapshot answered it; at most 1152 bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProposeMutationArgs {
+    /// The Job `HandleRef` the broker issued for this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_handle: Vec<u8>,
+    /// 2 delete (1 copy and 3 tag are reserved).
+    #[prost(uint32, tag = "2")]
+    pub kind: u32,
+    /// 16 bytes: this invocation's open catalog snapshot.
+    #[prost(bytes = "vec", tag = "3")]
+    pub snapshot_handle: Vec<u8>,
+    /// The object key, 1..=1024 bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x000E propose_mutation`'s value: 1 applied, 2 absent, 3 refused (with the refusal's code name).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProposeMutationValue {
+    /// 1 applied, 2 absent, 3 refused.
+    #[prost(uint32, tag = "1")]
+    pub outcome: u32,
+    /// Refused: the refusal's code name; otherwise empty.
+    #[prost(string, tag = "2")]
+    pub refusal: String,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Whether an `extensions` map holds a critical entry. No extension is defined in 0.3, so every critical entry is
 /// unknown and the frame is a protocol violation (INV-EXT-75, INV-EXT-05).
 pub fn has_unknown_critical(ext: &BTreeMap<String, Extension>) -> bool {
