@@ -10,7 +10,9 @@
 //!    transaction's start timestamp, never locked): each row is decoded under its `0x31` key with SEAM-03's own value
 //!    decode (nv-stx2's conditions (1), (2)) and its body with the MD body codecs, and folded by
 //!    [`nv_stx_backup::restore_verify::VerifyFold`] (owner fields, §3.7.4 coverage, ruling Q10, key order, the record's
-//!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels).
+//!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels). (S4.18 T4-3f) A row under an
+//!    ObjectGroup `0xE7` key, as main writes every version, order, writer-lock and release row, is decoded by the family
+//!    it groups.
 //! 4. **Pass.** The caller's T4-3e hook ([`VerifyTrueUp`]: the V7 [`crate::restore_quota::RestoreTrueUp`], or
 //!    [`NoTrueUp`] in tests) runs inside the transaction with the levels; the
 //!    record takes `restored_levels` and moves `Staged → Verified` by compare-and-set at the revision read, with the
@@ -39,7 +41,7 @@ use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
     OutboxPosition, RestoreRecordKey, TxnOptions,
 };
-use nv_stx_metadata::key::{KeyReader, read_header};
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyReader, read_header};
 use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord};
 use nv_stx_metadata::records::publication::{
     self as publication, Body as _, ObjectHead, ObjectVersion, ObjectVersionOrder, decode_body,
@@ -176,6 +178,9 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
     let v = check_staged_value(key, value).map_err(|e| decode_verdict(&e))?;
     let (h, mut r) = read_header(key).map_err(|_| StageCode::Integrity)?;
     let id = |r: &mut KeyReader<'a>| r.id().map_err(|_| StageCode::Integrity);
+    if h.family == FAMILY_OBJECT_GROUP {
+        return grouped_fact(h.record_family, &v, r);
+    }
     let fact = match h.family {
         0x02 => {
             let b: BucketNameEntry = body(&v)?;
@@ -250,6 +255,59 @@ fn fact_of<'a>(key: &'a [u8], value: &[u8]) -> Result<Fact<'a>, StageCode> {
             }
         }
         _ => Fact::Plain,
+    };
+    Ok(fact)
+}
+
+/// (S4.18 T4-3f) The fact of a staged row under an ObjectGroup `0xE7` key (D37 K-6): `r` stands at `bucket_id`, then
+/// `esc(key)`, the grouped `family` byte and its tail without bucket and key (SEAM-03 `families::validate_key`).
+fn grouped_fact<'a>(
+    family: u8,
+    v: &nv_stx_metadata::value::Value,
+    mut r: KeyReader<'a>,
+) -> Result<Fact<'a>, StageCode> {
+    let bucket = r.id().map_err(|_| StageCode::Integrity)?;
+    let key = esc_span(&mut r)?;
+    // the grouped family byte the key header already read
+    if r.byte().map_err(|_| StageCode::Integrity)? != family {
+        return Err(StageCode::Integrity);
+    }
+    let fact = match family {
+        0x11 => {
+            let generation = r.id().map_err(|_| StageCode::Integrity)?;
+            let ver: ObjectVersion = body(v)?;
+            Fact::Version {
+                bucket,
+                key,
+                generation,
+                body_generation: id16(&ver.generation)?,
+                kind: kind_of(ver.kind)?,
+                version_seq: ver.version_seq,
+                logical_length: ver.logical_length,
+                inline: !ver.inline_payload.is_empty(),
+            }
+        }
+        0x19 => {
+            let o: ObjectVersionOrder = body(v)?;
+            Fact::Order {
+                bucket,
+                key,
+                generation: id16(&o.generation)?,
+                kind: kind_of(o.kind)?,
+            }
+        }
+        0x81 => {
+            // binding_id (or zero), binding_gen, then the version's generation
+            r.id_or_zero().map_err(|_| StageCode::Integrity)?;
+            r.u64().map_err(|_| StageCode::Integrity)?;
+            let generation = r.id().map_err(|_| StageCode::Integrity)?;
+            Fact::Release {
+                bucket,
+                key,
+                generation,
+            }
+        }
+        _ => Fact::Grouped { bucket },
     };
     Ok(fact)
 }

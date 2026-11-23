@@ -637,6 +637,192 @@ fn t43b_true_up_hook_runs_once_and_its_refusal_writes_nothing() {
     assert_eq!(passing.calls.load(Ordering::SeqCst), 1);
 }
 
+/// (S4.18 T4-3f) The row the product writer stores at the full key `key`, framed as storage frames a snapshot row (its
+/// PHYSICAL family byte and the rest of the key, `recovery_methods.rs` `push_row(h.family, tuple.remaining(), v)`),
+/// its value encoded under `key` by SEAM-03's own codec (a grouped value names the family it groups).
+fn product_row<B: Body>(key: &[u8], body: &B) -> SourceRow {
+    let (kh, _) = nv_stx_metadata::families::validate_key(key).unwrap();
+    let header = nv_stx_metadata::value::ValueHeader {
+        domain: DomainClass::Namespace,
+        family: kh.record_family,
+        protection: nv_stx_metadata::value::ValueProtection::None,
+        schema_id: B::SCHEMA_ID,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [A; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let value =
+        nv_stx_metadata::value::encode_value(&kh, &header, &encode_body(body).unwrap()).unwrap();
+    let (h, r) = nv_stx_metadata::key::read_header(key).unwrap();
+    (h.family, r.remaining().to_vec(), value)
+}
+
+/// The namespace of [`namespace_rows`] in main's layout: each version, order row and release row at the key the
+/// publication transaction writes it (`nv_stx_metadata::authority::publication_keys`, D37 K1: under the object's
+/// ObjectGroup `0xE7` key), buckets and heads top-level (layout 3); sorted in `0x31` key order.
+fn product_rows() -> Vec<SourceRow> {
+    use nv_stx_metadata::authority::{PublicationTarget, publication_keys};
+    use nv_stx_metadata::records::publication::{ReleaseStateCode, VersionReleaseRow};
+    let mut rows = vec![
+        name_row(),
+        bucket_row(),
+        head_row(b"k", G2, Kind::Object, 2),
+        head_row(b"d", G3, Kind::DeleteMarker, 1),
+    ];
+    for (key, g, seq, kind, len) in [
+        (&b"k"[..], G1, 1, Kind::Object, 5),
+        (b"k", G2, 2, Kind::Object, 3),
+        (b"d", G3, 1, Kind::DeleteMarker, 0),
+    ] {
+        let keys = publication_keys(
+            &PublicationTarget {
+                tenant: &[1; 16],
+                namespace: &[A; 16],
+                bucket: &BKT,
+                key,
+                generation: &g,
+                version_seq: seq,
+            },
+            0,
+        )
+        .unwrap();
+        // the product's head key is the top-level one this fixture stages (layout 3)
+        assert!(
+            rows.iter()
+                .any(|r| r.0 == 0x10 && r.1.as_slice() == &keys.head[35..])
+        );
+        rows.push(product_row(&keys.version, &version_body(g, seq, kind, len)));
+        rows.push(product_row(
+            &keys.order,
+            &ObjectVersionOrder {
+                generation: g.to_vec(),
+                kind: kind as i32,
+            },
+        ));
+        rows.push(product_row(
+            &keys.release_row,
+            &VersionReleaseRow {
+                release_state: ReleaseStateCode::Released as i32,
+                ..VersionReleaseRow::default()
+            },
+        ));
+    }
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows
+}
+
+/// CT-BAK-20 ALLOW (S4.18 T4-3f; the independent oracle of the 0xE7 layout): rows at the keys the product publication
+/// writes, framed as storage frames a snapshot, stage, complete and verify to the levels the top-level fixture gives;
+/// the grouped rows are staged under the restore's own `0x31` header, still grouped, and no live read finds them
+/// (nv-stx2's condition (5)).
+#[test]
+fn ct_bak_20_t43f_real_layout_round_trip() {
+    let rows = product_rows();
+    assert_eq!(rows.iter().filter(|r| r.0 == 0xE7).count(), 9);
+    let (mem, s) = staging_restore();
+    let batch = frames_of(&rows);
+    staged(&mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    // every row is staged at 0x31 ‖ t ‖ n ‖ rd ‖ its physical family ‖ its tuple, the grouped ones under 0xE7
+    let staged_now = staged_snapshot(&mem);
+    for (f, t, v) in &rows {
+        assert_eq!(staged_now.get(&staged_at(*f, t)), Some(v));
+    }
+    let seen = Seen::default();
+    let w = verify(&mem, &seen).unwrap();
+    assert_eq!(
+        (w.written.state, w.refused),
+        (RestoreRecordState::Verified, None)
+    );
+    assert_eq!(w.levels, vec![expected_level()]);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().restored_levels,
+        vec![expected_level()]
+    );
+    // SEAM-03 INV-MD-05: (nv-stx2's condition (5)) the namespace's own live read of a staged grouped version finds
+    // nothing; the staged rows are unchanged
+    let live = crate::bucket_admin::tests::scope(A, 6, None);
+    for (key, g) in [(&b"k"[..], G1), (b"k", G2), (b"d", G3)] {
+        let v = mem.get::<ObjectVersion>(
+            &live,
+            &nv_stx_metadata::authority::ObjectVersionKey {
+                bucket: BucketId::from_bytes(BKT).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
+                generation: nv_stx_types::id::InternalGenerationId::from_bytes(g).unwrap(),
+            },
+        );
+        assert!(v.is_none());
+    }
+    assert_eq!(staged_snapshot(&mem), staged_now);
+}
+
+/// CT-BAK-28 DENY (S4.18 T4-3f): in main's layout, a grouped order row whose version is not staged fails the restore
+/// (`BAK_REPOSITORY_INTEGRITY`, `discard_pending`, the head kept); a grouped row owned by another namespace is refused
+/// at staging (`BAK_SCOPE_MISMATCH`), nothing staged.
+#[test]
+fn ct_bak_28_t43f_deny_grouped_orphan_fails_and_foreign_grouped_row_refused() {
+    use nv_stx_metadata::authority::{PublicationTarget, publication_keys};
+    let orphan = publication_keys(
+        &PublicationTarget {
+            tenant: &[1; 16],
+            namespace: &[A; 16],
+            bucket: &BKT,
+            key: b"k",
+            generation: &[0x6F; 16],
+            version_seq: 9,
+        },
+        0,
+    )
+    .unwrap();
+    let mut rows = product_rows();
+    rows.push(product_row(
+        &orphan.order,
+        &ObjectVersionOrder {
+            generation: vec![0x6F; 16],
+            kind: Kind::Object as i32,
+        },
+    ));
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let (mem, s) = staging_restore();
+    let batch = frames_of(&rows);
+    staged(&mem, A, R, 1, 0, &batch).unwrap();
+    let report = CompleteReport {
+        batches: 1,
+        rows: u64::try_from(rows.len()).unwrap(),
+        chain: next_chain(&CHAIN_ZERO, &batch_digest(&batch)),
+    };
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.refused, Some(StageCode::Integrity));
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(
+        (r.state(), r.failure_code.as_str(), r.discard_pending),
+        (RestoreRecordState::Failed, "BAK_REPOSITORY_INTEGRITY", true)
+    );
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
+
+    // a grouped version stamped for another namespace: refused before anything is staged
+    let (mem, _) = staging_restore();
+    let mut foreign = product_rows();
+    // the first grouped row is a version (0x11 sorts first in its group); its value's owner namespace becomes another's
+    let at = foreign.iter().position(|r| r.0 == 0xE7).unwrap();
+    assert_eq!(foreign[at].2[4], 0x11, "the value names the grouped family");
+    foreign[at].2[28..44].copy_from_slice(&[0x5B; 16]);
+    let before = staged_snapshot(&mem);
+    let e = staged(&mem, A, R, 1, 0, &frames_of(&foreign)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::bak::BAK_SCOPE_MISMATCH);
+    assert_eq!(staged_snapshot(&mem), before);
+}
+
 // S4.18 T4-3e: the V7 restore reservation, reusing the staging and verify fixtures
 #[path = "restore_quota_tests.rs"]
 mod quota;

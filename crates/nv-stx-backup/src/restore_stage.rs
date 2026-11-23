@@ -5,7 +5,10 @@
 //!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row are
 //!   `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
 //!   over [`MAX_BATCH_ROWS`] or [`MAX_BATCH_BYTES`], rows not strictly ascending and a value that is not an MD value of
-//!   its frame's family are `BAK_REPOSITORY_INTEGRITY`.
+//!   its frame's family are `BAK_REPOSITORY_INTEGRITY`. (S4.18 T4-3f) A row under an ObjectGroup `0xE7` key (every
+//!   ObjectVersion, order, writer-lock and release row on main) is judged by the family it groups, which SEAM-03's key
+//!   validation reads from its tuple (a group tuple it refuses is `BAK_REPOSITORY_INTEGRITY`); its value names that
+//!   family.
 //! - [`batch_digest`] is the batch's content digest (no generation in it, so a resume at `g + 1` re-sends the same
 //!   batch under the same digest); [`next_chain`] folds it into the restore's stage chain.
 //! - [`StageCursor`] is the restore record's staging progress (fields 25-28): [`StageCursor::admit`] makes a batch
@@ -14,6 +17,8 @@
 //!
 //! No I/O. SHA-256 is the workspace provider's (aws-lc-rs, already this crate's edge for the export codec).
 
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf};
 use nv_stx_types::id::{NamespaceId, TenantId};
 
 use crate::families::{self, Coverage};
@@ -64,8 +69,9 @@ impl StageCode {
     }
 }
 
-/// Whether a row of `family` (its tuple `tuple`) is one staging carries: §3.7.4's table, without the unparsed ACL
-/// families (ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
+/// Whether a row holding a record of `family` (its [`record_family`]: under an ObjectGroup `0xE7` key the grouped
+/// family, S4.18 T4-3f) with tuple `tuple` is one staging carries: §3.7.4's table, without the unparsed ACL families
+/// (ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
 pub(crate) fn check_carried(family: u8, tuple: &[u8]) -> Result<(), StageCode> {
     // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
     if UNPARSED_FAMILIES.contains(&family) {
@@ -132,15 +138,41 @@ pub fn check_batch(
     }
     let mut prev: Option<(u8, &[u8])> = None;
     for &(family, tuple, value) in rows {
-        check_carried(family, tuple)?;
+        let record = record_family(family, tuple, tenant, namespace)?;
+        check_carried(record, tuple)?;
         // the 0x31 key order is the (family, tuple) order: strictly ascending, so no row is staged twice
         if prev.is_some_and(|p| p >= (family, tuple)) {
             return Err(StageCode::Integrity);
         }
         prev = Some((family, tuple));
-        check_value(family, value, tenant, namespace)?;
+        check_value(record, value, tenant, namespace)?;
     }
     Ok(())
+}
+
+/// The family of the record a staged row of physical `family` (its key `tuple` after the family byte) holds: `family`
+/// itself, except under an ObjectGroup `0xE7` key, where it is the grouped family after `bucket_id ‖ esc(key)` (SEAM-03
+/// D37 K-6), read by SEAM-03's own key validation, never an ad-hoc parse.
+///
+/// # Errors
+/// [`StageCode::Integrity`] for a group tuple SEAM-03's registry refuses (truncated, a family not grouped, a malformed
+/// tail).
+pub(crate) fn record_family(
+    family: u8,
+    tuple: &[u8],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+) -> Result<u8, StageCode> {
+    if family != FAMILY_OBJECT_GROUP {
+        return Ok(family);
+    }
+    // SEAM-03 INV-MD-06: the group tuple is parsed by SEAM-03's registry, under this restore's own namespace header
+    let mut key = KeyBuf::namespace(tenant.as_bytes(), namespace.as_bytes(), family)
+        .and_then(KeyBuf::finish)
+        .map_err(|_| StageCode::Integrity)?;
+    key.extend_from_slice(tuple);
+    let (header, _) = validate_key(&key).map_err(|_| StageCode::Integrity)?;
+    Ok(header.record_family)
 }
 
 pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {

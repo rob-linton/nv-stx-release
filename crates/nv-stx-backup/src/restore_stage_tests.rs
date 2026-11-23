@@ -40,17 +40,99 @@ fn ct_bak_20_check_allows_ordered_owned_plain_rows() {
 #[test]
 fn ct_bak_20_check_refuses_excluded_held_and_unlisted_kind_families() {
     // 0x0B Idempotency is excluded, 0x08 S3Credential held, 0xB0 kind 0x06 (a restore record) not carried
-    for (family, tuple) in [
-        (0x0B, &b"k"[..]),
-        (0x08, b"k"),
-        (0xB0, &[0x06][..]),
-        (0xE7, b"k"),
-    ] {
+    for (family, tuple) in [(0x0B, &b"k"[..]), (0x08, b"k"), (0xB0, &[0x06][..])] {
         let v = own(family);
         assert_eq!(
             check_batch(&[(family, tuple, &v)], &t(), &n()),
             Err(StageCode::SchemaUnsupported),
             "family {family:#04x}"
+        );
+    }
+    // (S4.18 T4-3f) a grouped family §3.7.4 excludes (0x16 PublicationMarker under an ObjectGroup key) likewise
+    let marker = group(0x16, |k| {
+        k.id(&[0xC1; 16]).unwrap();
+    });
+    assert_eq!(
+        check_batch(&[(0xE7, &marker, &own(0x16))], &t(), &n()),
+        Err(StageCode::SchemaUnsupported)
+    );
+}
+
+/// The tuple after the family byte of an ObjectGroup `0xE7` key of object `k` in bucket `0xB1…` of (T, N), grouping
+/// `family`, its tail written by `tail` (SEAM-03's own key builder).
+fn group(family: u8, tail: impl FnOnce(&mut nv_stx_metadata::key::KeyBuf)) -> Vec<u8> {
+    let mut k =
+        nv_stx_metadata::key::KeyBuf::object_group(&T, &N, &[0xB1; 16], b"k", family).unwrap();
+    tail(&mut k);
+    // format, domain, tenant, namespace, 0xE7
+    k.finish().unwrap()[35..].to_vec()
+}
+
+/// The grouped rows main writes for one object (D37 K1): version, writer lock, order row, release row, ascending.
+fn grouped_rows() -> Vec<(u8, Vec<u8>)> {
+    vec![
+        (
+            0x11,
+            group(0x11, |k| {
+                k.id(&[0x01; 16]).unwrap();
+            }),
+        ),
+        (0x12, group(0x12, |_| {})),
+        (
+            0x19,
+            group(0x19, |k| {
+                k.inv_u64(1);
+            }),
+        ),
+        (
+            0x81,
+            group(0x81, |k| {
+                k.id_or_zero(None).unwrap().u64(0).id(&[0x01; 16]).unwrap();
+            }),
+        ),
+    ]
+}
+
+/// S4.18 T4-3f ALLOW: an object's grouped rows (ObjectGroup `0xE7`, every version, writer-lock, order and release row
+/// on main) stage after the bucket row, each judged by the family it groups, its value naming that family.
+#[test]
+fn ct_bak_20_t43f_check_allows_grouped_rows() {
+    let rows = grouped_rows();
+    let values: Vec<Vec<u8>> = rows.iter().map(|(f, _)| own(*f)).collect();
+    let bucket = own(0x03);
+    let mut batch: Vec<Row<'_>> = vec![(0x03, &[0xB1; 16][..], &bucket)];
+    for ((_, t), v) in rows.iter().zip(&values) {
+        batch.push((0xE7, t, v));
+    }
+    assert_eq!(check_batch(&batch, &t(), &n()), Ok(()));
+}
+
+/// S4.18 T4-3f DENY: a malformed group tuple or a family SEAM-03 does not group (a head `0x10`, the layout-4 stored
+/// form) is `BAK_REPOSITORY_INTEGRITY`; a grouped value naming `0xE7` or another family is `BAK_REPOSITORY_INTEGRITY`;
+/// a grouped value stamped for another tenant or namespace is `BAK_SCOPE_MISMATCH` (CT-BAK-12).
+#[test]
+fn ct_bak_20_t43f_check_refuses_bad_grouped_rows() {
+    let version = group(0x11, |k| {
+        k.id(&[0x01; 16]).unwrap();
+    });
+    let head = group(0x10, |_| {});
+    for (tuple, v) in [
+        (b"k".to_vec(), own(0x11)),
+        (version[..10].to_vec(), own(0x11)),
+        (head, own(0x10)),
+        (version.clone(), own(0xE7)),
+        (version.clone(), own(0x19)),
+    ] {
+        assert_eq!(
+            check_batch(&[(0xE7, &tuple, &v)], &t(), &n()),
+            Err(StageCode::Integrity),
+            "{tuple:02x?}"
+        );
+    }
+    for v in [value(0x11, 1, [0x99; 16], N), value(0x11, 1, T, [0x98; 16])] {
+        assert_eq!(
+            check_batch(&[(0xE7, &version, &v)], &t(), &n()),
+            Err(StageCode::ScopeMismatch)
         );
     }
 }

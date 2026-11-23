@@ -436,7 +436,7 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
-    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f's record staging, so
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f-2's record staging, so
     // a checkpoint whose inventory lists any is refused before anything is staged, never staged without them
     if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
         unsupported.push(format!("inventory records ({records})"));

@@ -6,15 +6,23 @@
 //! levels or the first refusal, as a [`StageCode`] (the kernel maps it to the registered code):
 //! - `BAK_SCOPE_MISMATCH`: a value stamped for another tenant or namespace.
 //! - `BAK_SCHEMA_UNSUPPORTED`: a family §3.7.4 does not carry; (ruling Q10) a `0x40`/`0x41` ACL row, or a staged data
-//!   record (a `0x20`/`0x22`/`0x26` row, or an Object version that is not inline) until T4-3f; more rows than
-//!   [`MAX_VERIFY_ROWS`] or buckets than [`MAX_RESTORED_LEVELS`].
+//!   record (a `0x20`/`0x22`/`0x26` row, grouped or not, or an Object version that is not inline) until T4-3f-2's
+//!   record staging; more rows than [`MAX_VERIFY_ROWS`] or buckets than [`MAX_RESTORED_LEVELS`].
 //! - `BAK_REPOSITORY_INTEGRITY`: rows out of key order, a row count that is not the record's `staged_rows`, a fact that
-//!   is not its family's, and the bucket/key/version invariants I1-I4 (the plan, nv-stx5's rulings of 23 November
-//!   2026): I1 a version's key generation is its body's (CP-019 decodes the body, R1-R8); I2 every bucket a name, head,
-//!   version, order or child row names is a staged `0x03` BucketRecord; I3 a head's current version is a staged version
-//!   of its key and kind, and no version of the key is above the head's `last_version_seq`; I4 every order row and
-//!   child row (`0x14`, `0x15`, `0x17`) names a staged version (an order row of its kind). A version with no head is
-//!   not refused: a Retiring `0x11` can outlive its head.
+//!   is not its family's, a group tuple SEAM-03's registry refuses, and the bucket/key/version invariants I1-I4 (the
+//!   plan, nv-stx5's rulings of 23 November 2026): I1 a version's key generation is its body's (CP-019 decodes the body,
+//!   R1-R8); I2 every bucket a name, head, version, order, child or grouped row names is a staged `0x03` BucketRecord;
+//!   I3 a head's current version is a staged version of its key and kind, and no version of the key is above the head's
+//!   `last_version_seq`; I4 every order row, child row (`0x14`, `0x15`, `0x17`) and grouped release row (`0x81`) names
+//!   a staged version (an order row of its kind). A version with no head is not refused: a Retiring `0x11` can outlive
+//!   its head.
+//!
+//! The layout (S4.18 T4-3f, D37 K1): main writes an object's versions, order rows, writer lock and release rows under
+//! its ObjectGroup `0xE7` key (`0xE7 ‖ bucket ‖ esc(key) ‖ family ‖ tail`), so each such row is judged by the family it
+//! groups (SEAM-03's key validation reads it), while buckets, heads (layout 3) and child rows stay top-level. In `0x31`
+//! key order that puts `0x03` buckets before every row that names one (I2 is checked per row) but top-level child rows
+//! BEFORE the grouped versions they name, so I3's sequence bound and I4 are checked once every row is in, never by
+//! order.
 //!
 //! Levels (ruling Q-B): one per staged bucket, ascending, empty buckets included; `versions` counts its `0x11` rows,
 //! delete markers included, and `logical_total_bytes` sums its Object versions' `logical_length` (SEAM-21 dimension
@@ -24,9 +32,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_metadata::key::FAMILY_OBJECT_GROUP;
 use nv_stx_types::id::{NamespaceId, TenantId};
 
-use crate::restore_stage::{StageCode, check_carried, check_value, sha256};
+use crate::restore_stage::{StageCode, check_carried, check_value, record_family, sha256};
 
 /// The most staged rows one verification reads (256 scans of the SEAM-03 256-row bound).
 pub const MAX_VERIFY_ROWS: u64 = 65_536;
@@ -36,7 +45,7 @@ pub const MAX_RESTORED_LEVELS: usize = 1_024;
 const VERSION_TAG: &[u8] = b"nv-stx restore-verify version v1";
 /// Domain tag of a key identity.
 const KEY_TAG: &[u8] = b"nv-stx restore-verify key v1";
-/// Families of staged data records (ManifestPage, RecordDirectory, SupersedingEnvelope): T4-3f's (ruling Q10).
+/// Families of staged data records (ManifestPage, RecordDirectory, SupersedingEnvelope): T4-3f-2's (ruling Q10).
 const DATA_RECORD_FAMILIES: [u8; 3] = [0x20, 0x22, 0x26];
 
 /// An object version's entry kind (SEAM-03 `EntryKind`).
@@ -113,6 +122,20 @@ pub enum Fact<'a> {
         /// The key's generation.
         generation: [u8; 16],
     },
+    /// (S4.18 T4-3f) A grouped ProcessingState `0x81` release row (under ObjectGroup `0xE7`): the version it names.
+    Release {
+        /// The group's bucket.
+        bucket: [u8; 16],
+        /// The group's object key (unescaped).
+        key: &'a [u8],
+        /// The key's generation.
+        generation: [u8; 16],
+    },
+    /// (S4.18 T4-3f) Any other grouped row (a WriterLock `0x12`): only the bucket its group names.
+    Grouped {
+        /// The group's bucket.
+        bucket: [u8; 16],
+    },
 }
 
 /// One bucket's restored levels (RestoreRecord field 24).
@@ -163,8 +186,18 @@ fn key_id(bucket: &[u8; 16], key: &[u8]) -> [u8; 32] {
     sha256(&[KEY_TAG, bucket, &len, key])
 }
 
-/// Whether `fact` is the shape `family`'s rows decode to.
-fn fact_of_family(family: u8, fact: &Fact<'_>) -> bool {
+/// Whether `fact` is the shape rows of record family `family` decode to; `grouped` when the row's key is an ObjectGroup
+/// `0xE7` one (every grouped row names its group's bucket).
+fn fact_of_family(family: u8, grouped: bool, fact: &Fact<'_>) -> bool {
+    if grouped {
+        return matches!(
+            (family, fact),
+            (0x11, Fact::Version { .. })
+                | (0x19, Fact::Order { .. })
+                | (0x81, Fact::Release { .. })
+        ) || (!matches!(family, 0x11 | 0x19 | 0x81)
+            && matches!(fact, Fact::Grouped { .. }));
+    }
     matches!(
         (family, fact),
         (0x02, Fact::BucketName { .. })
@@ -191,12 +224,18 @@ pub struct VerifyFold {
     levels: BTreeMap<[u8; 16], (u64, u64)>,
     /// Buckets `0x02` rows named (they sort before `0x03`; checked at the end).
     named: BTreeSet<[u8; 16]>,
-    /// Heads' current versions, checked at the end (`0x10` sorts before `0x11`).
+    /// Heads' current versions, checked at the end.
     currents: Vec<([u8; 32], EntryKind)>,
     /// Heads' `last_version_seq` per key.
     heads: BTreeMap<[u8; 32], u64>,
     /// Staged versions and their kinds.
     versions: BTreeMap<[u8; 32], EntryKind>,
+    /// (S4.18 T4-3f) The highest staged `version_seq` per key, checked against its head at the end: grouped versions
+    /// (`0xE7`) sort after their heads, but the check never relies on it.
+    seqs: BTreeMap<[u8; 32], u64>,
+    /// (S4.18 T4-3f) The versions order, child and release rows name (with the kind an order row names), checked at
+    /// the end: top-level child rows (`0x14`, `0x15`, `0x17`) sort BEFORE the grouped versions they name.
+    refs: Vec<([u8; 32], Option<EntryKind>)>,
 }
 
 impl VerifyFold {
@@ -228,6 +267,8 @@ impl VerifyFold {
             currents: Vec::new(),
             heads: BTreeMap::new(),
             versions: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+            refs: Vec::new(),
         })
     }
 
@@ -258,15 +299,17 @@ impl VerifyFold {
             return Err(StageCode::Integrity);
         }
         self.prev = Some((family, tuple.to_vec()));
-        check_carried(family, tuple)?;
+        // (S4.18 T4-3f) a grouped row (ObjectGroup 0xE7) is judged by the family it groups, read by SEAM-03's registry
+        let record = record_family(family, tuple, &self.tenant, &self.namespace)?;
+        check_carried(record, tuple)?;
         // SEAM-24 INV-BAK-07: every staged value is still the restore's own (owner fields, §3.14.3)
-        check_value(family, value, &self.tenant, &self.namespace)?;
-        // SEAM-24 INV-BAK-12: (ruling Q10) data records wait for T4-3f
-        if DATA_RECORD_FAMILIES.contains(&family) {
+        check_value(record, value, &self.tenant, &self.namespace)?;
+        // SEAM-24 INV-BAK-12: (ruling Q10) data records wait for T4-3f-2's record staging, grouped or not
+        if DATA_RECORD_FAMILIES.contains(&record) {
             return Err(StageCode::SchemaUnsupported);
         }
         let fact = decode()?;
-        if !fact_of_family(family, &fact) {
+        if !fact_of_family(record, family == FAMILY_OBJECT_GROUP, &fact) {
             return Err(StageCode::Integrity);
         }
         self.fold(fact)
@@ -333,14 +376,9 @@ impl VerifyFold {
                 if kind == EntryKind::Object && !inline {
                     return Err(StageCode::SchemaUnsupported);
                 }
-                // SEAM-24 INV-BAK-26: I3, no version is above its head's last sequence
-                if self
-                    .heads
-                    .get(&key_id(&bucket, key))
-                    .is_some_and(|last| version_seq > *last)
-                {
-                    return Err(StageCode::Integrity);
-                }
+                // SEAM-24 INV-BAK-26: I3, no version is above its head's last sequence (checked at the end)
+                let seq = self.seqs.entry(key_id(&bucket, key)).or_insert(0);
+                *seq = (*seq).max(version_seq);
                 let level = self.levels.get_mut(&bucket).ok_or(StageCode::Integrity)?;
                 level.1 = level.1.checked_add(1).ok_or(StageCode::Integrity)?;
                 if kind == EntryKind::Object {
@@ -359,15 +397,25 @@ impl VerifyFold {
                 kind,
             } => {
                 self.bucket_known(&bucket)?;
-                self.version_known(&version_id(&bucket, key, &generation), Some(kind))?;
+                self.refs
+                    .push((version_id(&bucket, key, &generation), Some(kind)));
             }
             Fact::Child {
                 bucket,
                 key,
                 generation,
+            }
+            | Fact::Release {
+                bucket,
+                key,
+                generation,
             } => {
                 self.bucket_known(&bucket)?;
-                self.version_known(&version_id(&bucket, key, &generation), None)?;
+                self.refs
+                    .push((version_id(&bucket, key, &generation), None));
+            }
+            Fact::Grouped { bucket } => {
+                self.bucket_known(&bucket)?;
             }
         }
         Ok(())
@@ -389,6 +437,18 @@ impl VerifyFold {
         }
         for (id, kind) in &self.currents {
             self.version_known(id, Some(*kind))?;
+        }
+        // SEAM-24 INV-BAK-26: (S4.18 T4-3f) I4 for order, child and release rows, and I3's sequence bound, once every
+        // row is in: the 0x31 key order puts top-level child rows before the grouped (0xE7) versions they name
+        for (id, kind) in &self.refs {
+            self.version_known(id, *kind)?;
+        }
+        if self
+            .seqs
+            .iter()
+            .any(|(k, seq)| self.heads.get(k).is_some_and(|last| seq > last))
+        {
+            return Err(StageCode::Integrity);
         }
         Ok(Verified {
             rows: self.rows,
