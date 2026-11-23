@@ -2,8 +2,9 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-25 §3.18, §3.19 and §3.24 `BillingDocument` (ADMINISTRATIVE family 0x1E, tenant scope) value body v1, schema_id
-// 0x190A (OD-BIL-12; S4.20 P4a). Key tuple after the family byte: `doc_kind:u8`, `doc_id:id128`
-// (schemas/records/bil/families.v1.toml); the key's administrative header is the tenant's `01 20 01 ‖ tenant_id`. v1
+// 0x190A (OD-BIL-12; S4.20 P4a). Key tuple after the family byte (S4.20 P4b1, per invoice): `doc_kind:u8`,
+// `invoice_id:id128`, `doc_id:id128` (schemas/records/bil/families.v1.toml), so one invoice's documents of a kind are one
+// contiguous range; the key's administrative header is the tenant's `01 20 01 ‖ tenant_id`. v1
 // defines doc_kind 2 (a credit note, `doc_id` a CreditNoteId 0x0097) and doc_kind 3 (a payment record, `doc_id` a
 // PaymentRecordId 0x0098); kinds 1, 4 and 5 (adjustment, reconciliation, export) are refused until they are defined.
 // Written only by CP-023's management ROUTE (records.commit, route origin), INSERT-ONLY: never a replace, a plain put or
@@ -11,7 +12,7 @@
 // Rust: `nv_stx_billing::records` (hand-written from this file, prost).
 //
 // Rules (`nv_stx_billing::records::decode_billing_document`, refusals are MD_VALUE_MALFORMED):
-// - `doc_kind` is 2 or 3 and `doc_kind ‖ doc_id` equal the key's (the storage host refuses a write and releases no
+// - `doc_kind` is 2 or 3 and `doc_kind ‖ invoice_id ‖ doc_id` equal the key's (the storage host refuses a write and releases no
 //   read where they differ); `tenant_id` is the key's tenant (checked against the dispatch chain on write and read);
 // - `tenant_id`, `doc_id`, `namespace_id`, `invoice_id` and `actor` are 16 non-zero bytes; `currency` is three
 //   upper-case letters; `idempotency_key` is the SEAM-20 key fingerprint's 16 lowercase hex digits (never the key);

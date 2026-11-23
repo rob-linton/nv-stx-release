@@ -392,6 +392,7 @@ const DETAILS: Shape = Shape {
         (kinds::BIL_INVOICE_FINALIZED, &MGT_MEMBER),
         (kinds::BIL_CREDIT_NOTE_ISSUED, &MGT_MEMBER),
         (kinds::BIL_PAYMENT_RECORDED, &MGT_MEMBER),
+        (kinds::BIL_INVOICE_DISCARDED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -565,6 +566,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BilInvoiceFinalized(_) => kinds::BIL_INVOICE_FINALIZED,
         Details::BilCreditNoteIssued(_) => kinds::BIL_CREDIT_NOTE_ISSUED,
         Details::BilPaymentRecorded(_) => kinds::BIL_PAYMENT_RECORDED,
+        Details::BilInvoiceDiscarded(_) => kinds::BIL_INVOICE_DISCARDED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -2097,6 +2099,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             } else {
                 ensure(m.reverses.is_empty(), "details.reverses")?;
             }
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilInvoiceDiscarded(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4b1) the namespace and the invoice by their 16-byte IDs, the discarded
+            // revision (from 2) and the request key's 8-byte fingerprint only; never an amount or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(m.revision >= 2, "details.revision")?;
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {

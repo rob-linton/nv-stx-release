@@ -1051,6 +1051,14 @@ def validate_member(name, m):
         else:
             need(m.get("reverses", b"") == b"", "details.reverses")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_invoice_discarded":
+        # S4.20 P4b1 (SEAM-25 INV-BIL-35): the namespace and the invoice by their 16-byte IDs, the discarded revision
+        # from 2 and the request key's 8-byte fingerprint; never an amount or the key
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        need(m.get("revision", 0) >= 2, "details.revision")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1725,6 +1733,9 @@ INVOICE = bytes.fromhex("69780000000000000000000000000031")
 # record (POST /v1/tenants/{tenant_id}/billing/payment-records, action 167 tenants.billing.payment_records.create)
 K_BIL_CREDIT_NOTE_ISSUED, TENANTS_BILLING_CREDIT_NOTES_CREATE = 0x00070028, 166
 K_BIL_PAYMENT_RECORDED, TENANTS_BILLING_PAYMENT_RECORDS_CREATE = 0x00070029, 167
+# S4.20 P4b1 (SEAM-25; nv-stx3's SEAM-18 allocation, 24 November 2026; XO number register 172): nv-stx-storage's T1
+# record of a draft invoice's discard (POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard)
+K_BIL_INVOICE_DISCARDED, TENANTS_BILLING_INVOICES_DISCARD = 0x0007002A, 172
 CREDIT_NOTE = bytes.fromhex("636e0000000000000000000000000032")
 PAYMENT_RECORD = bytes.fromhex("70790000000000000000000000000033")
 REVERSED_PAYMENT = bytes.fromhex("70790000000000000000000000000034")
@@ -3146,7 +3157,12 @@ def goldens():
                  "common": common("tenants.billing.invoices.finalize", origin=2), "namespace_id": NAMESPACE,
                  "invoice_id": INVOICE, "revision": 2, "number": "NVX-2026-000001", "seq": 1,
                  "inputs_digest": bytes(range(0x40, 0x60)), "key_fingerprint": bytes.fromhex("a1b2c3d401020312"),
-                 "development": True})):
+                 "development": True}),
+            # S4.20 P4b1: a draft's discard, the Invoice 0x1C compare-and-set from Draft to Discarded, action 172
+            (206, K_BIL_INVOICE_DISCARDED, "kind-bil-invoice-discarded", TENANTS_BILLING_INVOICES_DISCARD,
+             "bil_invoice_discarded", {
+                 "common": common("tenants.billing.invoices.discard", origin=2), "namespace_id": NAMESPACE,
+                 "invoice_id": INVOICE, "revision": 2, "key_fingerprint": bytes.fromhex("a1b2c3d401020316")})):
         ev = base(n, kind)
         ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
                   source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -4010,7 +4026,18 @@ def refusals(g):
             ("finalized-short-digest", "kind-bil-invoice-finalized", bif, "Invalid(details.inputs_digest)",
              {"inputs_digest": bytes(range(0x40, 0x5F))}),
             ("finalized-no-fingerprint", "kind-bil-invoice-finalized", bif, "Invalid(details.key_fingerprint)",
-             {"key_fingerprint": b""})):
+             {"key_fingerprint": b""}),
+            # S4.20 P4b1: a discard record off one field rule
+            ("discarded-no-common", "kind-bil-invoice-discarded", "bil_invoice_discarded", "Missing(details.common)",
+             {"common": None}),
+            ("discarded-zero-namespace", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("discarded-short-invoice", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.invoice_id)", {"invoice_id": INVOICE[:15]}),
+            ("discarded-revision-1", "kind-bil-invoice-discarded", "bil_invoice_discarded", "Invalid(details.revision)",
+             {"revision": 1}),
+            ("discarded-fingerprint-32", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.key_fingerprint)", {"key_fingerprint": IDEM})):
         mutate("refuse-bil-invoice-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
     # S4.20 P4a: a credit-note or payment record off one field rule (no common block, a zero namespace, a short or zero
     # document or invoice ID, an empty or over-long number, sequence 0, a key fingerprint that is not 8 bytes, a payment

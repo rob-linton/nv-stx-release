@@ -344,7 +344,9 @@
 //! (S4.20 P4a) A ROUTE scope (one naming the dispatch's actor) also point-reads exactly the administrative rows it may
 //! write (never a tick's scope, never a range), so storage judges each billing transition from the stored row in the
 //! same transaction; it writes BillingDocument `0x1E` rows only by insert-if-absent and only of `doc_kind` 2 (a credit
-//! note) or 3 (a payment record), under its own tenant header; and (nv-stx5's L1 on #4059) its T1 emit is held as the
+//! note) or 3 (a payment record), under its own tenant header ((S4.20 P4b1) the key `doc_kind ‖ invoice_id ‖ doc_id`,
+//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only; and (nv-stx5's L1 on
+//! #4059) its T1 emit is held as the
 //! ProtectionAudit arm's: one `audit.required` event on partition 0 at the order the head this transaction read gives
 //! next, the head moved once by compare-and-set at the revision read by exactly one order, and
 //! [`ScopeGate::at_commit`] refuses a commit that wrote one without the other.
@@ -574,9 +576,12 @@ const STREAM_T1: u8 = 1;
 /// family in every build; only an `ec-provisional` build has a record type to read it with.
 const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
 
-/// (S4.20 P4a) SEAM-25 §3.24 BillingDocument `0x1E` (administrative, tenant scope, `doc_kind:u8 ‖ doc_id`): a ROUTE
-/// commit inserts its credit notes and payment records, nothing else of the family.
+/// (S4.20 P4a) SEAM-25 §3.24 BillingDocument `0x1E` (administrative, tenant scope, (S4.20 P4b1) `doc_kind:u8 ‖
+/// invoice_id ‖ doc_id`): a ROUTE commit inserts its credit notes and payment records, nothing else of the family.
 const FAMILY_BILLING_DOCUMENT: u8 = 0x1E;
+/// (S4.20 P4b1) SEAM-25 §3.24 InvoiceInputPage `0x1D` (administrative, tenant scope, `invoice_id ‖ page:u32`): a ROUTE
+/// commit inserts it, never replaces it.
+const FAMILY_INVOICE_INPUT_PAGE: u8 = 0x1D;
 /// (S4.20 P4a) BillingDocument `doc_kind` 2, a credit note.
 const BILLING_DOC_CREDIT_NOTE: u8 = 2;
 /// (S4.20 P4a) BillingDocument `doc_kind` 3, a payment record.
@@ -4639,6 +4644,13 @@ impl ScopeGate {
                     && self.billing_doc_kind(key).is_some_and(|k| {
                         k == BILLING_DOC_CREDIT_NOTE || k == BILLING_DOC_PAYMENT_RECORD
                     }))
+            {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-16: (S4.20 P4b1) an InvoiceInputPage 0x1D row is a ROUTE's only and inserted only (written
+            // once at finalization, SEAM-25 §3.24); the key is a whole own-tenant row (owned_admin_key above)
+            if R::FAMILY == FAMILY_INVOICE_INPUT_PAGE
+                && !(self.route_scope() && expected == Some(None))
             {
                 return Err(violation());
             }

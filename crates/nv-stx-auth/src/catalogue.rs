@@ -291,6 +291,15 @@ pub const ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE: &str =
 pub const ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET: &str =
     "mgmt:tenants.billing.payment_records.get";
 
+/// (S4.20 P4b1; SEAM-25 §3.17 and §3.25) The discard of one draft invoice, `POST
+/// /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.invoices.discard` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_FINALIZE`]: `system.billing-admin` is later.
+/// Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home principal
+/// (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_INVOICES_DISCARD: &str = "mgmt:tenants.billing.invoices.discard";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -617,6 +626,16 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.20 P4b1) the finalize's fields: the path names the tenant and invoice, the query the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_INVOICES_DISCARD,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
     ActionRow {
         id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -931,6 +950,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_TENANTS_BILLING_CREDIT_NOTES_GET,
             ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
             ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET,
+            // (S4.20 P4b1, SEAM-25 §3.17) a draft invoice's discard
+            ACTION_TENANTS_BILLING_INVOICES_DISCARD,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

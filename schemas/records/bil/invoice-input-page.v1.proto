@@ -1,0 +1,43 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.17 and §3.24 `InvoiceInputPage` (ADMINISTRATIVE family 0x1D, tenant scope) value body v1, schema_id
+// 0x190B (OD-BIL-12; S4.20 P4b1). Key tuple after the family byte: `invoice_id:id128`, `page:u32`
+// (schemas/records/bil/families.v1.toml); the key's administrative header is the tenant's `01 20 01 ‖ tenant_id`.
+// One page of a finalized invoice's immutable calculation inputs (§3.17 `LinesRef` "inline <= 256 lines, else
+// InvoiceInputPage pages", `FinalizationRecord.input_pages`): written ONCE, insert-only, by CP-023's management ROUTE in
+// the finalization's own records.commit (the invoice's compare-and-set to Finalized), pages 0..input_pages contiguous;
+// never a replace, a plain put or a delete. Across the pages, in order: the invoice's lines past the 256 inline ones,
+// its per-meter roll-ups (one per meter and interval) and the rated intervals' IntervalStatus row digests.
+// Rust: `nv_stx_billing::records` (hand-written from this file, prost).
+//
+// Rules (`nv_stx_billing::records::decode_invoice_input_page`, refusals are MD_VALUE_MALFORMED):
+// - the body is at most 60 KiB (§3.24); `page` is below 14 (MAX_INPUT_PAGES: 14 pages, the invoice row and the
+//   commit's other rows fit one 1 MiB transaction);
+// - `tenant_id` and `invoice_id` are 16 non-zero bytes and equal the key's (the storage host refuses a write and
+//   releases no read where they differ); `invoice_id ‖ page` equal the key's;
+// - a page holding lines names `first_line` >= 256 (the inline bound); each roll-up's `quantity` is a canonical i128
+//   decimal and `state` an IntervalStatus state code 1..=4; each interval names 16 non-zero namespace bytes and a
+//   32-byte status digest.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+import "invoice.v1.proto";
+
+message InvoiceInputPage {
+  bytes tenant_id = 1;                       // the key's tenant, 16 bytes, non-zero
+  bytes invoice_id = 2;                      // the key's invoice_id (0x0095), 16 bytes, non-zero
+  uint32 page = 3;                           // the key's page, 0..14, contiguous
+  uint32 first_line = 4;                     // index of this page's first line among all lines (>= 256 with lines)
+  repeated InvoiceLineRecord lines = 5;      // lines past the inline ones, §3.16.3 order
+  repeated InvoiceRollup rollups = 6;        // ascending by (meter_ordinal, interval_start_ms)
+  repeated InvoiceIntervalRef intervals = 7; // the rated intervals' status row digests, ascending by start_ms
+}
+
+message InvoiceRollup {
+  uint32 meter_ordinal = 1;                  // the meter's ordinal
+  int64 interval_start_ms = 2;               // the interval's start, Unix ms
+  string quantity = 3;                       // base units, canonical i128 decimal
+  uint32 state = 4;                          // IntervalStatus state code at rating
+}

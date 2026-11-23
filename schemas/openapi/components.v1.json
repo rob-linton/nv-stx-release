@@ -3528,7 +3528,7 @@
       "BillingInvoiceDraft": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 744 intervals (S4.20 P4b1: a 31-day month). No other field (400 otherwise)",
         "required": ["namespace_id", "period_start_ms", "period_end_ms"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3540,6 +3540,12 @@
         "type": "object",
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize (S4.20 P3; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its revision come from the path and If-Match. Any field is 400",
+        "properties": {}
+      },
+      "BillingInvoiceDiscard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard (S4.20 P4b1; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its draft revision come from the path and If-Match. Any field is 400",
         "properties": {}
       },
       "BillingInvoiceView": {
@@ -3572,7 +3578,7 @@
           },
           "lines": {
             "type": "array",
-            "maxItems": 256,
+            "maxItems": 4096,
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -3612,9 +3618,13 @@
               "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
               "finalized_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
               "time_quality": { "type": "string", "enum": ["qualified", "unqualified", "test_clock"] },
-              "inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              "inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "input_pages": { "type": "string", "pattern": "^(0|[1-9][0-9]?)$", "description": "(S4.20 P4b1) The InvoiceInputPage 0x1D rows the finalization wrote: the lines past the first 256, the per-meter roll-ups and the interval row digests; read with the get's page=1..=input_pages" }
             }
           },
+          "line_count": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$", "description": "(S4.20 P4b1) Every line of the invoice, inline (page 0, at most 256) and paged" },
+          "page": { "type": "string", "pattern": "^(0|[1-9][0-9]?)$", "description": "(S4.20 P4b1) The page this answer's lines are: 0 the inline lines, n the lines of input page n-1" },
+          "first_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$", "description": "(S4.20 P4b1) On a page past 0: the index of its first line among all the invoice's lines" },
           "amount_due": { "type": "string", "maxLength": 64, "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read and never stored: total − Σ credit notes − Σ payments + Σ refunds and reversals; may be negative" },
           "payment_status": { "type": "string", "enum": ["unpaid", "partially_paid", "paid", "overpaid"], "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read from amount_due and never stored" }
         }

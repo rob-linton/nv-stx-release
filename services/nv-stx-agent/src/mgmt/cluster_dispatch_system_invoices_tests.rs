@@ -932,3 +932,174 @@ fn s420p3_deny_a_tenant_home_principal_own_tenant_denied_other_concealed() {
         }
     }
 }
+
+// ---- 6: (S4.20 P4b1) the discard row and the get's page ----
+
+fn discard_path(t: &str, inv: &str) -> String {
+    format!("/v1/tenants/{t}/billing/invoices/{inv}/discard")
+}
+
+/// ALLOW: the discard row is a system-principal tenant row mapped to `mgmt:tenants.billing.invoices.discard` (the
+/// catalogue's, the registry's and CP-023's name); a super administrator's discard carries `[Tenant(path),
+/// Namespace(query)]`, the invoice as field 6, If-Match 1, its key binding, no lent ID and no field 7, after storage
+/// was asked for the discard action. DENY (nothing sent, storage asked nothing): no If-Match, no key, a query word past
+/// the namespace.
+#[test]
+fn s420p4b1_allow_a_super_admins_discard_carries_the_invoice_if_match_and_key() {
+    let a = tn(TENANT_A);
+    let inv = inv_text();
+    let path = discard_path(&a, &inv);
+    let (row, _) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert_eq!(row.operation.0, super::OP_TENANT_BILLING_INVOICES_DISCARD);
+    assert!(super::is_system_tenant_row(row) && super::is_invoice_row(row));
+    assert!(!super::is_system_row(row));
+    assert_eq!(
+        super::system_tenant_action(row),
+        Some(nv_stx_auth::catalogue::ACTION_TENANTS_BILLING_INVOICES_DISCARD)
+    );
+    assert_eq!(
+        nv_stx_auth::catalogue::ACTION_TENANTS_BILLING_INVOICES_DISCARD,
+        "mgmt:tenants.billing.invoices.discard"
+    );
+    assert_eq!(
+        super::OP_TENANT_BILLING_INVOICES_DISCARD,
+        nv_stx_cp_023_admin::billing::invoice_route::DISCARD_OPERATION
+    );
+    let q = ns_query();
+    let r = run(
+        &system_session(),
+        &finalize_req(&path, Some(&q)),
+        vec![allow()],
+        Vec::new(),
+    );
+    assert!(r.r.is_ok(), "{:?}", r.r);
+    let o = r.outer();
+    assert_eq!(o.operation, super::OP_TENANT_BILLING_INVOICES_DISCARD);
+    assert_invoice_chain(&o);
+    let params: Vec<(&str, &str)> = o
+        .path_params
+        .iter()
+        .map(|p| (p.name.as_str(), p.value.as_str()))
+        .collect();
+    assert_eq!(params, vec![(PARAM_INVOICE_ID, inv.as_str())]);
+    assert!(o.lent_ids.is_empty() && o.query.is_empty());
+    assert!(o.idempotency.is_some());
+    assert_eq!(o.if_match, Some(1));
+    assert_eq!(
+        r.asked_actions(),
+        vec!["mgmt:tenants.billing.invoices.discard".to_owned()]
+    );
+    let page = format!("{q}&page=1");
+    for (req, want) in [
+        (
+            Req {
+                if_match: None,
+                ..finalize_req(&path, Some(&q))
+            },
+            Refused::Code(err::ERR_PRECONDITION_REQUIRED),
+        ),
+        (
+            Req {
+                key: None,
+                ..finalize_req(&path, Some(&q))
+            },
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (
+            finalize_req(&path, Some(&page)),
+            Refused::Field(dispatch::ParamsField::Query.path()),
+        ),
+    ] {
+        let r = run(&system_session(), &req, vec![allow()], Vec::new());
+        assert_eq!(r.r.as_ref().unwrap_err(), &want);
+        assert_eq!(r.s.asks(), 0);
+        assert!(r.seen().is_empty());
+    }
+}
+
+/// SEAM-14 INV-AUZ-17 DENY on the discard: a system principal storage conceals (not a super administrator) is
+/// `AUZ_DENIED` with nothing sent; a tenant-home principal is `AUZ_DENIED` on its own tenant and the concealed
+/// not-found on another's, storage never asked.
+#[test]
+fn s420p4b1_deny_a_discard_by_a_non_super_admin_or_a_tenant_principal() {
+    let inv = inv_text();
+    let q = ns_query();
+    let path = discard_path(&tn(TENANT_A), &inv);
+    let r = run(
+        &system_session(),
+        &finalize_req(&path, Some(&q)),
+        vec![SystemAnswer::Concealed],
+        Vec::new(),
+    );
+    assert_eq!(r.r.as_ref().unwrap_err(), &Refused::Code(auz::AUZ_DENIED));
+    assert_eq!(
+        r.asked_actions(),
+        vec!["mgmt:tenants.billing.invoices.discard".to_owned()]
+    );
+    assert!(r.seen().is_empty() && r.s.forwarded().is_empty());
+    for (tenant, want) in [
+        (TENANT_A, Refused::Code(auz::AUZ_DENIED)),
+        (TENANT_B, Refused::Code(err::ERR_CONCEALED_NOT_FOUND)),
+    ] {
+        let p = discard_path(&tn(tenant), &inv);
+        let r = run(
+            &tenant_session(TENANT_A),
+            &finalize_req(&p, Some(&q)),
+            vec![allow()],
+            Vec::new(),
+        );
+        assert_eq!(r.r.as_ref().unwrap_err(), &want, "{p}");
+        assert_eq!(r.s.asks(), 0, "{p}: storage never asked");
+        assert!(r.seen().is_empty(), "{p}: nothing sent");
+    }
+}
+
+/// ALLOW: the invoice get's optional `page` rides as the one field-7 word, canonical. DENY (the query field error,
+/// nothing sent): a non-canonical, a three-digit or a non-numeric page, a repeated page, and a page on the finalize.
+#[test]
+fn s420p4b1_the_invoice_get_carries_its_page_word() {
+    let a = tn(TENANT_A);
+    let inv = inv_text();
+    let get = get_path(&a, &inv);
+    for p in ["0", "3", "99"] {
+        let q = format!("{}&page={p}", ns_query());
+        let r = run(
+            &system_session(),
+            &get_req(&get, Some(&q)),
+            vec![allow()],
+            Vec::new(),
+        );
+        assert!(r.r.is_ok(), "{p}: {:?}", r.r);
+        let o = r.outer();
+        let query: Vec<(&str, &str)> = o
+            .query
+            .iter()
+            .map(|w| (w.name.as_str(), w.value.as_str()))
+            .collect();
+        assert_eq!(query, vec![(super::QUERY_PAGE, p)]);
+        assert_eq!(
+            super::QUERY_PAGE,
+            nv_stx_cp_023_admin::billing::invoice_route::QUERY_PAGE
+        );
+    }
+    let fin = finalize_path(&a, &inv);
+    let field = || Refused::Field(dispatch::ParamsField::Query.path());
+    for (path, query, fin_row) in [
+        (&get, format!("{}&page=03", ns_query()), false),
+        (&get, format!("{}&page=100", ns_query()), false),
+        (&get, format!("{}&page=x", ns_query()), false),
+        (&get, format!("{}&page=", ns_query()), false),
+        (&get, format!("{}&page=1&page=2", ns_query()), false),
+        (&fin, format!("{}&page=1", ns_query()), true),
+    ] {
+        let req = if fin_row {
+            finalize_req(path, Some(&query))
+        } else {
+            get_req(path, Some(&query))
+        };
+        let r = run(&system_session(), &req, vec![allow()], Vec::new());
+        assert_eq!(r.r.as_ref().unwrap_err(), &field(), "{query}");
+        assert_eq!(r.s.asks(), 0, "{query}");
+        assert!(r.seen().is_empty(), "{query}");
+    }
+}

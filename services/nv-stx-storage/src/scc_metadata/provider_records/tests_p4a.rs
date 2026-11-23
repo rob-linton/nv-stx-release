@@ -37,7 +37,7 @@ const CREATE: &str = route_audit::CREATE_OPERATION;
 const FINALIZE: &str = route_audit::FINALIZE_OPERATION;
 
 /// A route commit of `writes` under `b`, relayed inside `route`.
-fn commit_in(
+pub(super) fn commit_in(
     d: &Deps,
     route: Option<&str>,
     b: Binding,
@@ -59,7 +59,7 @@ fn cn_ctr_key() -> Vec<u8> {
 }
 
 /// The reversal marker's counter prefix of reversed record `reversed`: `tenant ‖ "INV-RV" ‖ id`.
-fn rv_prefix(reversed: u8) -> Vec<u8> {
+pub(super) fn rv_prefix(reversed: u8) -> Vec<u8> {
     prefix_of(
         own(),
         &[REVERSAL_MARKER_PREFIX.as_bytes(), &[reversed; 16]].concat(),
@@ -67,7 +67,7 @@ fn rv_prefix(reversed: u8) -> Vec<u8> {
 }
 
 /// The reversal marker's insert of reversed record `reversed` (`last_number` `n`, 1 when well formed).
-fn rv_marker(reversed: u8, n: u64, kind: &str, rev: Option<u64>) -> serde_json::Value {
+pub(super) fn rv_marker(reversed: u8, n: u64, kind: &str, rev: Option<u64>) -> serde_json::Value {
     let p = rv_prefix(reversed);
     ctr_write(
         &ctr_key_in(AdminScope::System, &p),
@@ -77,14 +77,28 @@ fn rv_marker(reversed: u8, n: u64, kind: &str, rev: Option<u64>) -> serde_json::
     )
 }
 
-fn doc_key(kind: u8, id: u8) -> Vec<u8> {
+/// (S4.20 P4b1) A document's key, per invoice: `doc_kind ‖ invoice_id ‖ doc_id` (the P4a fixtures' invoice 0x11 unless
+/// [`doc_key_of`] names another).
+pub(super) fn doc_key(kind: u8, id: u8) -> Vec<u8> {
+    doc_key_of(kind, 0x11, id)
+}
+
+pub(super) fn doc_key_of(kind: u8, invoice: u8, id: u8) -> Vec<u8> {
     let mut k = KeyBuf::administrative(AdminScope::Tenant(own()), 0x1E).unwrap();
-    k.u8(kind).id(&[id; 16]).unwrap();
+    k.u8(kind)
+        .id(&[invoice; 16])
+        .unwrap()
+        .id(&[id; 16])
+        .unwrap();
     k.finish().unwrap()
 }
 
-fn doc_write(d: &BillingDocument, kind: &str, rev: Option<u64>) -> serde_json::Value {
-    let key = doc_key(u8::try_from(d.doc_kind).unwrap(), d.doc_id[0]);
+pub(super) fn doc_write(d: &BillingDocument, kind: &str, rev: Option<u64>) -> serde_json::Value {
+    let key = doc_key_of(
+        u8::try_from(d.doc_kind).unwrap(),
+        d.invoice_id[0],
+        d.doc_id[0],
+    );
     let body = encode_billing_document(d).unwrap();
     write(
         0x1E,
@@ -96,7 +110,7 @@ fn doc_write(d: &BillingDocument, kind: &str, rev: Option<u64>) -> serde_json::V
 }
 
 /// The own credit note `id` against invoice `invoice`, by the route's principal under `b`, at sequence `seq`.
-fn credit_note(id: u8, invoice: u8, b: &Binding, seq: u64) -> BillingDocument {
+pub(super) fn credit_note(id: u8, invoice: u8, b: &Binding, seq: u64) -> BillingDocument {
     BillingDocument {
         doc_kind: DOC_KIND_CREDIT_NOTE,
         tenant_id: own().to_vec(),
@@ -123,7 +137,13 @@ fn credit_note(id: u8, invoice: u8, b: &Binding, seq: u64) -> BillingDocument {
 }
 
 /// The own payment record `id` of `kind` against invoice `invoice` under `b`.
-fn payment(id: u8, invoice: u8, b: &Binding, kind: u32, reverses: Option<u8>) -> BillingDocument {
+pub(super) fn payment(
+    id: u8,
+    invoice: u8,
+    b: &Binding,
+    kind: u32,
+    reverses: Option<u8>,
+) -> BillingDocument {
     BillingDocument {
         doc_kind: DOC_KIND_PAYMENT_RECORD,
         doc_id: vec![id; 16],
@@ -141,7 +161,7 @@ fn payment(id: u8, invoice: u8, b: &Binding, kind: u32, reverses: Option<u8>) ->
 }
 
 /// Seeds the own Finalized invoice `id` in USD (the documents' currency).
-fn seed_usd_invoice(d: &Deps, id: u8) {
+pub(super) fn seed_usd_invoice(d: &Deps, id: u8) {
     let inv = Invoice {
         currency: "USD".into(),
         ..finalized_of(own(), id, &fresh(), 1)
@@ -149,7 +169,7 @@ fn seed_usd_invoice(d: &Deps, id: u8) {
     seed_raw(d, &ix_key(own(), id), enc(&inv), 2);
 }
 
-fn events(d: &Deps) -> Vec<OutboxEvent> {
+pub(super) fn events(d: &Deps) -> Vec<OutboxEvent> {
     d.store
         .rows
         .lock()
@@ -164,7 +184,7 @@ fn events(d: &Deps) -> Vec<OutboxEvent> {
         .collect()
 }
 
-fn last_audit(d: &Deps) -> nv_stx_telemetry::audit::proto::AuditEvent {
+pub(super) fn last_audit(d: &Deps) -> nv_stx_telemetry::audit::proto::AuditEvent {
     let evs = events(d);
     nv_stx_telemetry::audit::decode(&evs.last().unwrap().data)
         .unwrap()
@@ -173,7 +193,7 @@ fn last_audit(d: &Deps) -> nv_stx_telemetry::audit::proto::AuditEvent {
 }
 
 /// The store's rows: equal before and after a refused call.
-fn snapshot(d: &Deps) -> std::collections::BTreeMap<Vec<u8>, Row> {
+pub(super) fn snapshot(d: &Deps) -> std::collections::BTreeMap<Vec<u8>, Row> {
     d.store.rows.lock().unwrap().clone()
 }
 
@@ -181,7 +201,7 @@ fn snapshot(d: &Deps) -> std::collections::BTreeMap<Vec<u8>, Row> {
 type Forge<'a> = Box<dyn Fn(&Binding) -> Vec<serde_json::Value> + 'a>;
 
 /// A refused forged commit: concealed, and nothing of the store changed.
-fn refused_unwritten(
+pub(super) fn refused_unwritten(
     d: &Deps,
     r: &DispatchResponse,
     before: &std::collections::BTreeMap<Vec<u8>, Row>,

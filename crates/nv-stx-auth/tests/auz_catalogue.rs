@@ -346,9 +346,9 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     // nv-stx7's ruling of 20 November 2026) and the time policy's read and change; (S3.6 slice 3, nv-stx7's ruling Q2)
     // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S4.20 P3, SEAM-25 §3.25)
     // and a namespace's invoice draft, read and finalize; (S4.20 P4a) and a finalized invoice's credit note and payment
-    // record, issue and read; (S3.6 slice 1a, nv-stx7's ruling of 19 November 2026, condition 1) and the tenant create;
-    // and (S3.6 slice 1b, the XO's ruling of 19 November 2026, option (b)) the namespace create in a tenant: exactly
-    // these twenty-two
+    // record, issue and read; (S4.20 P4b1) and a draft invoice's discard; (S3.6 slice 1a, nv-stx7's ruling of 19
+    // November 2026, condition 1) and the tenant create; and (S3.6 slice 1b, the XO's ruling of 19 November 2026,
+    // option (b)) the namespace create in a tenant: exactly these twenty-three
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const GET: &str = "mgmt:tenants.get";
     const LIST: &str = "mgmt:tenants.list";
@@ -364,6 +364,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const CREDIT_GET: &str = "mgmt:tenants.billing.credit_notes.get";
     const PAYMENT_CREATE: &str = "mgmt:tenants.billing.payment_records.create";
     const PAYMENT_GET: &str = "mgmt:tenants.billing.payment_records.get";
+    const INVOICE_DISCARD: &str = "mgmt:tenants.billing.invoices.discard";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
@@ -393,6 +394,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             CREDIT_GET,
             PAYMENT_CREATE,
             PAYMENT_GET,
+            INVOICE_DISCARD,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -430,6 +432,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             CREDIT_GET,
             PAYMENT_CREATE,
             PAYMENT_GET,
+            INVOICE_DISCARD,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -1037,6 +1040,12 @@ fn s420p3_the_invoice_actions_are_the_registry_operations_and_only_super_admin_h
             "POST",
             "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize",
             catalogue::ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
+        ),
+        // (S4.20 P4b1) the discard of a draft, as the finalize
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard",
+            catalogue::ACTION_TENANTS_BILLING_INVOICES_DISCARD,
         ),
     ] {
         let row = routes

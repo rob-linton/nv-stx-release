@@ -27,6 +27,9 @@ use crate::quantity::Quantity;
 // (S4.20 P4a) the 0x1E BillingDocument body: credit notes and payment records
 mod billing_document;
 pub use billing_document::*;
+// (S4.20 P4b1) the 0x1D InvoiceInputPage body: a finalized invoice's paged calculation inputs
+mod invoice_input_page;
+pub use invoice_input_page::*;
 
 // SEAM-25 OD-BIL-12: BIL record bodies take schema_id 0x1900-0x19FF (seam number as high byte), from 0x1901
 /// `schema_id` of the `IntakeCursor` body (SEAM-25 OD-BIL-12: `0x19xx`).
@@ -398,8 +401,11 @@ pub fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], RecordError> {
     <[u8; 16]>::try_from(lead).map_err(|_| RecordError(why))
 }
 
-/// The most lines an Invoice body holds inline (S4.20 P3; §3.17 `LinesRef`: `InvoiceInputPage` pages come later).
+/// The most lines an Invoice body holds inline (S4.20 P3; §3.17 `LinesRef`: (S4.20 P4b1) the rest sit in its
+/// `InvoiceInputPage` pages once finalized).
 pub const MAX_INVOICE_LINES: usize = 256;
+/// (S4.20 P4b1) The most lines one invoice has, inline and paged.
+pub const MAX_TOTAL_INVOICE_LINES: u32 = 4096;
 /// The most rate versions an Invoice body pins (S4.20 P3).
 pub const MAX_INVOICE_RATE_VERSIONS: usize = 16;
 /// The most watermark namespaces an Invoice body carries (S4.20 P3: one, the route's; the bound leaves room).
@@ -487,6 +493,11 @@ pub struct Invoice {
     /// before the field.
     #[prost(bytes = "vec", tag = "21")]
     pub namespace_id: Vec<u8>,
+    /// (S4.20 P4b1) Every line of the invoice, inline and paged: 0 when `lines` holds them all (a v1 body from before
+    /// the field), else at least `lines.len()`. Lines past the inline [`MAX_INVOICE_LINES`] are not held by a draft
+    /// (finalization rates them again from the same inputs) and sit in a finalized invoice's `0x1D` pages.
+    #[prost(uint32, tag = "22")]
+    pub line_count: u32,
 }
 
 /// (S4.20 P3) One pinned rate version of an [`Invoice`].
@@ -645,6 +656,10 @@ pub struct InvoiceFinalization {
     /// The finalizing request's `OperationId`, 16 bytes.
     #[prost(bytes = "vec", tag = "9")]
     pub operation: Vec<u8>,
+    /// (S4.20 P4b1, §3.17 `FinalizationRecord.input_pages`) The `0x1D` InvoiceInputPage count the finalization wrote
+    /// (pages `0..input_pages`), at most [`MAX_INPUT_PAGES`]; 0 only in a v1 body from before the field.
+    #[prost(uint32, tag = "10")]
+    pub input_pages: u32,
 }
 
 /// The key tuple of a `0x1C` Invoice after the family byte: `invoice_id:id128` (its 16 bytes).
@@ -751,6 +766,17 @@ pub fn check_invoice(v: &Invoice) -> Result<(), RecordError> {
     }
     if !v.namespace_id.is_empty() {
         nonzero_id(&v.namespace_id, "namespace_id is not 16 non-zero bytes")?;
+    }
+    // (S4.20 P4b1) the line count covers the inline lines; more than the inline bound needs it
+    let inline = u32::try_from(v.lines.len()).unwrap_or(u32::MAX);
+    if (v.line_count != 0 && v.line_count < inline) || v.line_count > MAX_TOTAL_INVOICE_LINES {
+        return Err(RecordError("an Invoice line_count below its inline lines"));
+    }
+    if v.finalization
+        .as_ref()
+        .is_some_and(|f| f.input_pages > MAX_INPUT_PAGES)
+    {
+        return Err(RecordError("an Invoice over its input pages bound"));
     }
     // SEAM-25 INV-BIL-08: a FinalizationRecord exists only on a finalized invoice
     if v.finalization.is_some() && v.state != invoice_state::FINALIZED {

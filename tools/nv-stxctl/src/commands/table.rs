@@ -5080,6 +5080,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.billing.invoices.create", "BillingInvoiceView"),
     ("tenants.billing.invoices.get", "BillingInvoiceView"),
     ("tenants.billing.invoices.finalize", "BillingInvoiceView"),
+    ("tenants.billing.invoices.discard", "BillingInvoiceView"),
     (
         "tenants.billing.credit_notes.create",
         "BillingCreditNoteView",
