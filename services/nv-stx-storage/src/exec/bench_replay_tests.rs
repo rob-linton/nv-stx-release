@@ -188,6 +188,7 @@ pub(crate) fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, Dur
         complete: None,
         earlier: Vec::new(),
         chain: None,
+        condition: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {

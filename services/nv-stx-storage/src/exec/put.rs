@@ -3667,6 +3667,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 final_manifest_id: *c.final_ids.manifest_id.as_bytes(),
                 prev: c.prev.clone(),
             }),
+            condition: None,
         };
         meta.encode().ok()
     }

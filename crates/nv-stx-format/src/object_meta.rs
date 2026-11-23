@@ -116,10 +116,25 @@
 //! | 1 | whole SHA present: the 32 `sha256` bytes are the body's SHA-256 (a Complete's: its root page's). Clear: the bytes MUST be all zero and the value records no digest; clear with any non-zero byte is `PF_FORMAT_UNSUPPORTED` (malformed, never torn) |
 //! | 2 | v8's chain section follows (carrier code 2 only) |
 //! | 3 | v4's complete section follows (carrier code 1 only, never with bit 0) |
-//! | 4-7 | reserved, zero |
+//! | 4 | the condition section follows (S6.21 3e: carrier code 1 or 2 only, never with bit 0 or bit 3) |
+//! | 5-7 | reserved, zero |
 //!
-//! The sections follow in v8's order (chain, part), then the complete section, then v2's variable parts and the records
-//! (carrier 0) or the earlier entries (carrier 2). A carrier-2 value without a chain lists 1..=15 earlier records (v7's
+//! The sections follow in v8's order (chain, part), then the complete section, then the condition section, then v2's
+//! variable parts and the records (carrier 0) or the earlier entries (carrier 2).
+//!
+//! The condition section (S6.21 3e, conditional PutObject one-sync on a single node; the SEAM-04 owner's form, the
+//! SEAM-05 owner's condition 4 of 24 November 2026) is the head the PUT was decided against at its answer, which the
+//! background publication and a crash replay publish under, never an order guard alone:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 1 | `kind`: 1 = expect absent (S3 `If-None-Match: *`); 2 = expect the ETag that follows |
+//! | 1 | kind 2 only: `etag_len` (1..=64) |
+//! | … | kind 2 only: the expected ETag's bytes |
+//!
+//! Any other kind, and a zero or over-long ETag, is `PF_FORMAT_UNSUPPORTED`. At most [`CONDITION_SECTION_MAX`] = 66
+//! bytes. A pre-3e v9 decoder's defined bits are `0x0F` and it refuses any other set bit, so it refuses a conditional
+//! carrier rather than publish it without its condition (the owner's downgrade rule; no new version number). A carrier-2 value without a chain lists 1..=15 earlier records (v7's
 //! rule), one with a chain 0..=15 (v8's). v1-v8 decode exactly as before: their 32 bytes are always a digest, zero
 //! included. Rollback rule (MINOR-LOG): once a node writes v9, it never runs a binary that cannot read v9; an older
 //! reader refuses v9 as an unknown version (INV-PF-04), so it fails closed; there is no migration or down-convert.
@@ -197,8 +212,18 @@ const SECTION_WHOLE_SHA: u8 = 1 << 1;
 const SECTION_CHAIN: u8 = 1 << 2;
 /// v9's `sections` bit 3: v4's complete section follows (carrier code 1 only, never with a part).
 const SECTION_COMPLETE: u8 = 1 << 3;
+/// v9's `sections` bit 4 (S6.21 3e): the condition section follows (carrier code 1 or 2 only, never with a part or a
+/// complete section).
+const SECTION_CONDITION: u8 = 1 << 4;
 /// v9's defined `sections` bits; any other set bit is unsupported, never ignored.
-const SECTIONS_V9: u8 = SECTION_PART | SECTION_WHOLE_SHA | SECTION_CHAIN | SECTION_COMPLETE;
+const SECTIONS_V9: u8 =
+    SECTION_PART | SECTION_WHOLE_SHA | SECTION_CHAIN | SECTION_COMPLETE | SECTION_CONDITION;
+/// The condition section's `kind` for [`MetaCondition::ExpectAbsent`].
+const CONDITION_EXPECT_ABSENT: u8 = 1;
+/// The condition section's `kind` for [`MetaCondition::ExpectEtag`].
+const CONDITION_EXPECT_ETAG: u8 = 2;
+/// The longest condition section: `kind`, `etag_len` and a [`MAX_ETAG`]-byte ETag (66 bytes).
+pub const CONDITION_SECTION_MAX: usize = 1 + 1 + MAX_ETAG;
 /// The most earlier records a v5 value lists: a body of at most 16 records (object-io's `MAX_INLINE_RECORDS`) less
 /// the carrier.
 pub const MAX_EARLIER_RECORDS: usize = 15;
@@ -490,6 +515,35 @@ pub struct MetaComplete {
     pub upload_id: [u8; 16],
 }
 
+/// The v9 condition section (S6.21 3e): the head a conditional PUT was decided against at its answer. The background
+/// publication and a crash replay publish under the guard it names, never under an order guard alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetaCondition {
+    /// S3 `If-None-Match: *`: the key had no current object (published or answered-but-unpublished) at the answer.
+    ExpectAbsent,
+    /// The key's current object had this ETag (1..=64 bytes) at the answer.
+    ExpectEtag(Vec<u8>),
+}
+
+impl MetaCondition {
+    fn in_bounds(&self) -> bool {
+        match self {
+            Self::ExpectAbsent => true,
+            Self::ExpectEtag(e) => !e.is_empty() && e.len() <= MAX_ETAG,
+        }
+    }
+
+    /// The section's encoded length (1 for [`Self::ExpectAbsent`], 2 + the ETag's for [`Self::ExpectEtag`]): what a
+    /// writer adds to a value's length when it carries this condition (at most [`CONDITION_SECTION_MAX`]).
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::ExpectAbsent => 1,
+            Self::ExpectEtag(e) => 2usize.saturating_add(e.len()),
+        }
+    }
+}
+
 /// The decoded `OBJECT_META` value (v1 to v4). Its presence in a CRC-verified header is the commit mark.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObjectMetaV1 {
@@ -531,6 +585,9 @@ pub struct ObjectMetaV1 {
     /// v6/v8 only (q79 C1): the chain section, when this carrier closes a chunked body (then `earlier` holds the final
     /// chunk's earlier records, 0..=[`MAX_EARLIER_RECORDS`]). `None` for v1-v5 and v7.
     pub chain: Option<MetaChain>,
+    /// v9 only (S6.21 3e): the head a conditional PUT was decided against, on carrier code 1 or 2, never with a part
+    /// or a complete section. `None` for v1-v8 and for an unconditional PUT.
+    pub condition: Option<MetaCondition>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -546,6 +603,13 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("complete", &self.complete)
             .field("earlier", &self.earlier.len())
             .field("chunks", &self.chain.as_ref().map(|c| c.chunks))
+            .field(
+                "condition",
+                &self.condition.as_ref().map(|c| match c {
+                    MetaCondition::ExpectAbsent => "expect-absent",
+                    MetaCondition::ExpectEtag(_) => "expect-etag",
+                }),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -649,6 +713,17 @@ impl ObjectMetaV1 {
         if self.chain.as_ref().is_some_and(|c| !c.in_bounds()) {
             return Err(FormatError::LengthOverflow("OBJECT_META chain section"));
         }
+        // S6.21 3e: a condition section rides v9 only, on carrier code 1 (the whole object) or 2 (a body's last
+        // record), never with a part or a complete section, its ETag 1..=64 bytes
+        if let Some(c) = &self.condition
+            && (!v9
+                || !c.in_bounds()
+                || self.part.is_some()
+                || self.complete.is_some()
+                || !(self.carrier_is_object || carrier2))
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META condition section"));
+        }
         // q79 slice 3 option (a): a writer emits CRC-form entries only, so only v7 and v8 (one form per value)
         if !entries_in_form(
             self.chain.iter().map(|c| &c.prev).chain(&self.earlier),
@@ -737,6 +812,7 @@ impl ObjectMetaV1 {
                 (self.sha256.is_some(), SECTION_WHOLE_SHA),
                 (self.chain.is_some(), SECTION_CHAIN),
                 (self.complete.is_some(), SECTION_COMPLETE),
+                (self.condition.is_some(), SECTION_CONDITION),
             ] {
                 if on {
                     sections |= bit;
@@ -763,6 +839,19 @@ impl ObjectMetaV1 {
         }
         if let Some(c) = &self.complete {
             v.extend_from_slice(&c.upload_id);
+        }
+        // S6.21 3e: the head the PUT was decided against, after the complete section (never both) and before the etag
+        match &self.condition {
+            None => {}
+            Some(MetaCondition::ExpectAbsent) => v.push(CONDITION_EXPECT_ABSENT),
+            Some(MetaCondition::ExpectEtag(e)) => {
+                v.push(CONDITION_EXPECT_ETAG);
+                v.push(
+                    u8::try_from(e.len())
+                        .map_err(|_| FormatError::LengthOverflow("condition etag"))?,
+                );
+                v.extend_from_slice(e);
+            }
         }
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
@@ -800,7 +889,9 @@ impl ObjectMetaV1 {
     /// # Errors
     /// `Unsupported` for a wrong magic, a version other than 1 to 9, a carrier code its version does not allow, a v5-v9
     /// sections bit that is not defined, a v9 sections byte naming a shape v2-v8 could not hold (a chain off carrier 2, a
-    /// Complete off carrier 1 or with a part, a carrier-2 value with no chain and no earlier record), a v9 value whose
+    /// Complete off carrier 1 or with a part, a carrier-2 value with no chain and no earlier record, a condition section
+    /// on carrier 0 or with a part or a Complete), an S6.21 3e condition section of an unknown kind or with an expected
+    /// ETag of 0 or more than 64 bytes, a v9 value whose
     /// whole-SHA flag is clear but whose `sha256` bytes are not all zero (q143 = B), a v5/v7 list of 0 or more than 15 earlier records (v6/v8: more than 15) or with
     /// a zero ID, a v6/v8 chain section out of bounds (`chunks` out of 2..=509, a zero chunk ID or `prev` ID), a wrong
     /// state, reserved bytes set, a bound
@@ -889,34 +980,37 @@ impl ObjectMetaV1 {
             (None, 0)
         };
         // v5 to v8: the sections byte; an undefined bit is unsupported, never ignored
-        let (v5_part, chain_on, complete_on, whole) = if v9 {
+        let (v5_part, chain_on, complete_on, whole, condition_on) = if v9 {
             // q143 = B: v9's sections byte always follows `tag_count`; an undefined bit is unsupported
             let s = match r.take(1)? {
                 [s] if s & !SECTIONS_V9 == 0 => *s,
                 _ => return Err(bad),
             };
-            let (part, chain, complete) = (
+            let (part, chain, complete, condition) = (
                 s & SECTION_PART != 0,
                 s & SECTION_CHAIN != 0,
                 s & SECTION_COMPLETE != 0,
+                s & SECTION_CONDITION != 0,
             );
             // SEAM-04 INV-PF-04: v9 holds only the shapes v2-v8 could: a chain on carrier 2 only, a Complete on carrier 1
             // only and never with a part, and a carrier-2 value without a chain lists at least one earlier record
+            // S6.21 3e: a condition on carrier 1 or 2 only, never with a part or a Complete
             if (chain && !carrier2)
                 || (complete && (!carrier_is_object || part))
                 || (carrier2 && !chain && record_count == 0)
+                || (condition && (part || complete || !(carrier_is_object || carrier2)))
             {
                 return Err(bad);
             }
-            (part, chain, complete, s & SECTION_WHOLE_SHA != 0)
+            (part, chain, complete, s & SECTION_WHOLE_SHA != 0, condition)
         } else if carrier2 {
             match r.take(1)? {
-                [0] => (false, v6, false, true),
-                [SECTION_PART] => (true, v6, false, true),
+                [0] => (false, v6, false, true, false),
+                [SECTION_PART] => (true, v6, false, true, false),
                 _ => return Err(bad),
             }
         } else {
-            (false, false, v4, true)
+            (false, false, v4, true, false)
         };
         // q143 = B: v1-v8 always carry the digest (zero bytes included); v9's flag says whether it does, and with the
         // flag clear the bytes must be zero (any other is a malformed value, unsupported, never read as a digest)
@@ -970,6 +1064,27 @@ impl ObjectMetaV1 {
                 return Err(bad);
             }
             Some(MetaComplete { upload_id })
+        } else {
+            None
+        };
+        let condition = if condition_on {
+            // SEAM-04 INV-PF-04: an unknown kind, or a zero or over-long expected ETag, is unsupported, never read as
+            // no condition (a replay would then publish without the guard the PUT was answered under)
+            let c = match r.take(1)? {
+                [CONDITION_EXPECT_ABSENT] => MetaCondition::ExpectAbsent,
+                [CONDITION_EXPECT_ETAG] => {
+                    let len = match r.take(1)? {
+                        [n] => usize::from(*n),
+                        _ => return Err(bad),
+                    };
+                    MetaCondition::ExpectEtag(r.take(len)?.to_vec())
+                }
+                _ => return Err(bad),
+            };
+            if !c.in_bounds() {
+                return Err(bad);
+            }
+            Some(c)
         } else {
             None
         };
@@ -1031,6 +1146,7 @@ impl ObjectMetaV1 {
             complete,
             earlier,
             chain,
+            condition,
         })
     }
 }
@@ -1138,6 +1254,7 @@ mod tests {
             complete: None,
             earlier: Vec::new(),
             chain: None,
+            condition: None,
         }
     }
 
@@ -2382,11 +2499,16 @@ mod tests {
             w[at] = 0x01;
             unsupported(&w, &format!("flag clear, non-zero byte at {at}"));
         }
-        for bit in 4..8 {
+        for bit in 5..8 {
             let mut w = unhex(V9_ONE_SYNC);
             w[FIXED] |= 1 << bit;
             unsupported(&w, &format!("undefined sections bit {bit}"));
         }
+        // S6.21 3e: bit 4 is defined (the condition section); set without its section, the etag's first byte is read
+        // as a kind (0x22), which is no kind
+        let mut w = unhex(V9_ONE_SYNC);
+        w[FIXED] |= SECTION_CONDITION;
+        unsupported(&w, "sections bit 4 without its condition section");
         let mut w = unhex(V9_ONE_SYNC);
         w[FIXED] |= SECTION_CHAIN;
         unsupported(&w, "a chain on carrier 1");
@@ -2432,5 +2554,193 @@ mod tests {
             none.encode_v8(),
             Err(FormatError::LengthOverflow(_))
         ));
+    }
+
+    /// S6.21 3e goldens. The bytes come from an independent oracle, never this encoder: a Python script that takes the
+    /// pinned `V9_ONE_SYNC` golden, ORs bit 4 into its sections byte (offset 190: 0x02 -> 0x12) and inserts the
+    /// condition section `01` (expect absent) right after it (no chain, part or complete section precedes it); and the
+    /// pinned `V9_CHAINED` golden, 0x06 -> 0x16 and `02 05 "abc"` (expect the 5-byte ETag `"abc"`) inserted after its
+    /// 144-byte chain section (offset 191 + 144).
+    const V9_COND_ABSENT: &str = "4e56584f4d4554410900010100000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010000003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30200120122303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131020002006b317631020000006b32";
+    const V9_COND_ETAG_CHAINED: &str = "4e56584f4d4554410900010200000000040404040404040404040404040404040505050505050505050505050505050506060606060606060606060606060606070707070707070707070707070707070300000000000000010000000000000000000db77e91e5180000010000000000080808080808080808080808080808080808080808080808080808080808080822000a001800010002003b0052525252525252525252525252525252a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a30100160400000061616161616161616161616161616161626262626262626262626262626262627070707070707070707070707070707001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9970004000000000007000a5a50205226162632222303132333435363738396162636465663031323334353637383961626364656622776172702f6f626a2d316170706c69636174696f6e2f6f637465742d73747265616d0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a010001006131010001006b764040404040404040404040404040404001010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9900000100000000000000dec04141414141414141414141414141414101010000001000000000010000000000010000000000000001010101010101010101010101010101020202020202020202020202020202020303030303030303030303030303030307000000cfb17b9901000100000000000100dec0";
+
+    fn with_condition(mut m: ObjectMetaV1, c: MetaCondition) -> ObjectMetaV1 {
+        m.condition = Some(c);
+        m
+    }
+
+    /// S6.21 3e ALLOW: both condition kinds round-trip on carrier code 1 (the whole object) and on carrier code 2 (a
+    /// multi-record body's last record, and a chained body's final carrier), and the conditional value is exactly the
+    /// unconditional one plus the section (bit 4 set, `encoded_len` bytes inserted after the sections that precede it).
+    #[test]
+    fn s621_3e_condition_round_trips_on_carrier_1_and_carrier_2() {
+        let etag = MetaCondition::ExpectEtag(b"\"0123456789abcdef0123456789abcdef\"".to_vec());
+        let max = MetaCondition::ExpectEtag(vec![0x45; MAX_ETAG]);
+        for base in [tagged(Vec::new()), last_of(3, true), chained(4, 2, true)] {
+            let plain = base.encode().expect("unconditional encodes");
+            for c in [MetaCondition::ExpectAbsent, etag.clone(), max.clone()] {
+                let m = with_condition(base.clone(), c.clone());
+                let v = m.encode().expect("conditional encodes");
+                assert_eq!(v[8..10], VERSION_V9.to_le_bytes());
+                assert_eq!(v[FIXED], plain[FIXED] | SECTION_CONDITION);
+                assert_eq!(v.len(), plain.len() + c.encoded_len());
+                let decoded = ObjectMetaV1::decode(&v).expect("decodes");
+                assert_eq!(decoded.condition, Some(c));
+                assert_eq!(decoded, m);
+            }
+        }
+        assert_eq!(MetaCondition::ExpectAbsent.encoded_len(), 1);
+        assert_eq!(max.encoded_len(), CONDITION_SECTION_MAX);
+        assert_eq!(CONDITION_SECTION_MAX, 66);
+    }
+
+    /// S6.21 3e: the writer emits exactly the oracle's bytes for an expect-absent carrier-1 value and an expect-ETag
+    /// chained carrier-2 value, and they decode to the value.
+    #[test]
+    fn s621_3e_golden_conditional_values_encode_and_decode_byte_for_byte() {
+        let absent = with_condition(golden_forms()[1].clone(), MetaCondition::ExpectAbsent);
+        let chained_etag = with_condition(
+            chained(4, 2, true),
+            MetaCondition::ExpectEtag(b"\"abc\"".to_vec()),
+        );
+        for (m, g) in [
+            (absent, V9_COND_ABSENT),
+            (chained_etag, V9_COND_ETAG_CHAINED),
+        ] {
+            assert_eq!(hex(&m.encode().expect("encodes")), g);
+            assert_eq!(ObjectMetaV1::decode(&unhex(g)).expect("decodes"), m);
+        }
+    }
+
+    /// S6.21 3e DENY (decode): every malformed condition section is unsupported, never read as no condition: kinds 0,
+    /// 3 and 0xFF; an expected ETag of 0 or 65 bytes; a section cut short; a condition on carrier code 0 (the two-sync
+    /// commit record), with a part section, or with a complete section.
+    #[test]
+    fn s621_3e_malformed_condition_sections_are_unsupported() {
+        let unsupported = |b: &[u8], why: &str| {
+            assert!(
+                matches!(ObjectMetaV1::decode(b), Err(FormatError::Unsupported(_))),
+                "{why}"
+            );
+        };
+        let good = unhex(V9_COND_ABSENT);
+        assert!(ObjectMetaV1::decode(&good).is_ok());
+        for kind in [0u8, 3, 0xFF] {
+            let mut w = good.clone();
+            w[FIXED + 1] = kind;
+            unsupported(&w, &format!("condition kind {kind}"));
+        }
+        // kind 2 with a zero-length ETag (the etag's bytes then follow unchanged)
+        let mut w = good.clone();
+        w.splice(FIXED + 1..FIXED + 2, [CONDITION_EXPECT_ETAG, 0]);
+        unsupported(&w, "an empty expected ETag");
+        // kind 2 with a 65-byte ETag
+        let mut w = good.clone();
+        let mut sec = vec![CONDITION_EXPECT_ETAG, 65];
+        sec.extend_from_slice(&[0x45; 65]);
+        w.splice(FIXED + 1..FIXED + 2, sec);
+        unsupported(&w, "a 65-byte expected ETag");
+        // a section cut short: the length byte names more bytes than the value has
+        let mut w = good[..FIXED + 1].to_vec();
+        w.extend_from_slice(&[CONDITION_EXPECT_ETAG, 64, 0x45]);
+        unsupported(&w, "a condition section cut short");
+        // carrier 0: the writer's v9 two-sync value with bit 4 and an expect-absent section inserted
+        let mut c0 = meta().encode().expect("a v9 carrier-0 value");
+        assert_eq!(c0[11], 0);
+        c0[FIXED] |= SECTION_CONDITION;
+        c0.insert(FIXED + 1, CONDITION_EXPECT_ABSENT);
+        unsupported(&c0, "a condition on carrier 0");
+        // with a part: after V9_PART's 30-byte part section (upload 16, number 4, alg 4, len 2, checksum 4)
+        let mut w = unhex(V9_PART);
+        w[FIXED] |= SECTION_CONDITION;
+        w.insert(FIXED + 1 + 30, CONDITION_EXPECT_ABSENT);
+        unsupported(&w, "a condition with a part");
+        // with a complete section: after V9_COMPLETE's 16-byte upload ID
+        let mut w = unhex(V9_COMPLETE);
+        w[FIXED] |= SECTION_CONDITION;
+        w.insert(FIXED + 1 + 16, CONDITION_EXPECT_ABSENT);
+        unsupported(&w, "a condition with a complete section");
+    }
+
+    /// S6.21 3e DENY (encode): the writer refuses a condition with a part or a complete section, on carrier code 0,
+    /// with an ETag of 0 or 65 bytes, and in any pre-v9 form (only v9 has the section).
+    #[test]
+    fn s621_3e_the_writer_refuses_every_condition_it_could_not_decode() {
+        let refused = |m: &ObjectMetaV1, why: &str| {
+            assert!(
+                matches!(m.encode(), Err(FormatError::LengthOverflow(_))),
+                "{why}"
+            );
+        };
+        let [_, one_sync, part, complete] = golden_forms();
+        refused(
+            &with_condition(part, MetaCondition::ExpectAbsent),
+            "with a part",
+        );
+        refused(
+            &with_condition(complete, MetaCondition::ExpectAbsent),
+            "with a complete section",
+        );
+        refused(
+            &with_condition(meta(), MetaCondition::ExpectAbsent),
+            "on carrier 0",
+        );
+        refused(
+            &with_condition(one_sync.clone(), MetaCondition::ExpectEtag(Vec::new())),
+            "an empty ETag",
+        );
+        refused(
+            &with_condition(one_sync.clone(), MetaCondition::ExpectEtag(vec![0x45; 65])),
+            "a 65-byte ETag",
+        );
+        assert!(matches!(
+            with_condition(one_sync, MetaCondition::ExpectAbsent).encode_v8(),
+            Err(FormatError::LengthOverflow(_))
+        ));
+    }
+
+    /// S6.21 3e downgrade (the SEAM-05 owner's condition 4): bit 4 lies outside the sections mask every pre-3e binary
+    /// decodes with (`0x0F`, pinned here as it shipped), and that decoder's rule (`s & !mask == 0`, else unsupported)
+    /// refuses the conditional golden's sections byte, so an older binary refuses a conditional carrier rather than
+    /// publish it without its condition. An unconditional value keeps a sections byte inside the old mask (PRESERVE).
+    #[test]
+    fn s621_3e_bit_4_is_outside_the_pre_3e_sections_mask() {
+        const PRE_3E_SECTIONS_V9: u8 = 0x0F;
+        let pre_3e_accepts = |s: u8| s & !PRE_3E_SECTIONS_V9 == 0;
+        assert_eq!(SECTION_CONDITION & PRE_3E_SECTIONS_V9, 0);
+        assert_eq!(SECTIONS_V9, PRE_3E_SECTIONS_V9 | SECTION_CONDITION);
+        assert!(!pre_3e_accepts(unhex(V9_COND_ABSENT)[FIXED]));
+        assert!(!pre_3e_accepts(unhex(V9_COND_ETAG_CHAINED)[FIXED]));
+        for (m, g) in v9_goldens() {
+            assert!(m.condition.is_none());
+            assert!(pre_3e_accepts(unhex(g)[FIXED]), "an unconditional value");
+        }
+    }
+
+    /// S6.21 3e worst case: the condition section adds at most 66 bytes (a 64-byte expected ETag; 1 byte for the
+    /// expect-absent form 3e writes), and the value bound is unchanged: a conditional value of exactly
+    /// [`MAX_OBJECT_META_LEN`] (7,936) bytes encodes, one byte more is refused (the caller then keeps the two-sync
+    /// publication), and the same value without its condition is 66 bytes shorter.
+    #[test]
+    fn s621_3e_worst_case_conditional_value_fits_the_bound_or_is_refused() {
+        let worst = MetaCondition::ExpectEtag(vec![0x45; MAX_ETAG]);
+        let mut m = with_condition(tagged(Vec::new()), worst);
+        m.user_metadata.clear();
+        let base = m.encode().expect("small").len();
+        // one metadata entry `name_len u16, value_len u16, name[1], value[n]` filling the value to its bound
+        let fill = MAX_OBJECT_META_LEN - base - 4 - 1;
+        m.user_metadata = vec![(b"f".to_vec(), vec![0; fill])];
+        let v = m.encode().expect("a value at its bound encodes");
+        assert_eq!(v.len(), MAX_OBJECT_META_LEN);
+        assert_eq!(MAX_OBJECT_META_LEN, 7936);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("decodes"), m);
+        let mut plain = m.clone();
+        plain.condition = None;
+        assert_eq!(
+            plain.encode().expect("encodes").len(),
+            MAX_OBJECT_META_LEN - CONDITION_SECTION_MAX
+        );
+        m.user_metadata[0].1.push(0);
+        assert!(matches!(m.encode(), Err(FormatError::LengthOverflow(_))));
     }
 }
