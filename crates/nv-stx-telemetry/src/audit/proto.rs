@@ -753,6 +753,9 @@ pub mod audit_details {
         /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
         #[prost(message, tag = "589840")]
         BakRestoreVerified(super::BakRestoreVerified),
+        /// 0x00090011 `bak.restore.stage_failed` (SEAM-24; S4.18 T4-3d).
+        #[prost(message, tag = "589841")]
+        BakRestoreStageFailed(super::BakRestoreStageFailed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -804,6 +807,12 @@ pub mod audit_details {
         /// 0x00070025 `mgt.recovery.reconciled` (SEAM-19; S2.12 N1).
         #[prost(message, tag = "458789")]
         MgtRecoveryReconciled(super::MgtRecoveryReconciled),
+        /// 0x00070026 `bil.invoice.drafted` (SEAM-25; S4.20 P3).
+        #[prost(message, tag = "458790")]
+        BilInvoiceDrafted(super::BilInvoiceDrafted),
+        /// 0x00070027 `bil.invoice.finalized` (SEAM-25; S4.20 P3).
+        #[prost(message, tag = "458791")]
+        BilInvoiceFinalized(super::BilInvoiceFinalized),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1627,6 +1636,31 @@ pub struct BakRestoreVerified {
     pub logical_total_bytes: u64,
 }
 
+/// `BakRestoreStageFailed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3d; the SEAM-18 owner's ruling of 23 November 2026): a
+/// restore's staging failed at a step the storage kernel ran, Staging to Failed{code}, in the same transaction as the
+/// Failed record (T1). A system action. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStageFailed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// The stage generation that failed, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches the record had staged (0 allowed).
+    #[prost(uint64, tag = "4")]
+    pub batches_staged: u64,
+    /// A registered SEAM-20 code name.
+    #[prost(string, tag = "5")]
+    pub code: String,
+    /// 1 stage, 2 complete, 3 verify.
+    #[prost(uint32, tag = "6")]
+    pub step: u32,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -1942,6 +1976,73 @@ pub struct MgtNamespaceSecurityDomainRegistered {
     /// >= 1: the 0xC3 record's revision.
     #[prost(uint64, tag = "4")]
     pub revision: u64,
+}
+
+/// `BilInvoiceDrafted` (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one invoice drafted for a closed billing period, written
+/// by nv-stx-storage as the namespace's T1 `audit.required` event in the Invoice 0x1C insert's own transaction; a
+/// same-key replay writes none. The invoice is the envelope's target (`resource_kind` "invoice", its InvoiceId). Ids
+/// and counters only: never an amount, a line or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceDrafted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 1: the invoice's revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// >= 0: the period's start, Unix ms.
+    #[prost(int64, tag = "5")]
+    pub period_start_ms: i64,
+    /// > `period_start_ms`: the period's end, Unix ms.
+    #[prost(int64, tag = "6")]
+    pub period_end_ms: i64,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+    /// The invoice is development-labelled.
+    #[prost(bool, tag = "8")]
+    pub development: bool,
+}
+
+/// `BilInvoiceFinalized` (S4.20 P3; SEAM-25 §3.17, INV-BIL-35): one draft invoice finalized, written by nv-stx-storage
+/// as the namespace's T1 `audit.required` event in the transaction of the Invoice 0x1C compare-and-set to Finalized and
+/// the BillingSystem 0x1F number counter write; a same-key replay writes none. The invoice is the envelope's target.
+/// Ids, counters, the gap-free number and the inputs digest only: never an amount, a line or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceFinalized {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 2: the finalized revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// 1..=64 bytes: the gap-free number, `<prefix>-<yyyy>-<seq:06>`.
+    #[prost(string, tag = "5")]
+    pub number: String,
+    /// >= 1: the number's sequence.
+    #[prost(uint64, tag = "6")]
+    pub seq: u64,
+    /// 32 B: the finalized inputs' digest.
+    #[prost(bytes = "vec", tag = "7")]
+    pub inputs_digest: Vec<u8>,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+    /// The invoice is development-labelled.
+    #[prost(bool, tag = "9")]
+    pub development: bool,
 }
 
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a

@@ -372,6 +372,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STAGED, &LEAF),
         (kinds::BAK_RESTORE_VERIFIED, &LEAF),
+        (kinds::BAK_RESTORE_STAGE_FAILED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -387,6 +388,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_DEVMODE_TEST_CLOCK_SCRIPT_SET, &LEAF),
         (kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED, &LEAF),
         (kinds::MGT_RECOVERY_RECONCILED, &LEAF),
+        (kinds::BIL_INVOICE_DRAFTED, &MGT_MEMBER),
+        (kinds::BIL_INVOICE_FINALIZED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -534,6 +537,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
         Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
+        Details::BakRestoreStageFailed(_) => kinds::BAK_RESTORE_STAGE_FAILED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -555,6 +559,8 @@ fn member_number(d: &Details) -> u32 {
             kinds::MGT_NAMESPACE_SECURITY_DOMAIN_REGISTERED
         }
         Details::MgtRecoveryReconciled(_) => kinds::MGT_RECOVERY_RECONCILED,
+        Details::BilInvoiceDrafted(_) => kinds::BIL_INVOICE_DRAFTED,
+        Details::BilInvoiceFinalized(_) => kinds::BIL_INVOICE_FINALIZED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1868,6 +1874,14 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.rows >= 1, "details.rows")?;
             ensure(m.buckets <= 1_024, "details.buckets")
         }
+        Details::BakRestoreStageFailed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: identifiers and numbers only; the registered code and a step of the closed set
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(error_code_ok(&m.code), "details.code")?;
+            ensure((1..=3).contains(&m.step), "details.step")
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -2022,6 +2036,33 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.previous_stopped_at_ms",
             )?;
             ensure(m.session_context.len() <= 256, "details.session_context")
+        }
+        Details::BilInvoiceDrafted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P3) the namespace and the invoice by their 16-byte IDs, the revision, the
+            // period and the request key's 8-byte fingerprint only; never an amount, a line or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(m.revision >= 1, "details.revision")?;
+            ensure(m.period_start_ms >= 0, "details.period_start_ms")?;
+            ensure(m.period_end_ms > m.period_start_ms, "details.period_end_ms")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilInvoiceFinalized(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P3) the namespace and the invoice by their 16-byte IDs, the finalized
+            // revision, the gap-free number and its sequence, the inputs' 32-byte digest and the request key's 8-byte
+            // fingerprint only; never an amount, a line or the key
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(m.revision >= 2, "details.revision")?;
+            ensure(
+                !m.number.is_empty() && m.number.len() <= 64,
+                "details.number",
+            )?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(m.inputs_digest.len() == 32, "details.inputs_digest")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

@@ -1179,6 +1179,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         // S4.19 task 1: the tenant list and get (ProductAdmin)
         "GET /v1/tenants",
         "GET /v1/tenants/{tenant_id}",
+        // S4.20 P3: a namespace's invoice read (ProductAdmin)
+        "GET /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}",
         "GET /v1/tenants/{tenant_id}/billing/usage",
         "GET /v1/tenants/{tenant_id}/limits",
         // S4.19 task 1 slice 4: the tenant namespace list (ProductAdmin)
@@ -1231,6 +1233,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/role-bindings",
         // S3.6 slice 1a: the super administrator's tenant create
         "POST /v1/tenants",
+        // S4.20 P3: a namespace's invoice draft and finalize (ProductAdmin)
+        "POST /v1/tenants/{tenant_id}/billing/invoices",
+        "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize",
         // S3.6 slice 1b: the super administrator's namespace create in the path's tenant
         "POST /v1/tenants/{tenant_id}/namespaces",
         "POST /v1/tenants/{tenant_id}/plugin-installations",

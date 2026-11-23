@@ -2257,6 +2257,9 @@ impl provider_records::ProviderOpsDeps for ProductHandler {
     fn development(&self) -> bool {
         crate::node_mode::at_start().development_epoch_active()
     }
+    fn boot_epoch(&self) -> Option<u32> {
+        boot_epoch_of(self.boot_epoch)
+    }
 }
 
 // (S4.21) the one ID a session revoke mints: its commit's self-mark, from the OS entropy source

@@ -2781,7 +2781,7 @@
       "PluginBindingCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings (S2.7 task 3 slice 1, API-B29; SEAM-16 §3.8): the tenant installation to bind, the release digest it pins (the binding pins it as it is, with the installation's schema digest), and the hook subscriptions, each hook at most once and one the installation allows. sync and streaming take deadline_ms (1-30000), other modes none. settings (slice 2) are the binding's bucket_binding-scope values, validated against the staged release's descriptor (SEAM-17 §3.16.6 step 7) and stored canonical; absent settings are validated as the empty object. A configless release, or one whose descriptor has no bucket_binding scope, takes none: sent settings are refused. A refused value is 422 MGT_FIELD_INVALID (MGT_FIELD_NOT_INTEGER for a non-integer), never echoed. output (S3.5 (b)) names the binding's derived-output grant: destination_grant is a DestinationGrant ID, either its canonical gt_ text form (as nv-stxctl grant create prints it) or its 16 bytes as 32 lower-case hex digits, not all zero, that must be a live grant of the bucket's namespace covering this bucket and release; an absent grant or another namespace's is 404 ERR_CONCEALED_NOT_FOUND, a revoked or expired grant, one for another bucket or release, or one tied to a binding is 422 MGT_FIELD_INVALID; absent output means no derived output, and output.prefix is not built. No selectors, limits or replay policy: an unknown member is refused 422 MGT_FIELD_INVALID",
         "required": ["installation_id", "release_digest", "subscriptions"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -2790,7 +2790,7 @@
             "additionalProperties": false,
             "required": ["destination_grant"],
             "properties": {
-              "destination_grant": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+              "destination_grant": { "type": "string", "pattern": "^(gt_[0-9a-hjkmnp-tv-z]{26}|[0-9a-f]{32})$" }
             }
           },
           "release_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -3523,6 +3523,98 @@
             }
           },
           "corrections_truncated": { "type": "boolean", "description": "(S4.20 P2-5) Present (true) only when an interval this page enters holds more corrections than a page answers" }
+        }
+      },
+      "BillingInvoiceDraft": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
+        "required": ["namespace_id", "period_start_ms", "period_end_ms"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "period_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "period_end_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" }
+        }
+      },
+      "BillingInvoiceFinalize": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize (S4.20 P3; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its revision come from the path and If-Match. Any field is 400",
+        "properties": {}
+      },
+      "BillingInvoiceView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned",
+        "required": ["invoice_id", "tenant_id", "namespace_id", "state", "revision", "period_start_ms", "period_end_ms", "currency", "engine", "rate_versions", "lines", "subtotal", "adjustments_total", "total", "draft_inputs_digest", "labels"],
+        "properties": {
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["draft", "finalized", "discarded"] },
+          "revision": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "period_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "period_end_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "engine": { "type": "string", "maxLength": 64 },
+          "rate_versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["rate_plan_version_id", "state", "digest"],
+              "properties": {
+                "rate_plan_version_id": { "type": "string", "maxLength": 64 },
+                "state": { "type": "string", "enum": ["draft", "active", "retired"] },
+                "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              }
+            }
+          },
+          "lines": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "amount"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["usage", "recurring", "correction", "adjustment", "estimate", "true_up"] },
+                "meter": { "type": "string", "maxLength": 64 },
+                "meter_version": { "type": "integer", "minimum": 0 },
+                "segment_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+                "segment_end_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+                "tier_index": { "type": "integer", "minimum": 0 },
+                "quantity_base_units": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,38})$" },
+                "unit_price": { "type": "string", "maxLength": 64 },
+                "amount": { "type": "string", "maxLength": 64 }
+              }
+            }
+          },
+          "subtotal": { "type": "string", "maxLength": 64 },
+          "adjustments_total": { "type": "string", "maxLength": 64 },
+          "total": { "type": "string", "maxLength": 64 },
+          "draft_inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "labels": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["development_clock", "development_interval"],
+            "properties": {
+              "development_clock": { "type": "boolean" },
+              "development_interval": { "type": "boolean" }
+            }
+          },
+          "finalization": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["number", "seq", "finalized_at_ms", "time_quality", "inputs_digest"],
+            "properties": {
+              "number": { "type": "string", "maxLength": 64 },
+              "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "finalized_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+              "time_quality": { "type": "string", "enum": ["qualified", "unqualified", "test_clock"] },
+              "inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
         }
       },
       "RacksSnapshot": {
