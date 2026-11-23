@@ -177,12 +177,12 @@ impl HelperPort for StubHelper {
     }
 }
 
-/// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
 thread_local! {
     /// Whether the stub passwd file holds the role's unit account (q192 G3): true unless a test clears it.
     static ACCOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
 struct StubUnits(Mutex<Option<bool>>);
 impl crate::mgmt::kms_launch::UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
