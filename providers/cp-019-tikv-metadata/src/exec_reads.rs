@@ -220,7 +220,13 @@ pub async fn read_job_facts<S: PolicyStateStore, G: GuardStandIns>(
         ));
     }
     let product = job_product(
-        &mut snap, stand_ins, providers, scope, &facts, bucket, key, invoker,
+        &mut snap,
+        stand_ins,
+        providers,
+        scope,
+        &facts,
+        (bucket, key, "s3:PutObject"),
+        invoker,
     )
     .await?;
     let (facts, folders) =
@@ -228,18 +234,80 @@ pub async fn read_job_facts<S: PolicyStateStore, G: GuardStandIns>(
     Ok((facts, folders, product))
 }
 
-/// [`read_job_facts`]'s product layer, in its snapshot. Fail closed: anything but the evaluator's allow is a deny.
-#[allow(clippy::too_many_arguments)]
+/// (S4.25 task 2; SEAM-14 §3.16, SEAM-16 §3.15 `MutationProposal::Delete`) [`read_exec_facts`] of `bucket` plus, in the
+/// same snapshot, its invoking principal's `s3:DeleteObjectVersion` on `key`, decided exactly as [`read_job_facts`]
+/// decides `s3:PutObject` (the namespace's selected evaluator through `providers`, the bucket's owner and policy, the
+/// principal's Active membership). No folder layer is read: the answer says whether the bucket's BucketRecord says
+/// `folders_ever` (read from the facts' cache, no round trip), and the caller defers a delete in such a bucket.
+///
+/// # Errors
+/// As [`read_job_facts`].
+pub async fn read_job_delete_facts<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    providers: Option<&super::AuthzProviders>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    target: (&[u8], Option<[u8; 16]>),
+) -> Result<(ExecFacts, bool, JobProduct), MdError> {
+    let (key, principal) = target;
+    let mut snap = store.snapshot().await?;
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    let invoker = principal.and_then(|p| PrincipalId::from_bytes(p).ok());
+    let mut first = vec![bucket_key.clone()];
+    if let Some(p) = invoker {
+        first.push(PrincipalMirrorKey { principal: p }.encode_in(scope)?);
+        first.push(
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bucket),
+                stripe: 0,
+            }
+            .encode_in(scope)?,
+        );
+        first.push(BucketPolicyDocumentKey { bucket }.encode_in(scope)?);
+    }
+    prime_view(
+        &mut snap,
+        scope,
+        first,
+        stand_ins.namespace_authority(scope).is_some(),
+        &[],
+    )
+    .await?;
+    let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
+    if facts.bucket.is_none() {
+        return Ok((facts, false, JobProduct::Denied("product_no_bucket")));
+    }
+    // SEAM-03 INV-MD-34: the folder gate, from the BucketRecord the facts read (primed: no round trip)
+    let folders_ever = read_record::<BucketRecord, _>(&mut snap, bucket_key)
+        .await?
+        .is_some_and(|r| r.folders_ever);
+    let product = job_product(
+        &mut snap,
+        stand_ins,
+        providers,
+        scope,
+        &facts,
+        (bucket, key, "s3:DeleteObjectVersion"),
+        invoker,
+    )
+    .await?;
+    Ok((facts, folders_ever, product))
+}
+
+/// [`read_job_facts`]'s product layer, in its snapshot: `action` on `target`'s key. Fail closed: anything but the
+/// evaluator's allow is a deny.
 async fn job_product<P: PolicySnapshot, G: GuardStandIns>(
     snap: &mut P,
     stand_ins: &G,
     providers: Option<&super::AuthzProviders>,
     scope: &NamespaceScope,
     facts: &ExecFacts,
-    bucket: BucketId,
-    key: &[u8],
+    target: (BucketId, &[u8], &'static str),
     invoker: Option<PrincipalId>,
 ) -> Result<JobProduct, MdError> {
+    let (bucket, key, action) = target;
     use nv_stx_auth::decision::{AuthzTarget, DecisionEffect};
     // per SEAM-14 §3.16: an event whose source version named no principal has no rights to intersect
     let Some(principal) = invoker else {
@@ -280,7 +348,7 @@ async fn job_product<P: PolicySnapshot, G: GuardStandIns>(
             bucket,
             owner: assembled.owner,
             policy,
-            action: "s3:PutObject",
+            action,
             target: AuthzTarget::Object(bucket, object),
         },
     );

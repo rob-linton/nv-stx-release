@@ -596,6 +596,12 @@ impl Flat {
                     f.s(&format!("{p}failpoint"), &x.failpoint);
                     f.b(&format!("{p}node_id"), &x.node_id);
                 }
+                Some(Details::ConEnrollmentKeyConflict(x)) => {
+                    let p = f.m("details.con_enrollment_key_conflict");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_spki_sha256"), &x.key_spki_sha256);
+                    f.b(&format!("{p}source_key"), &x.source_key);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
@@ -649,6 +655,16 @@ impl Flat {
                     f.u(&format!("{p}kind"), u64::from(x.kind));
                     f.b(&format!("{p}sha256"), &x.sha256);
                     f.u(&format!("{p}content_len"), x.content_len);
+                }
+                Some(Details::DepStorageRelaunched(x)) => {
+                    let p = f.m("details.dep_storage_relaunched");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}reason"), u64::from(x.reason));
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}values_sha256"), &x.values_sha256);
                 }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");

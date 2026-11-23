@@ -269,12 +269,26 @@ struct PermitState {
     /// Every attempt waiting for a permit (counters only).
     waiting: usize,
     peak: usize,
+    /// The next local-socket ticket to hand out, and the oldest local-socket ticket not yet served: the local queue is
+    /// `local_served..local_next`, its length `local_waiting`.
+    local_next: u64,
+    local_served: u64,
+    /// The same pair for remote attempts.
+    remote_next: u64,
+    remote_served: u64,
 }
 
 /// The [`HASH_PERMITS`] hash permits (SEAM-14 §3.5.1 "Hash permits"). [`HashPermitPool::process`] is the one pool
 /// every [`LocalAccountAuthenticator::new`] in the process shares (the node realm's and the product realm's logins
 /// alike), so their Argon2id computations together never exceed [`HASH_PERMITS`]; local-socket attempts are served
 /// first across the whole pool.
+///
+/// Within each channel the pool is first come, first served: every attempt draws a ticket on arrival and takes a
+/// permit only when its ticket is the oldest unserved one of its channel (and, for a remote attempt, no local-socket
+/// attempt waits). A freed permit therefore goes to the longest waiter, never to a caller that arrives after it,
+/// such as the releasing thread coming straight back for its next attempt (CT-AUZ-04: without the order two looping
+/// callers kept both permits and two others waited the whole run). An attempt waits behind at most the attempts
+/// queued before it, so its wait is bounded by the queue ahead of it times one computation per permit.
 pub struct HashPermitPool {
     state: Mutex<PermitState>,
     freed: Condvar,
@@ -308,6 +322,10 @@ impl HashPermitPool {
                 local_waiting: 0,
                 waiting: 0,
                 peak: 0,
+                local_next: 0,
+                local_served: 0,
+                remote_next: 0,
+                remote_served: 0,
             }),
             freed: Condvar::new(),
         }
@@ -333,12 +351,18 @@ impl HashPermitPool {
     }
 }
 
-/// Whether an attempt may take a hash permit now. A local-socket attempt (already counted in `local_waiting` while it
-/// waits) takes any free permit; a remote one also waits while any local-socket attempt waits.
-const fn may_take(s: &PermitState, local: bool) -> bool {
+/// Whether the attempt holding `ticket` may take a hash permit now: a permit is free and the ticket is the oldest
+/// unserved one of its channel. A local-socket attempt (already counted in `local_waiting` while it waits) needs
+/// nothing more; a remote one also waits while any local-socket attempt waits.
+const fn may_take(s: &PermitState, local: bool, ticket: u64) -> bool {
     // SEAM-14 INV-AUZ-02: local-socket attempts are served before any queued remote attempt, so a remote flood delays
     // a break-glass login by at most one hash computation (§3.5.1 "Hash permits")
-    s.in_flight < HASH_PERMITS && (local || s.local_waiting == 0)
+    s.in_flight < HASH_PERMITS
+        && if local {
+            ticket == s.local_served
+        } else {
+            s.local_waiting == 0 && ticket == s.remote_served
+        }
 }
 
 struct PermitGuard<'a>(&'a HashPermitPool);
@@ -350,8 +374,10 @@ impl Drop for PermitGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // runs on unwind too, so a holder that panics frees its permit and the next ticket in line is served
         s.in_flight -= 1;
-        // local and remote waiters wait on different conditions, so wake them all to re-check
+        // waiters wait on different conditions (channel, ticket), so wake them all; only the oldest ticket of the
+        // served channel can take the permit
         self.0.freed.notify_all();
     }
 }
@@ -363,11 +389,20 @@ impl HashPermitPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let local = channel == LoginChannel::LocalSocket;
-        if local {
+        // first come, first served within the channel: the ticket is this attempt's place in its queue, and a caller
+        // arriving later (the releasing thread back for its next attempt included) queues behind it
+        let ticket = if local {
             s.local_waiting += 1;
-        }
+            s.local_next += 1;
+            s.local_next - 1
+        } else {
+            s.remote_next += 1;
+            s.remote_next - 1
+        };
         s.waiting += 1;
-        while !may_take(&s, local) {
+        // Nothing in this loop unwinds (the wait's poison is taken over, `may_take` cannot panic), so a queued ticket
+        // is always served: a waiter never leaves its place empty and wedges the queue behind it
+        while !may_take(&s, local, ticket) {
             s = self
                 .freed
                 .wait(s)
@@ -375,12 +410,16 @@ impl HashPermitPool {
         }
         if local {
             s.local_waiting -= 1;
+            s.local_served += 1;
+        } else {
+            s.remote_served += 1;
         }
         s.waiting -= 1;
         s.in_flight += 1;
         s.peak = s.peak.max(s.in_flight);
-        if local && s.local_waiting == 0 && s.in_flight < HASH_PERMITS {
-            // remote waiters held back by this attempt may have gone back to sleep while a permit is still free
+        if s.waiting > 0 && s.in_flight < HASH_PERMITS {
+            // the next ticket in line (or the remote queue this local attempt held back) may have re-checked before
+            // this take and gone back to sleep while a permit is still free
             self.freed.notify_all();
         }
         peak.fetch_max(s.in_flight as u64, Ordering::Relaxed);
@@ -656,21 +695,170 @@ mod tests {
     /// behaviour; this pins the rule itself).
     #[test]
     fn a_waiting_local_attempt_holds_back_remote_ones_never_the_reverse() {
-        let st = |in_flight, local_waiting| PermitState {
+        // every queue's head is ticket 0 (the oldest unserved), and the local queue holds `local_waiting` tickets
+        let st = |in_flight, local_waiting: usize| PermitState {
             in_flight,
             local_waiting,
             waiting: local_waiting,
             peak: in_flight,
+            local_next: local_waiting as u64,
+            local_served: 0,
+            remote_next: 1,
+            remote_served: 0,
         };
         // DENY: a free permit while a local-socket attempt waits is not for a remote attempt
-        assert!(!may_take(&st(1, 1), false));
+        assert!(!may_take(&st(1, 1), false, 0));
         // PRESERVE: it is for the local one; and with no local waiter, remote takes a free permit
-        assert!(may_take(&st(1, 1), true));
-        assert!(may_take(&st(1, 0), false));
-        assert!(may_take(&st(0, 0), false));
+        assert!(may_take(&st(1, 1), true, 0));
+        assert!(may_take(&st(1, 0), false, 0));
+        assert!(may_take(&st(0, 0), false, 0));
         // nobody exceeds the two permits
-        assert!(!may_take(&st(HASH_PERMITS, 0), false));
-        assert!(!may_take(&st(HASH_PERMITS, 1), true));
+        assert!(!may_take(&st(HASH_PERMITS, 0), false, 0));
+        assert!(!may_take(&st(HASH_PERMITS, 1), true, 0));
+        // first come, first served: a free permit is the oldest ticket's, never a later one's, in either channel
+        assert!(!may_take(&st(1, 2), true, 1));
+        assert!(!may_take(&st(1, 0), false, 1));
+    }
+
+    /// Polls `cond` every millisecond for up to 10 s.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < until, "timed out waiting until {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// CT-AUZ-04 (the starvation fix, SEAM-14 §3.5.1 "Hash permits"). DENY: a caller that asks again right after
+    /// releasing its permit (the step that starved two of four callers for 30 s, ~6.5 µs on x86 against ~118 µs for
+    /// a woken waiter) does not take the permit it freed ahead of an older waiter: the waiter is served first.
+    #[test]
+    fn a_caller_back_right_after_its_release_queues_behind_an_older_waiter() {
+        use std::sync::mpsc;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let _held = pool.acquire(&peak, LoginChannel::Remote);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let releaser = {
+            let (pool, peak, order) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let first = pool.acquire(&peak, LoginChannel::Remote);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                drop(first);
+                let _again = pool.acquire(&peak, LoginChannel::Remote);
+                order.lock().unwrap().push("releaser");
+            })
+        };
+        ready_rx.recv().unwrap();
+        let waiter = {
+            let (pool, peak, order) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let _p = pool.acquire(&peak, LoginChannel::Remote);
+                order.lock().unwrap().push("waiter");
+            })
+        };
+        wait_until("the waiter queues", || pool.stats().waiting == 1);
+        go_tx.send(()).unwrap();
+        waiter.join().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["waiter", "releaser"]);
+    }
+
+    /// CT-AUZ-04 (the starvation fix). ALLOW: an uncontended attempt takes a permit at once, and under contention
+    /// from 8 callers the pool still never holds more than [`HASH_PERMITS`], uses both, and serves every attempt.
+    #[test]
+    fn fifo_keeps_the_cap_and_an_uncontended_attempt_takes_a_permit_at_once() {
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        {
+            let _p = pool.acquire(&peak, LoginChannel::Remote);
+            assert_eq!(
+                pool.stats(),
+                HashPoolStats {
+                    in_flight: 1,
+                    waiting: 0,
+                    peak_in_flight: 1
+                }
+            );
+        }
+        let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = Arc::new(AtomicU64::new(0));
+        let callers: Vec<_> = (0..8)
+            .map(|i| {
+                let (pool, peak, now, most, served) = (
+                    Arc::clone(&pool),
+                    Arc::clone(&peak),
+                    Arc::clone(&now),
+                    Arc::clone(&most),
+                    Arc::clone(&served),
+                );
+                std::thread::spawn(move || {
+                    // one caller in four asks over the local socket, so both queues and their order are exercised
+                    let channel = if i % 4 == 0 {
+                        LoginChannel::LocalSocket
+                    } else {
+                        LoginChannel::Remote
+                    };
+                    for _ in 0..100 {
+                        let _p = pool.acquire(&peak, channel);
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        served.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for c in callers {
+            c.join().unwrap();
+        }
+        assert_eq!(served.load(Ordering::SeqCst), 800);
+        assert_eq!(most.load(Ordering::SeqCst), HASH_PERMITS);
+        assert_eq!(
+            pool.stats(),
+            HashPoolStats {
+                in_flight: 0,
+                waiting: 0,
+                peak_in_flight: HASH_PERMITS as u64
+            }
+        );
+    }
+
+    /// A holder that panics frees its permit on unwind, and the next ticket in line is served (the queue does not
+    /// wedge behind it).
+    #[test]
+    fn a_holder_that_panics_frees_its_permit_to_the_next_in_line() {
+        use std::sync::mpsc;
+        let pool = Arc::new(HashPermitPool::new());
+        let peak = Arc::new(AtomicU64::new(0));
+        let _held = pool.acquire(&peak, LoginChannel::Remote);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let holder = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || {
+                let _p = pool.acquire(&peak, LoginChannel::Remote);
+                ready_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                panic!("holder panics while holding a hash permit");
+            })
+        };
+        ready_rx.recv().unwrap();
+        let waiter = {
+            let (pool, peak) = (Arc::clone(&pool), Arc::clone(&peak));
+            std::thread::spawn(move || drop(pool.acquire(&peak, LoginChannel::Remote)))
+        };
+        wait_until("the waiter queues", || pool.stats().waiting == 1);
+        go_tx.send(()).unwrap();
+        assert!(holder.join().is_err());
+        waiter.join().unwrap();
+        assert_eq!(pool.stats().in_flight, 1);
+        assert_eq!(pool.stats().waiting, 0);
     }
 
     /// S1.18 (nv-stx7's ruling: the product realm's normaliser is the node realm's): `canonical_login` and

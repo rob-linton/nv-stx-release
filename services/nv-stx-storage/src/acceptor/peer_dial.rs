@@ -101,6 +101,10 @@ fn admission_wire(code: u32) -> bool {
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
+// S4.32 S2f r2 (5): a test-only frame-level driver over a dialled session (PeerConn itself is unchanged)
+#[cfg(test)]
+pub(crate) mod open_stream;
+
 /// The `storage.rpc` addresses of the cluster's storage nodes, from the bed source or catalog (never a peer's claim),
 /// and the configuration generation that gave them (each row's E-08 grant is enabled by it).
 #[derive(Clone, Debug)]

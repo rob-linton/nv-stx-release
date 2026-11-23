@@ -31,8 +31,10 @@ use nv_stx_types::id::{
 
 use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
 
+use super::super::peer_stage_tests::Owners;
 use super::super::{CAP, publish_request_default, put_req, real_pool_on};
 use super::*;
+use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 use crate::exec::audit_sealer::run_tests::Mem;
 use crate::exec::ec::{cluster_pieces, cluster_plan};
 use crate::exec::peer_client::ec::{PeerEcStager, PieceMint, PiecePlan, PieceScope};
@@ -44,6 +46,8 @@ struct Node {
     pools: Vec<(DriveId, [u8; 16])>,
     _roots: Vec<Root>,
     set: Arc<DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>,
+    /// The node's RecordOwner `0x2B` rows, which its fetch target checks a record's object generation against.
+    owners: Arc<Owners>,
     target: PeerTarget<PoolsStageHost>,
 }
 
@@ -78,16 +82,22 @@ fn storage_node(tag: &str, n: [u8; 16], count: u8) -> Node {
     for (p, a) in &pools {
         set.bind_allocation(*a, *p).unwrap();
     }
+    // S4.32 S2f's holder side (merged in under S4f): the node serves a FetchSource of its own records through its drive
+    // set, checking each record's object generation against its RecordOwner rows (filled by the test that publishes)
+    let owners = Arc::new(Owners::default());
     let host = PoolsStageHost {
         pools: pool_data(&pools),
         drives: Arc::clone(&set) as Arc<dyn DynDriveIo>,
         placement: PlacementGeneration::new(1).unwrap(),
+        reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
+        owners: Some(Arc::clone(&owners) as Arc<dyn RecordOwners>),
     };
     Node {
         node: n,
         pools,
         _roots: roots,
         set,
+        owners,
         target: PeerTarget::new(node(n), instance(), DEVICE, admission_of(n), host),
     }
 }

@@ -1,0 +1,80 @@
+# S3.11 (WP-D2-11 task 5), guard-detection variant `stale-mode-epoch` of the agent-loop set. It runs LAST (WP-D2-12
+# step 12a; ../dev2-agent-loop/variants.toml): development disable makes the unsigned installations ineligible and
+# detaches the disposable dataset, so nothing of the set runs after it except the restoration check.
+#
+# What it shows: a development session is fenced by the card's development epoch. After the operator's out-of-band
+# `sudo nv-stxctl development disable` then `enable` on the card (a new DevelopmentEpoch), the console invalidates every
+# active session that pinned the old epoch on the card's next accepted HELLO (services/nv-stx-console/src/api/dev.rs
+# `fence`, module doc "Epoch fencing"). The old session then takes no new work and reaches the card no more: every
+# write and card relay needs a live, active session, and an invalidated one answers the concealed
+# ERR_CONCEALED_NOT_FOUND (kind not_found, HTTP 404; dev.rs `live`, `submit_run`, `card_read`). A new session started
+# in the new epoch does the same requests.
+#
+# NEEDS, in this order: {old_ds} active and pinned to {card} before the cycle; the disable/enable cycle (operator go,
+# Q6); the card's channel back up; a new session {new_ds} on {card}, started in the new epoch (`/nv-dev-setup`), with
+# `runs` permitted. Then this run. Then the restoration check: redeploy CP-007/CP-008 in the new epoch
+# (`/nv-dev-deploy`), rebind, and rerun ext/dev2-agent-loop to Pass with the original seed.
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <console ca.pem> --mgmt <https://console[:port]>,<0600 token>
+#      --var old_ds=<ds_...> --var new_ds=<ds_...> --var card=<node id> --probes <probes.toml> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "dev2-agent-loop-stale-mode-epoch"
+seed    = 20261123
+purpose = "After a development disable/enable cycle the session pinned at the old epoch is invalidated and refused (concealed not_found) the run submit and card read a session started in the new epoch is granted."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+# 1. The old session was fenced by the new epoch's HELLO.
+[[step]]
+id     = "old-session-invalidated"
+op     = "mgmt"
+method = "GET"
+path   = "/dev/v1/sessions/{old_ds}"
+expect = { status = 200, json = { "/state" = "invalidated" } }
+
+# 2. ALLOW: the new session, pinned in the new epoch, submits a run on the card.
+[[step]]
+id     = "run-new-session"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{new_ds}/runs"
+body   = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{card}"], heartbeat = { source = "driver" } }
+expect = { status = 201, json = { "/state" = "requested" } }
+save   = { new_run = "/seq" }
+
+# 3. DENY: the same submit under the fenced session.
+[[step]]
+id       = "run-old-session"
+op       = "mgmt"
+method   = "POST"
+path     = "/dev/v1/sessions/{old_ds}/runs"
+body     = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{card}"], heartbeat = { source = "driver" } }
+expect   = { status = 404 }
+negative = { paired_positive = "run-new-session", pairing = "expired-or-revoked-vs-valid", guard = "not_found", falsified_by = "known-invalid" }
+
+# 4. ALLOW: the new session reads the card's development capabilities over the channel at its pinned epoch.
+[[step]]
+id     = "card-read-new-session"
+op     = "mgmt"
+method = "GET"
+path   = "/dev/v1/sessions/{new_ds}/cards/{card}/capabilities"
+expect = { status = 200 }
+
+# 5. DENY: the fenced session's card read never reaches the card.
+[[step]]
+id       = "card-read-old-session"
+op       = "mgmt"
+method   = "GET"
+path     = "/dev/v1/sessions/{old_ds}/cards/{card}/capabilities"
+expect   = { status = 404 }
+negative = { paired_positive = "card-read-new-session", pairing = "expired-or-revoked-vs-valid", guard = "not_found", falsified_by = "known-invalid" }
+
+# 6. Clean up: cancel the run step 2 recorded.
+[[step]]
+id     = "cancel-new-run"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{new_ds}/runs/{new_run}/cancel"
+expect = { status = 200, json = { "/state" = "cancelled" } }

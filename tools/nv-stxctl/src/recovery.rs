@@ -1099,7 +1099,8 @@ fn providers_install(
             return EXIT_USAGE;
         }
     };
-    let Some(body) = remote::install_body(a.artifact, a.instance, a.expected_generation) else {
+    let Some(body) = remote::install_body(a.artifact, Some(a.instance), a.expected_generation)
+    else {
         return EXIT_INTERNAL;
     };
     let key = match a.key.map(str::to_owned).map_or_else(idempotency_key, Ok) {

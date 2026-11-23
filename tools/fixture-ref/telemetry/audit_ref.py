@@ -643,6 +643,16 @@ def validate_member(name, m):
         need(m.get("kind", 0) in (1, 2), "details.kind")
         need(len(m.get("sha256", b"")) == 32, "details.sha256")
         need(1 <= m.get("content_len", 0) <= 65536, "details.content_len")
+    elif name == "dep_storage_relaunched":
+        # CP-001 / S4.23 T2 (b) P2: the reason (1 config_applied, 2 launch_failing), the effective generations (to never
+        # below from; equal for 2) and the new storage values' 32-byte digest, empty when not read back and always for
+        # 2; never a value
+        common_ok(m.get("common"))
+        failing = m.get("reason", 0) == 2
+        need(m.get("reason", 0) in (1, 2), "details.reason")
+        fg, tg = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(tg == fg if failing else tg >= fg, "details.to_generation")
+        need(len(m.get("values_sha256", b"")) in ((0,) if failing else (0, 32)), "details.values_sha256")
     elif name == "dev_os_action_reconciled":
         # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
         common_ok(m.get("common"))
@@ -1376,6 +1386,11 @@ def validate_member(name, m):
         need(m.get("seq", 0) >= 1, "details.seq")
         need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
         need(id16(m.get("node_id", b"")), "details.node_id")
+    elif name == "con_enrollment_key_conflict":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        need(len(m.get("key_spki_sha256", b"")) == 32, "details.key_spki_sha256")
+        s = m.get("source_key", b"")
+        need((len(s), s[:1]) in ((5, b"\x04"), (9, b"\x06")), "details.source_key")
     elif name == "con_store_recovered":
         p, c = m.get("poisoned_boot_id", b""), m.get("current_boot_id", b"")
         need(id16(p), "details.poisoned_boot_id")
@@ -1738,6 +1753,10 @@ AGENT_UPGRADE_SETTLE = 160
 # system.config.webhook_files.put from the XO number register, 23 Nov 2026
 K_WEBHOOK_FILE_INSTALLED = 0x000A000E
 SYSTEM_CONFIG_WEBHOOK_FILES_PUT = 162
+# CP-001 / S4.23 T2 (b) P2: the agent relaunches storage after an applied configuration changed its values; kind
+# 0x000A000F and action 163 = agent.storage.relaunch (not a route-registry row) from the XO number register, 23 Nov 2026
+K_STORAGE_RELAUNCHED = 0x000A000F
+AGENT_STORAGE_RELAUNCH = 163
 TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
@@ -1795,6 +1814,7 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+K_ENROLLMENT_KEY_CONFLICT = 0x000B0024  # S5.16: con.enrollment.key_conflict (nv-stx3's grant, 23 November 2026)
 # S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
 K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
@@ -3220,6 +3240,24 @@ def goldens():
     ev.update(event_id=eid(191), occurred_unix_ns=T0 + 191)
     ev["details"]["dep_storage_webhook_file_installed"].update(kind=2, content_len=1234)
     g["dep-storage-webhook-file-installed-anchor"] = ev
+    # CP-001 / S4.23 T2 (b) P2: the agent itself (the system agent, no request) relaunched storage after an applied
+    # document changed its values: effective generation 3 to 4 and the new values' digest; then (reason 2, q134
+    # self-recovery) the one record of a launch that keeps failing: outcome failed with the DEP code, generation 4 as
+    # both, no digest
+    ev = base(200, K_STORAGE_RELAUNCHED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=AGENT_STORAGE_RELAUNCH,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "storage_launch"})
+    ev["details"] = {"dep_storage_relaunched": {
+        "common": common("agent.storage.relaunch"), "reason": 1, "from_generation": 3, "to_generation": 4,
+        "values_sha256": bytes(range(0x40, 0x60))}}
+    g["kind-dep-storage-relaunched"] = ev
+    ev = _copy(g["kind-dep-storage-relaunched"])
+    ev.update(event_id=eid(201), occurred_unix_ns=T0 + 201,
+              outcome={"failed": {"error_code": "DEP_HELPER_REFUSED"}})
+    ev["details"]["dep_storage_relaunched"].update(reason=2, from_generation=4)
+    ev["details"]["dep_storage_relaunched"].pop("values_sha256")
+    g["dep-storage-relaunched-failing"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -3426,6 +3464,19 @@ def goldens():
                   details={"con_dev_session_fault": {"session_id": DEV_SESSION, "op": op, "seq": 3,
                                                      "failpoint": "mgt.journal.after_persist_before_reply",
                                                      "node_id": NODE}})
+        g[name] = ev
+    # S5.16: a pre-authentication create refused because its (node, source) already holds 3 pending requests under
+    # other keys (SEAM-23 §3.4.6; nv-stx3's grant, 23 November 2026): anonymous, the card as target, denied
+    # CON_ENROLLMENT_BUDGET_EXHAUSTED; the source an IPv4 address, then an IPv6 /64
+    for n, name, source_key in (
+            (198, "kind-con-enrollment-key-conflict", SOURCE_V4),
+            (199, "con-enrollment-key-conflict-v6", bytes([6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7]))):
+        ev = base(n, K_ENROLLMENT_KEY_CONFLICT)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}},
+                  action=DEVICE_AUTHORIZATIONS_CREATE, request_id=REQ, claim_class=3, target=dict(device),
+                  outcome={"denied": {"reason": "CON_ENROLLMENT_BUDGET_EXHAUSTED"}},
+                  details={"con_enrollment_key_conflict": {"node_id": NODE, "key_spki_sha256": FINGERPRINT_OTHER,
+                                                           "source_key": source_key}})
         g[name] = ev
     # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
     # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
@@ -3967,6 +4018,23 @@ def refusals(g):
            lambda e: e["details"][wm].pop("content_len"))
     mutate("refuse-webhook-file-len-65537", wh, "Invalid(details.content_len)",
            lambda e: e["details"][wm].update(content_len=65537))
+    # CP-001 / S4.23 T2 (b) P2: the relaunch's reason, generations and digest length
+    rl, rm = "kind-dep-storage-relaunched", "dep_storage_relaunched"
+    mutate("refuse-storage-relaunched-no-common", rl, "Missing(details.common)",
+           lambda e: e["details"][rm].pop("common"))
+    mutate("refuse-storage-relaunched-reason-0", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].pop("reason"))
+    mutate("refuse-storage-relaunched-reason-3", rl, "Invalid(details.reason)",
+           lambda e: e["details"][rm].update(reason=3))
+    mutate("refuse-storage-relaunched-generation-back", rl, "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(from_generation=5))
+    mutate("refuse-storage-relaunched-sha-31", rl, "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(31)))
+    # a failing launch (reason 2) installed nothing: one generation, no digest
+    mutate("refuse-storage-relaunched-failing-moved", "dep-storage-relaunched-failing", "Invalid(details.to_generation)",
+           lambda e: e["details"][rm].update(to_generation=5))
+    mutate("refuse-storage-relaunched-failing-sha", "dep-storage-relaunched-failing", "Invalid(details.values_sha256)",
+           lambda e: e["details"][rm].update(values_sha256=bytes(32)))
     # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
     irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
     mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
@@ -4169,6 +4237,20 @@ def refusals(g):
             ("fault-failpoint-long", "kind-con-dev-session-fault-arm", "con_dev_session_fault", "failpoint",
              "a" * 64 + "." + "b" * 62 + ".c"),
             ("fault-node-zero", "kind-con-dev-session-fault-disarm", "con_dev_session_fault", "node_id",
+             bytes(16)),
+            ("key-conflict-spki-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b"\x01" * 31),
+            ("key-conflict-spki-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "key_spki_sha256", b""),
+            ("key-conflict-source-short", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 192, 0, 2])),
+            ("key-conflict-source-v4-tag-on-v6-length", "con-enrollment-key-conflict-v6", "con_enrollment_key_conflict",
+             "source_key", bytes([4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 7])),
+            ("key-conflict-source-v6-tag-on-v4-length", "kind-con-enrollment-key-conflict",
+             "con_enrollment_key_conflict", "source_key", bytes([6, 192, 0, 2, 7])),
+            ("key-conflict-source-none", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict",
+             "source_key", b""),
+            ("key-conflict-node-zero", "kind-con-enrollment-key-conflict", "con_enrollment_key_conflict", "node_id",
              bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))

@@ -37,13 +37,17 @@ use nv_stx_rpc::proto::response_envelope::Body as Resp;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::AdmissionRef;
 use nv_stx_types::generation::{AdmissionGeneration, InstanceGeneration, PlacementGeneration};
-use nv_stx_types::id::{AllocationId, CommitId, NodeId, RecordId, SecurityDomainId};
+use nv_stx_types::id::{
+    AllocationId, CommitId, InternalGenerationId, NodeId, RecordId, SecurityDomainId,
+};
+use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
 use super::super::{PoolData, PoolsStageHost};
 use super::{Root, SegIds, allocation, real_pool, walk};
 use crate::drives::{DriveConfig, DriveSet};
 use crate::exec::audit_sealer::run_tests::{ctx, tid, write_ctx};
+use crate::exec::peer_stage::fetch::{OwnerFuture, RecordOwners, StoredReader};
 use crate::exec::peer_stage::{PeerSession, PeerTarget};
 
 /// The target node: the node every real test pool's store names (`open_store`).
@@ -281,6 +285,52 @@ struct Bed {
     pool: DriveId,
     set: Arc<DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>,
     target: PeerTarget<PoolsStageHost>,
+    /// S2f: the bed's RecordOwner rows.
+    owners: Arc<Owners>,
+}
+
+/// S2f: the bed's RecordOwner `0x2B` rows, (namespace, record) → the `InternalGenerationId` it was written under, as
+/// CP-019's point read answers them (a record with no row answers `None`).
+#[derive(Default)]
+pub(in crate::exec::serve::drive_tests) struct Owners(std::sync::Mutex<Vec<OwnerRow>>);
+
+/// One RecordOwner row of the bed: namespace, record, the generation it was written under.
+type OwnerRow = ([u8; 16], [u8; 16], InternalGenerationId);
+
+impl Owners {
+    pub(in crate::exec::serve::drive_tests) fn insert(
+        &self,
+        scope: &NamespaceScope,
+        record: RecordId,
+        g: InternalGenerationId,
+    ) {
+        let mut m = self.0.lock().unwrap();
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        m.retain(|(n, id, _)| (*n, *id) != (ns, r));
+        m.push((ns, r, g));
+    }
+
+    fn remove(&self, scope: &NamespaceScope, record: RecordId) {
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(n, id, _)| (*n, *id) != (ns, r));
+    }
+}
+
+impl RecordOwners for Owners {
+    fn written_under<'a>(&'a self, scope: &'a NamespaceScope, record: RecordId) -> OwnerFuture<'a> {
+        let (ns, r) = (*scope.namespace.as_bytes(), *record.as_bytes());
+        let g = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, id, _)| (*n, *id) == (ns, r))
+            .map(|(_, _, g)| *g);
+        Box::pin(async move { Ok(g) })
+    }
 }
 
 fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn DynDriveIo>>) -> Bed {
@@ -288,6 +338,7 @@ fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn Dyn
     let (root, store) = real_pool(&format!("s432s2-{tag}"), pool, ALLOC, &ids);
     let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
     let drives = drives.unwrap_or_else(|| Arc::clone(&set) as Arc<dyn DynDriveIo>);
+    let owners = Arc::new(Owners::default());
     let host = PoolsStageHost {
         pools: vec![PoolData {
             id: pool,
@@ -296,12 +347,15 @@ fn bed_with(tag: &str, pool: DriveId, placement: u64, drives: Option<Arc<dyn Dyn
         }],
         drives,
         placement: pg(placement),
+        reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
+        owners: Some(Arc::clone(&owners) as Arc<dyn RecordOwners>),
     };
     Bed {
         root,
         pool,
         set,
         target: PeerTarget::new(node(NODE), instance(), DEVICE, admission(), host),
+        owners,
     }
 }
 
@@ -688,12 +742,15 @@ fn faulty_bed(tag: &str, pool: DriveId, foreign_node: bool) -> Bed {
         }],
         drives,
         placement: pg(1),
+        reader: None,
+        owners: None,
     };
     Bed {
         root,
         pool,
         set,
         target: PeerTarget::new(node(NODE), instance(), DEVICE, admission(), host),
+        owners: Arc::new(Owners::default()),
     }
 }
 
@@ -898,3 +955,11 @@ fn s432_s2_deny_the_issuers_refusal_rules() {
 
 // S4.32 S2b: the windowed stage through the real session machines
 mod window_tests;
+
+// S4.32 S2f: the holder's FetchSource through the real session machines (test-only: its fixture writes records)
+#[cfg(test)]
+mod fetch_tests;
+
+// S4.32 S2f round 2 (5): this bed behind the real acceptor (`acceptor::product_tests::storage_peer_tests`)
+#[cfg(test)]
+pub(crate) mod acceptor_kit;
