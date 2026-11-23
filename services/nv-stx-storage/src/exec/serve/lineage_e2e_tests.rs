@@ -420,8 +420,8 @@ fn second_bucket_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
     ]
 }
 
-/// A grant `grant` that `derived`'s owner issued for `derived` and the release, naming [`SECOND_BINDING`], in `state`
-/// at `generation`, expiring at `expires_at_ms` (0: never), as an encoded logical row.
+/// A grant `grant` that `derived`'s owner issued for `derived` and the release, claimed at bind by [`SECOND_BINDING`],
+/// in `state` at `generation`, expiring at `expires_at_ms` (0: never), as an encoded logical row.
 fn second_grant_row(
     grant: [u8; 16],
     state: GrantState,
@@ -623,7 +623,9 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         revoked_ms: 0,
     };
     put(k.clone(), encode_owned(&s, &k, &grant).unwrap());
-    // CT-AUZ-34: the second bucket and its three grants (each the binding's), all live when seeded
+    // CT-AUZ-34: the second bucket and its three grants, all live and each in the state CP-019's claim at bind writes
+    // (issued at generation 1, claimed by the binding: its ID, binding generation 1, generation 2; the claim itself is
+    // CP-019's `ct_auz_34_*` bind tests)
     for (k, v) in second_bucket_rows() {
         put(k, v);
     }
@@ -632,7 +634,7 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         (GRANT_EXPIRING, 4_102_444_800_000),
         (GRANT_LIVE, 0),
     ] {
-        let (k, v) = second_grant_row(grant, GrantState::Active, 1, expires);
+        let (k, v) = second_grant_row(grant, GrantState::Active, 2, expires);
         put(k, v);
     }
     for (job, idem) in core::iter::once((JOB, [0x1D; 32]))
@@ -1365,8 +1367,8 @@ async fn second_bucket_halves(
     };
     let mut report = Vec::new();
 
-    // DENY: revoked between the sink's first read and the publication transaction
-    let (k, v) = second_grant_row(GRANT_REVOKED, GrantState::Revoked, 2, 0);
+    // DENY: the claimed grant revoked between the sink's first read and the publication transaction
+    let (k, v) = second_grant_row(GRANT_REVOKED, GrantState::Revoked, 3, 0);
     let placed = vec![(meta.authority().placement().store_key(k), v)];
     let failed = Arc::new(Mutex::new(None));
     let ran = Arc::new(AtomicUsize::new(0));

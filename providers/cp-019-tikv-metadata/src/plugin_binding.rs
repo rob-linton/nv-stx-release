@@ -22,9 +22,11 @@
 //!   with a lock under the scope's own namespace: absent, unreadable or another namespace's is
 //!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another release, without `nvstx:derived.create` or (for the
 //!   binding's own bucket) tied to a binding is `MGT_FIELD_INVALID`. (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's
-//!   ruling) A grant for ANOTHER bucket of the same namespace, which that bucket's owner issued, is accepted when it is
-//!   live for this release and names exactly this binding; one naming no binding or another binding is
-//!   `MGT_FIELD_INVALID`. The binding stores it as field 17 (`md.binding-output` in its header).
+//!   claim-at-bind ruling) A grant for ANOTHER bucket of the same namespace, which that bucket's owner issued, live for
+//!   this release: when it names no binding, this transaction claims it on the locked row (this binding's ID written
+//!   into its binding field; first claim wins, never released); when it names this binding it is already held; any
+//!   other case (taken by another binding, not live, another release) is the concealed `ERR_CONCEALED_NOT_FOUND`. The
+//!   binding stores it as field 17 (`md.binding-output` in its header).
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
 //!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
@@ -122,7 +124,8 @@ pub struct BindingCreate {
     pub schema_digest: [u8; 32],
     /// (S3.5 (b)) The binding's output grant (field 17 `output.destination_grant`), or `None`: no derived output. It
     /// must name a live DestinationGrant `0x44` of the scope's namespace covering this release and either this bucket
-    /// (naming no binding) or (CT-AUZ-34) another bucket of the namespace (naming exactly [`Self::binding`]).
+    /// (naming no binding) or (CT-AUZ-34) another bucket of the namespace, unclaimed (the create claims it for
+    /// [`Self::binding`]) or already this binding's.
     pub output: Option<DestinationGrantId>,
 }
 
@@ -197,12 +200,17 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
 /// - **The binding's own bucket.** The grant must cover an output of `release` into `bucket` at `now_ms` (live,
 ///   unexpired, this bucket and release, `nvstx:derived.create`; SEAM-14 §3.16) and name no binding (a grant tied to
 ///   a binding is that binding's, and the created binding's ID is fresh).
-/// - **(CT-AUZ-34, operator Q11) another bucket of the namespace.** A grant its own bucket's authority issued (SEAM-07
-///   56 is that bucket owner's alone) for another bucket than `bucket`: it must cover an output of `release` into that
-///   bucket at `now_ms` and name exactly this `binding` (SEAM-16 owner nv-stx6's ruling: a second bucket's grant is
-///   bound to the one binding allowed to write there).
+/// - **(CT-AUZ-34, operator Q11) another bucket of the namespace: claim at bind** (SEAM-16 owner nv-stx6's ruling,
+///   with the XO's conditions). A grant its own bucket's authority issued for another bucket than `bucket` must be
+///   [`claimable`] by this binding; then, when it names no binding yet, this transaction CLAIMS it on the locked row:
+///   this binding's ID is written into the grant's existing binding field (generation + 1, compare-and-set at the
+///   revision read, so a concurrent claim or revoke conflicts and the first claim wins). The claim is never released:
+///   no disable, delete or other binding operation writes the grant again. Every refusal of a second bucket's grant
+///   (not live, another release, already another binding's) answers exactly as an absent grant does,
+///   `ERR_CONCEALED_NOT_FOUND`: no oracle for "exists" or "taken".
 ///
-/// Any other refusal is `MGT_FIELD_INVALID`.
+/// The caller runs this after the owner check (the binding-create authorization on `bucket`), in the same transaction.
+/// Any other refusal of the binding's own bucket's grant is `MGT_FIELD_INVALID`.
 async fn output_grant<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: nv_stx_types::id::BucketId,
@@ -212,8 +220,9 @@ async fn output_grant<T: GuardedTxn + Send>(
     now_unix_ms: i64,
 ) -> Result<(), MdError> {
     let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    let key = DestinationGrantKey { grant };
     let Some(row) = txn
-        .get_for_update::<DestinationGrant>(&DestinationGrantKey { grant })
+        .get_for_update::<DestinationGrant>(&key)
         .await
         .map_err(fault)?
     else {
@@ -221,33 +230,83 @@ async fn output_grant<T: GuardedTxn + Send>(
         return Err(concealed());
     };
     let now_ms = u64::try_from(now_unix_ms).unwrap_or(0);
-    let own = row.record.bucket.as_slice() == bucket.as_bytes();
-    // SEAM-14 INV-AUZ-36: the bucket the output goes to is the grant's own (its authority issued it for that bucket of
-    // this namespace); the binding's own bucket keeps S3.5 (b)'s rule unchanged
-    let target: [u8; 16] = if own {
-        *bucket.as_bytes()
-    } else {
-        // `check` refused every grant whose bucket is not a 16-byte ID before this read answered it
-        row.record
-            .bucket
-            .as_slice()
-            .try_into()
-            .map_err(|_| malformed("grant bucket is not a 16-byte id"))?
-    };
-    if let Err(why) = row.record.covers(&target, release, now_ms) {
-        tracing::info!(why = ?why, own_bucket = own, "binding create refused: the output grant does not cover this binding");
-        return Err(prerequisite());
+    if row.record.bucket.as_slice() == bucket.as_bytes() {
+        // the binding's own bucket: S3.5 (b)'s rule, unchanged
+        if let Err(why) = row.record.covers(bucket.as_bytes(), release, now_ms) {
+            tracing::info!(why = ?why, "binding create refused: the output grant does not cover this binding");
+            return Err(prerequisite());
+        }
+        if !row.record.binding_id.is_empty() {
+            tracing::info!("binding create refused: the output grant is tied to another binding");
+            return Err(prerequisite());
+        }
+        return Ok(());
     }
-    if own && !row.record.binding_id.is_empty() {
-        tracing::info!("binding create refused: the output grant is tied to another binding");
-        return Err(prerequisite());
+    // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant: claimable by this binding, else the concealed refusal
+    if let Err(why) = claimable(&row.record, bucket, binding, release, now_ms) {
+        tracing::info!(why = ?why, "binding create refused: a second bucket's output grant is not claimable");
+        return Err(concealed());
     }
-    // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant names this binding, or the binding may not write there
-    if !own && row.record.binding_id.as_slice() != binding.as_bytes() {
-        tracing::info!(
-            "binding create refused: another bucket's output grant does not name this binding"
-        );
-        return Err(prerequisite());
+    if row.record.binding_id.is_empty() {
+        // SEAM-03 INV-MD-16: the claim, by compare-and-set on the locked row at the revision read (CP-019's gate admits
+        // exactly this transition under BindingAdmin, `ScopeGate::claims`)
+        let mut claimed = row.record.clone();
+        claimed.binding_id = binding.as_bytes().to_vec();
+        claimed.binding_generation = 1;
+        claimed.generation = claimed
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| malformed("the grant generation is exhausted"))?;
+        nv_stx_metadata::records::publication::Body::check(&claimed)?;
+        txn.put_if_revision(&key, &claimed, Some(row.revision))?;
+        tracing::info!("binding create: a second bucket's output grant is claimed by this binding");
+    }
+    Ok(())
+}
+
+/// (CT-AUZ-34) Why a binding may not claim a second bucket's grant: logged only, never answered (every one is the
+/// concealed refusal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotClaimable {
+    /// The grant names the binding's own bucket (that is S3.5 (b)'s rule, never a claim).
+    OwnBucket,
+    /// Not live, another release, or no `nvstx:derived.create` ([`DestinationGrant::covers`] on its own bucket).
+    NotCovering(nv_stx_metadata::records::destination_grant::GrantDenied),
+    /// Already claimed by another binding: first claim wins.
+    Taken,
+}
+
+/// (CT-AUZ-34, the SEAM-16 owner's claim-at-bind ruling and the XO's conditions) Whether `binding`, being created in
+/// `binding_bucket` for `release`, may claim (or already holds) the second bucket's `grant` at `now_ms`. The grantee
+/// scope, in order:
+/// - **Same namespace:** the grant was read under the binding scope's own namespace; another namespace's is never read.
+/// - **Issued by the target bucket's authority:** SEAM-07 56 writes a grant only for its kernel-minted context's bucket,
+///   the bucket owner's alone (SEAM-14 §3.16 as built); the grant's bucket is that target.
+/// - **Not the binding's own bucket** (the source bucket). The XO's source-bucket rule (`grant.source_bucket ==
+///   binding_bucket`, a later record field) slots in here.
+/// - **Live and the binding's release**, with `nvstx:derived.create` (`covers` on the grant's own bucket). The record
+///   carries no grantee principal or role (destination-grant.v1), so no such check applies yet.
+/// - **First claim wins:** a grant naming another binding is taken.
+fn claimable(
+    grant: &DestinationGrant,
+    binding_bucket: BucketId,
+    binding: BindingId,
+    release: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), NotClaimable> {
+    let target: [u8; 16] = grant.bucket.as_slice().try_into().map_err(|_| {
+        NotClaimable::NotCovering(
+            nv_stx_metadata::records::destination_grant::GrantDenied::OtherBucket,
+        )
+    })?;
+    if &target == binding_bucket.as_bytes() {
+        return Err(NotClaimable::OwnBucket);
+    }
+    grant
+        .covers(&target, release, now_ms)
+        .map_err(NotClaimable::NotCovering)?;
+    if !grant.binding_id.is_empty() && grant.binding_id.as_slice() != binding.as_bytes() {
+        return Err(NotClaimable::Taken);
     }
     Ok(())
 }
