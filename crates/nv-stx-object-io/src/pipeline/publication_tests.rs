@@ -3126,6 +3126,295 @@ fn deny_a_moved_fence_publishes_nothing() {
     assert_eq!(read_job(&md, &ctx), job_row());
 }
 
+// ---------------------------------------------------------------- S3.9 (CT-EXT-38): the binding generation recheck
+
+const BD: [u8; 16] = [0xBD; 16];
+
+/// The binding [`BD`] of `bucket` at `generation` in the given states (a well-formed v1 row).
+pub(crate) fn binding_at(
+    bucket: nv_stx_types::id::BucketId,
+    generation: u64,
+    desired: nv_stx_metadata::records::plugin_binding::DesiredState,
+    mode: nv_stx_metadata::records::plugin_binding::DisableMode,
+    effective: nv_stx_metadata::records::plugin_binding::EffectiveState,
+) -> nv_stx_metadata::records::plugin_binding::PluginBinding {
+    use nv_stx_metadata::records::plugin_binding::{HookMode, PluginBinding, Subscription};
+    PluginBinding {
+        binding_id: BD.to_vec(),
+        generation,
+        bucket_id: bucket.as_bytes().to_vec(),
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: vec![0x5E; 32],
+        schema_digest: vec![0xCD; 32],
+        desired_state: desired as i32,
+        disable_mode: mode as i32,
+        effective_state: effective as i32,
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        output: None,
+        created_by: None,
+        settings: None,
+    }
+}
+
+fn binding_key(
+    bucket: nv_stx_types::id::BucketId,
+    generation: u64,
+) -> nv_stx_metadata::authority::PluginBindingKey {
+    nv_stx_metadata::authority::PluginBindingKey::binding(
+        bucket,
+        nv_stx_types::id::BindingId::from_bytes(BD).unwrap(),
+        generation,
+    )
+    .unwrap()
+}
+
+/// Writes `v` at `k` (revision 1) under `ctx`'s scope, as a seeder would.
+pub(crate) fn seed_record<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key, v: &R) {
+    let (k, v) = row(ctx, k, v);
+    md.0.lock().unwrap().rows.insert(k, (v, 1));
+}
+
+pub(crate) fn seed_binding(
+    md: &Mem,
+    ctx: &RequestContext,
+    b: &nv_stx_metadata::records::plugin_binding::PluginBinding,
+) {
+    let bucket =
+        nv_stx_types::id::BucketId::from_bytes(b.bucket_id.clone().try_into().unwrap()).unwrap();
+    seed_record(md, ctx, &binding_key(bucket, b.generation), b);
+}
+
+/// The leased job row (fence 3) recorded under binding [`BD`] at `generation` (Job fields 20/21).
+pub(crate) fn bound_job_row(generation: u64) -> nv_stx_metadata::records::job::Job {
+    let mut j = job_row();
+    j.binding_id = BD.to_vec();
+    j.binding_generation = generation;
+    j
+}
+
+fn seed_bound_job(md: &Mem, ctx: &RequestContext, generation: u64) {
+    seed_record(md, ctx, &job_key(), &bound_job_row(generation));
+}
+
+/// [`LineageJob`] (fence 3, with a lineage) whose binding lives in `bucket`, so the publication rechecks it.
+#[derive(Debug)]
+struct BoundJob {
+    inner: LineageJob,
+    bucket: nv_stx_types::id::BucketId,
+}
+
+impl PublishJob for BoundJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        self.inner.key()
+    }
+    fn grant(&self) -> DestinationGrantKey {
+        self.inner.grant()
+    }
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&DestinationGrant>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError> {
+        self.inner.admit(row, grant, generation)
+    }
+    fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
+        self.inner.lineage()
+    }
+    fn binding_bucket(&self) -> Option<nv_stx_types::id::BucketId> {
+        Some(self.bucket)
+    }
+}
+
+fn bound_job(c: &Case) -> BoundJob {
+    BoundJob {
+        inner: LineageJob::new(Some(lineage_row())),
+        bucket: c.put.bucket,
+    }
+}
+
+/// S3.9 (CT-EXT-38) unit: the one rule. Admitted: the job's generation live and not cancelled; gone, with a drain at
+/// the next generation. Refused: a cancel at the job's or the next generation, a re-enable or any later generation, a
+/// removed binding.
+#[test]
+fn s39_the_binding_generation_rule() {
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState as D, DisableMode as M, EffectiveState as E,
+    };
+    let b = nv_stx_types::id::BucketId::from_bytes([3; 16]).unwrap();
+    let live = binding_at(b, 1, D::Enabled, M::Unspecified, E::Active);
+    let pending = binding_at(b, 1, D::Enabled, M::Unspecified, E::Pending);
+    let drained = binding_at(b, 2, D::Disabled, M::Drain, E::Disabled);
+    let cancelled = binding_at(b, 2, D::Disabled, M::Cancel, E::Disabled);
+    let reenabled = binding_at(b, 2, D::Enabled, M::Unspecified, E::Active);
+    assert_eq!(admit_binding_rows(Some(&live), None), Ok(()));
+    assert_eq!(admit_binding_rows(Some(&pending), None), Ok(()));
+    assert_eq!(admit_binding_rows(None, Some(&drained)), Ok(()));
+    let fenced = Err(JobRowRefusal::Fenced);
+    assert_eq!(admit_binding_rows(None, Some(&cancelled)), fenced);
+    assert_eq!(admit_binding_rows(Some(&cancelled), None), fenced);
+    assert_eq!(admit_binding_rows(None, Some(&reenabled)), fenced);
+    assert_eq!(admit_binding_rows(None, None), fenced);
+}
+
+/// S3.9 DENY (CT-EXT-38): a job started under binding generation 1, then the binding disabled with cancel (generation
+/// 1 gone, generation 2 Disabled with cancel, as CP-019's one transaction leaves it): the stale job's publication is
+/// refused `EXT_LEASE_FENCED` before any write. The object is absent, no lineage row exists, no commit ran and the job
+/// row is as it was.
+#[test]
+fn s39_deny_a_stale_job_publishes_nothing_once_its_binding_is_cancelled() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode, EffectiveState};
+    let ctx = context();
+    let md = Mem::default();
+    let c = derived_case();
+    seed_bound_job(&md, &ctx, 1);
+    seed_binding(
+        &md,
+        &ctx,
+        &binding_at(
+            c.put.bucket,
+            2,
+            DesiredState::Disabled,
+            DisableMode::Cancel,
+            EffectiveState::Disabled,
+        ),
+    );
+    let before = md.0.lock().unwrap().rows.clone();
+    let job = bound_job(&c);
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_LEASE_FENCED, "{e:?}");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_none());
+    assert!(!has_lineage_row(&md, &ctx, 0x11), "no lineage row");
+    let s = md.0.lock().unwrap();
+    assert_eq!((s.commits, s.markers.len()), (0, 0), "nothing committed");
+    assert!(s.rows == before, "the store is unchanged");
+}
+
+/// S3.9 race (CT-EXT-38): a publication whose transaction read generation 1 live, with the cancel committing between
+/// its reads and its commit (the double's `before_commit` writer, under the locked-read conflict CP-019's pessimistic
+/// lock gives): its commit conflicts and nothing is applied, and its retry reads the cancelled generation and is
+/// refused `EXT_LEASE_FENCED`. No object, no lineage row: no output of the old generation commits after the cancel.
+#[test]
+fn s39_a_publication_racing_the_cancel_cannot_commit_after_it() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode, EffectiveState};
+    let ctx = context();
+    let md = Mem::default();
+    let c = derived_case();
+    seed_bound_job(&md, &ctx, 1);
+    let live = binding_at(
+        c.put.bucket,
+        1,
+        DesiredState::Enabled,
+        DisableMode::Unspecified,
+        EffectiveState::Active,
+    );
+    seed_binding(&md, &ctx, &live);
+    let (old_key, _) = row(&ctx, &binding_key(c.put.bucket, 1), &live);
+    let (new_key, new_body) = row(
+        &ctx,
+        &binding_key(c.put.bucket, 2),
+        &binding_at(
+            c.put.bucket,
+            2,
+            DesiredState::Disabled,
+            DisableMode::Cancel,
+            EffectiveState::Disabled,
+        ),
+    );
+    {
+        let mut s = md.0.lock().unwrap();
+        s.locked_reads_conflict = true;
+        s.before_commit = Some(Box::new(move |n, rows| {
+            // the cancel's one transaction commits while the first attempt is between its reads and its commit
+            if n == 1 {
+                rows.remove(&old_key);
+                rows.insert(new_key.clone(), (new_body.clone(), 1));
+            }
+        }));
+    }
+    let job = bound_job(&c);
+    let mut req = c.req(&ctx);
+    req.job = Some(&job);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_LEASE_FENCED, "{e:?}");
+    assert_eq!(
+        *job.inner.script.runs.lock().unwrap(),
+        2,
+        "the first attempt conflicted at its commit, the retry was refused"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_none());
+    assert!(!has_lineage_row(&md, &ctx, 0x11));
+    assert_eq!(read_job(&md, &ctx).output_generation, Vec::<u8>::new());
+}
+
+/// S3.9 ALLOW (CT-EXT-38 pair): the job's generation live publishes (object and lineage row); a drain (generation 1
+/// gone, generation 2 Disabled with drain) still lets the recorded old-generation work publish, as before S3.9; after
+/// a re-enable, a job of the new generation (rebound to generation 3) publishes. DENY beside it: the stale generation
+/// 1 job after that re-enable is still refused.
+#[test]
+fn s39_allow_the_live_generation_a_drain_and_a_re_enabled_new_generation_publish() {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, DisableMode, EffectiveState};
+    let c = derived_case();
+    let enabled = |g| {
+        binding_at(
+            c.put.bucket,
+            g,
+            DesiredState::Enabled,
+            DisableMode::Unspecified,
+            EffectiveState::Active,
+        )
+    };
+    let drained = binding_at(
+        c.put.bucket,
+        2,
+        DesiredState::Disabled,
+        DisableMode::Drain,
+        EffectiveState::Disabled,
+    );
+    for (job_generation, rows, publishes) in [
+        (1, vec![enabled(1)], true),
+        (1, vec![drained], true),
+        (3, vec![enabled(3)], true),
+        (1, vec![enabled(3)], false),
+    ] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bound_job(&md, &ctx, job_generation);
+        for b in &rows {
+            seed_binding(&md, &ctx, b);
+        }
+        let job = bound_job(&c);
+        let mut req = c.req(&ctx);
+        req.job = Some(&job);
+        let out = block_on(publish_paced(&md, &req, &TestPacer::new()));
+        if publishes {
+            assert_eq!(
+                out.unwrap().version_seq,
+                1,
+                "job generation {job_generation}"
+            );
+            assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_some());
+            assert!(has_lineage_row(&md, &ctx, 0x11));
+        } else {
+            assert_eq!(
+                out.unwrap_err().code(),
+                nv_stx_errors::ext::EXT_LEASE_FENCED
+            );
+            assert!(read::<ObjectVersion>(&md, &ctx, &version_key(0x11)).is_none());
+        }
+    }
+}
+
 // ---------------------------------------------------------------- S3.5 slice 2: the lineage row
 
 const ARTIFACT: [u8; 16] = [0x47; 16];

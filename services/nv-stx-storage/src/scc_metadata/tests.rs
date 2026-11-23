@@ -2534,8 +2534,8 @@ fn s27c_a_binding_change_is_admitted() {
 /// kind 4, System under nv-stx3's R21), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
 /// absent, unknown or names another teardown are refused before any grant; a field 6 that names no well-formed binding
 /// (missing, another name, another kind's ID, unparseable or non-canonical text, two entries) is the concealed
-/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it); a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`),
-/// never a silent drain.
+/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it). (S3.9: a `cancel` teardown is admitted, see
+/// `s39_a_cancel_disable_is_admitted_and_answered_200`.)
 #[test]
 fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
     use plugin_binding::{
@@ -2620,14 +2620,52 @@ fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
             String::from_utf8_lossy(body)
         );
     }
-    assert_eq!(
-        change_input(
-            &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
-            Change::Disable
-        )
-        .unwrap_err(),
-        err::ERR_FEATURE_PLANNED
+}
+
+/// S3.9 (CT-EXT-38): a disable with `{"teardown":"cancel"}` is admitted (no longer 501 `ERR_FEATURE_PLANNED`) and names
+/// CP-019's cancel, never a silent drain; a drain and an enable name what they named before; and a committed cancel is
+/// answered 200 with the binding's new generation as its ETag.
+#[test]
+fn s39_a_cancel_disable_is_admitted_and_answered_200() {
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{BindingChangeDone, Change as Md};
+    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    let cancel = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    assert!(cancel.cancel);
+    assert_eq!(cancel.md(Change::Disable), Md::Cancel);
+    let drain = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"drain"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    assert!(!drain.cancel);
+    assert_eq!(drain.md(Change::Disable), Md::Disable);
+    let enable = change_input(&change_request(OP_BINDING_ENABLE, b""), Change::Enable).unwrap();
+    assert_eq!(enable.md(Change::Enable), Md::Enable);
+    let done = BindingChangeDone {
+        binding: cancel.binding,
+        generation: 2,
+        binding_set_generation: 2,
+        states: None,
+        changed: true,
+        audit: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 7,
+        },
+        audit_event_id: [0xAE; 16],
+        replayed: false,
+    };
+    let answer = plugin_binding::change_answer(
+        Ok(done),
+        cancel.scope,
+        &RID,
+        nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
     );
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.etag_revision, Some(2));
 }
 
 /// A binding read as CP-023 forwards it: `[tenant, namespace, bucket]`, the binding as field 6 `plugin_binding_id`,

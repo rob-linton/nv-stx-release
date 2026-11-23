@@ -111,6 +111,20 @@ pub(crate) struct Lease {
     /// serves the lease only from a worker of that generation, and every step under it is refused once the job is
     /// rebound ([`Jobs::rebind`]).
     pub(crate) binding_generation: u64,
+    /// (S3.9, CT-EXT-38) The bucket of the job's binding (its event's bucket), set by the feed that claimed the lease
+    /// ([`Self::bound_in`]): with it, a checkpoint and [`Jobs::check_lease`] also refuse once the binding moved past
+    /// the job's generation (a cancel committed). `None` from [`Jobs::claim`]: not checked.
+    pub(crate) binding_bucket: Option<BucketId>,
+}
+
+impl Lease {
+    /// (S3.9) This lease, with its job's binding in `bucket`.
+    pub(crate) fn bound_in(self, bucket: BucketId) -> Self {
+        Self {
+            binding_bucket: Some(bucket),
+            ..self
+        }
+    }
 }
 
 /// How an attempt ends ([`Jobs::finish`]); each code is a registered SEAM-20 code name.
@@ -344,6 +358,7 @@ impl Jobs {
             fence: j.fence,
             attempt: j.attempts,
             binding_generation: j.binding_generation,
+            binding_bucket: None,
         })
     }
 
@@ -394,16 +409,69 @@ impl Jobs {
             return Err(internal("a checkpoint exceeds 4 KiB"));
         }
         let holder = self.holder;
-        self.step(md, scope, bucket, lease.job, None, |b, now| {
-            held(b, &holder, lease, now)?;
-            if b.job_state() != Some(JobState::Running) {
-                return Err(internal("a checkpoint before the job runs"));
-            }
-            b.progress = progress.to_vec();
-            Ok(())
-        })
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) a lease the feed bound to its binding also checks the binding's
+        // generation, so a stale worker's (and the feed's) checkpoint after a cancel is refused
+        self.step_in(
+            md,
+            scope,
+            bucket,
+            lease.job,
+            None,
+            lease.binding_bucket,
+            |b, now| {
+                held(b, &holder, lease, now)?;
+                if b.job_state() != Some(JobState::Running) {
+                    return Err(internal("a checkpoint before the job runs"));
+                }
+                b.progress = progress.to_vec();
+                Ok(())
+            },
+        )
         .await
         .map(|_| ())
+    }
+
+    /// (S3.9, CT-EXT-38) Whether `lease` is still served, writing nothing: one read-only transaction checks the job's
+    /// record as every step does (holder, fence, expiry, state and binding generation) and, for a lease bound to its
+    /// binding ([`Lease::bound_in`]), the binding's generation against Job field 21. The output port asks it at a
+    /// worker's `begin_output` and `finish_output`; the publication transaction rechecks both on its own locked rows.
+    ///
+    /// # Errors
+    /// `MD_LEASE_FENCED` when the lease is no longer served; the store's failure otherwise.
+    pub(crate) async fn check_lease<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        lease: &Lease,
+    ) -> Result<(), NvStxError> {
+        let now = self.now()?;
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let checked = async {
+            let Some(b) = t.get::<Job>(&JobKey { job: lease.job }).await? else {
+                return Err(fenced(lease.job, "the job's record is gone"));
+            };
+            held(&b.record, &self.holder, lease, now)?;
+            if let Some(bucket) = lease.binding_bucket {
+                let locked = false;
+                if let Some(rows) = nv_stx_object_io::pipeline::publication::job_binding_rows(
+                    &mut t, bucket, &b.record, locked,
+                )
+                .await?
+                    && rows.admit().is_err()
+                {
+                    return Err(fenced(
+                        lease.job,
+                        "the job's binding moved past its generation (cancelled)",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let _ = t.rollback().await;
+        checked
     }
 
     /// A worker's checkpoint (host method 0x0008), slice 5b (a hostile checkpoint flood stays bounded): the lease is
@@ -739,6 +807,31 @@ impl Jobs {
         M: MetadataAuthority,
         F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
     {
+        self.step_in(md, scope, bucket, job, audit, None, f).await
+    }
+
+    /// [`Self::step`], and (S3.9, CT-EXT-38) with `binding` (the bucket of the job's binding) the job's binding
+    /// generation rechecked on the binding's rows read locked in the same transaction, after `f` admitted the step
+    /// (`nv_stx_object_io::pipeline::publication::admit_binding_rows`): a binding that moved past the job's generation
+    /// (a cancel committed) refuses the step `MD_LEASE_FENCED`, writing nothing.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "step's arguments plus the binding's bucket"
+    )]
+    async fn step_in<M, F>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        job: JobId,
+        audit: Option<AuditNode>,
+        binding: Option<BucketId>,
+        f: F,
+    ) -> Result<Job, NvStxError>
+    where
+        M: MetadataAuthority,
+        F: FnOnce(&mut Job, u64) -> Result<(), NvStxError>,
+    {
         let now = self.now()?;
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -750,6 +843,10 @@ impl Jobs {
             };
             let mut b = cur.record.clone();
             f(&mut b, now)?;
+            // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) Job field 21 against the binding's live generation, locked
+            if let Some(bb) = binding {
+                binding_fence(&mut t, bb, job, &cur.record).await?;
+            }
             b.updated_ns = ns(now);
             t.put_if_revision(&key, &b, Some(cur.revision))?;
             let old = index_of(job, &cur.record);
@@ -825,6 +922,26 @@ fn held(b: &Job, holder: &[u8; 16], lease: &Lease, now: u64) -> Result<(), NvStx
         ));
     }
     Ok(())
+}
+
+/// (S3.9, CT-EXT-38) The job's binding generation check: `job`'s Job field 21 against its binding's rows in `bucket`,
+/// read in `t` (locked) and judged by object-io's one rule (`admit_binding_rows`, the publication's too). A job naming
+/// no binding is not checked. A binding that moved past the job's generation (a cancel, a re-enable, a removal; not a
+/// drain) is `MD_LEASE_FENCED`, as a moved fence is.
+async fn binding_fence<T: GuardedTxn + Send>(
+    t: &mut T,
+    bucket: BucketId,
+    job: JobId,
+    b: &Job,
+) -> Result<(), NvStxError> {
+    let locked = true;
+    match nv_stx_object_io::pipeline::publication::job_binding_rows(t, bucket, b, locked).await? {
+        Some(rows) if rows.admit().is_err() => Err(fenced(
+            job,
+            "the job's binding moved past its generation (cancelled)",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The queue index entry a job in its state holds: `(state, due)` for a claimable or leased job (due at its

@@ -110,6 +110,10 @@ impl FeedLease for GrantLease {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok((grant.as_bytes().as_slice() == self.row.grant_id.as_slice()).then(|| self.row.clone()))
     }
+    // harness: the coordinator's record serves this lease (S3.9's fence is tested on the worker port's own double)
+    fn fence(&self) -> Result<(), nv_stx_extension_api::errors::ExtError> {
+        Ok(())
+    }
 }
 
 const GRANT: [u8; 16] = [0xD8; 16];

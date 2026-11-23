@@ -4186,6 +4186,11 @@ mod s32_output_port {
         catalog_reads: AtomicU64,
         /// (S4.25 slice 3) The scans answered before every later one is `ERR_SNAPSHOT_EXPIRED` (`None`: never).
         catalog_expires_after: Option<u64>,
+        /// (S3.9, CT-EXT-38) Once set, the coordinator's record no longer serves the lease (a cancel committed): every
+        /// `fence` is `EXT_LEASE_FENCED`. Shared, so a test can set it between a worker's begin and finish.
+        fenced: Arc<std::sync::atomic::AtomicBool>,
+        /// (S3.9) The `fence` checks that reached the lease.
+        fences: AtomicU64,
     }
 
     impl Feed {
@@ -4285,6 +4290,13 @@ mod s32_output_port {
             } else {
                 Ok(g.front().cloned().flatten())
             }
+        }
+        fn fence(&self) -> Result<(), ExtError> {
+            self.fences.fetch_add(1, Ordering::SeqCst);
+            if self.fenced.load(Ordering::SeqCst) {
+                return Err(ExtError::LeaseFenced);
+            }
+            Ok(())
         }
     }
 
@@ -4455,6 +4467,59 @@ mod s32_output_port {
             (Delivery::Delivered, ACK)
         );
         assert!(w.saw.lock().unwrap().is_empty());
+    }
+
+    /// S3.9 (CT-EXT-38), DENY: a stale worker's `begin_output` and `finish_output` are refused `EXT_LEASE_FENCED` once
+    /// the coordinator's record no longer serves its lease (a cancel committed): before begin, nothing is opened and no
+    /// grant read; between begin and finish, nothing is staged and no output answered. ALLOW pair: the same worker under
+    /// a served lease opens and answers its output, the fence asked at begin and at the finish that stages.
+    #[test]
+    fn s39_a_stale_workers_begin_and_finish_output_are_fenced() {
+        let ev = event(5);
+        // cancelled before begin
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        feed.fenced.store(true, Ordering::SeqCst);
+        let (_, _, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &feed);
+        assert!(out.is_none(), "a fenced worker answers no output");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                Some(GRANT),
+                Err(ExtError::LeaseFenced),
+                vec![
+                    Err(ExtError::CapabilityDenied),
+                    Err(ExtError::CapabilityDenied)
+                ]
+            )]
+        );
+        assert_eq!(feed.reads(), 0, "no grant read for a fenced lease");
+        // cancelled between begin and finish
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let flag = feed.fenced.clone();
+        *w.between.lock().unwrap() = Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        let (_, _, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &feed);
+        assert!(out.is_none(), "nothing staged after the cancel");
+        assert_eq!(
+            *w.saw.lock().unwrap(),
+            vec![(
+                Some(GRANT),
+                Ok(40),
+                vec![Err(ExtError::LeaseFenced), Err(ExtError::LeaseFenced)]
+            )]
+        );
+        assert_eq!(feed.reads(), 1, "the grant read at begin only");
+        // ALLOW: a served lease is asked at begin and at each finish, and its output is answered
+        let w = Stager::new(Ok(()));
+        let feed = Feed::with([Some(live(1))]);
+        let (_, _, out) = port(&w, Some(terms(128 * 1024))).deliver_job(&ev, &feed);
+        assert!(out == Some(output()));
+        assert_eq!(
+            feed.fences.load(Ordering::SeqCst),
+            2,
+            "at begin and at the finish that staged (the second is refused as a second output first)"
+        );
     }
 
     /// S4.23 t5 slice 2 (nv-stx6's SEAM-16 condition 1): the job's binding record, as the feed read it, must pin the

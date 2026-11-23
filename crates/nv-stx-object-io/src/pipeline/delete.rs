@@ -131,6 +131,16 @@ pub trait DeleteJob: Send + Sync + core::fmt::Debug {
     /// # Errors
     /// The refusal; nothing is written.
     fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError>;
+    /// (S3.9, CT-EXT-38) As [`super::publication::PublishJob::binding_bucket`]: the bucket of the binding the job runs
+    /// under, whose rows the delete reads locked and admits by [`super::publication::admit_binding_rows`]. `None` (the
+    /// default) rechecks no binding.
+    fn binding_bucket(&self) -> Option<nv_stx_types::id::BucketId> {
+        None
+    }
+    /// (S3.9) The refusal of a delete whose job's binding moved past its generation (default `EXT_LEASE_FENCED`).
+    fn binding_fenced(&self) -> NvStxError {
+        NvStxError::builder(nv_stx_errors::ext::EXT_LEASE_FENCED).build()
+    }
 }
 
 /// (S4.25 task 2) What a job's proposed version delete adds to a version DELETE: its job, and the qualified time a
@@ -348,6 +358,19 @@ async fn attempt<T: GuardedTxn + Send>(
             row.as_ref().map(|r| &r.record),
             grant.as_ref().map(|g| &g.record),
         )?;
+        // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the job's binding generation, rechecked on its rows read locked here:
+        // once a cancel has committed, the old generation's proposed delete deletes nothing
+        if let (Some(bb), Some(r)) = (j.job.binding_bucket(), row.as_ref())
+            && let Some(rows) =
+                super::publication::job_binding_rows(&mut *txn, bb, &r.record, true).await?
+            && rows.admit().is_err()
+        {
+            tracing::warn!(
+                binding_generation = r.record.binding_generation,
+                "job delete refused: the job's binding moved past its generation (cancelled)"
+            );
+            return Err(j.job.binding_fenced());
+        }
         j.job.admit_bucket(&bucket.record)?;
     }
     if names_a_version(req) {
