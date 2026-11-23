@@ -7063,6 +7063,8 @@ impl<S: ExecSource> SessionExec<S> {
             bucket,
             grant,
             release_digest,
+            // S4.25: `validate_target` admitted the flag on a CREATE_GRANT only
+            allow_delete: t.grant_delete,
             created_ms,
             commit_id,
             source_bucket,
@@ -7074,7 +7076,11 @@ impl<S: ExecSource> SessionExec<S> {
             .block_on(create_destination_grant(self.host.meta.authority(), &req))
         {
             Ok(_) => {
-                tracing::info!(grant = %grant.to_text(), "exec: destination grant created");
+                tracing::info!(
+                    grant = %grant.to_text(),
+                    allow_delete = t.grant_delete,
+                    "exec: destination grant created"
+                );
                 ok_with(proto::response_envelope::Body::Completed(
                     super::destination_grant::completed(bucket, commit_id, Some(grant)),
                 ))

@@ -241,6 +241,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id: Vec::new(),
             object_lock_enabled,
             expected_generation: 0,
+            grant_delete: false,
             grant_source_bucket: Vec::new(),
             grant_grantee: Vec::new(),
         };
@@ -280,6 +281,8 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<S3Response, S3Error> {
         // a create's grant argument and a revoke's (WP-D2-05 task 2 PR-2); empty for every other write
         let (mut release_digest, mut grant_id) = (Vec::new(), Vec::new());
+        // S4.25: whether a create's grant also names nvstx:mutation.delete; false for every other write
+        let mut grant_delete = false;
         // (S3.9 1b) a create's resolved source bucket and grantee (BucketTarget tags 10 and 11); empty otherwise
         let (mut grant_source_bucket, mut grant_grantee) = (Vec::new(), Vec::new());
         // the limits generation a PutBucketLimits' If-Match named (SEAM-21 slice 1); 0 for every other write
@@ -334,6 +337,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
             BucketWrite::CreateGrant(args) => {
                 release_digest = args.release_digest.to_vec();
+                // S4.25: the grant also names nvstx:mutation.delete only when the signed header said so
+                grant_delete = args.allow_delete;
                 // S3.9 1b: the source bucket by ID, in the endpoint's namespace; the issuer's authority is on the
                 // destination only (decided above), so the source is resolved, never decided
                 if let Some(name) = args.source_bucket.as_deref() {
@@ -455,6 +460,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id,
             object_lock_enabled: false,
             expected_generation,
+            grant_delete,
             grant_source_bucket,
             grant_grantee,
         };
@@ -762,8 +768,9 @@ pub(super) enum BucketWrite {
     PutLockConfig(ObjectLockConfiguration),
     /// GetObjectLockConfiguration (S4.6 Object Lock slice 2).
     GetLockConfig,
-    /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read and (S3.9 1b) its
-    /// signed source bucket name and grantee (boxed: the write is held across the request future's awaits).
+    /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read, (S4.25) whether
+    /// `x-nv-stx-grant-actions: mutation.delete` also names `nvstx:mutation.delete`, and (S3.9 1b) its signed source
+    /// bucket name and grantee (boxed: the write is held across the request future's awaits).
     CreateGrant(Box<nv_stx_cp_021_s3::bucket::CreateGrantArgs>),
     /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.
     RevokeGrant(nv_stx_types::id::DestinationGrantId),

@@ -2302,6 +2302,7 @@ fn new_grant(s: &MetadataScope, b: u8, g: u8, c: u8) -> CreateDestinationGrantRe
         bucket: bucket(b),
         grant: grant_id(g),
         release_digest: RELEASE,
+        allow_delete: false,
         created_ms: 1_000,
         commit_id: commit(c),
         source_bucket: None,
@@ -2532,6 +2533,59 @@ fn a_destination_grant_is_created_covering_and_revoked_once() {
         "the second revoke is idempotent"
     );
     assert_eq!(mem.snapshot(), before, "the second revoke wrote nothing");
+}
+
+/// S4.25 DENY: a grant created without `allow_delete` names `nvstx:derived.create` alone, so it covers the release's
+/// output but never its delete (`GrantDenied::NoAction` for `nvstx:mutation.delete`). ALLOW: one created with it names
+/// both actions and covers the delete too, on its own bucket and release only. Oracle: the action ID literals, never
+/// the constants under test.
+#[test]
+fn a_destination_grant_lets_a_release_delete_only_when_created_so() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    // DENY: the write-only grant (no flag), today's grant
+    block_on(create_destination_grant(
+        &mem,
+        &new_grant(&cg, 0x30, 0xD8, 0x60),
+    ))
+    .unwrap();
+    let w = grant_of(&mem, &cg, 0xD8).expect("the write-only grant");
+    assert_eq!(w.actions, vec!["nvstx:derived.create".to_owned()]);
+    assert_eq!(w.covers(&[0x30; 16], &RELEASE, 2_000), Ok(()));
+    assert_eq!(
+        w.covers_action(&[0x30; 16], &RELEASE, 2_000, "nvstx:mutation.delete"),
+        Err(GrantDenied::NoAction)
+    );
+    // ALLOW: the owner's grant created with the delete action
+    let with_delete = CreateDestinationGrantRequest {
+        allow_delete: true,
+        ..new_grant(&cg, 0x30, 0xD9, 0x61)
+    };
+    block_on(create_destination_grant(&mem, &with_delete)).unwrap();
+    let d = grant_of(&mem, &cg, 0xD9).expect("the delete grant");
+    assert_eq!(
+        d.actions,
+        vec![
+            "nvstx:derived.create".to_owned(),
+            "nvstx:mutation.delete".to_owned()
+        ]
+    );
+    assert_eq!(d.covers(&[0x30; 16], &RELEASE, 2_000), Ok(()));
+    assert_eq!(
+        d.covers_action(&[0x30; 16], &RELEASE, 2_000, "nvstx:mutation.delete"),
+        Ok(())
+    );
+    // the delete action still covers only its own bucket and release
+    assert_eq!(
+        d.covers_action(&[0x31; 16], &RELEASE, 2_000, "nvstx:mutation.delete"),
+        Err(GrantDenied::OtherBucket)
+    );
+    assert_eq!(
+        d.covers_action(&[0x30; 16], &[0xD2; 32], 2_000, "nvstx:mutation.delete"),
+        Err(GrantDenied::OtherRelease)
+    );
 }
 
 /// WP-D2-05 task 2 PR-2 DENY: a revoke naming a grant of another bucket of the namespace is concealed exactly like an

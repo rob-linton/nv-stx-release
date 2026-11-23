@@ -84,6 +84,7 @@ mod tests {
             grant_id: grant,
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_delete: false,
             grant_source_bucket: Vec::new(),
             grant_grantee: Vec::new(),
         }

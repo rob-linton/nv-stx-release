@@ -1831,6 +1831,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     field: "target.grant_id",
                 });
             }
+            // S4.25: the delete action only on a grant create, so no other request is ever read as one
+            if b.op != px::BUCKET_OP_CREATE_GRANT && b.grant_delete {
+                return Err(ExecError::Unexpected {
+                    field: "target.grant_delete",
+                });
+            }
             // S3.9 1b: the source bucket and grantee only on a grant create, refused on every other op
             if b.op != px::BUCKET_OP_CREATE_GRANT && !b.grant_source_bucket.is_empty() {
                 return Err(ExecError::Unexpected {
