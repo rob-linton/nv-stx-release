@@ -15,7 +15,10 @@
 //   differ); `correction_id` is a SEAM-02 UsageCorrectionId (0x009C) the host's kernel lent to the tick;
 // - the series and the delta obey an IntervalUsage row's rules (usage-batch.v1.proto `UsageRow`); the delta is not zero;
 // - `source_cursor_kind` 1 (partition batch: no producer fields) or 2 (producer-epoch batch: `producer_id` 16 non-zero
-//   bytes and `boot_epoch` != 0); `seq` != 0; `partition` <= 65535.
+//   bytes and `boot_epoch` != 0); `seq` != 0; `partition` <= 65535;
+// - (S4.20 P4b2) or `source_cursor_kind` 4 (an accepted reconciliation's proposal, appended by CP-023's accept route):
+//   no producer fields, `partition` 0, `reconciliation_id` the 16-byte non-zero ReconciliationId and `seq` the proposal's
+//   1-based index; `reconciliation_id` is empty on every other kind.
 syntax = "proto3";
 
 package nvstx.bil.v1;
@@ -36,4 +39,5 @@ message UsageCorrection {
   uint64 seq = 13;                           // the source batch's to_position: last seq (producer) or commit order
   uint32 partition = 14;                     // the outbox partition the evidence was read from
   bool development_interval = 15;            // the corrected interval is a development-run interval
+  bytes reconciliation_id = 16;              // source kind 4 only: the accepted ReconciliationId (S4.20 P4b2)
 }

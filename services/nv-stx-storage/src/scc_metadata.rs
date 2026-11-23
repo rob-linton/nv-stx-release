@@ -513,6 +513,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             provider_records::OP_RECORDS_READ,
         ),
+        // S4.20 P4b2: the reconciliation create's mapped ADM levels; inside that one route only (the handler checks the
+        // relay's route operation), purpose 9 from the kernel's purpose-50 grant
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            provider_records::OP_METERING_LEVELS,
+        ),
         // S3.9 slice 5 (SEAM-17 yes of nv-stx and nv-stx3, 18 November 2026): a namespace's job request; a dev-gate
         // build only (the kernel's read acceptance)
         #[cfg(all(feature = "dev-gate", feature = "data-path"))]
@@ -2524,6 +2531,15 @@ impl MetadataHandler for ProductHandler {
             provider_records::OP_RECORDS_READ => provider_records::answer_records_read(
                 self,
                 origin,
+                &id,
+                request,
+                nv_stx_kernel_clock::read(),
+            ),
+            // S4.20 P4b2: admitted for CP-023 only (`allowed`), inside the reconciliation create only (its handler)
+            provider_records::OP_METERING_LEVELS => provider_records::answer_metering_levels(
+                self,
+                origin,
+                route,
                 &id,
                 request,
                 nv_stx_kernel_clock::read(),
