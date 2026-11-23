@@ -301,6 +301,9 @@ pub const BAK_RESTORE_STARTED: u32 = 0x0009_000E;
 /// `bak.restore.staged` (owner SEAM-24).
 pub const BAK_RESTORE_STAGED: u32 = 0x0009_000F;
 
+/// `bak.restore.verified` (owner SEAM-24).
+pub const BAK_RESTORE_VERIFIED: u32 = 0x0009_0010;
+
 /// `bak.restore.stage_failed` (owner SEAM-24).
 pub const BAK_RESTORE_STAGE_FAILED: u32 = 0x0009_0011;
 
@@ -333,6 +336,12 @@ pub const DEV_OS_ACTION_RECONCILED: u32 = 0x000A_000C;
 
 /// `dep.upgrade.settled` (owner SEAM-19).
 pub const DEP_UPGRADE_SETTLED: u32 = 0x000A_000D;
+
+/// `dep.storage.webhook_file_installed` (owner SEAM-19).
+pub const DEP_STORAGE_WEBHOOK_FILE_INSTALLED: u32 = 0x000A_000E;
+
+/// `dep.storage.relaunched` (owner SEAM-19).
+pub const DEP_STORAGE_RELAUNCHED: u32 = 0x000A_000F;
 
 /// `con.binding.requested` (owner SEAM-23).
 pub const CON_BINDING_REQUESTED: u32 = 0x000B_0001;
@@ -420,6 +429,9 @@ pub const CON_DEV_SESSION_FAULT: u32 = 0x000B_0022;
 
 /// `con.binding.reauth_requested` (owner SEAM-23).
 pub const CON_BINDING_REAUTH_REQUESTED: u32 = 0x000B_0023;
+
+/// `con.enrollment.key_conflict` (owner SEAM-23).
+pub const CON_ENROLLMENT_KEY_CONFLICT: u32 = 0x000B_0024;
 
 /// `tel.audit.reserve_tier_changed` (owner SEAM-18).
 pub const TEL_AUDIT_RESERVE_TIER_CHANGED: u32 = 0x000C_0001;
@@ -1355,6 +1367,15 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-24",
     },
     KindRow {
+        code: BAK_RESTORE_VERIFIED,
+        name: "bak.restore.verified",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreVerified",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
         code: BAK_RESTORE_STAGE_FAILED,
         name: "bak.restore.stage_failed",
         streams: &[Stream::Namespace],
@@ -1450,6 +1471,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#DepUpgradeSettled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
+    },
+    KindRow {
+        code: DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        name: "dep.storage.webhook_file_installed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#DepStorageWebhookFileInstalled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
+    },
+    KindRow {
+        code: DEP_STORAGE_RELAUNCHED,
+        name: "dep.storage.relaunched",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#DepStorageRelaunched",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-19",
     },
@@ -1711,6 +1750,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Node],
         requirement: Requirement::A1,
         details_schema: "none",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-23",
+    },
+    KindRow {
+        code: CON_ENROLLMENT_KEY_CONFLICT,
+        name: "con.enrollment.key_conflict",
+        streams: &[Stream::Console],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ConEnrollmentKeyConflict",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-23",
     },

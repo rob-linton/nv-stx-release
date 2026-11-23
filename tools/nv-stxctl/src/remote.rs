@@ -81,6 +81,14 @@
 //!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
 //!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
 //!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
+//! - `config apply --merge <partial.json> [--idempotency-key <key>]` (CP-001 / S4.23 T2 (b) P1,
+//!   [`declarative::config_merge`]): `GET /v1/system/config`, the file merged into the applied document (`services`
+//!   entries matched by name, values deep-merged), then one `POST /v1/system/config/apply` under `If-Match` = the
+//!   generation read; a 412 exits 6 and is never retried;
+//! - `config webhook-file put <name> --kind key|trust-anchor --file <path> [--idempotency-key <key>]` (CP-001 / S4.23
+//!   T2 (b) P1): `PUT /v1/system/config/webhook-files/{name}` of `{"kind","content_b64"}`, the file's bytes in padded
+//!   standard base64 (a key from a 0600 file the caller owns); the answer (the path, the SHA-256 and the length) prints
+//!   as any JSON body; the content is never printed;
 //! - `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact bytes
 //!   (at most 61440; node administrators only; no side effects, so no `If-Match` and no `Idempotency-Key`); the answer
 //!   (the current generation and the redacted diff against the applied document) prints as any JSON body, and a
@@ -153,10 +161,11 @@
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
-//! - `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
+//! - `plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` (WP-D0-07
 //!   S1.7 PR-2): `POST /v1/system/plugin-installations` with the v1 `InstallationCreate` body (desired state
-//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance must be a SEAM-19
-//!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
+//!   `active`; `--expected-generation` defaults to 0, the SEAM-17 owner ruling). The instance, when given (the provider
+//!   form), must be a SEAM-19 `HOSTABLE_PROVIDERS` entry; without it (the plugin form, S4.23 T2 P4) the body names no
+//!   `target_instance` and the agent decides by the staged release's kind. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
 //! - `--wait[=<seconds>]` on `plugins install`, `plugins installations set-state` and `plugins installations revoke`
@@ -312,7 +321,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
+     config apply --merge <partial.json> [--idempotency-key <key>]   (reads, merges services by name, applies under the generation read)\n          \
      config validate --file <desired.json>   (no side effects)\n          \
+     config webhook-file put <name> --kind key|trust-anchor --file <path> [--idempotency-key <key>]   (a key from a 0600 file the caller owns; the content is never printed)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
@@ -403,7 +414,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins staged show <sha256:…>   (a staged artifact's identity and configuration descriptor)\n          \
-     plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
+     plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>] [--wait[=<seconds>]]   (--instance for a provider release, none for a plugin; default generation 0; key generated when absent; --wait polls the answer's operation as operations show --wait does)\n          \
      plugins staged delete <sha256:…> [--idempotency-key <key>]   (a staged artifact no installation references; key generated when absent)\n          \
      plugins installations list [--page-size <n>] [--cursor <cursor>]   (one page; the next cursor goes to stderr)\n          \
      plugins installations show <installation_id>\n          \
@@ -545,6 +556,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("config export", "system.config.export"),
     ("config apply", "system.config.apply"),
     ("config validate", "system.config.validate"),
+    ("config webhook-file put", "system.config.webhook_files.put"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -900,13 +912,14 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
-    /// `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
-    /// PR-2): `POST /v1/system/plugin-installations`.
+    /// `plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>]` (S1.7
+    /// PR-2; the plugin form without `--instance`, S4.23 T2 P4): `POST /v1/system/plugin-installations`.
     Install {
         /// The staged artifact, canonical `sha256:<hex>` text.
         artifact: String,
-        /// A `HOSTABLE_PROVIDERS` entry.
-        instance: String,
+        /// A `HOSTABLE_PROVIDERS` entry (the provider form); `None` is the plugin form, whose body names no
+        /// `target_instance` (the agent decides by the staged release's kind).
+        instance: Option<String>,
         /// The generation the caller expects current (default 0).
         expected_generation: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
@@ -1704,11 +1717,33 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
+    /// `config apply --merge <file> [--idempotency-key <key>]` (CP-001 / S4.23 T2 (b) P1): `GET /v1/system/config`,
+    /// the file merged into the applied document (`declarative::config_merge`), then one `POST
+    /// /v1/system/config/apply` under the generation read.
+    ConfigApplyMerge {
+        /// The partial desired-config document to merge.
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact
     /// bytes; no `If-Match`, no `Idempotency-Key`.
     ConfigValidate {
         /// The candidate desired-config document.
         file: PathBuf,
+    },
+    /// `config webhook-file put <name> --kind key|trust-anchor --file <path> [--idempotency-key <key>]` (CP-001 /
+    /// S4.23 T2 (b) P1): `PUT /v1/system/config/webhook-files/{name}` of `{"kind", "content_b64"}`, the file's bytes in
+    /// padded standard base64. The content is never printed; the answer names the path and the SHA-256.
+    WebhookFilePut {
+        /// The destination name, already within the grammar.
+        name: String,
+        /// The file's kind.
+        kind: nv_stx_mgmt_api::webhook_files::WebhookFileKind,
+        /// The caller's file of the content (a regular 0600 file the caller owns).
+        file: PathBuf,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
     },
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
@@ -3331,7 +3366,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::JobReprocess { .. }
         | Command::ConfigExport
         | Command::ConfigApply { .. }
+        | Command::ConfigApplyMerge { .. }
         | Command::ConfigValidate { .. }
+        | Command::WebhookFilePut { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -4476,6 +4513,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let token_ssm = lx.one("--token-ssm");
     let output_flag = lx.one("--output");
     let file = lx.one("--file");
+    // CP-001 / S4.23 T2 (b) P1: `config apply --merge <file>` (the table row declares it for that verb only)
+    let merge = lx.one("--merge");
     let if_match = lx.one("--if-match");
     let key = lx.one("--idempotency-key");
     let timestamp = lx.one("--timestamp");
@@ -4763,10 +4802,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S2.19 slice 13: the declarative `trust apply` takes --file, the key, --dry-run and --timestamp; never --if-match
     // (it sends the generation it reads)
     let trust_apply = matches!(words.as_slice(), ["trust", "apply"]);
+    // CP-001 / S4.23 T2 (b) P1: the webhook-file put takes --file (the content), --kind and the key
+    let webhook_put = matches!(words.as_slice(), ["config", "webhook-file", "put", _]);
     // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || registering
         || trust_apply
+        || webhook_put
         || matches!(
             words.as_slice(),
             ["accounts", "create"]
@@ -4818,7 +4860,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             && !s16_file
             && !ig_apply
             && !limits_set
-            && !trust_apply)
+            && !trust_apply
+            && !webhook_put)
             || (if_match.is_some()
                 && !set_state
                 && !ns_profile_set
@@ -4834,8 +4877,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--if-match belongs to `trust update`, `system observability apply`, `config apply`, `plugins \
              installations set-state`, `namespace security-profile set`, `bucket plugin-bindings config set`, `system time-policy set`, `bucket \
              integrity set`, `bucket ownership transfer`, `system membership declare|drain|remove`, `system ingress-groups apply` and `tenant|namespace|user limits set` only, --file to `trust update|apply`, `system observability apply`, `config apply`, `system observability validate`, `config validate`, `namespace security-profile set`, `bucket plugin-bindings create|config set`, `system time-policy set`, `bucket integrity set`, \
-             `namespace backup-policies create`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
-             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start|cancel`, \
+             `namespace backup-policies create`, `config webhook-file put`, `system ingress-groups apply` and `tenant|namespace|user limits set`, and --idempotency-key to `trust update|apply`, `system \
+             observability apply`, `config apply`, `config webhook-file put`, `plugins install`, `service-upgrades plan|start|cancel`, \
              `console register`, `upgrades plan|start`, `accounts create`, `accounts disable`, `user create`, \
              `tenant create`, `namespace restores create|abort`, \
              `plugins staged delete`, `plugins installations set-state|remove|revoke`, `job reprocess`, `namespace security-profile set|role-bindings grant|role-bindings revoke`, \
@@ -4914,6 +4957,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         // S1.6 part 3: the document is sent as the file's exact bytes; --if-match is always required (the generation
         // `config show` reports, 0 before the first apply), a decimal u64
+        // CP-001 / S4.23 T2 (b) P1: --merge reads the applied document and its generation itself, so it takes neither
+        // --file nor --if-match
+        (["config", "apply"], None) if merge.is_some() => {
+            let (None, None, key) = update else {
+                return Err(
+                    "config apply --merge <file> takes neither --file nor --if-match (it applies under the \
+                     generation it reads)"
+                        .to_owned(),
+                );
+            };
+            Command::ConfigApplyMerge {
+                file: PathBuf::from(merge.unwrap_or_default()),
+                key: valid_key(key)?,
+            }
+        }
         (["config", "apply"], None) => {
             let (Some(file), Some(g), key) = update else {
                 return Err(
@@ -4939,6 +4997,44 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             };
             Command::ConfigValidate {
                 file: PathBuf::from(file),
+            }
+        }
+        // CP-001 / S4.23 T2 (b) P1: the name is checked here (the node checks it again), the kind is one of two words;
+        // the content is read only when the request is built, and never from argv
+        (["config", "webhook-file", "put", name], None) => {
+            if !nv_stx_mgmt_api::webhook_files::name_ok(name) {
+                return Err(format!(
+                    "{name:?} is not a webhook destination name ([a-z0-9][a-z0-9._-]{{0,63}})"
+                ));
+            }
+            let kind = match su_kind.take() {
+                Some("key") => nv_stx_mgmt_api::webhook_files::WebhookFileKind::Key,
+                Some("trust-anchor") => {
+                    nv_stx_mgmt_api::webhook_files::WebhookFileKind::TrustAnchor
+                }
+                Some(k) => {
+                    return Err(format!(
+                        "--kind {k}: config webhook-file put takes key or trust-anchor"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "config webhook-file put needs --kind key|trust-anchor and --file <path>"
+                            .to_owned(),
+                    );
+                }
+            };
+            let Some(file) = file else {
+                return Err(
+                    "config webhook-file put needs --kind key|trust-anchor and --file <path>"
+                        .to_owned(),
+                );
+            };
+            Command::WebhookFilePut {
+                name: (*name).to_owned(),
+                kind,
+                file: PathBuf::from(file),
+                key: valid_key(key)?,
             }
         }
         // S2.19 slice 13: declarative; the If-Match is the generation the run reads (--if-match was refused above)
@@ -5866,14 +5962,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                     format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
                 })?
                 .to_string();
-            let Some(i) = instance else {
-                return Err("plugins install needs --instance <cp-NNN>".to_owned());
-            };
-            // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
-            let instance = nv_stx_config::helper::HostedInstance::from_str(i)
-                .map_err(|_| format!("--instance {i} is not a hosted provider instance"))?
-                .as_str()
-                .to_owned();
+            // S4.23 T2 P4: without --instance, the plugin form (no `target_instance`; the agent's kind check decides,
+            // installations.rs); SEAM-19 INV-DEP-36: with it, only an entry of the closed list is ever sent
+            let instance = instance
+                .map(|i| {
+                    nv_stx_config::helper::HostedInstance::from_str(i)
+                        .map(|h| h.as_str().to_owned())
+                        .map_err(|_| format!("--instance {i} is not a hosted provider instance"))
+                })
+                .transpose()?;
             // the SEAM-17 owner's ruling of 10 November 2026: absent is 0; a canonical decimal otherwise
             let expected_generation = match expected_generation {
                 None => 0,
@@ -6331,7 +6428,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--output-file belongs to `system support-bundle create` only".to_owned());
     }
     if su_kind.is_some() {
-        return Err("--kind belongs to `service-upgrades plan` only".to_owned());
+        return Err(
+            "--kind belongs to `service-upgrades plan` and `config webhook-file put` only"
+                .to_owned(),
+        );
     }
     // S2.19 slice 10b: `upgrades show --wait` takes the service upgrade's wait form (--wait alone, --wait-timeout-s)
     let su_start = matches!(
@@ -7507,6 +7607,17 @@ pub(crate) fn run_paced(
     let mut reserved: Option<crate::secrets::SecretOut> = None;
     let (built, mutation) = match &command {
         // S2.19 slice 13 (plan §2 rule 9): declarative in every output mode (a new verb: no earlier bytes to keep)
+        // CP-001 / S4.23 T2 (b) P1: read, merge, apply, in every output mode (a new form: no earlier bytes to keep)
+        Command::ConfigApplyMerge { file, key } => {
+            return declarative::config_merge::apply(
+                (r, pin, &client),
+                &host,
+                token.as_deref(),
+                (file, key.as_deref()),
+                out,
+                err,
+            );
+        }
         Command::TrustApply {
             file,
             key,
@@ -7711,6 +7822,45 @@ pub(crate) fn run_paced(
                 return EXIT_USAGE;
             }
             (client.config_validate_head(payload.len()), false)
+        }
+        // CP-001 / S4.23 T2 (b) P1: the content travels only base64 in the body; it is never printed. A key comes from a
+        // secret file (regular, never a link, 0600 or stricter, the caller's: SEAM-17 INV-MGT-37); anchors are public
+        Command::WebhookFilePut {
+            name,
+            kind,
+            file,
+            key,
+        } => {
+            let content = match webhook_file_content(file, *kind, owned) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            let mut put = nv_stx_mgmt_api::webhook_files::WebhookFilePut {
+                kind: *kind,
+                content_b64: nv_stx_mgmt_api::webhook_files::b64_std_encode(&content),
+            };
+            let body = serde_json::to_vec(&put);
+            zeroize::Zeroize::zeroize(&mut put.content_b64);
+            payload = match body {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... config webhook-file put {name} --kind {} --file <same \
+                 file> --idempotency-key {key})",
+                webhook_kind_word(*kind)
+            ));
+            (client.webhook_file_put_head(name, &key, payload.len()), true)
         }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
@@ -8062,7 +8212,7 @@ pub(crate) fn run_paced(
             expected_generation,
             key,
         } => {
-            payload = match install_body(artifact, instance, *expected_generation) {
+            payload = match install_body(artifact, instance.as_deref(), *expected_generation) {
                 Some(b) => b,
                 None => return EXIT_INTERNAL,
             };
@@ -8076,7 +8226,7 @@ pub(crate) fn run_paced(
             replay = Some(install_replay_line(
                 &key,
                 artifact,
-                instance,
+                instance.as_deref(),
                 *expected_generation,
             ));
             (client.install_head(&key, payload.len()), true)
@@ -9349,19 +9499,24 @@ pub(crate) fn installation_request(command: &Command) -> Option<InstallationRequ
     })
 }
 
-/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`.
+/// The `plugins install` body (S1.7 PR-2): SEAM-17's v1 `InstallationCreate`, desired state `active`. `instance`
+/// `None` is the plugin form (S4.23 T2 P4): no `target_instance` member at all, never an empty or `null` one
+/// (`InstallationCreate::target_instance`: required exactly for a provider release).
 pub(crate) fn install_body(
     artifact: &str,
-    instance: &str,
+    instance: Option<&str>,
     expected_generation: u64,
 ) -> Option<Vec<u8>> {
-    serde_json::to_vec(&serde_json::json!({
+    let mut body = serde_json::json!({
         "release": {"artifact_digest": artifact},
-        "target_instance": instance,
         "expected_generation": expected_generation.to_string(),
         "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
-    }))
-    .ok()
+    });
+    if let Some(i) = instance {
+        body.as_object_mut()?
+            .insert("target_instance".into(), i.into());
+    }
+    serde_json::to_vec(&body).ok()
 }
 
 /// The largest `TenantInstallationCreate` the tenant installation create takes (S2.19 slice C17; held equal to its row).
@@ -9471,11 +9626,12 @@ pub(crate) fn core_upgrade_plan_body(
 pub(crate) fn install_replay_line(
     key: &str,
     artifact: &str,
-    instance: &str,
+    instance: Option<&str>,
     expected_generation: u64,
 ) -> String {
+    let instance = instance.map_or_else(String::new, |i| format!(" --instance {i}"));
     format!(
-        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
+        "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact}{instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
     )
 }
@@ -9503,6 +9659,63 @@ pub(crate) fn console_register_replay_line(key: &str, body: &RegisterConsoleRequ
     }
     words.push(format!("--idempotency-key {key})"));
     words.join(" ")
+}
+
+/// `config webhook-file put`'s `--kind` word for `kind` (the wire word is `trust_anchor`).
+pub(crate) const fn webhook_kind_word(
+    kind: nv_stx_mgmt_api::webhook_files::WebhookFileKind,
+) -> &'static str {
+    match kind {
+        nv_stx_mgmt_api::webhook_files::WebhookFileKind::Key => "key",
+        nv_stx_mgmt_api::webhook_files::WebhookFileKind::TrustAnchor => "trust-anchor",
+    }
+}
+
+/// The content of `config webhook-file put --file <path>` (CP-001 / S4.23 T2 (b) P1): a key from a secret file
+/// ([`open_secret_file`]'s rules: regular, never a link, 0600 or stricter, the caller's), trust anchors from any regular
+/// file; within the node's bounds for the kind (a key 24 to 64 bytes, anchors 1 to 65 536), read into one buffer that
+/// is zeroed when dropped.
+///
+/// # Errors
+/// A message naming the file and its length, never its content.
+pub(crate) fn webhook_file_content(
+    path: &Path,
+    kind: nv_stx_mgmt_api::webhook_files::WebhookFileKind,
+    owned: &OwnerCheck,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use nv_stx_mgmt_api::webhook_files::{KEY_MAX, KEY_MIN, MAX_ANCHOR_BYTES, WebhookFileKind};
+    use std::io::Read as _;
+    let shown = path.display();
+    let (file, lo, hi) = match kind {
+        WebhookFileKind::Key => (open_secret_file(path, owned)?, KEY_MIN, KEY_MAX),
+        WebhookFileKind::TrustAnchor => {
+            let named =
+                std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+            if !named.is_file() {
+                return Err(format!("{shown} is not a regular file"));
+            }
+            let f = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+            (f, 1, MAX_ANCHOR_BYTES)
+        }
+    };
+    // one allocation, never grown (a grown buffer would leave a copy behind): one byte past the bound shows an excess
+    let cap = hi.saturating_add(1);
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    file.take(u64::try_from(cap).unwrap_or(u64::MAX))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !(lo..=hi).contains(&buf.len()) {
+        let len = if buf.len() > hi {
+            format!("more than {hi}")
+        } else {
+            buf.len().to_string()
+        };
+        return Err(format!(
+            "{shown} holds {len} bytes: a webhook {} file is {lo} to {hi} bytes",
+            webhook_kind_word(kind)
+        ));
+    }
+    Ok(buf)
 }
 
 /// The stderr line a failed `accounts create` ends with (WP-D1-14 task 3): the key and the command that replays it. A

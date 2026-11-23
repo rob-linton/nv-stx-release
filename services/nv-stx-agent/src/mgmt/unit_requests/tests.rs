@@ -728,3 +728,137 @@ fn no_answer_within_the_wait_ends_the_pass_with_one_request_queued() {
         ("nv-stx-provider@cp-023.socket", "start")
     );
 }
+
+/// The shipped `dev-combined-bf3-b3220@3` preset's drop-ins, read from `packaging/` (the file the agent loads on fsp01).
+fn s427_p2_shipped_at_3() -> PresetDropins {
+    let p = format!(
+        "{}/../../packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {p} is not readable (NO DATA): {e}"));
+    Arc::new(
+        nv_stx_config::preset::ResourcePreset::from_json(&text)
+            .unwrap()
+            .dropins(),
+    )
+}
+
+/// S4.27 PR-2 ALLOW: `role_preset_request` asks for the role unit's own row of the admitted preset: the storage and lb
+/// rows of the shipped `@3` (the lb's `MemoryMax` and `LimitMEMLOCK` spelled out from the preset JSON), and a kms row
+/// when the preset carries one.
+#[test]
+fn s427_p2_allow_role_preset_request_carries_the_role_units_row() {
+    let shipped = s427_p2_shipped_at_3();
+    for (role, name) in [
+        (ServiceRole::Storage, "nv-stx-storage.service"),
+        (ServiceRole::Lb, "nv-stx-lb.service"),
+    ] {
+        let HelperAction::InstallUnit { unit, dropin } =
+            role_preset_request(role, &shipped).unwrap()
+        else {
+            panic!("not an install_unit");
+        };
+        assert_eq!(unit.as_str(), name);
+        assert_eq!(Some(&dropin), shipped.get(name));
+        assert_eq!(dropin.preset, "dev-combined-bf3-b3220@3");
+    }
+    let Ok(HelperAction::InstallUnit { dropin, .. }) =
+        role_preset_request(ServiceRole::Lb, &shipped)
+    else {
+        panic!("no lb request");
+    };
+    assert_eq!(
+        (dropin.memory_max_bytes, dropin.memlock_bytes),
+        (2_147_483_648, 205_520_896)
+    );
+    let kms = dropins_for(&["nv-stx-kms.service"]);
+    let Ok(HelperAction::InstallUnit { unit, dropin }) =
+        role_preset_request(ServiceRole::Kms, &kms)
+    else {
+        panic!("no kms request");
+    };
+    assert_eq!(unit.as_str(), "nv-stx-kms.service");
+    assert_eq!(Some(&dropin), kms.get("nv-stx-kms.service"));
+}
+
+/// S4.27 PR-2 DENY: a role whose unit the admitted preset has no row for gets no request but `DEP_PRESET_UNFIT` (the
+/// shipped `@3` has no kms row; an unbudgeted preset none at all), and a role that is not kms, storage or lb gets none,
+/// even when the preset budgets its unit.
+#[test]
+fn s427_p2_deny_role_preset_request_without_the_row_or_for_another_role() {
+    let shipped = s427_p2_shipped_at_3();
+    let e = role_preset_request(ServiceRole::Kms, &shipped).unwrap_err();
+    assert!(
+        e.contains("DEP_PRESET_UNFIT") && e.contains("nv-stx-kms.service"),
+        "{e}"
+    );
+    let empty = PresetDropins::default();
+    for role in [ServiceRole::Kms, ServiceRole::Storage, ServiceRole::Lb] {
+        let e = role_preset_request(role, &empty).unwrap_err();
+        assert!(e.contains("DEP_PRESET_UNFIT"), "{e}");
+    }
+    assert!(shipped.contains_key("nv-stx-tikv.service"));
+    for role in [
+        ServiceRole::MetadataTikv,
+        ServiceRole::MetadataPd,
+        ServiceRole::Agent,
+        ServiceRole::Frontend,
+    ] {
+        assert!(role_preset_request(role, &shipped).is_err(), "{role:?}");
+    }
+}
+
+/// S4.27 PR-2, the SEAM-19 owner's ruling (missing row = fail closed; §3.8): for EVERY preset file shipped under
+/// `packaging/core/share/presets/` and every role unit (kms, storage, lb) its profile places
+/// (`nv_stx_config::preset::required_units`), `role_preset_request` over that preset's drop-ins is `Ok`: a shipped
+/// preset never places a role it cannot start. An unbudgeted preset (empty-core only) places no role unit. Fails when
+/// a shipped preset's profile places a role whose row is missing.
+#[test]
+fn s427_p2_every_shipped_preset_budgets_each_role_unit_its_profile_places() {
+    use nv_stx_config::preset::{ResourcePreset, required_units};
+    let dir = format!(
+        "{}/../../packaging/core/share/presets",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("harness: {dir} is not readable (NO DATA): {e}"))
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    // the oracle is not vacuous: the four presets tools/xtask ships (SHIPPED_PRESETS) at least
+    assert!(files.len() >= 4, "{files:?}");
+    let roles = [
+        (ServiceRole::Kms, "nv-stx-kms.service"),
+        (ServiceRole::Storage, "nv-stx-storage.service"),
+        (ServiceRole::Lb, "nv-stx-lb.service"),
+    ];
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        let p =
+            ResourcePreset::from_json(&text).unwrap_or_else(|e| panic!("{}: {e:?}", f.display()));
+        let placed = required_units(p.profile);
+        let dropins: PresetDropins = Arc::new(p.dropins());
+        if p.budget.is_none() {
+            assert!(
+                roles.iter().all(|(_, u)| !placed.contains(u)),
+                "{}: an unbudgeted preset places a role unit",
+                p.id
+            );
+        }
+        for (role, unit) in roles {
+            if !placed.contains(&unit) {
+                continue;
+            }
+            checked += 1;
+            if let Err(why) = role_preset_request(role, &dropins) {
+                missing.push(format!("{} ({:?}) places {unit}: {why}", p.id, p.profile));
+            }
+        }
+    }
+    assert!(checked > 0, "no shipped preset places a role unit");
+    assert!(missing.is_empty(), "{missing:#?}");
+}

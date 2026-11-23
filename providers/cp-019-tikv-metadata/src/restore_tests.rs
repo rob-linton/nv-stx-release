@@ -157,6 +157,7 @@ fn planned(r: u8) -> RestoreRecord {
         stage_chain: Vec::new(),
         last_batch_digest: Vec::new(),
         discard_pending: false,
+        restored_levels: Vec::new(),
     }
 }
 

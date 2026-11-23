@@ -48,6 +48,14 @@
 //! ```json
 //! {"verb": "dev_dump", "installation_id": "in_…", "instance": "cp-023", "capture_id": "cp_…", "session": "ds_…"}
 //! ```
+//!
+//! `install_webhook_file` (CP-001 / S4.23 T2 (b) P1) writes one storage webhook file, bound to the host-journal type
+//! `0x0045` record at `journal_seq` ([`crate::webhook_file`]); no path and no content, only the service (always
+//! `storage`), the destination name, the kind and the content's SHA-256:
+//!
+//! ```json
+//! {"verb": "install_webhook_file", "service": "storage", "name": "hooks", "kind": "key", "sha256": "<64 hex>"}
+//! ```
 //! The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, an `instance_token` that is not the §3.7
 //! `InstanceToken`'s unit-environment form ([`LaunchToken`]: 64 lowercase hex, not all zero), a target other than a
@@ -93,6 +101,16 @@ const MAX_UNIT_BYTES: usize = 128;
 /// `UnitControl` accepts it for [`UnitOp::Reload`] only, with no instance token and an all-zero `expected_release`
 /// (a third-party runtime, no admitted nv-stx release); every other op on it is refused.
 pub const FRONTEND_UNIT: &str = "nv-stx-frontend.service";
+
+/// (CP-001 / S4.23 T2 (b) P2) The storage release's worker plumbing units (installed, not enabled, by the storage
+/// release's `InstallRelease`, S4.23 T2 P3): the worker-slot records oneshot and the worker unit control socket. The
+/// helper's `UnitControl` accepts each for [`UnitOp::Start`] only, with no instance token, `expected_release` the
+/// storage role's admitted release and a `journal_seq` naming storage's current `active` record; the agent asks for both
+/// before every storage launch and relaunch. Every other op on them is refused.
+pub const STORAGE_WORKER_UNITS: [&str; 2] = [
+    "nv-stx-worker-slots.service",
+    "nv-stx-worker-ctl-storage.socket",
+];
 
 /// The `UnitControl` operations (SEAM-19 §3.6 `UnitOp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -355,6 +373,21 @@ pub enum HelperAction {
         /// Seconds and samples per second, each in its range.
         spec: crate::dev_dump::ProfileSpec,
     },
+    /// Write one storage webhook file (CP-001 / S4.23 T2 (b) P1; XO grant of host-journal type `0x0045`,
+    /// [`crate::webhook_file`]): bound to the `0x0045` `WebhookFileDelivery` record at the request's `journal_seq`,
+    /// whose name, kind and SHA-256 must equal these. No path and no content: the helper reads the agent's staged copy
+    /// `<STAGED_DIR>/<sha256 hex>`, checks its digest, and writes `<name>.key` or `<name>-ca.pem` directly in
+    /// `WEBHOOK_DIR`, 0600, owned by the storage role's account.
+    InstallWebhookFile {
+        /// Always [`crate::webhook_file::SERVICE`] (`storage`), the one service with webhook files.
+        service: &'static str,
+        /// The destination name, within [`crate::webhook_file::name_ok`].
+        name: String,
+        /// The file's kind.
+        kind: crate::webhook_file::WebhookFileKind,
+        /// The content's SHA-256.
+        sha256: [u8; 32],
+    },
 }
 
 impl HelperAction {
@@ -369,6 +402,7 @@ impl HelperAction {
             Self::InstallUnit { .. } => "install_unit",
             Self::DevDump { .. } => "dev_dump",
             Self::DevProfile { .. } => "dev_profile",
+            Self::InstallWebhookFile { .. } => "install_webhook_file",
         }
     }
 }
@@ -453,6 +487,12 @@ enum RawAction {
         seconds: u64,
         hz: u64,
     },
+    InstallWebhookFile {
+        service: String,
+        name: String,
+        kind: String,
+        sha256: String,
+    },
 }
 
 /// `install_unit`'s `dropin` ([`PresetDropIn`]); the two optional members are absent, never `null`.
@@ -494,6 +534,24 @@ fn activation_target(
 
 fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
     s.parse().map_err(|_| RequestInvalid(rule))
+}
+
+/// 32 bytes from exactly 64 lowercase hex characters; `None` for any other text.
+fn sha256_hex(s: &str) -> Option<[u8; 32]> {
+    // lowercase only: `from_str_radix` alone would also take upper case and a sign
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        let at = i.checked_mul(2)?;
+        *o = u8::from_str_radix(s.get(at..at.checked_add(2)?)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 impl HelperRequest {
@@ -627,6 +685,33 @@ impl HelperRequest {
                 spec: crate::dev_dump::ProfileSpec::new(seconds, hz)
                     .ok_or(RequestInvalid("seconds or hz is out of range"))?,
             },
+            RawAction::InstallWebhookFile {
+                service,
+                name,
+                kind,
+                sha256,
+            } => {
+                use crate::webhook_file as wf;
+                if service != wf::SERVICE {
+                    return Err(RequestInvalid(
+                        "service is not storage, the one service with webhook files",
+                    ));
+                }
+                if !wf::name_ok(&name) {
+                    return Err(RequestInvalid(
+                        "name is not a webhook destination name ([a-z0-9][a-z0-9._-]{0,63})",
+                    ));
+                }
+                let kind = wf::WebhookFileKind::parse(&kind)
+                    .ok_or(RequestInvalid("kind is not key or trust_anchor"))?;
+                HelperAction::InstallWebhookFile {
+                    service: wf::SERVICE,
+                    name,
+                    kind,
+                    sha256: sha256_hex(&sha256)
+                        .ok_or(RequestInvalid("sha256 is not 64 lowercase hex"))?,
+                }
+            }
         };
         Ok(Self {
             request_id: text(&raw.request_id, "request_id is not an operation ID")?,
@@ -760,6 +845,21 @@ impl HelperRequest {
                 action.insert("session".into(), Value::String(session.to_string()));
                 action.insert("seconds".into(), Value::from(spec.seconds()));
                 action.insert("hz".into(), Value::from(spec.hz()));
+            }
+            HelperAction::InstallWebhookFile {
+                service,
+                name,
+                kind,
+                sha256,
+            } => {
+                action.insert("verb".into(), Value::String("install_webhook_file".into()));
+                action.insert("service".into(), Value::String((*service).into()));
+                action.insert("name".into(), Value::String(name.clone()));
+                action.insert("kind".into(), Value::String(kind.as_str().into()));
+                action.insert(
+                    "sha256".into(),
+                    Value::String(crate::webhook_file::hex(sha256)),
+                );
             }
         }
         let mut m = serde_json::Map::new();
@@ -1311,6 +1411,63 @@ mod tests {
             json!({"verb": "withdraw_release", "artifact": format!("sha256:{}", "CD".repeat(32))}),
             json!({"verb": "withdraw_release"}),
             json!({"verb": "remove_release", "artifact": digest}),
+        ] {
+            let mut d = doc();
+            d["action"] = bad.clone();
+            assert!(parse(&d).is_err(), "{bad} was accepted");
+        }
+    }
+
+    /// CP-001 / S4.23 T2 (b) P1: `install_webhook_file` reads and round-trips through `to_json`. DENY: a service other
+    /// than storage, a name with `/`, `..`, a NUL or outside the grammar, a kind outside {key, trust_anchor}, a digest
+    /// that is not 64 lowercase hex, a path or a content member, a missing member.
+    #[test]
+    fn p1_install_webhook_file_reads_round_trips_and_refuses_other_shapes() {
+        let sha = "ab".repeat(32);
+        let mut d = doc();
+        d["action"] = json!({"verb": "install_webhook_file", "service": "storage", "name": "hooks",
+                             "kind": "trust_anchor", "sha256": sha});
+        let r = parse(&d).unwrap();
+        assert_eq!(r.action.verb(), "install_webhook_file");
+        assert_eq!(
+            r.action,
+            HelperAction::InstallWebhookFile {
+                service: "storage",
+                name: "hooks".to_owned(),
+                kind: crate::webhook_file::WebhookFileKind::TrustAnchor,
+                sha256: [0xab; 32],
+            }
+        );
+        let wire: serde_json::Value = serde_json::from_slice(&r.to_json()).unwrap();
+        assert_eq!(wire, d);
+        assert_eq!(HelperRequest::parse(&r.to_json()).unwrap(), r);
+        let act = |service: &str, name: &str, kind: &str, sha: &str| json!({"verb": "install_webhook_file", "service": service, "name": name, "kind": kind, "sha256": sha});
+        let mut with_path = act("storage", "hooks", "key", &sha);
+        with_path["path"] = json!("/etc/shadow");
+        let mut with_content = act("storage", "hooks", "key", &sha);
+        with_content["content_b64"] = json!("AAAA");
+        let mut no_sha = act("storage", "hooks", "key", &sha);
+        no_sha.as_object_mut().unwrap().remove("sha256");
+        for bad in [
+            act("lb", "hooks", "key", &sha),
+            act("kms", "hooks", "key", &sha),
+            act("Storage", "hooks", "key", &sha),
+            act("storage", "a/b", "key", &sha),
+            act("storage", "..", "key", &sha),
+            act("storage", "../hooks", "key", &sha),
+            act("storage", "a\0b", "key", &sha),
+            act("storage", "", "key", &sha),
+            act("storage", ".hooks", "key", &sha),
+            act("storage", &"a".repeat(65), "key", &sha),
+            act("storage", "hooks", "cert", &sha),
+            act("storage", "hooks", "ca", &sha),
+            act("storage", "hooks", "trust-anchor", &sha),
+            act("storage", "hooks", "key", &"AB".repeat(32)),
+            act("storage", "hooks", "key", &"ab".repeat(31)),
+            act("storage", "hooks", "key", &format!("sha256:{sha}")),
+            with_path,
+            with_content,
+            no_sha,
         ] {
             let mut d = doc();
             d["action"] = bad.clone();

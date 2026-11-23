@@ -2333,6 +2333,7 @@ impl Console {
             recovery: false,
             key_epoch: 1,
             approved_as_recovery: false,
+            source_key_hex: None,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Authorization(a), Rec::Device(d)], ())))

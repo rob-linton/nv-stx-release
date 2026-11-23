@@ -862,6 +862,8 @@ impl Bed {
             // (S4.7, merged from main) no bucket here has a folder, so the folder clock is never read
             time: Arc::new(|| None),
             authz: Some(crate::meta_serve::cp018_providers(fx::release())),
+            metered: false,
+            retention_time: crate::exec::derived::product_retention_time,
             between,
         }
     }

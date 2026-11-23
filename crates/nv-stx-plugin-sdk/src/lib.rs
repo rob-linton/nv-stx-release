@@ -39,7 +39,7 @@ pub use context::{
 };
 pub use host::{
     BindingKey, CatalogEntry, CatalogSnapshot, HostError, JobHandle, Level, OutputHandle,
-    PermittedMetadata, ReadChunk, SourceHandle,
+    PermittedMetadata, Proposal, ReadChunk, SourceHandle,
 };
 pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
@@ -232,8 +232,8 @@ pub mod prelude {
     pub use crate::{
         BindingKey, CandidateContext, CatalogEntry, CatalogSnapshot, Choice, CommittedEvent,
         Finding, HookEntry, HostError, JobHandle, Level, MetadataContext, OptionsPage,
-        OptionsQuery, OutputHandle, PartContext, PermittedMetadata, PrePublish, ReadChunk,
-        SourceHandle, ValidateQuery, ValidateVerdict, VersionKind, WindowContext,
+        OptionsQuery, OutputHandle, PartContext, PermittedMetadata, PrePublish, Proposal,
+        ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict, VersionKind, WindowContext,
     };
     pub use crate::{Config, ConfigError, Decimal, callback, config, hook};
 }

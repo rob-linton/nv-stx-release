@@ -421,5 +421,8 @@ fn dry_run_validate(
 
 pub(super) mod trust;
 
+// CP-001 / S4.23 T2 (b) P1: `config apply --merge`, read, merge, apply
+pub(super) mod config_merge;
+
 #[cfg(test)]
 mod tests;

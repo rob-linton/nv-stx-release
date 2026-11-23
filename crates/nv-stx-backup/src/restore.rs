@@ -461,6 +461,11 @@ fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), P
     if !m.key_dependencies.is_empty() {
         unsupported.push(format!("key dependencies ({})", m.key_dependencies.len()));
     }
+    // SEAM-24 INV-BAK-29: (S4.18 T4-3b, ruling Q10) data records are restored only with T4-3f's record staging, so
+    // a checkpoint whose inventory lists any is refused before anything is staged, never staged without them
+    if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
+        unsupported.push(format!("inventory records ({records})"));
+    }
     // SEAM-24 INV-BAK-09: a family outside the §3.7.4 table is unsupported, never restored (CT-BAK-46)
     for f in &m.families {
         if !u8::try_from(*f).is_ok_and(families::in_snapshot) {

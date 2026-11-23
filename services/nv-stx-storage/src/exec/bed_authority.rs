@@ -18,8 +18,8 @@
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     ExecFacts, GetHints, HeadOrder, JobFolders, JobProduct, KeyLock, ObjectPrime, PartUploadFacts,
-    exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_job_facts,
-    read_part_facts_at, read_put_facts_at,
+    exec_facts_of, read_exec_facts, read_exec_facts_at, read_exec_facts_held,
+    read_job_delete_facts, read_job_facts, read_part_facts_at, read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
     OwnerReadFacts, OwnerSource, read_owner_sources,
@@ -338,6 +338,31 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             scope,
             bucket,
             output,
+        )
+        .await
+        .map_err(|e| read_failed(&e, scope))
+    }
+
+    /// (S4.25 task 2) The facts of `bucket` and its invoking principal's `s3:DeleteObjectVersion` on `key`, in one
+    /// snapshot (CP-019 `read_job_delete_facts`), with whether the bucket has folders.
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails (the delete is deferred).
+    pub(crate) async fn job_delete_facts(
+        &self,
+        providers: Option<&nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+        target: (&[u8], Option<nv_stx_types::id::PrincipalId>),
+    ) -> Result<(ExecFacts, bool, JobProduct), ReadFailed> {
+        let (key, p) = target;
+        read_job_delete_facts(
+            &self.store,
+            &self.stand_ins,
+            providers,
+            scope,
+            bucket,
+            (key, p.map(|p| *p.as_bytes())),
         )
         .await
         .map_err(|e| read_failed(&e, scope))
