@@ -136,9 +136,21 @@ fn check_ownership(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError>
     Ok(())
 }
 
+/// The value-header domain a key of `key_domain` requires: its own, except that a NamespaceStaging `0x31` key holds a
+/// staged value with its source Namespace `0x30` header kept verbatim (S4.18 T4-3a; the SEAM-24 owner's ruling Q1 (a)
+/// with nv-stx2's SEAM-03 condition (1): only this test relaxes, and only to Namespace exactly).
+fn value_domain_of(key_domain: DomainClass) -> DomainClass {
+    match key_domain {
+        // SEAM-24 INV-BAK-29: staged bytes are the backup's verbatim, so promotion moves them untouched
+        DomainClass::NamespaceStaging => DomainClass::Namespace,
+        d => d,
+    }
+}
+
 fn check_header(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError> {
     // D37 K-6: a grouped key's value carries its record's logical family, never 0xE7
-    if h.domain != key.domain || h.family != key.record_family {
+    // SEAM-03 INV-MD-38: (nv-stx2's condition (3)) a 0x30 key with a NamespaceStaging header is still refused here
+    if h.domain != value_domain_of(key.domain) || h.family != key.record_family {
         return Err(malformed("domain_class or family differs from the key"));
     }
     let [seam, _] = h.schema_id.to_be_bytes();
@@ -545,5 +557,70 @@ mod tests {
         ));
         assert_eq!(max_value_len(&hk), MAX_VALUE_LEN);
         assert_eq!(max_value_len(&vk), MAX_VERSION_VALUE_LEN);
+    }
+
+    fn staging_key(tenant: [u8; 16], namespace: [u8; 16], family: u8) -> KeyHeader {
+        let mut b = KeyBuf::staging(&tenant, &namespace, &[0x44; 16], family).unwrap();
+        b.u32(9);
+        read_header(b.as_bytes()).unwrap().0
+    }
+
+    /// S4.18 T4-3a (the SEAM-24 owner's ruling Q1 (a); nv-stx2's SEAM-03 conditions (1)-(4)): a 0x31 key holds its
+    /// source's 0x30 Namespace header verbatim; only the domain test relaxes, and only to Namespace exactly.
+    #[test]
+    fn t43a_a_staging_key_takes_its_sources_namespace_header_only() {
+        let sk = staging_key(T, N, 0x10);
+        // ALLOW: the 0x30 header of the same tenant, namespace and family decodes under the 0x31 key, byte for byte
+        let staged = encode_value(&ns_key(), &header(), b"body").unwrap();
+        let d = decode_value(&sk, &staged, &[]).unwrap();
+        assert_eq!((d.header, d.body), (header(), b"body".to_vec()));
+        assert_eq!(encode_value(&sk, &header(), b"body").unwrap(), staged);
+        // DENY (condition 1): any other header domain, NamespaceStaging itself included
+        for domain in [
+            DomainClass::NamespaceStaging,
+            DomainClass::Administrative,
+            DomainClass::Infrastructure,
+            DomainClass::Deployment,
+        ] {
+            let mut h = header();
+            h.domain = domain;
+            assert!(encode_value(&sk, &h, b"").is_err(), "{domain:?}");
+            let mut bytes = staged.clone();
+            bytes[3] = domain.byte();
+            let crc_at = bytes.len() - 4;
+            let crc = crc32c(&bytes[..crc_at]);
+            bytes[crc_at..].copy_from_slice(&crc.to_be_bytes());
+            assert!(decode_value(&sk, &bytes, &[]).is_err(), "{domain:?}");
+        }
+        // DENY (condition 1): a family other than the key's
+        let mut h = header();
+        h.family = 0x11;
+        assert!(encode_value(&sk, &h, b"").is_err());
+        assert!(decode_value(&staging_key(T, N, 0x11), &staged, &[]).is_err());
+        // DENY (condition 1): the external-body, flag and capability checks stay strict
+        let mut h = header();
+        h.flags = FLAG_EXTERNAL_BODY;
+        assert!(encode_value(&sk, &h, b"").is_err());
+        h.flags = 1 << 9;
+        assert!(encode_value(&sk, &h, b"").is_err());
+        let mut h = header();
+        h.required_caps = vec![0];
+        assert!(encode_value(&sk, &h, b"").is_err());
+        let mut h = header();
+        h.schema_id = 0;
+        assert!(encode_value(&sk, &h, b"").is_err());
+        // DENY (condition 2): the ownership stamp still equals the key's tenant and namespace
+        assert_eq!(
+            decode_value(&staging_key([0x99; 16], N, 0x10), &staged, &[]).unwrap_err(),
+            MdCodecError::OwnershipMismatch
+        );
+        assert_eq!(
+            decode_value(&staging_key(T, [0x98; 16], 0x10), &staged, &[]).unwrap_err(),
+            MdCodecError::OwnershipMismatch
+        );
+        // DENY (condition 3): a 0x30 key with a NamespaceStaging header stays refused
+        let mut h = header();
+        h.domain = DomainClass::NamespaceStaging;
+        assert!(encode_value(&ns_key(), &h, b"").is_err());
     }
 }

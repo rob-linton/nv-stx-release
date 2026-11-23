@@ -1797,6 +1797,7 @@ every_purpose! {
     ProviderOwnedRecords,
     Restore,
     RestoreAdmin,
+    RestoreStage,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
@@ -2289,6 +2290,10 @@ mod backup_ticket;
 // (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
 #[path = "tests_restore_admin.rs"]
 mod restore_admin;
+
+// (S4.18 T4-3a) the RestoreStage scope (purpose 60)
+#[path = "tests_restore_stage.rs"]
+mod restore_stage;
 
 // (S4.18 T5-2) the ImportAdmit scope (purpose 56)
 #[path = "tests_import_admit.rs"]
