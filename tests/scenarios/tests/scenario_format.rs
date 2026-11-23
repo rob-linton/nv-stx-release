@@ -1163,6 +1163,80 @@ fn mid_io_edited(from: &str, to: &str) -> String {
 const MID_PUT_LINE: &str = r#"inflight          = { op = "put", key = "scenarios/io/storage-restart-mid-io/inflight", size = 268435456, fire_after_bytes = 33554432 }"#;
 const MID_GET_LINE: &str = r#"inflight          = { op = "get", key = "scenarios/io/storage-restart-mid-io/large", fire_after_bytes = 16777216 }"#;
 
+// CP-001 / S4.23 T2 (b) P2 (`io/storage-relaunch-on-config-apply`): a mgmt step takes an `inflight` put. ALLOW: the
+// shipped scenario parses, its apply step holds the put and fills its body from `{json:services_changed}`. DENY: a
+// mgmt step's inflight get, an inflight on a get step (the old message), and a `{json:<name>}` with an invalid name.
+
+const RELAUNCH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/io/storage-relaunch-on-config-apply/scenario.toml"
+);
+
+#[test]
+fn p2_the_relaunch_on_apply_scenario_parses_with_a_mgmt_inflight_put() {
+    let sc = Scenario::load(Path::new(RELAUNCH)).unwrap();
+    assert_eq!(
+        (sc.code.as_str(), sc.name.as_str()),
+        ("io", "storage-relaunch-on-config-apply")
+    );
+    assert!(sc.has_s3_step());
+    let held: Vec<_> = sc.steps.iter().filter(|s| s.inflight.is_some()).collect();
+    assert_eq!(held.len(), 1);
+    let s = held[0];
+    assert_eq!(s.id.as_deref(), Some("apply-mid-put"));
+    assert_eq!(s.op, Op::Mgmt);
+    assert_eq!(s.path.as_deref(), Some("/v1/system/config/apply"));
+    let f = s.inflight.as_ref().unwrap();
+    assert_eq!(
+        (f.op, f.size, f.fire_after_bytes),
+        (InflightOp::Put, Some(256 << 20), 32 << 20)
+    );
+    // the body's `services` is the bound JSON, whole
+    let body = s.body.as_ref().unwrap();
+    let filled = nv_stx_scenarios::scenario::fill_json(body, &|n| {
+        (n == "services_changed").then(|| r#"[{"service":"storage","values":{"a":1}}]"#.to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        filled,
+        serde_json::json!({"services": [{"service": "storage", "values": {"a": 1}}]})
+    );
+    // no fault step: the relaunch is the apply's own
+    assert!(sc.steps.iter().all(|s| s.op != Op::Fault));
+}
+
+#[test]
+fn p2_mgmt_inflight_rules_are_enforced() {
+    let t = std::fs::read_to_string(RELAUNCH).unwrap();
+    let put = r#"inflight        = { op = "put", key = "scenarios/io/storage-relaunch-on-config-apply/inflight", size = 268435456, fire_after_bytes = 33554432 }"#;
+    assert!(t.contains(put), "fixture drift");
+    refused(
+        &t.replacen(
+            put,
+            r#"inflight        = { op = "get", key = "scenarios/io/storage-relaunch-on-config-apply/large", fire_after_bytes = 1 }"#,
+            1,
+        ),
+        "a mgmt step's inflight is a put, not get",
+    );
+    refused(
+        &t.replacen(
+            "id     = \"get-control\"\n",
+            "id     = \"get-control\"\ninflight = { op = \"put\", key = \"k\", size = 2, fire_after_bytes = 1 }\n",
+            1,
+        ),
+        "`inflight` is for fault steps only, not get",
+    );
+    refused(
+        &t.replacen("{json:services_changed}", "{json:Bad-Name}", 1),
+        "placeholder `{json:Bad-Name}` is not 1-64 of [a-z0-9_]",
+    );
+    // a `{json:...}` only as the whole value: inside other text it is a plain placeholder, refused as before
+    refused(
+        &t.replacen("{json:services_changed}", "x{json:services_changed}", 1),
+        "is not 1-64 of [a-z0-9_]",
+    );
+}
+
 #[test]
 fn the_mid_io_scenario_parses() {
     let sc = Scenario::load(Path::new(MID_IO)).unwrap();

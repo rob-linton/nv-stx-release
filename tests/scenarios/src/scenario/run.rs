@@ -134,6 +134,13 @@
 //! a fault that does not fire abandons the request (its connection closed) unjudged. A dry run never starts it. A
 //! sent in-flight `put` leaves its key as any `put` does (cleanup, below).
 //!
+//! A `mgmt` step's `inflight` put (CP-001 / S4.23 T2 (b) P2) runs the same way around the management request instead
+//! of a fault: paused at its mark, the mgmt step sent and judged as any mgmt step, then the put released. Its assertion
+//! `<step id>-inflight` comes after the step's and is "completes or is refused": a 2xx put must read back byte-exact,
+//! anything else must read back absent (404), by a read-back `GET` retried a second apart until it answers 200 or 404
+//! (within four step timeouts; none is `NotReached`, never a pass). A mgmt step that did not hold abandons the put
+//! unjudged; a dry run never starts it.
+//!
 //! `ctl` steps (`op = "ctl"`, `class = "tier-b"`; WP-D4-02 task 3): one allowlisted nv-stxctl command run by the
 //! program bound with [`Options::nvstxctl`] (`--nvstxctl <path>`), with the run's [`Options::nvstxctl_args`]
 //! (`--nvstxctl-arg`, its target and session, never written in a scenario) after the command words and before the
@@ -473,9 +480,13 @@ pub struct InflightReport {
     pub observed_status: Option<u16>,
     pub observed_body_bytes: Option<u64>,
     /// `as-expected`: it did not succeed (its assertion passes); `mismatch`: it succeeded across the fault (fails);
-    /// anything else: not judged, no assertion.
+    /// anything else: not judged, no assertion. A `mgmt` step's put (CP-001 P2): `as-expected` when it completed (2xx)
+    /// and reads back byte-exact, or was refused (no 2xx) and reads back absent; `mismatch` otherwise.
     pub result: StepResult,
     pub detail: Option<String>,
+    /// A `mgmt` step's put only (CP-001 P2): the status of the read-back `GET` that judged it (200 or 404).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readback_status: Option<u16>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -1156,6 +1167,7 @@ fn inflight_report(sc: &Scenario, i: usize, f: &Inflight) -> InflightReport {
         observed_body_bytes: None,
         result: StepResult::NotRun,
         detail: None,
+        readback_status: None,
     }
 }
 
@@ -1305,6 +1317,280 @@ async fn fault_inflight(
         )
     };
     (result, detail, report, Some(rep))
+}
+
+/// A `mgmt` step with an `inflight` put (CP-001 / S4.23 T2 (b) P2; module docs): start the put, wait until
+/// `fire_after_bytes` of its body crossed the wire, run the mgmt step (judged as any mgmt step, into `r`), release the
+/// put and judge it "completes or is refused": a 2xx answer must read back byte-exact, anything else (a non-2xx, a
+/// broken exchange, a timeout) must read back absent (404). The read-back `GET` is retried until it answers 200 or 404
+/// (the service behind the endpoint may be restarting), bounded by four step timeouts; none is `NotReached`, never a
+/// pass. A mgmt step that did not hold abandons the put unjudged. Returns the in-flight record.
+#[allow(clippy::too_many_arguments)]
+async fn mgmt_inflight(
+    sc: &Scenario,
+    i: usize,
+    s: &Step,
+    f: &Inflight,
+    ep: Option<Endpoint>,
+    r: &mut StepReport,
+    client: Option<&HttpsClient>,
+    vars: &mut BTreeMap<String, String>,
+    opts: &Options,
+    tier_b: bool,
+) -> InflightReport {
+    let mut rep = inflight_report(sc, i, f);
+    let what = format!("the in-flight {} {}", f.op.as_str(), f.key);
+    let Some(ep) = ep else {
+        r.result = StepResult::NotSent;
+        r.detail = Some(format!("{what}: no S3 endpoint is bound"));
+        return rep;
+    };
+    let oi = object_index_for(None, &f.key);
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let pace = Pace {
+        at: f.fire_after_bytes,
+        reached: Some(reached_tx),
+        resume: Some(resume_rx),
+    };
+    let mut task = tokio::spawn(inflight_request(
+        ep.clone(),
+        (sc.seed, oi),
+        f.op,
+        f.key.clone(),
+        rep.size,
+        pace,
+        opts.step_timeout,
+    ));
+    let ended_early = match tokio::time::timeout(opts.step_timeout * 2, reached_rx).await {
+        Ok(Ok(at)) => {
+            rep.bytes_at_fire = Some(at);
+            None
+        }
+        Ok(Err(_)) => Some(match (&mut task).await {
+            Ok(end) => end,
+            Err(j) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        }),
+        Err(_) => {
+            task.abort();
+            Some(InflightEnd::Broken(format!(
+                "{} body bytes did not cross the wire within {:?}",
+                f.fire_after_bytes,
+                opts.step_timeout * 2
+            )))
+        }
+    };
+    rep.started = !matches!(ended_early, Some(InflightEnd::NotReached(_)));
+    if let Some(end) = ended_early {
+        let d = record_end(&mut rep, &end);
+        rep.detail = Some(format!("never in flight at the mgmt step: {d}"));
+        r.result = match end {
+            InflightEnd::NotReached(_) => StepResult::NotReached,
+            _ => StepResult::InflightEnded,
+        };
+        r.detail = Some(format!(
+            "{what} ended before {} body bytes: {d}; the mgmt request was not sent",
+            f.fire_after_bytes
+        ));
+        return rep;
+    }
+    mgmt_step(s, r, client, vars, opts.step_timeout, tier_b).await;
+    if r.result != StepResult::AsExpected {
+        task.abort();
+        rep.detail = Some("the mgmt step did not hold: abandoned, not judged".to_owned());
+        return rep;
+    }
+    let _ = resume_tx.send(());
+    let end = match tokio::time::timeout(opts.step_timeout, &mut task).await {
+        Ok(Ok(end)) => end,
+        Ok(Err(j)) => InflightEnd::Broken(format!("the in-flight task failed: {j}")),
+        Err(_) => {
+            task.abort();
+            InflightEnd::Broken(format!(
+                "no complete answer within {:?} of the release",
+                opts.step_timeout
+            ))
+        }
+    };
+    let d = record_end(&mut rep, &end);
+    let acked = matches!(&end, InflightEnd::Answered { status, .. } if (200..300).contains(status));
+    let back = match readback(&ep, (sc.seed, oi), &f.key, rep.size, opts.step_timeout).await {
+        Ok(a) => a,
+        Err(why) => {
+            rep.result = StepResult::NotReached;
+            rep.detail = Some(format!("{d}; no definitive read-back: {why}"));
+            r.result = StepResult::NotReached;
+            r.detail = Some(format!("{what}: no definitive read-back: {why}"));
+            return rep;
+        }
+    };
+    rep.readback_status = Some(back.status);
+    let exact = back.status == 200
+        && back.body_bytes == rep.size
+        && back.body_sha256 == gen_data::sha256(sc.seed, oi, rep.size);
+    (rep.result, rep.detail) = match (acked, back.status) {
+        (true, _) if exact => (
+            StepResult::AsExpected,
+            Some(format!("completed: {d}; reads back byte-exact")),
+        ),
+        (true, st) => (
+            StepResult::Mismatch,
+            Some(format!(
+                "acknowledged ({d}) but reads back {st} with {} bytes, not byte-exact",
+                back.body_bytes
+            )),
+        ),
+        (false, 404) => (
+            StepResult::AsExpected,
+            Some(format!("refused: {d}; reads back absent")),
+        ),
+        (false, st) => (
+            StepResult::Mismatch,
+            Some(format!(
+                "not acknowledged ({d}) but reads back {st}: an unacknowledged object is present"
+            )),
+        ),
+    };
+    rep
+}
+
+/// The read-back `GET` of an in-flight put's key (CP-001 P2): retried, a second apart, until it answers 200 or 404,
+/// within four step timeouts.
+///
+/// # Errors
+/// No 200 or 404 within the bound (the last status or error, in words).
+async fn readback(
+    ep: &Endpoint,
+    body: (u64, u64),
+    key: &str,
+    size: u64,
+    timeout: Duration,
+) -> Result<Answer, String> {
+    let deadline = tokio::time::Instant::now() + timeout * 4;
+    let no_mpu = MpuFilled::default();
+    loop {
+        let ask = Ask {
+            op: Op::Get,
+            key,
+            size: None,
+            want_len: Some(size),
+            lock: None,
+            headers: &[],
+            unsigned: &[],
+            mpu: &no_mpu,
+        };
+        let last = match exchange(ep, body, ask, timeout).await {
+            Ok(a) if a.status == 200 || a.status == 404 => return Ok(a),
+            Ok(a) => format!("answered {}", a.status),
+            Err(Fault::NotReached(d) | Fault::Broken(d)) => d,
+        };
+        if tokio::time::Instant::now() + Duration::from_secs(1) > deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The cleanup bookkeeping of an in-flight put (module docs, cleanup): a sent put leaves its key as any put does. It
+/// runs as the implicit actor, whose binding is the first.
+fn track_inflight_put(
+    inflight: Option<&InflightReport>,
+    live: &mut Vec<(usize, usize, String)>,
+    unverified: &mut Vec<(usize, usize, String)>,
+) {
+    if let Some(f) = inflight.filter(|f| f.started && f.op == InflightOp::Put.as_str()) {
+        let here = |(_, v, k): &(usize, usize, String)| *v == 0 && *k == f.key;
+        match f.observed_status {
+            Some(st) if (200..300).contains(&st) => {
+                unverified.retain(|e| !here(e));
+                if !live.iter().any(here) {
+                    live.push((0, 0, f.key.clone()));
+                }
+            }
+            Some(st) if (400..500).contains(&st) => {}
+            _ => {
+                if !live.iter().any(here) && !unverified.iter().any(here) {
+                    unverified.push((0, 0, f.key.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// `<id>-inflight` of a step's in-flight request: passes when the request was judged as expected (a fault's: it did not
+/// succeed; a mgmt step's put: it completed byte-exact or was refused and is absent), fails on a mismatch; else not
+/// judged.
+fn inflight_assertion(r: &StepReport, s: &Step) -> Option<AssertionRecord> {
+    let passed = match r.inflight.as_ref()?.result {
+        StepResult::AsExpected => true,
+        StepResult::Mismatch => false,
+        _ => return None,
+    };
+    Some(AssertionRecord {
+        id: format!("{}-inflight", s.assertion_id(r.step)),
+        polarity: Polarity::Positive,
+        pairing: None,
+        paired_positive: None,
+        expected_guard: None,
+        observed_guard: None,
+        falsified_by: None,
+        passed,
+    })
+}
+
+/// A step's own assertion record (a fault step's is its in-flight request's), `None` when it was not judged.
+fn step_assertion(r: &StepReport, s: &Step) -> Option<AssertionRecord> {
+    if s.op == Op::Fault {
+        // `<id>-inflight`: passes when the request did not succeed, fails when it did; else not judged
+        return inflight_assertion(r, s);
+    }
+    let passed = match r.result {
+        StepResult::AsExpected => true,
+        StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
+        StepResult::Unsupported
+        | StepResult::NotReached
+        | StepResult::NotSent
+        | StepResult::PrecheckFailed
+        | StepResult::PreconditionFailed
+        | StepResult::ControllerFailed
+        | StepResult::CtlFailed
+        | StepResult::InflightEnded
+        | StepResult::DryRun
+        | StepResult::NotRun => {
+            return None;
+        }
+    };
+    let id = s.assertion_id(r.step);
+    Some(match &s.negative {
+        None => AssertionRecord {
+            id,
+            polarity: Polarity::Positive,
+            pairing: None,
+            paired_positive: None,
+            expected_guard: None,
+            observed_guard: None,
+            falsified_by: None,
+            passed,
+        },
+        Some(neg) => AssertionRecord {
+            id,
+            polarity: Polarity::Negative,
+            pairing: Some(match neg.pairing {
+                NegativePairing::DeniedVsPermittedSameFixture => {
+                    Pairing::DeniedVsPermittedSameFixture
+                }
+            }),
+            // the paired step's `id` is its assertion ID (`Step::assertion_id`)
+            paired_positive: Some(neg.paired_positive.clone()),
+            expected_guard: Some(neg.guard.clone()),
+            observed_guard: r.observed_guard.clone(),
+            falsified_by: Some(match neg.falsified_by {
+                NegativeFalsification::KnownInvalid => Falsification::KnownInvalid,
+                NegativeFalsification::DeliberateOmission => Falsification::DeliberateOmission,
+            }),
+            passed,
+        },
+    })
 }
 
 /// Records how an in-flight request ended into `rep`; returns it in words.
@@ -2067,7 +2353,27 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     .find(|m| m.actor.as_deref() == s.actor.as_deref())
                     .map(|m| &*m.client);
                 let r = &mut steps[i];
-                mgmt_step(s, r, client, &mut vars, opts.step_timeout, tier_b).await;
+                match &s.inflight {
+                    // CP-001 P2: a mgmt step's in-flight put; a dry run never starts it
+                    Some(f) if !opts.dry_run_faults => {
+                        let ep = bound.first().map(|(_, ep)| ep.clone());
+                        let inflight =
+                            mgmt_inflight(sc, i, s, f, ep, r, client, &mut vars, opts, tier_b)
+                                .await;
+                        track_inflight_put(Some(&inflight), &mut live, &mut unverified);
+                        r.inflight = Some(inflight);
+                    }
+                    f => {
+                        mgmt_step(s, r, client, &mut vars, opts.step_timeout, tier_b).await;
+                        r.inflight = f.as_ref().map(|f| InflightReport {
+                            detail: Some(
+                                "dry run (--dry-run-faults): the in-flight request was not started"
+                                    .to_owned(),
+                            ),
+                            ..inflight_report(sc, i, f)
+                        });
+                    }
+                }
                 if r.result != StepResult::AsExpected {
                     break;
                 }
@@ -2106,26 +2412,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 };
                 // a sent in-flight put leaves its key as any put does (cleanup, module docs); it runs as the
                 // implicit actor, whose binding is the first
-                if let Some(f) = inflight
-                    .as_ref()
-                    .filter(|f| f.started && f.op == InflightOp::Put.as_str())
-                {
-                    let here = |(_, v, k): &(usize, usize, String)| *v == 0 && *k == f.key;
-                    match f.observed_status {
-                        Some(st) if (200..300).contains(&st) => {
-                            unverified.retain(|e| !here(e));
-                            if !live.iter().any(here) {
-                                live.push((0, 0, f.key.clone()));
-                            }
-                        }
-                        Some(st) if (400..500).contains(&st) => {}
-                        _ => {
-                            if !live.iter().any(here) && !unverified.iter().any(here) {
-                                unverified.push((0, 0, f.key.clone()));
-                            }
-                        }
-                    }
-                }
+                track_inflight_put(inflight.as_ref(), &mut live, &mut unverified);
                 let r = &mut steps[i];
                 (r.result, r.detail, r.fault, r.inflight) = (result, detail, report, inflight);
                 match result {
@@ -2484,74 +2771,12 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             Op::Fault => r.inflight.is_some(),
             _ => true,
         })
-        .filter_map(|(r, s)| {
-            if s.op == Op::Fault {
-                // `<id>-inflight`: passes when the request did not succeed, fails when it did; else not judged
-                let passed = match r.inflight.as_ref()?.result {
-                    StepResult::AsExpected => true,
-                    StepResult::Mismatch => false,
-                    _ => return None,
-                };
-                return Some(AssertionRecord {
-                    id: format!("{}-inflight", s.assertion_id(r.step)),
-                    polarity: Polarity::Positive,
-                    pairing: None,
-                    paired_positive: None,
-                    expected_guard: None,
-                    observed_guard: None,
-                    falsified_by: None,
-                    passed,
-                });
-            }
-            let passed = match r.result {
-                StepResult::AsExpected => true,
-                StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
-                StepResult::Unsupported
-                | StepResult::NotReached
-                | StepResult::NotSent
-                | StepResult::PrecheckFailed
-                | StepResult::PreconditionFailed
-                | StepResult::ControllerFailed
-                | StepResult::CtlFailed
-                | StepResult::InflightEnded
-                | StepResult::DryRun
-                | StepResult::NotRun => {
-                    return None;
-                }
-            };
-            let id = s.assertion_id(r.step);
-            Some(match &s.negative {
-                None => AssertionRecord {
-                    id,
-                    polarity: Polarity::Positive,
-                    pairing: None,
-                    paired_positive: None,
-                    expected_guard: None,
-                    observed_guard: None,
-                    falsified_by: None,
-                    passed,
-                },
-                Some(neg) => AssertionRecord {
-                    id,
-                    polarity: Polarity::Negative,
-                    pairing: Some(match neg.pairing {
-                        NegativePairing::DeniedVsPermittedSameFixture => {
-                            Pairing::DeniedVsPermittedSameFixture
-                        }
-                    }),
-                    // the paired step's `id` is its assertion ID (`Step::assertion_id`)
-                    paired_positive: Some(neg.paired_positive.clone()),
-                    expected_guard: Some(neg.guard.clone()),
-                    observed_guard: r.observed_guard.clone(),
-                    falsified_by: Some(match neg.falsified_by {
-                        NegativeFalsification::KnownInvalid => Falsification::KnownInvalid,
-                        NegativeFalsification::DeliberateOmission => {
-                            Falsification::DeliberateOmission
-                        }
-                    }),
-                    passed,
-                },
-            })
+        // CP-001 P2: a mgmt step's in-flight put is its own assertion, after the step's
+        .flat_map(|(r, s)| {
+            let extra = (s.op == Op::Mgmt)
+                .then(|| inflight_assertion(r, s))
+                .flatten();
+            step_assertion(r, s).into_iter().chain(extra)
         })
         .collect();
     let run_id = format!("{}.{}.{}", sc.code, sc.name, amz_date(started));

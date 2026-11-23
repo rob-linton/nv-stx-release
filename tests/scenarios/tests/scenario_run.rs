@@ -4294,6 +4294,135 @@ fn an_inflight_request_that_ends_before_its_mark_fires_nothing() {
     validated(&o, "inflight-early");
 }
 
+// CP-001 / S4.23 T2 (b) P2 (`io/storage-relaunch-on-config-apply`): a mgmt step holds an S3 put in flight across its
+// request, and the put is judged "completes or is refused" by a read-back. ALLOW: a put the double completes reads
+// back byte-exact (pass); a put the double refuses (503 after the whole body, nothing stored) reads back absent (pass).
+// DENY: a completed put whose read-back is not byte-exact fails `<id>-inflight` and the run is ProductFailure. The
+// put pauses at its mark until the mgmt request was answered.
+
+const MGMT_MID_IO: &str = r#"schema = "nv-stx.scenario.v1"
+class = "tier-b"
+code = "io"
+name = "t"
+seed = 7
+purpose = "p"
+[health]
+probes = ["s3-endpoint-reachable"]
+[[step]]
+id = "apply"
+op = "mgmt"
+method = "GET"
+path = "/v1/health"
+expect = { status = 200 }
+inflight = { op = "put", key = "mid", size = 262144, fire_after_bytes = 65536 }
+"#;
+
+/// Runs [`MGMT_MID_IO`] over a double with `faults` and the management stub.
+fn mgmt_mid_io(faults: Faults) -> (Bed, RunOutput) {
+    let b = bed(faults);
+    let (_stub, _ca, binding, _url) = mgmt_stub(&b, MgmtFaults::default());
+    let o = b.rt.block_on(run::run(
+        &Scenario::parse(MGMT_MID_IO).unwrap(),
+        &b.ep,
+        &Options {
+            mgmt: vec![binding],
+            ..opts()
+        },
+    ));
+    (b, o)
+}
+
+fn mgmt_inflight_assertion(o: &RunOutput) -> Option<bool> {
+    o.record
+        .assertions
+        .iter()
+        .find(|a| a.id == "apply-inflight")
+        .map(|a| a.passed)
+}
+
+#[test]
+fn p2_a_mgmt_inflight_put_that_completes_byte_exact_passes() {
+    let (b, o) = mgmt_mid_io(Faults::default());
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(o.steps[0].result, StepResult::AsExpected);
+    assert_eq!(mgmt_inflight_assertion(&o), Some(true));
+    // the step's own assertion, then the put's
+    let ids: Vec<_> = o.record.assertions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["apply", "apply-inflight"]);
+    let f = o.steps[0].inflight.clone().unwrap();
+    assert_eq!(
+        (
+            f.started,
+            f.bytes_at_fire,
+            f.observed_status,
+            f.readback_status,
+            f.result
+        ),
+        (
+            true,
+            Some(65536),
+            Some(200),
+            Some(200),
+            StepResult::AsExpected
+        ),
+        "{:?}",
+        f.detail
+    );
+    // the double saw the put, then the read-back GET of the same key
+    let log = b.double.log.lock().unwrap().clone();
+    let put = log.iter().position(|l| l.starts_with("PUT /scen/mid"));
+    let get = log.iter().position(|l| l.starts_with("GET /scen/mid"));
+    assert!(put.is_some() && get > put, "{log:?}");
+    assert!(
+        o.cleanup.iter().any(|c| c.key == "mid" && c.deleted),
+        "{:?}",
+        o.cleanup
+    );
+    let raw = raw_steps(&o);
+    assert_eq!(raw["steps"][0]["inflight"]["readback_status"], 200);
+    validated(&o, "p2-mgmt-inflight-done");
+}
+
+#[test]
+fn p2_a_mgmt_inflight_put_refused_and_absent_passes() {
+    let (_b, o) = mgmt_mid_io(Faults {
+        fail_put: Some("503 Service Unavailable"),
+        ..Faults::default()
+    });
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:?}", o.steps);
+    assert_eq!(mgmt_inflight_assertion(&o), Some(true));
+    let f = o.steps[0].inflight.clone().unwrap();
+    assert_eq!(
+        (f.observed_status, f.readback_status, f.result),
+        (Some(503), Some(404), StepResult::AsExpected),
+        "{:?}",
+        f.detail
+    );
+    validated(&o, "p2-mgmt-inflight-refused");
+}
+
+#[test]
+fn p2_a_mgmt_inflight_put_that_reads_back_wrong_fails() {
+    let (_b, o) = mgmt_mid_io(Faults {
+        flip_get: true,
+        ..Faults::default()
+    });
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:?}", o.steps);
+    assert_eq!(mgmt_inflight_assertion(&o), Some(false));
+    let f = o.steps[0].inflight.clone().unwrap();
+    assert_eq!(
+        (f.observed_status, f.readback_status, f.result),
+        (Some(200), Some(200), StepResult::Mismatch)
+    );
+    assert!(
+        f.detail.as_deref().unwrap_or("").contains("not byte-exact"),
+        "{:?}",
+        f.detail
+    );
+    // the existing fault-step records are unchanged: no read-back field there
+    validated(&o, "p2-mgmt-inflight-wrong");
+}
+
 // ---- S2.19 slice 15 (iii): ctl S3 commands with an actor's connection, negative guards, stdout and save ----------
 
 /// The fake S3 nv-stxctl: logs its argv; call `n` (1-based) prints `out-<n>` on stdout and `err-<n>` on stderr and

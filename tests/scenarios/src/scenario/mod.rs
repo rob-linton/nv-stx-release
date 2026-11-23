@@ -62,6 +62,7 @@
 //! method          = "POST"                 # GET | POST | PUT | PATCH | DELETE
 //! path            = "/v1/tenants/{tenant}/plugin-installations"   # `/v1/...`; `{name}` is a placeholder
 //! body            = { plugin = "{plugin}" }  # optional; a table, sent as JSON; its string values may hold placeholders
+//!                                          # (a value exactly "{json:<name>}" is `<name>`'s value parsed as JSON)
 //! idempotency_key = "install-{plugin}"     # optional; sent as `Idempotency-Key`
 //! if_match        = '"{version}"'          # optional; sent as `If-Match`
 //! expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
@@ -283,7 +284,7 @@
 //! inflight          = { op = "put", key = "k", size = 268435456, fire_after_bytes = 33554432 }
 //! ```
 //!
-//! `inflight` is for `fault` steps only. `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
+//! `inflight` is for `fault` steps (and, a `put` only, `mgmt` steps: below). `op` is `put` or `get`; `key` is a valid S3 key ([`valid_key`]); a `put`
 //! names its `size` (2..=[`MAX_PUT_BYTES`]) and a `get` names none: its key must be one an earlier positive `put` step
 //! put, whose size and bytes it is checked against. `fire_after_bytes` is 1 to the size less one: the request is still
 //! inside its body when the fault fires. It runs as the single implicit actor, so it is refused with `[[actor]]`
@@ -291,6 +292,11 @@
 //! outcome is its own positive assertion `<step id>-inflight`, which passes only when the request did NOT succeed: a
 //! `put` with no 2xx answer, a `get` that is not a `200` with the whole, byte-identical body; a transport error or a
 //! non-2xx answer is the pass. Its run rules are [`run`]'s module docs.
+//!
+//! A `mgmt` step takes an `inflight` too (CP-001 / S4.23 T2 (b) P2: a `POST /v1/system/config/apply` that relaunches
+//! storage while a PUT is in its body), with the same fields, a `put` only. Its assertion `<step id>-inflight` follows
+//! the step's own and passes when the put either completed (2xx) and reads back byte-exact, or was refused (no 2xx)
+//! and reads back absent (404): never half-written.
 //!
 //! A scenario with no S3 step (no `put`, `get`, `head`, `list`, `delete`, `lock` or `mpu-*`:
 //! [`Scenario::has_s3_step`]) may run with no S3 binding at all (WP-D4-02 task 3, the fsp01 tier-B dry run over a card
@@ -839,7 +845,8 @@ pub struct Step {
     /// `fault` only, and required there.
     #[serde(default)]
     pub positive_precheck: Option<PositivePrecheck>,
-    /// `fault` only, optional: an S3 request held in flight while the fault fires ([`Inflight`]).
+    /// `fault` (and `mgmt`, a put only) only, optional: an S3 request held in flight while the fault fires or the
+    /// management request is sent ([`Inflight`]).
     #[serde(default)]
     pub inflight: Option<Inflight>,
     /// `ctl` only, and required there: an allowlisted nv-stxctl command's words, then its arguments
@@ -1083,16 +1090,32 @@ pub fn fill(template: &str, value: impl Fn(&str) -> Option<String>) -> Result<St
     Ok(out)
 }
 
-/// `v` with [`fill`] applied to every string value inside it (object keys are kept as written).
+/// `v` with [`fill`] applied to every string value inside it (object keys are kept as written). A string value that is
+/// exactly `{json:<name>}` (CP-001 P2: a whole desired-configuration `services` array a run binds with `--var`) is
+/// replaced by `<name>`'s value parsed as JSON; the `json:` form was refused by [`fill`] before, so no earlier scenario
+/// holds one.
 ///
 /// # Errors
-/// The first [`fill`] error.
+/// The first [`fill`] error, or a `{json:<name>}` whose name is not [`valid_var_name`], has no value or whose value is
+/// not JSON. The message names the placeholder, never a value.
 pub fn fill_json(
     v: &serde_json::Value,
     value: &impl Fn(&str) -> Option<String>,
 ) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     Ok(match v {
+        Value::String(s) if s.starts_with("{json:") && s.ends_with('}') => {
+            let name = &s["{json:".len()..s.len() - 1];
+            if !valid_var_name(name) {
+                return Err(format!(
+                    "placeholder `{{json:{name}}}` is not 1-64 of [a-z0-9_]"
+                ));
+            }
+            let text =
+                value(name).ok_or_else(|| format!("placeholder `{{json:{name}}}` has no value"))?;
+            serde_json::from_str(&text)
+                .map_err(|_| format!("placeholder `{{json:{name}}}`'s value is not JSON"))?
+        }
         Value::String(s) => Value::String(fill(s, value)?),
         Value::Array(a) => Value::Array(
             a.iter()
@@ -1269,11 +1292,18 @@ impl Scenario {
                 None => {}
             }
             match &s.inflight {
-                Some(_) if s.op != Op::Fault => e.push(format!(
-                    "step {n}: `inflight` is for fault steps only, not {}",
+                Some(_) if !matches!(s.op, Op::Fault | Op::Mgmt) => e.push(format!(
+                    "step {n}: `inflight` is for fault steps only, not {} (a mgmt step takes an inflight put)",
                     s.op.as_str()
                 )),
                 Some(f) => {
+                    // CP-001 P2: a mgmt step holds a put in flight across its request, never a get
+                    if s.op == Op::Mgmt && f.op != InflightOp::Put {
+                        e.push(format!(
+                            "step {n}: a mgmt step's inflight is a put, not {}",
+                            f.op.as_str()
+                        ));
+                    }
                     inflight_errors(n, f, &self.steps[..i], !self.actors.is_empty(), &mut e);
                     // the in-flight assertion's ID must not be another step's
                     let id = format!("{}-inflight", s.assertion_id(n));
@@ -2227,7 +2257,8 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     match &s.body {
         None => {}
         Some(b @ serde_json::Value::Object(_)) => {
-            if let Err(why) = fill_json(b, &|_| Some(String::new())) {
+            // the check value is JSON too (`null`), so a `{json:<name>}` checks its name only
+            if let Err(why) = fill_json(b, &|_| Some("null".to_owned())) {
                 e.push(format!("step {n}: body: {why}"));
             }
         }
