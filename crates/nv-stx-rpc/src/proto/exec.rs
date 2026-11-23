@@ -608,6 +608,14 @@ pub struct BucketTarget {
     /// that negotiated `Feature::EXEC_OBJECT_LOCK_CONFIG`.
     #[prost(bool, tag = "8")]
     pub object_lock_enabled: bool,
+    /// CREATE_GRANT only (S3.9 1b): the 16-byte source `BucketId` nv-stx-lb resolved in the target's namespace, or
+    /// empty for none (DestinationGrant field 14). Set on any other op it is refused.
+    #[prost(bytes = "vec", tag = "10")]
+    pub grant_source_bucket: Vec<u8>,
+    /// CREATE_GRANT only (S3.9 1b): the 16-byte grantee `PrincipalId`, or empty for none (DestinationGrant field 15).
+    /// Set on any other op it is refused.
+    #[prost(bytes = "vec", tag = "11")]
+    pub grant_grantee: Vec<u8>,
 }
 
 /// `BucketTarget.op`: CreateBucket.

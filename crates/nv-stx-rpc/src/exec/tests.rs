@@ -2103,6 +2103,8 @@ fn bucket_policy_targets_both_halves() {
             grant_id: Vec::new(),
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2174,6 +2176,8 @@ fn bucket_versioning_target_both_halves() {
             grant_id: Vec::new(),
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2236,6 +2240,8 @@ fn object_lock_enabled_is_a_create_flag_only() {
             release_digest,
             grant_id,
             object_lock_enabled: flag,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2301,6 +2307,8 @@ fn bucket_lock_config_targets_both_halves() {
             release_digest: Vec::new(),
             grant_id: Vec::new(),
             object_lock_enabled: false,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2426,6 +2434,8 @@ fn bucket_grant_targets_both_halves() {
             grant_id: grant,
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2543,6 +2553,83 @@ fn bucket_grant_targets_both_halves() {
     }
 }
 
+/// S3.9 1b: `BucketTarget` tags 10 (`grant_source_bucket`) and 11 (`grant_grantee`). PRESERVE: a CREATE_GRANT with
+/// neither, with both, and with each alone (16-byte IDs). DENY: either of 15 or 17 bytes or all-zero on a CREATE_GRANT
+/// (`BadId`), and either on every other bucket op, a REVOKE_GRANT included (`Unexpected`).
+#[test]
+fn bucket_grant_source_and_grantee_both_halves() {
+    let target = |op: u32, code: u16, source: Vec<u8>, grantee: Vec<u8>| {
+        let (digest, grant) = if op == BUCKET_OP_CREATE_GRANT {
+            (vec![0xD1; 32], Vec::new())
+        } else if op == BUCKET_OP_REVOKE_GRANT {
+            (Vec::new(), vec![0xD8; 16])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: Vec::new(),
+            bucket: vec![0x66; 16],
+            document: Vec::new(),
+            release_digest: digest,
+            grant_id: grant,
+            expected_generation: 0,
+            object_lock_enabled: false,
+            grant_source_bucket: source,
+            grant_grantee: grantee,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let create = BUCKET_OPERATION_CREATE_GRANT;
+    let (src, who) = (|| vec![0x41; 16], || vec![0x50; 16]);
+    for (s, g) in [
+        (vec![], vec![]),
+        (src(), who()),
+        (src(), vec![]),
+        (vec![], who()),
+    ] {
+        assert_eq!(
+            dispatched(&target(
+                BUCKET_OP_CREATE_GRANT,
+                create,
+                s.clone(),
+                g.clone()
+            )),
+            Ok(TargetKind::Bucket),
+            "{s:?} {g:?}"
+        );
+    }
+    for bad in [vec![0x41; 15], vec![0x41; 17], vec![0; 16]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_CREATE_GRANT, create, bad.clone(), who())),
+            Err("BadId"),
+            "source {bad:?}"
+        );
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_CREATE_GRANT, create, src(), bad.clone())),
+            Err("BadId"),
+            "grantee {bad:?}"
+        );
+    }
+    for (op, code) in [
+        (BUCKET_OP_REVOKE_GRANT, BUCKET_OPERATION_REVOKE_GRANT),
+        (BUCKET_OP_DELETE, BUCKET_OPERATION_DELETE),
+        (BUCKET_OP_DELETE_POLICY, BUCKET_OPERATION_DELETE_POLICY),
+    ] {
+        assert_eq!(
+            dispatched(&target(op, code, src(), vec![])),
+            Err("Unexpected"),
+            "a source bucket on op {op}"
+        );
+        assert_eq!(
+            dispatched(&target(op, code, vec![], who())),
+            Err("Unexpected"),
+            "a grantee on op {op}"
+        );
+    }
+}
+
 /// SEAM-21 slice 1 (pilot ops 8 and 9, Dispatch op 63 and 64): GET_LIMITS names its bucket alone, PUT_LIMITS its bucket,
 /// a 1..=4,096-byte change and its expected generation (0 allowed). PRESERVE: both, with generation 0 and 7. DENY:
 /// GET_LIMITS with a document or an expected generation, PUT_LIMITS with no or a 4,097-byte document, a name or a zero
@@ -2560,6 +2647,8 @@ fn bucket_limits_targets_both_halves() {
             release_digest: Vec::new(),
             grant_id: Vec::new(),
             expected_generation: generation,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -2703,6 +2792,8 @@ fn bucket_target_both_halves() {
             grant_id: Vec::new(),
             expected_generation: 0,
             object_lock_enabled: false,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {

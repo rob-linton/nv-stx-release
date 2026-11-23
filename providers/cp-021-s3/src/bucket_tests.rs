@@ -869,8 +869,16 @@ fn create_destination_grant_args_preserve_and_deny() {
         0xEE, 0xFF,
     ];
     let q = format!("x-nv-stx-destination-grants={hex}");
-    assert_eq!(args(&q, Framing::None).expect("a digest"), want);
-    assert_eq!(args(&q, Framing::Length(0)).expect("an empty body"), want);
+    let plain = args(&q, Framing::None).expect("a digest");
+    assert_eq!(plain.release_digest, want);
+    // S3.9 1b REGRESSION: no source-bucket or grantee header is main's grant
+    assert_eq!((plain.source_bucket, plain.grantee), (None, None));
+    assert_eq!(
+        args(&q, Framing::Length(0))
+            .expect("an empty body")
+            .release_digest,
+        want
+    );
     let upper = format!("x-nv-stx-destination-grants={}", hex.to_ascii_uppercase());
     let short = format!("x-nv-stx-destination-grants={}", &hex[1..]);
     let long = format!("x-nv-stx-destination-grants={hex}0");
@@ -904,6 +912,111 @@ fn create_destination_grant_args_preserve_and_deny() {
         code(create_destination_grant_args(&bad_name)),
         dm::DM_INVALID_NAME
     );
+}
+
+/// S3.9 1b: CreateDestinationGrant's two optional headers (already signed: `parse_head` refuses either unsigned).
+/// ALLOW: a source bucket name with a canonical `PrincipalId` grantee reads as that name and that principal (oracle:
+/// `PrincipalId::to_text` of known bytes); the request's own bucket as source needs no grantee; a grantee alone is
+/// read. DENY: a repeated or invalid source name (`DM_INVALID_NAME`), a repeated, uppercase, other-kind or all-zero
+/// grantee (`DM_INVALID_ID`), and another source bucket with no grantee (`DM_INVALID_ID`), each 400 `InvalidArgument`.
+#[test]
+fn create_destination_grant_source_and_grantee_headers() {
+    let leak = |s: String| -> &'static [u8] { Box::leak(s.into_boxed_str()).as_bytes() };
+    let q = leak(format!("x-nv-stx-destination-grants={}", "d1".repeat(32)));
+    let args = |headers: Vec<(&'static [u8], &'static [u8])>| {
+        create_destination_grant_args(&grant_req(
+            S3OperationId::CreateDestinationGrant,
+            q,
+            Framing::None,
+            headers,
+        ))
+    };
+    let p = nv_stx_types::id::PrincipalId::from_bytes([0x50; 16]).expect("id");
+    let text: &'static str = Box::leak(p.to_text().into_boxed_str());
+    assert!(text.starts_with("pr_"), "{text}");
+    let src: &[u8] = b"x-nv-stx-grant-source-bucket";
+    let who: &[u8] = b"x-nv-stx-grant-grantee";
+    // ALLOW
+    let a = args(vec![(src, b"thumbs".as_slice()), (who, text.as_bytes())]).expect("both");
+    assert_eq!(
+        (a.source_bucket.as_deref(), a.grantee),
+        (Some(b"thumbs".as_slice()), Some(p))
+    );
+    let same = args(vec![(
+        b"X-Nv-Stx-Grant-Source-Bucket".as_slice(),
+        b"photos".as_slice(),
+    )])
+    .expect("its own bucket");
+    assert_eq!(
+        (same.source_bucket.as_deref(), same.grantee),
+        (Some(b"photos".as_slice()), None)
+    );
+    let alone = args(vec![(who, text.as_bytes())]).expect("a grantee alone");
+    assert_eq!((alone.source_bucket, alone.grantee), (None, Some(p)));
+    // DENY
+    let upper = leak(text.to_ascii_uppercase());
+    let other_kind = leak(
+        nv_stx_types::id::BucketId::from_bytes([0x50; 16])
+            .expect("id")
+            .to_text(),
+    );
+    let zero = leak(format!("pr_{}", "0".repeat(26)));
+    for (what, headers, want) in [
+        (
+            "two source buckets",
+            vec![
+                (src, b"thumbs".as_slice()),
+                (src, b"thumbs".as_slice()),
+                (who, text.as_bytes()),
+            ],
+            dm::DM_INVALID_NAME,
+        ),
+        (
+            "an invalid source name",
+            vec![(src, b"Bad_Name".as_slice()), (who, text.as_bytes())],
+            dm::DM_INVALID_NAME,
+        ),
+        (
+            "an empty source name",
+            vec![(src, b"".as_slice()), (who, text.as_bytes())],
+            dm::DM_INVALID_NAME,
+        ),
+        (
+            "two grantees",
+            vec![
+                (src, b"thumbs".as_slice()),
+                (who, text.as_bytes()),
+                (who, text.as_bytes()),
+            ],
+            dm::DM_INVALID_ID,
+        ),
+        (
+            "an uppercase grantee",
+            vec![(src, b"thumbs".as_slice()), (who, upper)],
+            dm::DM_INVALID_ID,
+        ),
+        (
+            "another kind's ID",
+            vec![(src, b"thumbs".as_slice()), (who, other_kind)],
+            dm::DM_INVALID_ID,
+        ),
+        (
+            "the all-zero grantee",
+            vec![(src, b"thumbs".as_slice()), (who, zero)],
+            dm::DM_INVALID_ID,
+        ),
+        (
+            "another source bucket with no grantee",
+            vec![(src, b"thumbs".as_slice())],
+            dm::DM_INVALID_ID,
+        ),
+    ] {
+        let e = args(headers).expect_err(what);
+        assert_eq!(e.error().code(), want, "{what}");
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+        assert_eq!((s3.http, s3.code), (400, "InvalidArgument"), "{what}");
+    }
 }
 
 /// WP-D2-05 task 2 PR-2: RevokeDestinationGrant's head. PRESERVE: a grant's canonical text reads as that grant (oracle:

@@ -621,6 +621,8 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        source_bucket: Vec::new(),
+        grantee: Vec::new(),
     };
     put(k.clone(), encode_owned(&s, &k, &grant).unwrap());
     // CT-AUZ-34: the second bucket and its three grants, all live and each in the state CP-019's claim at bind writes

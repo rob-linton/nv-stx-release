@@ -241,6 +241,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id: Vec::new(),
             object_lock_enabled,
             expected_generation: 0,
+            grant_source_bucket: Vec::new(),
+            grant_grantee: Vec::new(),
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -278,6 +280,8 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<S3Response, S3Error> {
         // a create's grant argument and a revoke's (WP-D2-05 task 2 PR-2); empty for every other write
         let (mut release_digest, mut grant_id) = (Vec::new(), Vec::new());
+        // (S3.9 1b) a create's resolved source bucket and grantee (BucketTarget tags 10 and 11); empty otherwise
+        let (mut grant_source_bucket, mut grant_grantee) = (Vec::new(), Vec::new());
         // the limits generation a PutBucketLimits' If-Match named (SEAM-21 slice 1); 0 for every other write
         let mut expected_generation = 0;
         // `Err`: rendered from what storage answered (a minted grant, a limits view or a limits generation)
@@ -328,8 +332,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Err(FromDone::LockConfig),
             ),
             // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
-            BucketWrite::CreateGrant(digest) => {
-                release_digest = digest.to_vec();
+            BucketWrite::CreateGrant(args) => {
+                release_digest = args.release_digest.to_vec();
+                // S3.9 1b: the source bucket by ID, in the endpoint's namespace; the issuer's authority is on the
+                // destination only (decided above), so the source is resolved, never decided
+                if let Some(name) = args.source_bucket.as_deref() {
+                    grant_source_bucket = self.grant_source(&d, name).await?.as_bytes().to_vec();
+                }
+                // the grantee as signed (canonical PrincipalId text); storage checks it is an Active member of this
+                // namespace in the grant's transaction
+                grant_grantee = args
+                    .grantee
+                    .map(|p| p.as_bytes().to_vec())
+                    .unwrap_or_default();
                 (
                     cap_op::CREATE_DESTINATION_GRANT,
                     BUCKET_OPERATION_CREATE_GRANT,
@@ -440,6 +455,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant_id,
             object_lock_enabled: false,
             expected_generation,
+            grant_source_bucket,
+            grant_grantee,
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);
@@ -507,6 +524,41 @@ impl<C: MonotonicClock> Pipeline<C> {
         rendered.ok_or_else(|| {
             tracing::error!("a bucket Completed that does not match the write sent");
             S3Error::code(err::ERR_INTERNAL)
+        })
+    }
+
+    /// (S3.9 1b) The `BucketId` of a CreateDestinationGrant's source bucket `name`, in the endpoint's namespace: the
+    /// decided destination's own ID when `name` is the request's bucket, else what `ReadPolicyState` answers for
+    /// `name` under the request's endpoint and credential. Nothing is decided on the source: the issuer's authority
+    /// is on the destination only, already accepted.
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` for a bucket absent in this namespace (another namespace's bucket answers alike, so
+    /// there is no oracle); the read's own code otherwise.
+    async fn grant_source(
+        &self,
+        d: &Delete<'_, '_>,
+        name: &[u8],
+    ) -> Result<nv_stx_types::id::BucketId, S3Error> {
+        if d.p.bucket() == Some(name) {
+            return Ok(d.decided.bucket.bucket);
+        }
+        // SEAM-07 INV-S3-01: the namespace is the endpoint's, from the request's own META header and evidence; a
+        // header names a bucket, never a namespace
+        let answer = authz::read_policy_state(
+            &self.meta,
+            d.header,
+            d.ev,
+            name,
+            None,
+            authz::FolderAsk::none(),
+        )
+        .await
+        .map_err(S3Error::code)?;
+        // SEAM-07 INV-S3-14: absent here is the concealed not-found, byte for byte as a bucket that exists nowhere
+        answer.bucket.as_ref().map(|b| b.bucket).ok_or_else(|| {
+            tracing::debug!("a destination grant's source bucket is absent in this namespace");
+            S3Error::code(err::ERR_CONCEALED_NOT_FOUND)
         })
     }
 }
@@ -710,8 +762,9 @@ pub(super) enum BucketWrite {
     PutLockConfig(ObjectLockConfiguration),
     /// GetObjectLockConfiguration (S4.6 Object Lock slice 2).
     GetLockConfig,
-    /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read.
-    CreateGrant([u8; 32]),
+    /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read and (S3.9 1b) its
+    /// signed source bucket name and grantee (boxed: the write is held across the request future's awaits).
+    CreateGrant(Box<nv_stx_cp_021_s3::bucket::CreateGrantArgs>),
     /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.
     RevokeGrant(nv_stx_types::id::DestinationGrantId),
     /// GetBucketLimits (SEAM-21 slice 1): storage reads the document and renders the view.

@@ -2360,11 +2360,17 @@ pub(crate) const COMMANDS: &[Command] = &[
             S3_CREDENTIALS_SSM,
             Arg::req("--bucket", "bucket_name"),
             Arg::req("--release", "hex64"),
+            Arg::opt("--source-bucket", "bucket_name"),
+            Arg::opt("--grantee", "principal_id"),
             S3_OUTPUT,
         ],
-        "Creates a destination grant on a bucket (its owner only).",
+        "Creates a destination grant on a bucket (its owner only); --source-bucket names the one bucket of the namespace \
+         whose jobs it serves, and needs --grantee (pr_…) when that is another bucket.",
     )
-    .ex(s3_ex!("grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")),
+    .ex(s3_ex!(
+        ["grant", "create", "--bucket", "photos", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"],
+        ["grant", "create", "--bucket", "thumbs", "--release", "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100", "--source-bucket", "photos", "--grantee", "pr_0123456789abcdefghjkmnpqrs"]
+    )),
     s3(
         "grant.revoke",
         &["grant", "revoke"],

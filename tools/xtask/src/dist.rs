@@ -28,6 +28,10 @@ pub struct Opts {
     /// Example target: test tooling built through the same pipeline, recorded as `artifact_kind = "example"`
     /// (SEAM-01 0.6, INV-WS-50); exclusive with `bin`.
     pub example: Option<String>,
+    /// `--cdylib`: the package's library as a cdylib, recorded as `artifact_kind = "cdylib"`; only for a
+    /// `link-mode = "cdylib"` crate, with its declared `cdylib-features` added to its defaults; exclusive with `bin`
+    /// and `example`.
+    pub cdylib: bool,
     /// Target triple.
     pub target: String,
     /// `release` or `dev`.
@@ -923,6 +927,13 @@ pub fn compare(a: &BuildRecord, b: &BuildRecord) -> Findings {
 /// The artifact name: the example, the binary or the package's own binary. `--bin` and `--example` are exclusive
 /// (SEAM-01 0.6, CT-WS-44).
 pub fn artifact_name(o: &Opts) -> Result<String> {
+    if o.cdylib {
+        if o.bin.is_some() || o.example.is_some() {
+            bail!("dist: --cdylib is exclusive with --bin and --example");
+        }
+        // the library's crate name: the file is `lib<crate>.so`
+        return Ok(o.package.replace('-', "_"));
+    }
     match (&o.bin, &o.example) {
         (Some(_), Some(_)) => bail!("dist: --bin and --example are mutually exclusive (CT-WS-44)"),
         (None, Some(e)) => Ok(e.clone()),
@@ -937,19 +948,74 @@ pub fn dist_dir(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
     let base = root.join("target/dist").join(&o.target);
     if o.example.is_some() {
         base.join("examples").join(artifact)
+    } else if o.cdylib {
+        base.join(&o.package)
     } else {
         base.join(artifact)
     }
 }
 
-/// Where cargo leaves the built executable (`examples/` for an example; `nv_stx_build::pipeline::built_path`).
+/// Where cargo leaves the built artifact (`examples/` for an example, `lib<crate>.so` for a cdylib;
+/// `nv_stx_build::pipeline`).
 pub fn built_path(root: &Path, o: &Opts, artifact: &str) -> PathBuf {
+    if o.cdylib {
+        return nv_stx_build::pipeline::built_cdylib_path(root, &o.target, &o.profile, artifact);
+    }
     nv_stx_build::pipeline::built_path(root, &o.target, &o.profile, o.example.is_some(), artifact)
 }
 
-/// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling.
+/// The record's kind: absent for a binary (records stay as before SEAM-01 0.6), `example` for test tooling,
+/// `cdylib` for a provider library.
 pub fn record_kind(o: &Opts) -> Option<ArtifactKind> {
-    nv_stx_build::pipeline::record_kind(o.example.is_some())
+    nv_stx_build::pipeline::record_kind(o.example.is_some(), o.cdylib)
+}
+
+/// `dist --cdylib` on the resolved graph: the package's own resolved features never include `doca`, however it
+/// arrived (a default or another feature enabling it), and the DOCA adapter crate is not in the graph.
+pub fn cdylib_graph_findings(package: &str, nodes: &[Node]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes {
+        if n.name == package && n.features.iter().any(|f| f == "doca") {
+            out.push(format!(
+                "dist: {package} resolves feature `doca`; refused in a cdylib (OD-PF-14 (c))"
+            ));
+        }
+        if n.name == "nv-stx-nvidia" {
+            out.push(format!(
+                "dist: the {package} cdylib graph holds nv-stx-nvidia (DOCA); refused"
+            ));
+        }
+    }
+    out
+}
+
+/// `dist --cdylib` preconditions: the crate declares `link-mode = "cdylib"`; its declared `cdylib-features` are
+/// added to the caller's; never `--no-default-features` (the crate's defaults are part of the shipped library) and
+/// never `doca` (CP-012 OD-PF-14 (c)). Returns the features to build with.
+pub fn cdylib_features(
+    package: &str,
+    link_mode: Option<&str>,
+    declared: &[String],
+    o: &Opts,
+) -> Result<Vec<String>> {
+    if link_mode != Some("cdylib") {
+        bail!(
+            "dist: --cdylib needs `link-mode = \"cdylib\"` in {package}'s [package.metadata.nv-stx]"
+        );
+    }
+    if o.no_default_features {
+        bail!("dist: --cdylib never builds with --no-default-features (the crate's defaults ship)");
+    }
+    let mut f = o.features.clone();
+    for d in declared {
+        if !f.contains(d) {
+            f.push(d.clone());
+        }
+    }
+    if f.iter().any(|x| x == "doca") {
+        bail!("dist: a cdylib with feature `doca` is refused (OD-PF-14 (c))");
+    }
+    Ok(f)
 }
 
 /// Entry point.
@@ -980,10 +1046,18 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         pkg.features.contains_key("generic"),
     )?;
     let mut eo = o.clone();
+    if o.cdylib {
+        eo.features = cdylib_features(
+            &o.package,
+            pkg.meta_str("link-mode"),
+            &pkg.meta_list("cdylib-features"),
+            o,
+        )?;
+    }
     (eo.no_default_features, eo.features) = profile_features(
         record_profile.as_deref(),
-        o.no_default_features,
-        &o.features,
+        eo.no_default_features,
+        &eo.features,
     );
     let profile = Profile {
         record: record_profile,
@@ -1007,6 +1081,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         artifact: artifact.clone(),
         bin: eo.bin.clone(),
         example: eo.example.clone(),
+        cdylib: eo.cdylib,
         target: eo.target.clone(),
         profile: eo.profile.clone(),
         features: eo.features.clone(),
@@ -1138,6 +1213,11 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
         }
         for e in shipped_graph_findings(&o.package, o.example.is_some(), nodes) {
             audit.err(e);
+        }
+        if o.cdylib {
+            for e in cdylib_graph_findings(&o.package, nodes) {
+                audit.err(e);
+            }
         }
         if self.class == "card" {
             audit_profile(
@@ -2949,6 +3029,72 @@ mod tests {
             Path::new("/w/target/aarch64-unknown-linux-gnu/release/nv-stx-testkit")
         );
         assert_eq!(record_kind(&bin), None);
+    }
+
+    /// `dist --cdylib` (CP-012 EC library, XO S4.32 S7g prerequisite): exclusive with --bin/--example; the crate
+    /// name, the `lib<crate>.so` path, `target/dist/<triple>/<package>/` and `artifact_kind = cdylib`; only a
+    /// `link-mode = "cdylib"` crate; the declared features added; never `--no-default-features` or `doca`.
+    #[test]
+    fn dist_cdylib_options_paths_kind_and_feature_guards() {
+        let root = Path::new("/w");
+        let lib = Opts {
+            package: "nv-stx-cp-012-ec".into(),
+            cdylib: true,
+            target: "x86_64-unknown-linux-gnu".into(),
+            profile: "release".into(),
+            ..Opts::default()
+        };
+        assert_eq!(artifact_name(&lib).unwrap(), "nv_stx_cp_012_ec");
+        assert_eq!(
+            built_path(root, &lib, "nv_stx_cp_012_ec"),
+            Path::new("/w/target/x86_64-unknown-linux-gnu/release/libnv_stx_cp_012_ec.so")
+        );
+        assert_eq!(
+            dist_dir(root, &lib, "nv_stx_cp_012_ec"),
+            Path::new("/w/target/dist/x86_64-unknown-linux-gnu/nv-stx-cp-012-ec")
+        );
+        assert_eq!(record_kind(&lib), Some(ArtifactKind::Cdylib));
+        // DENY: --cdylib with --bin or --example
+        for (b, e) in [(Some("x"), None), (None, Some("y"))] {
+            let o = Opts {
+                bin: b.map(str::to_owned),
+                example: e.map(str::to_owned),
+                ..lib.clone()
+            };
+            assert!(artifact_name(&o).is_err());
+        }
+        // ALLOW: a cdylib crate gets its declared features added once
+        let decl = vec!["cabi-export".to_owned()];
+        assert_eq!(
+            cdylib_features("p", Some("cdylib"), &decl, &lib).unwrap(),
+            vec!["cabi-export".to_owned()]
+        );
+        // DENY: not a cdylib crate; --no-default-features; doca requested
+        assert!(cdylib_features("p", Some("process"), &decl, &lib).is_err());
+        assert!(cdylib_features("p", None, &decl, &lib).is_err());
+        let nd = Opts {
+            no_default_features: true,
+            ..lib.clone()
+        };
+        assert!(cdylib_features("p", Some("cdylib"), &decl, &nd).is_err());
+        let doca = Opts {
+            features: vec!["doca".into()],
+            ..lib.clone()
+        };
+        assert!(cdylib_features("p", Some("cdylib"), &decl, &doca).is_err());
+        // DENY on the resolved graph: doca resolved on the package, or the DOCA adapter crate present
+        let node = |name: &str, f: &[&str]| Node {
+            name: name.into(),
+            version: "0.1.0".into(),
+            features: f.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let clean = [node("nv-stx-cp-012-ec", &["cabi-export", "simd-active"])];
+        assert!(cdylib_graph_findings("nv-stx-cp-012-ec", &clean).is_empty());
+        let bad = [
+            node("nv-stx-cp-012-ec", &["doca"]),
+            node("nv-stx-nvidia", &[]),
+        ];
+        assert_eq!(cdylib_graph_findings("nv-stx-cp-012-ec", &bad).len(), 2);
     }
 
     #[test]

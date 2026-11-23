@@ -3573,6 +3573,8 @@ mod derived_output {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         };
         let mut body = Vec::new();
         g.encode_body(&mut body).unwrap();
@@ -4263,6 +4265,8 @@ mod s32_output_port {
             generation,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         }
     }
 

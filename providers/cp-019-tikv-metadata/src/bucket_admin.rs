@@ -45,8 +45,8 @@ use nv_stx_metadata::authority::{
     MetadataScope, OP_CREATE_BUCKET, OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET,
     OP_DELETE_BUCKET_POLICY, OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY,
     OP_PUT_BUCKET_VERSIONING, OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT,
-    OutboxEventDraft, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions,
-    UsageCounterShardKey, bucket_content_ranges, commit_placed,
+    OutboxEventDraft, PolicyStripeKey, PrincipalMirrorKey, STRIPES, ScopePurpose, StripeScope,
+    TxnOptions, UsageCounterShardKey, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::outbox::EventClass;
@@ -57,6 +57,7 @@ use nv_stx_metadata::records::namespace_security_profile::NamespaceSecurityProfi
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::Body as _;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
@@ -1574,6 +1575,13 @@ pub struct CreateDestinationGrantRequest<'a> {
     pub created_ms: u64,
     /// The storage-minted commit identity the publication marker carries.
     pub commit_id: CommitId,
+    /// (S3.9 1b) The source bucket the grant names (field 14), resolved by nv-stx-lb in the scope's namespace;
+    /// `None` for none. It must be an `Active` bucket of the scope's namespace, read in this transaction.
+    pub source_bucket: Option<BucketId>,
+    /// (S3.9 1b) The grantee the grant names (field 15); `None` for none. Required when `source_bucket` names another
+    /// bucket than `bucket`; it must be an Active member of the scope's namespace (its principal mirror), read in this
+    /// transaction.
+    pub grantee: Option<PrincipalId>,
 }
 
 /// A RevokeDestinationGrant's metadata (WP-D2-05 task 2 PR-2), under a `BucketAdmin` scope of that operation.
@@ -1612,6 +1620,44 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         .principal()
         .ok_or_else(|| refuse(md::MD_SCOPE_VIOLATION))?
         .principal;
+    // SEAM-14 INV-AUZ-36: (S3.9 1b, nv-stx7's pairing) a grant naming another source bucket names its grantee, refused
+    // at issue before anything more is read (the body's check refuses it again)
+    if req.source_bucket.is_some_and(|s| s != req.bucket) && req.grantee.is_none() {
+        return Err(refuse(md::MD_VALUE_MALFORMED));
+    }
+    // SEAM-03 INV-MD-02: (S3.9 1b, nv-stx5 condition 2) the source bucket is an Active bucket of the SAME namespace,
+    // read for update in the grant's own transaction (a concurrent delete conflicts); the key derives from the scope,
+    // so another namespace's bucket of this ID is concealed exactly like one that does not exist
+    if let Some(source) = req.source_bucket.filter(|s| *s != req.bucket) {
+        let live = txn
+            .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: source })
+            .await?
+            .is_some_and(|r| r.record.state == BucketState::Active as i32);
+        if !live {
+            tracing::info!(
+                "destination grant refused: the source bucket is not a bucket of this namespace"
+            );
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+    }
+    // SEAM-14 INV-AUZ-41: (S3.9 1b, nv-stx7) the grantee is an ACTIVE member of this namespace at issue: its principal
+    // mirror, read for update (a concurrent disable conflicts); an absent, inactive or foreign mirror is one concealed
+    // answer, so no principal can be probed
+    if let Some(grantee) = req.grantee {
+        let member = txn
+            .get_for_update::<PrincipalMirror>(&PrincipalMirrorKey { principal: grantee })
+            .await?
+            .is_some_and(|m| {
+                m.record.principal_id.as_slice() == grantee.as_bytes().as_slice()
+                    && matches!(m.record.membership_active(), Ok(true))
+            });
+        if !member {
+            tracing::info!(
+                "destination grant refused: the grantee is not an active member of this namespace"
+            );
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
+    }
     let grant = DestinationGrant {
         grant_id: req.grant.as_bytes().to_vec(),
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
@@ -1626,6 +1672,15 @@ async fn stage_create_grant<T: BucketAdminTxn>(
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        // S3.9 1b (nv-stx5 condition 3): written once here, by ID; no update path writes either field
+        source_bucket: req
+            .source_bucket
+            .map(|b| b.as_bytes().to_vec())
+            .unwrap_or_default(),
+        grantee: req
+            .grantee
+            .map(|p| p.as_bytes().to_vec())
+            .unwrap_or_default(),
     };
     // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
     grant.check()?;
@@ -1641,8 +1696,10 @@ async fn stage_create_grant<T: BucketAdminTxn>(
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateDestinationGrant`, before anything is
 ///   read.
-/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
-/// - `MD_VALUE_MALFORMED`: a body its own rules refuse (an all-zero digest, `created_ms` 0), nothing written.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace; (S3.9 1b) no `Active` source
+///   bucket of that ID there, or a grantee that is not an Active member of the namespace, nothing written.
+/// - `MD_VALUE_MALFORMED`: a body its own rules refuse (an all-zero digest, `created_ms` 0; (S3.9 1b) another source
+///   bucket with no grantee), nothing written.
 /// - `MD_CONFLICT` (a reused grant ID), `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
 pub async fn create_destination_grant<A>(
     authority: &A,
