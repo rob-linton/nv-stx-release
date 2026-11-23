@@ -433,6 +433,50 @@ fn a_login_taken_after_the_issue_refuses_the_redeem() {
     assert_eq!(mem.snapshot(), before);
 }
 
+/// (review HIGH) One principal, two first-credential resets under different names, both redeems started before either
+/// commits: the second's "no credential" check reads at its 0x04 lock and sees the first's credential, so exactly one
+/// commits; the principal keeps one 0x25 and one 0x05, and a later reset of that credential works.
+#[test]
+fn two_first_credential_redeems_of_one_principal_under_different_names_commit_exactly_once() {
+    let mem = store(false);
+    let (alice, bob) = (login("alice"), login("bob"));
+    let s = scope(TA, A, 0xC1);
+    let c1 = issued(&mem, &s, &ask(Some(&alice), 0x25, 0x77, HOUR));
+    let c2 = issued(&mem, &s, &ask(Some(&bob), 0x26, 0x78, HOUR));
+    // both redeems start before either commits: their unlocked reads see no credential and both names free
+    mem.freeze();
+    let first = present(&mem, &scope(TA, A, 0xC2), c1, 0x77, T0 + 1);
+    let second = present(&mem, &scope(TA, A, 0xC3), c2, 0x78, T0 + 1);
+    mem.thaw();
+    assert!(matches!(first, Redeem::Redeemed { .. }), "{first:?}");
+    assert!(
+        matches!(second, Redeem::Refused | Redeem::Conflict),
+        "{second:?}"
+    );
+    // A's 0x25 prefix: a credential key less its 16-byte credential ID
+    let k = cred_key(TA, A, [0x25; 16]).key_bytes().unwrap();
+    let prefix = &k[..k.len() - 16];
+    let creds = mem
+        .snapshot()
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .count();
+    assert_eq!(creds, 1, "exactly one 0x25 of A");
+    assert!(mem.get::<LoginNameEntry>(&s, &login_key("alice")).is_some());
+    assert!(mem.get::<LoginNameEntry>(&s, &login_key("bob")).is_none());
+    assert_eq!(reset_row(&mem, &s, c2).record.state, RESET_OUTSTANDING);
+    // a later reset of A's one credential still issues and redeems
+    let again = issued(&mem, &scope(TA, A, 0xC4), &ask(None, 0x27, 0x79, HOUR));
+    assert_eq!(again, c1);
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC5), again, 0x79, T0 + 2),
+        Redeem::Redeemed {
+            credential: c1,
+            generation: 2
+        }
+    );
+}
+
 #[test]
 fn two_redeems_racing_for_one_login_name_commit_exactly_once() {
     let mem = store(false);

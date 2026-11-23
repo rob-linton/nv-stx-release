@@ -11306,6 +11306,26 @@ pub trait GuardedTxn: Send {
         let _ = (record, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
+    /// (S4.10 P2 (a), review HIGH) At most `limit` (1..=[`MAX_SCAN_READ`]) LocalCredential `0x25` rows of a
+    /// `CredentialReset` scope's target, over [`ScopedRange::reset_target_credentials`] only, read (not locked) at the
+    /// transaction's LATEST lock timestamp, as [`Self::record_pins_locked`]: the caller takes the target's Principal
+    /// `0x04` row for update first, so every credential a concurrent redeem committed before that lock was granted is
+    /// seen (a read at the start timestamp would miss it, and that redeem's inserts are keys this one never writes).
+    /// Rows this transaction has queued are not reflected. Implementors without the read refuse with
+    /// `ERR_FEATURE_DISABLED`, so a redeem there writes nothing.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the scan limit rule; `MD_SCOPE_VIOLATION` outside a `CredentialReset`
+    /// scope; the store's failure class; `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn reset_target_credentials_locked(
+        &mut self,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<ScanRows<crate::records::local_account::LocalCredentialBody>, MdError>,
+    > + Send {
+        let _ = limit;
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
     /// transaction's own namespace, in key order, strictly after object key `after` (from the first for `None`), read
     /// (not locked) at the transaction's read timestamp over [`heads_after_range`] only (INV-MD-07). Every row passes

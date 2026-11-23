@@ -6198,6 +6198,30 @@ impl GuardedTxn for TikvTxn<'_> {
         scan_rows::<RecordPin>(&self.scope, pairs)
     }
 
+    async fn reset_target_credentials_locked(
+        &mut self,
+        limit: u32,
+    ) -> Result<ScanRows<nv_stx_metadata::records::local_account::LocalCredentialBody>, MdError>
+    {
+        use nv_stx_metadata::records::local_account::LocalCredentialBody;
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: (S4.10 P2 (a)) the reset target's own 0x25 prefix only, built by the codec from the scope
+        let r =
+            ScopedRange::<LocalCredentialBody>::reset_target_credentials().bounds(&self.scope)?;
+        self.gate.scan_range::<LocalCredentialBody>(&r)?;
+        self.gate.scan_bounded::<LocalCredentialBody>(&r, limit)?;
+        // SEAM-03 INV-MD-16: (S4.10 P2 (a) review HIGH) read at the latest for_update_ts, at or above the caller's lock
+        // of the target's 0x04 row, so a credential a concurrent redeem committed before that lock was granted is seen
+        // (a read at the start timestamp would miss it); no TSO of its own
+        let x = fence_ts(
+            self.txn.start_timestamp().version(),
+            self.txn.for_update_timestamp().map(|t| t.version()),
+        );
+        let (_, mut snap) = self.owner.snapshot_at(Some(x)).await?;
+        let pairs = PolicySnapshot::scan(&mut snap, r.start, r.end, limit).await?;
+        scan_rows::<LocalCredentialBody>(&self.scope, pairs)
+    }
+
     async fn outbox_after(
         &mut self,
         partition: u16,

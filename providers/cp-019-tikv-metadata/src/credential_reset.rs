@@ -15,6 +15,10 @@
 //!   commit: condition (a1)); a reset sets the new verifier on the `0x25` row by compare-and-set and bumps its
 //!   generation. Both move the `0x27` row Outstanding -> Consumed by compare-and-set at the revision read (single use),
 //!   in the same transaction.
+//! - **Serialisation** (review HIGH). Both calls lock the target's Principal `0x04` row first; the redeem's "no
+//!   credential yet" check then reads the target's `0x25` prefix at that lock's timestamp
+//!   (`GuardedTxn::reset_target_credentials_locked`), so of two first-credential redeems for one target under
+//!   different names the second sees the first's credential and is refused.
 //! - **One refusal.** Every redeem failure before the commit (no row, a row that fails its checks, another target, a
 //!   consumed or expired reset, a wrong token, an inactive principal, a stale credential, a taken name) is one
 //!   [`Redeem::Refused`] with nothing written, so an unknown and an expired token answer alike. A lost race is
@@ -429,7 +433,10 @@ async fn stage_redeem<T: GuardedTxn>(
     } else {
         // a first credential (nv-stx7's conditions (a1), (a2)): still no credential, and the name still free; both
         // rows inserted if absent, so a name taken by a racing redeem refuses the commit
-        if !target_credentials(txn).await?.is_empty()
+        // SEAM-03 INV-MD-16: (review HIGH) the "no credential" check reads at the 0x04 lock's timestamp, not the start
+        // timestamp: a racing first-credential redeem of this target under ANOTHER name writes keys this one never
+        // writes, so only this read (after `active_target`'s lock) sees its committed 0x25
+        if !txn.reset_target_credentials_locked(2).await?.is_empty()
             || !login_free(txn, realm, r.login_name.as_bytes()).await?
         {
             return Ok(None);

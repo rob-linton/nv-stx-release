@@ -1,5 +1,5 @@
 //! SEAM-03 §3.6 / SEAM-14 §3.4 "Administrative reset" (S4.10 P2 part (a); the XO's rulings of 23 November 2026 and
-//! nv-stx7's SEAM-14 conditions (a1)-(a3)): the administrative CredentialReset `0x27` body v1 (`schema_id` 0x0355, a
+//! nv-stx7's SEAM-14 conditions (a1)-(a3)): the administrative CredentialReset `0x27` body v1 (`schema_id` 0x0356, a
 //! pilot allocation in MD's `0x03xx` range), the hand-written prost mirror of
 //! `schemas/records/md/credential-reset.v1.proto`.
 //!
@@ -14,8 +14,9 @@ use core::fmt;
 use super::publication::{Body, bad, id, opt_id};
 use crate::error::MdCodecError;
 
-/// `schema_id` of the CredentialReset body (pilot allocation; 0x0354 is the highest on main, 24 November 2026).
-pub const CREDENTIAL_RESET_SCHEMA_ID: u16 = 0x0355;
+/// `schema_id` of the CredentialReset body (pilot allocation granted by the XO in the number register, 24 November
+/// 2026; 0x0355 is nv-stx6's q192 pool record).
+pub const CREDENTIAL_RESET_SCHEMA_ID: u16 = 0x0356;
 /// `schema_version` of the CredentialReset body.
 pub const CREDENTIAL_RESET_SCHEMA_VERSION: u16 = 1;
 /// `state` Outstanding: redeemable until `expires_at_ms`.
