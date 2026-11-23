@@ -2,11 +2,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
+use nv_stx_errors::Deadline;
 use nv_stx_metadata::records::record_directory::{
     Placement, ProtectionCoverage, RecordDirectoryEntry,
 };
-use nv_stx_topology::placement::{NodeLifecycle, NodeView, TopologySnapshot};
+use nv_stx_topology::placement::{
+    NodeLifecycle, NodeView, OpaquePoolRef, PoolCapacityView, PoolState, TopologySnapshot,
+};
 use nv_stx_types::generation::{ClusterEpoch, NodePlacementEpoch, TopologyGeneration};
 use nv_stx_types::id::{NodeId, ServerId};
 
@@ -97,6 +101,7 @@ impl World {
             absent: &self.absent,
             eligible: &self.eligible,
             multi_member: self.multi,
+            deadline: Deadline::after(Instant::now(), Duration::from_secs(10)),
         }
     }
 }
@@ -196,4 +201,38 @@ fn s432_s6r_a_placement_whose_node_id_does_not_decode_names_no_holder() {
     let mut r = row(&[1, 2], None);
     r.placements[1].node_id = vec![0; 3];
     assert_eq!(holders(&r), vec![node(1)]);
+}
+
+#[test]
+fn s432_s6r_eligible_pools_are_active_pools_on_eligible_live_nodes_only() {
+    let mut w = World::new(4).lose(3);
+    w.eligible.retain(|n| *n != node(4));
+    let pool = |b: u8, p: u8, state: PoolState| PoolCapacityView {
+        pool: OpaquePoolRef::new([b, p, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        node: node(b),
+        state,
+        usable_bytes: 1 << 40,
+        free_bytes: 1 << 40,
+    };
+    w.snapshot.pools = vec![
+        pool(1, 0, PoolState::Active),
+        pool(1, 1, PoolState::Draining), // not writable
+        pool(2, 0, PoolState::Active),
+        pool(3, 0, PoolState::Active), // node 3 absent
+        pool(4, 0, PoolState::Active), // node 4 live but not eligible
+    ];
+    let got: Vec<(NodeId, OpaquePoolRef)> = w.view().eligible_pools();
+    assert_eq!(
+        got,
+        vec![
+            (
+                node(1),
+                OpaquePoolRef::new([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            ),
+            (
+                node(2),
+                OpaquePoolRef::new([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            ),
+        ]
+    );
 }

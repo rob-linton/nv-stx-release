@@ -24,11 +24,13 @@
 )]
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 
-use nv_stx_errors::NvStxError;
+use nv_stx_errors::{Deadline, NvStxError};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
-use nv_stx_topology::placement::TopologySnapshot;
+use nv_stx_topology::placement::{OpaquePoolRef, PoolState, TopologySnapshot};
 use nv_stx_types::id::{NodeId, ServerId};
 
 /// The cluster as one re-protect pass reads it on this node.
@@ -45,6 +47,8 @@ pub(crate) struct ReprotectView<'a> {
     pub(crate) eligible: &'a [NodeId],
     /// More than one member counts toward the cluster (a fieldless row is in scope only then).
     pub(crate) multi_member: bool,
+    /// The step's budget: a step cuts its fetches and stages to it (SEAM-20), never waits past it.
+    pub(crate) deadline: Deadline,
 }
 
 impl ReprotectView<'_> {
@@ -54,6 +58,19 @@ impl ReprotectView<'_> {
 
     fn is_live(&self, node: &NodeId) -> bool {
         self.live.contains(node) && !self.absent.contains(node)
+    }
+
+    /// The pools a new placement may go to: each `Active` pool of the snapshot on an eligible, live node (a pool that
+    /// is not writable is in the snapshot with another [`PoolState`], so it is never returned). A step applies its own
+    /// caps on top (distinct pools, at most 2 pieces per server for EC).
+    pub(crate) fn eligible_pools(&self) -> Vec<(NodeId, OpaquePoolRef)> {
+        self.snapshot
+            .pools
+            .iter()
+            .filter(|p| p.state == PoolState::Active)
+            .filter(|p| self.eligible.contains(&p.node) && self.is_live(&p.node))
+            .map(|p| (p.node, p.pool))
+            .collect()
     }
 }
 
@@ -187,11 +204,27 @@ pub(crate) struct CasWrite {
     pub(crate) expected: u64,
 }
 
-/// One re-protect step (S6r's copy step; S6e's EC steps). The engine calls, in order: [`applies`](Self::applies) on a
-/// unit this node owns, [`stage`](Self::stage), then [`writes`](Self::writes), and commits the writes in one
-/// transaction, each under `put_if_revision`. On a lost CAS, a refused re-check or any later error it calls
-/// [`abandon`](Self::abandon) with the staged bytes. A live piece or copy is never dropped before its replacement is
-/// durable and CAS'd: a step that retires a placement does so only in the same writes that add its replacement.
+/// What [`ReprotectStep::stage`] returns: the stage runs as a future on the engine's runtime (a stage fetches and
+/// stages over C4, so it must never block a runtime worker).
+pub(crate) type StageFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, NvStxError>> + Send + 'a>>;
+
+/// One re-protect step (S6r's copy step; S6e's EC steps). For a unit this node owns, the engine calls, in order:
+///
+/// 1. [`applies`](Self::applies) on the pass's view;
+/// 2. [`stage`](Self::stage), awaited within [`ReprotectView::deadline`];
+/// 3. inside ONE metadata transaction, after reading every row of the unit again and a fresh view in that
+///    transaction: [`recheck`](Self::recheck) against the fresh view, then [`writes`](Self::writes), each committed
+///    under `put_if_revision` with the revision read by the pass;
+/// 4. on a lost CAS, a refused re-check, a failed commit or any error after the stage, [`abandon`](Self::abandon) with
+///    the staged result.
+///
+/// The engine calls `abandon` for every `Staged` it received. A `stage` future dropped before it resolves (shutdown,
+/// deadline) hands nothing back: what it had staged is reclaimed by each peer's staging lease (the coordinator's
+/// `staging_lease` on every staged record, an unpublished stage is an orphan), and a stage that spans several peers
+/// abandons what it staged itself before it returns an error. A live piece or copy is never dropped before its
+/// replacement is durable and CAS'd: a step that retires a placement does so only in the same writes that add its
+/// replacement.
 pub(crate) trait ReprotectStep: Send + Sync {
     /// What [`stage`](Self::stage) leaves durable on its targets: receipts, and what [`abandon`](Self::abandon) needs.
     type Staged: Send;
@@ -202,19 +235,46 @@ pub(crate) trait ReprotectStep: Send + Sync {
     /// Whether this step acts on `unit` in `view` (for example, the copy step only on a copies row with a free target).
     fn applies(&self, unit: &Unit, view: &ReprotectView<'_>) -> bool;
 
-    /// Stages the new bytes durably on the step's targets. It writes no metadata.
+    /// Stages the new bytes durably on the step's targets, within `view.deadline`. It writes no metadata.
     ///
     /// # Errors
-    /// The stage's own refusal (no target, a peer refusal, a deadline): nothing is committed and the engine moves on.
-    fn stage(&self, unit: &Unit, view: &ReprotectView<'_>) -> Result<Self::Staged, NvStxError>;
+    /// The stage's own refusal (no target, a peer refusal, the deadline): nothing is committed and the engine moves on.
+    fn stage<'a>(
+        &'a self,
+        unit: &'a Unit,
+        view: &'a ReprotectView<'a>,
+    ) -> StageFuture<'a, Self::Staged>;
 
-    /// The rows to write once `staged` is durable, each guarded by its row's revision as read.
+    /// The commit-time re-check, run inside the transaction against `fresh`, a view read in that transaction (EC: the
+    /// per-server cap, distinct pools and member epochs; never against the pass's older snapshot). The copy step's
+    /// target rule is re-checked by the engine itself, so the default accepts.
+    ///
+    /// # Errors
+    /// A refusal: nothing is written and the engine abandons the stage.
+    fn recheck(
+        &self,
+        unit: &Unit,
+        staged: &Self::Staged,
+        fresh: &ReprotectView<'_>,
+    ) -> Result<(), NvStxError> {
+        let _ = (unit, staged, fresh);
+        Ok(())
+    }
+
+    /// The rows to write once `staged` is durable, each guarded by its row's revision as read. `view` is the fresh
+    /// view of the transaction (a re-grade sets field 16 coverage and the layout from it).
     ///
     /// # Errors
     /// A staged result that does not fit the unit (for example, a receipt for another record): the engine abandons.
-    fn writes(&self, unit: &Unit, staged: &Self::Staged) -> Result<Vec<CasWrite>, NvStxError>;
+    fn writes(
+        &self,
+        unit: &Unit,
+        staged: &Self::Staged,
+        view: &ReprotectView<'_>,
+    ) -> Result<Vec<CasWrite>, NvStxError>;
 
-    /// Releases what [`stage`](Self::stage) staged (the CAS was lost, a re-check refused, or the commit failed).
+    /// Releases what [`stage`](Self::stage) staged (`AbandonStage` on each peer: the CAS was lost, a re-check refused,
+    /// or the commit failed).
     fn abandon(&self, staged: Self::Staged);
 }
 
