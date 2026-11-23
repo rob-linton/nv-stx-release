@@ -1,0 +1,222 @@
+//! S4.32 slice S6r part 1 (DESIGN §3.7 step 4, "Re-protection (S6r for copies, S6e for EC; automatic)"): the pure core
+//! the re-protector is built on, shared by S6r (copies) and S6e (EC). It reads nothing and writes nothing; later parts
+//! drive it.
+//!
+//! - [`scope`]: is a 0x22 row (SEAM-03) in re-protect scope? A placement on a protection-absent member, a row stored
+//!   `below_policy`, or a fieldless row on a multi-member cluster (DESIGN §3.7 step 4 "Scope").
+//! - [`owner`]: the one node that acts on a row, the lowest-ordered LIVE holder by server id (§3.7 "Owner"). Races
+//!   between two nodes that both believe they own a row are settled by the CAS on the row revision, never by this
+//!   function alone: the loser abandons its stage ([`ReprotectStep::abandon`]).
+//! - [`copy_target`]: where S6r's one more copy goes. An eligible LIVE node that holds no placement of the row, on a
+//!   bound server no live holder uses. A node with an unknown server is never a target (it counts as the same domain
+//!   as every node, `NodeView::server`), nor is a protection-absent one.
+//! - [`ReprotectStep`]: the step a re-protect pass runs on one [`Unit`] (one copies row, or every member row of one
+//!   stripe). S6r's copies step implements it; S6e's EC steps (rebuild, move, convert to copies, re-encode back)
+//!   plug in as further [`StepKind`]s (split agreed with nv-stx, XO 23 Nov). The engine, not the step, owns the
+//!   scope, the owner check, the throttle and the ONE transaction that commits a step's [`CasWrite`]s under each
+//!   row's `put_if_revision` (SEAM-03); a step never writes metadata itself.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S6r part 1: the pure core; the re-protect pass that calls it is S6r part 2"
+    )
+)]
+
+use std::collections::BTreeSet;
+
+use nv_stx_errors::NvStxError;
+use nv_stx_metadata::authority::RecordDirectoryKey;
+use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
+use nv_stx_topology::placement::TopologySnapshot;
+use nv_stx_types::id::{NodeId, ServerId};
+
+/// The cluster as one re-protect pass reads it on this node.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReprotectView<'a> {
+    /// The W4 snapshot: each node's bound server (`NodeView::server`), read from the catalog or the bed source, never
+    /// from a peer's claim.
+    pub(crate) snapshot: &'a TopologySnapshot,
+    /// The members whose lease is live, this node included.
+    pub(crate) live: &'a BTreeSet<NodeId>,
+    /// The protection-absent members: no live lease and no session for `protection.absent_after_ms`. Never this node.
+    pub(crate) absent: &'a BTreeSet<NodeId>,
+    /// The nodes a new placement may go to (Active, a live C4 session and member lease, breaker not open).
+    pub(crate) eligible: &'a [NodeId],
+    /// More than one member counts toward the cluster (a fieldless row is in scope only then).
+    pub(crate) multi_member: bool,
+}
+
+impl ReprotectView<'_> {
+    fn server(&self, node: &NodeId) -> Option<ServerId> {
+        self.snapshot.node(node).and_then(|n| n.server)
+    }
+
+    fn is_live(&self, node: &NodeId) -> bool {
+        self.live.contains(node) && !self.absent.contains(node)
+    }
+}
+
+/// Why a row is in re-protect scope (DESIGN §3.7 step 4 "Scope"), or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Not in scope.
+    Out,
+    /// At least one placement is on a protection-absent member (the members named).
+    OnAbsent(BTreeSet<NodeId>),
+    /// The row's coverage (field 16) is stored `below_policy`.
+    BelowPolicy,
+    /// The row has no coverage field and the cluster has more than one member.
+    Fieldless,
+}
+
+/// The nodes `row`'s placements name. A placement whose node id does not decode names no node: it is never counted as
+/// a live holder (fail closed), and the row's codec already refuses such a placement at decode.
+pub(crate) fn holders(row: &RecordDirectoryEntry) -> Vec<NodeId> {
+    row.placements
+        .iter()
+        .filter_map(|p| <[u8; 16]>::try_from(p.node_id.as_slice()).ok())
+        .filter_map(|b| NodeId::from_bytes(b).ok())
+        .collect()
+}
+
+/// [`Scope`] of `row` in `view`. A placement on an absent member wins over the stored field: a row published before a
+/// loss keeps `below_policy` false until its re-protect CAS (S6.23 departure Q2), so the placement rule is read first.
+pub(crate) fn scope(row: &RecordDirectoryEntry, view: &ReprotectView<'_>) -> Scope {
+    let on_absent: BTreeSet<NodeId> = holders(row)
+        .into_iter()
+        .filter(|n| view.absent.contains(n))
+        .collect();
+    if !on_absent.is_empty() {
+        return Scope::OnAbsent(on_absent);
+    }
+    match &row.coverage {
+        Some(c) if c.below_policy => Scope::BelowPolicy,
+        Some(_) => Scope::Out,
+        None if view.multi_member => Scope::Fieldless,
+        None => Scope::Out,
+    }
+}
+
+/// The owner of `row`: its lowest-ordered live holder by server id. A holder with an unknown server orders after every
+/// bound one, and NodeId breaks ties (two nodes of one server). `None` when no holder is live: nothing on this cluster
+/// may act on the row (S6r's census counts it lost).
+pub(crate) fn owner(row: &RecordDirectoryEntry, view: &ReprotectView<'_>) -> Option<NodeId> {
+    holders(row)
+        .into_iter()
+        .filter(|n| view.is_live(n))
+        .min_by_key(|n| {
+            let s = view.server(n);
+            (s.is_none(), s, *n)
+        })
+}
+
+/// Where one more copy of `row` goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyTarget {
+    /// The node that stages the copy.
+    pub(crate) node: NodeId,
+    /// Its bound server (a server no live holder of the row uses).
+    pub(crate) server: ServerId,
+}
+
+/// [`CopyTarget`] for `row` in `view`: the eligible live node with the lowest (server id, NodeId) that holds no
+/// placement of `row`, on a bound server no live holder uses. `None` when there is none (the "tolerates 0" alert's
+/// case, S6r part 3); a server that only an absent holder used is free again.
+pub(crate) fn copy_target(
+    row: &RecordDirectoryEntry,
+    view: &ReprotectView<'_>,
+) -> Option<CopyTarget> {
+    let held = holders(row);
+    let taken: BTreeSet<ServerId> = held
+        .iter()
+        .filter(|n| view.is_live(n))
+        .filter_map(|n| view.server(n))
+        .collect();
+    view.eligible
+        .iter()
+        .filter(|n| view.is_live(n) && !held.contains(n))
+        .filter_map(|n| view.server(n).map(|server| CopyTarget { node: *n, server }))
+        .filter(|t| !taken.contains(&t.server))
+        .min_by_key(|t| (t.server, t.node))
+}
+
+/// The kinds of re-protect step (DESIGN §3.7 step 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum StepKind {
+    /// S6r: stage one more copy from the local copy (`StageProtected{Replica, Repair}`).
+    Copy,
+    /// S6e (a): rebuild a lost EC piece from k members (`FetchSource{Repair}`, CP-012) onto a new target.
+    EcRebuild,
+    /// S6e (b): move a piece (E3 to E6, or a rebalance onto a joined server), no decode.
+    EcMove,
+    /// S6e (c): convert a stripe with no server tolerance left into data copies on two live servers (M2).
+    ConvertToCopies,
+    /// S6e (c): re-encode a converted stripe back to EC when a third eligible server is back, retiring the extra copies.
+    ReencodeBack,
+}
+
+/// One row of a [`Unit`] as the pass read it.
+#[derive(Clone, Debug)]
+pub(crate) struct UnitRow {
+    /// The row's key (SEAM-03 0x22).
+    pub(crate) key: RecordDirectoryKey,
+    /// The row as read.
+    pub(crate) row: RecordDirectoryEntry,
+    /// Its revision as read: every [`CasWrite`] on it is guarded by this.
+    pub(crate) revision: u64,
+}
+
+/// What one step works on: one copies row, or every member row of one stripe (an S6e stripe is finished as a unit,
+/// its parity retired last, §3.7 step 4(c)).
+#[derive(Clone, Debug)]
+pub(crate) struct Unit {
+    /// The rows, in member order for a stripe.
+    pub(crate) rows: Vec<UnitRow>,
+}
+
+/// One write a step asks the engine to commit: `next` under `key`, only if the stored revision is still `expected`.
+/// All of one step's writes commit in ONE transaction or not at all.
+#[derive(Clone, Debug)]
+pub(crate) struct CasWrite {
+    /// The row's key.
+    pub(crate) key: RecordDirectoryKey,
+    /// The row to write.
+    pub(crate) next: RecordDirectoryEntry,
+    /// The revision the row must still have ([`UnitRow::revision`]).
+    pub(crate) expected: u64,
+}
+
+/// One re-protect step (S6r's copy step; S6e's EC steps). The engine calls, in order: [`applies`](Self::applies) on a
+/// unit this node owns, [`stage`](Self::stage), then [`writes`](Self::writes), and commits the writes in one
+/// transaction, each under `put_if_revision`. On a lost CAS, a refused re-check or any later error it calls
+/// [`abandon`](Self::abandon) with the staged bytes. A live piece or copy is never dropped before its replacement is
+/// durable and CAS'd: a step that retires a placement does so only in the same writes that add its replacement.
+pub(crate) trait ReprotectStep: Send + Sync {
+    /// What [`stage`](Self::stage) leaves durable on its targets: receipts, and what [`abandon`](Self::abandon) needs.
+    type Staged: Send;
+
+    /// The kind of this step.
+    fn kind(&self) -> StepKind;
+
+    /// Whether this step acts on `unit` in `view` (for example, the copy step only on a copies row with a free target).
+    fn applies(&self, unit: &Unit, view: &ReprotectView<'_>) -> bool;
+
+    /// Stages the new bytes durably on the step's targets. It writes no metadata.
+    ///
+    /// # Errors
+    /// The stage's own refusal (no target, a peer refusal, a deadline): nothing is committed and the engine moves on.
+    fn stage(&self, unit: &Unit, view: &ReprotectView<'_>) -> Result<Self::Staged, NvStxError>;
+
+    /// The rows to write once `staged` is durable, each guarded by its row's revision as read.
+    ///
+    /// # Errors
+    /// A staged result that does not fit the unit (for example, a receipt for another record): the engine abandons.
+    fn writes(&self, unit: &Unit, staged: &Self::Staged) -> Result<Vec<CasWrite>, NvStxError>;
+
+    /// Releases what [`stage`](Self::stage) staged (the CAS was lost, a re-check refused, or the commit failed).
+    fn abandon(&self, staged: Self::Staged);
+}
+
+#[cfg(test)]
+mod tests;
