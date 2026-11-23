@@ -595,18 +595,22 @@ struct InFlight<'s> {
     pool: DriveId,
     allocation: [u8; 16],
     ids: Vec<RecordId>,
+    /// (S4.32 S5 part 3) The job is written where its target chooses ([`DynDriveIo::target_chosen`]).
+    target_chosen: bool,
 }
 
 impl<'s> InFlight<'s> {
     fn issue(drives: &'s dyn DynDriveIo, pool: DriveId, job: WriteJob) -> Self {
         let allocation = *job.scope.allocation.as_bytes();
         let ids = job.records.iter().map(|r| r.record_id).collect();
+        let target_chosen = drives.target_chosen(pool);
         Self {
             fut: Some(drives.write_job(pool, job)),
             done: None,
             pool,
             allocation,
             ids,
+            target_chosen,
         }
     }
 
@@ -629,12 +633,25 @@ impl<'s> InFlight<'s> {
         let receipts = done.receipts?;
         // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, or the job is not durable
         if receipts.len() != self.ids.len()
-            || receipts.iter().zip(&self.ids).any(|(r, id)| {
-                r.record_id != *id
-                    || r.locator.pool_id != self.pool
-                    || r.locator.allocation_id != self.allocation
-            })
+            || receipts
+                .iter()
+                .zip(&self.ids)
+                .any(|(r, id)| r.record_id != *id)
         {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // (S4.32 S5 part 3) a target-chosen job's receipts name the target's own location, which is the location of
+        // record: every record of the job at ONE pool, allocation and allocation generation (a job whose receipts
+        // disagree is not durable); any other job's name the pool and the allocation it was sent to
+        let here = |r: &DurabilityReceipt| match receipts.first() {
+            Some(f) if self.target_chosen => {
+                r.locator.pool_id == f.locator.pool_id
+                    && r.locator.allocation_id == f.locator.allocation_id
+                    && r.allocation_generation == f.allocation_generation
+            }
+            _ => r.locator.pool_id == self.pool && r.locator.allocation_id == self.allocation,
+        };
+        if !receipts.iter().all(here) {
             return Err(refuse(err::ERR_INTERNAL));
         }
         Ok(receipts)

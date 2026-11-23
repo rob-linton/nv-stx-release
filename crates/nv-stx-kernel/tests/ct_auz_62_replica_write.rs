@@ -12,17 +12,27 @@
 )]
 
 use nv_stx_auth::capability::{
-    CapHeader, HolderBinding, HolderContext, Refusal, ReplicaWriteBinding, ReplicaWriteBodyClaim,
-    ReplicaWriteCurrencyCheck, ReplicaWriteMintRequest, ReplicaWriteRequestFacts, SeenTable,
-    SessionCapKey, WriterLockBinding, WriterLockMintRequest, device_context_digest,
-    mint_replica_write, mint_writer_lock, verify_replica_write,
+    CapHeader, HolderBinding, HolderContext, Refusal, ReplicaAllocation, ReplicaWriteBinding,
+    ReplicaWriteBodyClaim, ReplicaWriteCurrencyCheck, ReplicaWriteMintRequest,
+    ReplicaWriteRequestFacts, SeenTable, SessionCapKey, TARGET_CHOSEN_WIRE, WriterLockBinding,
+    WriterLockMintRequest, device_context_digest, mint_replica_write, mint_writer_lock,
+    verify_replica_write,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AdmissionRef, OperationCode};
 use nv_stx_types::generation::{
     AdmissionGeneration, InstanceGeneration, PlacementGeneration, PolicyGeneration,
 };
-use nv_stx_types::id::{AllocationId, CommitId, IdKind, RecordId, ScopedCapabilityId, TypedId};
+use nv_stx_types::id::{CommitId, IdKind, RecordId, ScopedCapabilityId, TypedId};
+
+/// The allocation field of byte `n`: 0 is the target-chosen marker (S4.32 S5 part 3), any other a named allocation.
+fn alloc(n: u8) -> ReplicaAllocation {
+    if n == 0 {
+        ReplicaAllocation::TargetChosen
+    } else {
+        ReplicaAllocation::Named(tid::<_>(n))
+    }
+}
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 
@@ -58,7 +68,7 @@ fn binding() -> ReplicaWriteBinding {
     ReplicaWriteBinding {
         scope: scope(2),
         commit_id: tid::<_>(0x30),
-        allocation: tid::<_>(0xA1),
+        allocation: alloc(0xA1),
         target: target(5),
         placement: pg(7),
         record_ids: records(&[0x61, 0x62, 0x63]),
@@ -150,7 +160,7 @@ fn check(t: &[u8], s: &Stage, current_placement: u64) -> Result<ReplicaWriteBody
     let key = key();
     let mut seen = SeenTable::new(8);
     let commit: CommitId = tid::<_>(s.commit);
-    let allocation: AllocationId = tid::<_>(s.allocation);
+    let allocation = alloc(s.allocation);
     let ids = records(&s.records);
     verify_replica_write(
         t,
@@ -254,6 +264,77 @@ fn ct_auz_62_replica_write_deny_another_namespace_node_allocation_or_commit() {
     for (what, s) in cases {
         assert_eq!(check(&t, &s, 7).unwrap_err(), invalid(), "{what}");
     }
+}
+
+/// S4.32 S5 part 3 (the SEAM-08 co-owner nv-stx8's ruling (a), condition 1): the target-chosen marker is EXPLICIT in
+/// both the token and the stage and must be equal, never a wildcard either way. ALLOW: a marker token for a marker
+/// stage; its binding round-trips as the marker (16 zero bytes on the wire). DENY: a marker stage under a token naming
+/// an allocation, and a stage naming an allocation under a marker token. PRESERVE: a named token still stages only its
+/// own allocation, and its token bytes are those of v1 (the allocation's own 16 bytes).
+#[test]
+fn ct_auz_62_replica_write_the_target_chosen_marker_is_never_a_wildcard() {
+    let marker = ReplicaWriteBinding {
+        allocation: ReplicaAllocation::TargetChosen,
+        ..binding()
+    };
+    let mt = mint(&marker).unwrap();
+    let body = check(
+        &mt,
+        &Stage {
+            allocation: 0,
+            ..Stage::ok()
+        },
+        7,
+    )
+    .expect("marker == marker");
+    assert_eq!(body.binding.allocation, ReplicaAllocation::TargetChosen);
+    assert_eq!(
+        ReplicaAllocation::TargetChosen.to_wire(),
+        TARGET_CHOSEN_WIRE
+    );
+    assert_eq!(
+        ReplicaAllocation::from_wire([0; 16]),
+        Ok(ReplicaAllocation::TargetChosen)
+    );
+    // DENY: a named allocation's stage under the marker token
+    assert_eq!(
+        check(&mt, &Stage::ok(), 7).unwrap_err(),
+        invalid(),
+        "a named stage under a marker token"
+    );
+    // DENY: the marker's stage under a named token
+    let nt = mint(&binding()).unwrap();
+    assert_eq!(
+        check(
+            &nt,
+            &Stage {
+                allocation: 0,
+                ..Stage::ok()
+            },
+            7
+        )
+        .unwrap_err(),
+        invalid(),
+        "a marker stage under a named token"
+    );
+    // PRESERVE: the named path, and its bytes: the two tokens differ only in the allocation's 16 bytes
+    assert!(check(&nt, &Stage::ok(), 7).is_ok());
+    assert_eq!(mt.len(), nt.len());
+    let named = alloc(0xA1).to_wire();
+    let at = nt
+        .windows(16)
+        .position(|w| w == named)
+        .expect("the named allocation's own bytes in the token");
+    assert_eq!(
+        &mt[at..at + 16],
+        &TARGET_CHOSEN_WIRE,
+        "the marker at the same offset"
+    );
+    assert_eq!(
+        nt[..at],
+        mt[..at],
+        "the bytes before the field are the same (the MAC tag after it differs)"
+    );
 }
 
 #[test]
@@ -367,7 +448,7 @@ fn ct_auz_62_replica_write_deny_kind_confusion() {
         &ReplicaWriteRequestFacts {
             scope: &scope(2),
             commit_id: &tid::<_>(0x30),
-            allocation: &tid::<_>(0xA1),
+            allocation: &alloc(0xA1),
             target: &target(5),
             placement: pg(7),
             record_ids: &ids,

@@ -249,6 +249,36 @@ def pinned(name):
     return name if name in vendor_pins() else None
 
 
+def cdylib_library(m, r, rec, decoded):
+    """The bytes of the one library a cdylib native-dependency ships, which its one build record binds (the SEAM-19
+    owner's ruling (A), nv-stx, 23 Nov 2026; nv-stx-package `verify::cdylib_library`): the record is the only one and
+    names the artifact; the payload holds exactly one ELF, lib/*.so, an ELF64 LE ET_DYN of the manifest triple's
+    machine, with no entrypoint, executable or bin/ entry; the record was built for the manifest's triple."""
+    if len(m["build"]["records"]) != 1 or r["entrypoint"] != m["name"]:
+        raise Reject(DIGEST, 4, f"{r['path']}: a native-dependency carries exactly one build record, naming the artifact {m['name']}")
+    if m.get("entrypoints"):
+        raise Reject(DIGEST, 4, "a cdylib native-dependency has no entrypoint (SEAM-19 INV-DEP-36)")
+    for f in m["files"]:
+        if f["mode"] == "0555" or f["path"].startswith("bin/"):
+            raise Reject(DIGEST, 4, f"{f['path']}: a cdylib native-dependency ships no executable and nothing under bin/")
+    elves = [f for f in m["files"] if decoded[f["path"]][1][:4] == b"\x7fELF"]
+    if len(elves) != 1:
+        raise Reject(DIGEST, 4, f"a cdylib native-dependency ships exactly one ELF file, not {len(elves)}")
+    lib = elves[0]["path"]
+    if not (lib.startswith("lib/") and lib.endswith(".so")):
+        raise Reject(DIGEST, 4, f"{lib}: the library of a cdylib native-dependency is lib/*.so")
+    t = m["target"]["triple"]
+    if t not in TRIPLES:
+        raise Reject("DEP_TARGET_MISMATCH", 4, f"target triple {t} is not a known triple")
+    b = decoded[lib][1] + bytes(20)
+    ident = (b[4], b[5], int.from_bytes(b[16:18], "little"), int.from_bytes(b[18:20], "little"))
+    if ident != (2, 1, 3, TRIPLES[t][0]):
+        raise Reject("DEP_TARGET_MISMATCH", 4, f"{lib} is not an {TRIPLES[t][2]} ELF64 LE shared object (ET_DYN)")
+    if rec["target"] != t:
+        raise Reject("DEP_TARGET_MISMATCH", 4, f"{r['path']}: built for {rec['target']}, not the manifest's {t}")
+    return decoded[lib][1]
+
+
 def elf_pinned_link(b):
     """(why the names cannot be read or None, the first pinned DT_SONAME/DT_NEEDED in dynamic-section order or None)
     for any shipped ELF file of a generic-host artifact, within step 9's bounds: b[:ELF_PREFIX] for the headers and the
@@ -1442,7 +1472,11 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if listed[e["path"]]["mode"] != "0555": raise Reject(MANIFEST, 3, f"entrypoint {e['path']} is not 0555")
     if m["build"]["records"] and "toolchain_rustc" not in m["build"]: raise Reject(MANIFEST, 3, "toolchain_rustc missing")
     for r in m["build"]["records"]:
-        if r["entrypoint"] not in eps: raise Reject(MANIFEST, 3, f"record for unknown entrypoint {r['entrypoint']}")
+        # the SEAM-19 owner's ruling (A) (nv-stx, 23 Nov 2026): a native-dependency has no entrypoint, so its one
+        # (cdylib) record names the artifact; step 4 binds it to the one lib/*.so
+        native_named = (m["artifact_kind"] == "native-dependency" and not eps and r["entrypoint"] == m["name"])
+        if r["entrypoint"] not in eps and not native_named:
+            raise Reject(MANIFEST, 3, f"record for unknown entrypoint {r['entrypoint']}")
     # ---- step 4: digests and the build-record binding
     if expected_digest is not None and digest != expected_digest: raise Reject(DIGEST, 4, "artifact digest != reserved digest")
     for f in files:
@@ -1463,7 +1497,14 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             raise Reject(DIGEST, 4, f"{r['path']} is not a build record: {e}")
         if rec.get("artifact_kind") == "example":  # SEAM-19 INV-DEP-56 / SEAM-01 INV-WS-50: test tooling, never packaged
             raise Reject(DIGEST, 4, f"{r['path']}: an example build record is never packaged")
-        ep = decoded[eps[r["entrypoint"]]["path"]][1]
+        if rec.get("artifact_kind") == "cdylib":  # ruling (A): the one record of a native-dependency, bound to its lib
+            if m["artifact_kind"] != "native-dependency":
+                raise Reject(DIGEST, 4, f"{r['path']}: a cdylib build record is admitted only on a native-dependency")
+            ep = cdylib_library(m, r, rec, decoded)
+        elif r["entrypoint"] not in eps:  # a non-cdylib record naming the artifact binds no entrypoint (as verify.rs)
+            raise Reject(DIGEST, 4, f"{r['path']}: binary digest differs from entrypoint {r['entrypoint']}")
+        else:
+            ep = decoded[eps[r["entrypoint"]]["path"]][1]
         b = m["build"]
         if rec["binary"]["sha256"] != hashlib.sha256(ep).hexdigest(): raise Reject(DIGEST, 4, "build record binary digest")
         if (rec["source"]["revision"], rec["source"]["tree_sha256"], rec["lockfile_sha256"], rec["toolchain"]["rustc"]) != \
@@ -1616,6 +1657,10 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
         if (st["predicate"]["buildDefinition"]["buildType"] == BUILD_TYPE_NATIVE_CMAKE
                 and m["artifact_kind"] != "native-dependency"):
             return f"build type {BUILD_TYPE_NATIVE_CMAKE} is admitted only for a native-dependency, not {m['artifact_kind']}"
+        # ruling (A): a cdylib record is built by `xtask dist --cdylib`, so its provenance is xtask-dist
+        if (any(rec.get("artifact_kind") == "cdylib" for rec in records)
+                and st["predicate"]["buildDefinition"]["buildType"] != BUILD_TYPE_XTASK_DIST):
+            return f"a cdylib build record is admitted only with build type {BUILD_TYPE_XTASK_DIST}"
         bid = st["predicate"]["runDetails"]["builder"]["id"]
         repo = st["predicate"]["buildDefinition"]["externalParameters"]["source_repository"]
         rules = [b for b in (policy or {}).get("builders", []) if b["builder_id"] == bid]
@@ -3110,6 +3155,47 @@ def selftest():
         except Reject as e:
             got = e.code if e.step == 11 else f"{e.code} at step {e.step}"
         if got != want: errs.append(f"R37 build type {kind} {bt.rsplit('/', 2)[-2]}: {got}, want {want}")
+    # the SEAM-19 owner's ruling (A) (nv-stx, 23 Nov 2026; nv-stx-package verify::cdylib_library): a cdylib record is the
+    # one record of a native-dependency, bound to its one ELF lib/*.so (ET_DYN of the triple), under xtask-dist
+    class CdylibArt(Art):
+        def files(self):
+            return [("lib/libnv_stx_fixture.so", self.ep, "0444", False),
+                    ("share/build-record.nv-stx-fixture.json", self.record, "0444", False),
+                    ("share/sbom.cdx.json", jcs({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}), "0444", False),
+                    ("share/config.schema.json", self.config, "0444", False)] + self.files_extra
+
+    def so(machine=183):
+        b = bytearray(elf_stub(machine))
+        struct.pack_into("<H", b, 16, 3)  # ET_DYN
+        return bytes(b)
+
+    def cd_rec(lib, kind="cdylib", target="aarch64-unknown-linux-gnu"):
+        r = json.loads(build_record(lib))
+        r["artifact_kind"], r["target"] = kind, target
+        return jcs(r)
+
+    cd_patch = {"artifact_kind": "native-dependency", "execution_class": "data-service", "entrypoints": [], "abi": {},
+                "build": lambda b: dict(b, records=[{"entrypoint": "nv-stx-fixture",
+                                                      "path": "share/build-record.nv-stx-fixture.json"}])}
+    for label, art, want in [
+            ("allow", CdylibArt(ep=so(), record=cd_rec(so())), "ok"),
+            ("second .so", CdylibArt(ep=so(), record=cd_rec(so()),
+                                     files_extra=[("lib/libother.so", so(), "0444", False)]), "DEP_ARTIFACT_DIGEST_MISMATCH at step 4"),
+            ("wrong e_machine", CdylibArt(ep=so(62), record=cd_rec(so(62))), "DEP_TARGET_MISMATCH at step 4"),
+            ("record for another triple", CdylibArt(ep=so(), record=cd_rec(so(), target=X86_TRIPLE)),
+             "DEP_TARGET_MISMATCH at step 4"),
+            ("bin-kind record", CdylibArt(ep=so(), record=cd_rec(so(), kind="bin")), "DEP_ARTIFACT_DIGEST_MISMATCH at step 4"),
+            # an older verifier refuses the package at step 4 (it does not know artifact_kind cdylib): accepted
+            ("native-cmake", CdylibArt(ep=so(), record=cd_rec(so()), build_type=BUILD_TYPE_NATIVE_CMAKE),
+             "DEP_PROVENANCE_INVALID")]:
+        art.sign, art.provenance = True, True
+        art.manifest_patch = dict(cd_patch)
+        entries, _ = art.build()
+        try:
+            got = verify(assemble(entries), "production", pol, PLATFORM)["expect"]
+        except Reject as e:
+            got = e.code if e.step == 11 else f"{e.code} at step {e.step}"
+        if got != want: errs.append(f"cdylib native-dependency {label}: {got}, want {want}")
     print("selftest:", "ok" if not errs else "FAILED " + ", ".join(errs))
     return 1 if errs else 0
 
