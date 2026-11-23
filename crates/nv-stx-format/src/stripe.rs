@@ -12,8 +12,8 @@
 //!
 //! Slice 1 writes the stripe's fragments as ordinary data records (kind 1, kind-1 locators) found through their
 //! RecordDirectory rows; the kind-3 EC_FRAGMENT records, their TLV and the lane-class-4 segments of §3.12 are the next
-//! slice. The one coding scheme this codec knows is [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (OD-PF-14
-//! provisional): any other code is `PF_FORMAT_UNSUPPORTED` (INV-PF-04).
+//! slice. The one coding scheme this codec knows is [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (registered,
+//! SEAM-04 owner ruling 21 Nov): any other code is `PF_FORMAT_UNSUPPORTED` (INV-PF-04).
 
 use crate::crc32c::crc32c;
 use crate::error::FormatError;
@@ -23,10 +23,14 @@ use crate::record::{Cur, malformed, torn, zero};
 pub const STRIPE_MAGIC: [u8; 8] = *b"NVSTXSTR";
 /// The descriptor format version this codec reads and writes.
 pub const STRIPE_FORMAT_V1: u16 = 1;
-/// OD-PF-14 provisional (XO, 12 November 2026): software Cauchy over GF(2^8)/0x11D, CP-012's `ParityMatrix::cauchy`;
-/// generic-host only, replaceable at M2 when OD-PF-14 registers the qualified scheme.
+/// Software Cauchy over GF(2^8)/0x11D, CP-012's `ParityMatrix::cauchy` (XO, 12 November 2026). Registered, SEAM-04
+/// owner ruling 21 Nov: persistent product data on bound clusters, readable forever, its decoder never retired; pinned
+/// by CP-012's 4+2 known-answer test (`providers/cp-012-ec/tests/ct_pf_ec_8001_kat.rs`). A change to the matrix or
+/// byte order is a new matrix version or scheme code, never an edit of 0x8001. (The historical `_PROVISIONAL` name is
+/// kept.)
 pub const CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL: u16 = 0x8001;
-/// The one `coding_matrix_version` of [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`].
+/// The one `coding_matrix_version` of [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (never edited; a changed matrix is
+/// version 2 or a new scheme).
 pub const CODING_MATRIX_VERSION_1: u16 = 1;
 /// Bytes before the members.
 pub const STRIPE_FIXED_LEN: usize = 120;

@@ -6,10 +6,11 @@
 //! whose `m` parity fragments are `parity_i = Σ_j c_ij · data_j`. Stripe layout, padding, placement and the
 //! `EC_FRAGMENT`/stripe-descriptor bytes are the caller's (SEAM-04), and EC records are written only from M2.
 //!
-//! **No scheme is chosen here.** SEAM-04 registers `coding_scheme` codes only after the DOCA erasure-coding matrix type
-//! is qualified (OD-PF-14, decide by M2 entry) and "fixes no DOCA buffer-size or matrix fact". So this engine is
-//! matrix-agnostic: the caller names the field ([`Field`]) and supplies the `m × k` parity coefficients
-//! ([`ParityMatrix`]); there is no default field, matrix or scheme. For the same field, matrix and data every engine
+//! **No scheme is chosen by the engine.** The engine is matrix-agnostic: the caller names the field ([`Field`]) and
+//! supplies the `m × k` parity coefficients ([`ParityMatrix`]); there is no default field or matrix. The one scheme
+//! code it serves is [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (0x8001 v1, registered, SEAM-04 owner ruling
+//! 21 Nov); a DOCA scheme is registered only at DOCA's own qualification (OD-PF-14, which "fixes no DOCA buffer-size
+//! or matrix fact"). For the same field, matrix and data every engine
 //! must give the same parity bytes (SEAM-16 §3.32, XO ruling R-J: CP-012 outputs are byte-identical), which the golden
 //! vectors pin (`schemas/records/fixtures/ext/cp-012/`, from the independent `tools/fixture-ref/cp012_ref.py`).
 //!
@@ -38,15 +39,17 @@ pub use simd::Kernel;
 
 use std::fmt;
 
-/// S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the provisional SEAM-04 `coding_scheme` of a stripe this
-/// engine codes: software Cauchy over GF(2^8)/0x11D, the matrix [`ParityMatrix::cauchy`] builds. `OD-PF-14
-/// provisional`: generic-host only, written and read only with the storage `ec_layout` key on, and replaceable at M2
-/// when OD-PF-14 registers the qualified DOCA scheme. Golden-pinned by the Cauchy cases of
-/// `schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt` (`tests/cp012_cauchy.rs`).
+/// S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the SEAM-04 `coding_scheme` of a stripe this engine
+/// codes: software Cauchy over GF(2^8)/0x11D, the matrix [`ParityMatrix::cauchy`] builds. Registered, SEAM-04 owner
+/// ruling 21 Nov: persistent product data on bound clusters, readable forever; its decoder is never retired. Pinned by
+/// the 4+2 known-answer test `tests/ct_pf_ec_8001_kat.rs` and by the Cauchy cases of
+/// `schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt` (`tests/cp012_cauchy.rs`). Any change to the matrix
+/// or byte order is a new matrix version or scheme code, never an edit of 0x8001. (The constant keeps its historical
+/// `_PROVISIONAL` name.)
 pub const CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL: u16 = 0x8001;
 
 /// The `coding_matrix_version` of [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`]: 1, the construction of
-/// [`ParityMatrix::cauchy`] (OD-PF-14 provisional, replaceable at M2).
+/// [`ParityMatrix::cauchy`] (registered, SEAM-04 owner ruling 21 Nov; never edited).
 pub const CODING_MATRIX_VERSION_CAUCHY_PROVISIONAL: u16 = 1;
 
 /// Largest fragment this engine accepts, in bytes: a software buffer bound, not a SEAM-04 format limit (SEAM-04
@@ -224,11 +227,12 @@ impl ParityMatrix {
         })
     }
 
-    /// The Cauchy parity matrix of the provisional scheme [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (OD-PF-14
-    /// provisional, generic-host only, replaceable at M2): `c_ij = 1 / (x_i + y_j)` with `x_i = k + i` (parity row `i`)
-    /// and `y_j = j` (data column `j`), `+` being GF(2^8) addition (XOR). Every `x_i` and `y_j` is a distinct element, so
-    /// no denominator is zero and every square submatrix is invertible (the code is MDS for any `m` erasures). The same
-    /// construction as `tools/fixture-ref/cp012_ref.py`'s `cauchy_example`, which wrote the fixture's Cauchy cases.
+    /// The Cauchy parity matrix of the scheme [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] v1 (registered, SEAM-04
+    /// owner ruling 21 Nov; pinned by `tests/ct_pf_ec_8001_kat.rs`, never edited): `c_ij = 1 / (x_i + y_j)` with
+    /// `x_i = k + i` (parity row `i`) and `y_j = j` (data column `j`), `+` being GF(2^8) addition (XOR). Every `x_i`
+    /// and `y_j` is a distinct element, so no denominator is zero and every square submatrix is invertible (the code is
+    /// MDS for any `m` erasures). The same construction as `tools/fixture-ref/cp012_ref.py`'s `cauchy_example`, which
+    /// wrote the fixture's Cauchy cases.
     ///
     /// # Errors
     /// [`EcError::Shape`] for `k` or `m` of 0 or `k + m` above [`MAX_FRAGMENTS`].
@@ -565,6 +569,10 @@ pub fn select_engine(choice: EngineChoice) -> Result<Engine, EcError> {
     match choice {
         EngineChoice::Software => Ok(Engine::Software(SoftwareEngine)),
         // SEAM-16 INV-EXT-39: a selected engine that is missing fails explicitly, never a silent switch (R-J)
+        // SEAM-04 OD-PF-14: when a DOCA engine is written, it may serve 0x8001 v1 only after its device parity equalled
+        // the 0x8001 4+2 KAT (`tests/ct_pf_ec_8001_kat.rs`) byte for byte on that node (SEAM-04 owner ruling 21 Nov,
+        // condition (c)); BF3 parity was TRANSPOSED for m >= 2 (row 50s09-r2), so until the kMatrixLayout row passes on
+        // device parity DOCA serves no 0x8001 stripe, and otherwise DOCA gets its own scheme code at its qualification
         EngineChoice::Doca => Err(EcError::Unavailable(EngineChoice::Doca)),
     }
 }
