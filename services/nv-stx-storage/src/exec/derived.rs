@@ -1358,6 +1358,10 @@ pub(super) fn output_metadata(p: &DerivedOutputProposal) -> Result<PutMetadata, 
     };
     Ok(PutMetadata {
         content_type: p.output.content_type.clone(),
+        // SEAM-16 INV-EXT-15: (nv-stx6's P5 condition (a)) INFORMATIONAL ONLY: a client can PUT the same names and a
+        // worker sees them in describe()'s user_metadata, so no product or SDK path reads them as lineage; the
+        // DerivedArtifact 0x17 record is the lineage authority. The host writes both, from the delivery's version row;
+        // the worker's `DerivedOutput` carries no user metadata at all (condition (b))
         // the names in strictly ascending order (`-id` < `-kind`), as `PutMetadata` requires
         user_metadata: vec![
             (SOURCE_VERSION_ID.to_vec(), source.to_string().into_bytes()),
