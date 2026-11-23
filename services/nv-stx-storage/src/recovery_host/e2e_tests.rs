@@ -762,6 +762,7 @@ fn s418_t21e2b_e2e_a_sealed_object_is_backed_up_as_ciphertext_with_its_envelopes
                     security_domain_id: vec![0x0C; 16],
                 }),
                 compression: None,
+                dedup: None,
             }),
             metadata_value_protection: None,
         };

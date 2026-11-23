@@ -338,6 +338,45 @@ pub const BUILTIN_CP011_SETTINGS_DIGEST: [u8; 32] = [
     0x57, 0xf0, 0xda, 0xa3, 0x5d, 0xc5, 0xb8, 0x7e, 0x41, 0x0b, 0x78, 0x63, 0x0a, 0x09, 0xcf, 0xc7,
 ];
 
+/// (S4.9 slice 1) The release of the built-in CP-009 deduplication provider that nv-stx-storage links statically
+/// (feature `provider-cp-009`, an rlib until SEAM-16 OD-EXT-03 selects a link mode), the one `DedupSelection` provider
+/// a shipped build deduplicates with. Defined once here: the namespace-default route admits it, and storage's write
+/// path re-checks a bucket's selection against it before fingerprinting any record. Its package and release IDs are
+/// fixed CSPRNG draws (never derived from a name); its digest is the SHA-256 of the text "nv-stx built-in CP-009
+/// fixed-size dedup, linked as an rlib until OD-EXT-03", a sentinel until the provider ships as a package.
+#[allow(
+    clippy::panic,
+    reason = "const evaluation: a zero ID is a compile error, never a runtime panic"
+)]
+pub const BUILTIN_CP009_PROVIDER: ProviderRef = match (
+    PackageId::from_bytes([
+        0x17, 0xb4, 0xe4, 0xd0, 0x46, 0x95, 0xf6, 0xef, 0xb1, 0x7b, 0xf6, 0x50, 0xec, 0xc9, 0xdb,
+        0x6b,
+    ]),
+    ReleaseId::from_bytes([
+        0xb8, 0x74, 0x59, 0x7b, 0x9c, 0x39, 0xf9, 0xf3, 0xc2, 0xdf, 0x5d, 0xcc, 0x06, 0x07, 0x27,
+        0x98,
+    ]),
+) {
+    (Ok(package), Ok(release)) => ProviderRef {
+        package,
+        release,
+        release_digest: ArtifactDigest::from_cbe([
+            0xa2, 0x9a, 0xb2, 0x8c, 0x0e, 0xb0, 0xae, 0xa8, 0xe4, 0x97, 0x35, 0xa8, 0xe0, 0x7f,
+            0x26, 0x3a, 0xb9, 0xa6, 0x8f, 0x1d, 0x32, 0x78, 0xa1, 0x07, 0x09, 0x4b, 0xd3, 0x05,
+            0xc1, 0x6d, 0x83, 0x52,
+        ]),
+    },
+    _ => panic!("the built-in CP-009 IDs are non-zero"),
+};
+
+/// (S4.9 slice 1) The one chunking the built-in CP-009 ([`BUILTIN_CP009_PROVIDER`]) selects: `fixed-size` version 1,
+/// one chunk per record (SEAM-02 §3.11).
+pub const BUILTIN_CP009_CHUNKING: ReprTag = ReprTag {
+    code: crate::repr::CHUNKING_FIXED_SIZE,
+    version: crate::repr::FIXED_SIZE_V1,
+};
+
 impl Cbe for CodecSelection {
     /// The `ProviderRef` then `codec`; no struct header (SEAM-02 §3.16, 0.10).
     fn encode(&self, w: &mut Writer) {

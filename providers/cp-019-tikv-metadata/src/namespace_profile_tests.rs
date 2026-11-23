@@ -1313,6 +1313,11 @@ mod bucket_integrity;
 // S4.8 task 3 slice B: the compression default, from the forwarded update to the new bucket's context
 #[path = "namespace_profile_compression_tests.rs"]
 mod compression;
+
+// S4.9 slice 1: the dedup default, from the forwarded update to the new bucket's context
+#[path = "namespace_profile_dedup_tests.rs"]
+mod dedup;
+
 // S4.10b: a selected encryption default, from the forwarded update to the new bucket's 0xC1 row
 #[path = "namespace_profile_encryption_tests.rs"]
 mod encryption;

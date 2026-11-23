@@ -21,6 +21,14 @@ pub const ENCRYPTION_AES_256_GCM_SEG_V1: u16 = 0x0203;
 pub const CHUNKING_RAW_FRAMING: u16 = 0x0301;
 /// Chunking `fixed-size` (§3.11), the only selectable deduplication chunking today.
 pub const CHUNKING_FIXED_SIZE: u16 = 0x0302;
+/// `fixed-size` version 1 (S4.9 slice 1): one chunk per record, the chunk size the PUT's record size (at most the
+/// record payload bound), so a chunk boundary is a record boundary and a reused chunk is a whole stored record.
+pub const FIXED_SIZE_V1: u16 = 1;
+/// Fingerprint algorithm `nvstx-cp009-fp-v1` (S4.9 slice 1, the XO number register's grant of 22 November 2026):
+/// HMAC-SHA-256 under the namespace's `fingerprint` key (SEAM-15 §3.4), over the CP-009 fingerprint input. Never a
+/// representation a record carries and never selectable; it names the keyed fingerprint a FingerprintIndex entry and a
+/// record's DEDUP_FINGERPRINT TLV hold.
+pub const FINGERPRINT_NVSTX_CP009_V1: u16 = 0x0601;
 /// `lz4` version 1 (§3.11, 0.11): one raw LZ4 block.
 pub const LZ4_BLOCK: u16 = 1;
 /// `lz4` version 2 (§3.11, 0.11): LZ4 frame, FLG `0x68`, BD `0x40`, no checksums.

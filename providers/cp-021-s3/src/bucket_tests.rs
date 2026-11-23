@@ -869,8 +869,15 @@ fn create_destination_grant_args_preserve_and_deny() {
         0xEE, 0xFF,
     ];
     let q = format!("x-nv-stx-destination-grants={hex}");
-    assert_eq!(args(&q, Framing::None).expect("a digest"), want);
-    assert_eq!(args(&q, Framing::Length(0)).expect("an empty body"), want);
+    let write_only = CreateDestinationGrantArgs {
+        digest: want,
+        allow_delete: false,
+    };
+    assert_eq!(args(&q, Framing::None).expect("a digest"), write_only);
+    assert_eq!(
+        args(&q, Framing::Length(0)).expect("an empty body"),
+        write_only
+    );
     let upper = format!("x-nv-stx-destination-grants={}", hex.to_ascii_uppercase());
     let short = format!("x-nv-stx-destination-grants={}", &hex[1..]);
     let long = format!("x-nv-stx-destination-grants={hex}0");
@@ -904,6 +911,52 @@ fn create_destination_grant_args_preserve_and_deny() {
         code(create_destination_grant_args(&bad_name)),
         dm::DM_INVALID_NAME
     );
+}
+
+/// S4.25: CreateDestinationGrant's `x-nv-stx-grant-actions` header. ALLOW: `mutation.delete`, given once (any case of
+/// the header name), sets `allow_delete` beside the digest. PRESERVE: the header absent is the write-only grant
+/// (`allow_delete` false). DENY, each 400 `InvalidArgument` (`DM_NON_CANONICAL_TEXT`): an empty value, another action,
+/// the full action ID, another case, a list, and the header given twice (even both `mutation.delete`).
+#[test]
+fn create_destination_grant_actions_header_allow_and_deny() {
+    let hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let q = format!("x-nv-stx-destination-grants={hex}");
+    let args = |headers: Vec<(&[u8], &[u8])>| {
+        create_destination_grant_args(&grant_req(
+            S3OperationId::CreateDestinationGrant,
+            q.as_bytes(),
+            Framing::None,
+            headers,
+        ))
+    };
+    let absent = args(vec![]).expect("no header");
+    assert!(!absent.allow_delete, "no header is a write-only grant");
+    assert_eq!(absent.digest[..2], [0x00, 0x11]);
+    for name in [&b"x-nv-stx-grant-actions"[..], b"X-Nv-Stx-Grant-Actions"] {
+        let a = args(vec![(name, GRANT_ACTION_MUTATION_DELETE)]).expect("mutation.delete");
+        assert!(a.allow_delete, "{}", String::from_utf8_lossy(name));
+        assert_eq!(a.digest, absent.digest);
+    }
+    let one = |v: &'static str| vec![(GRANT_ACTIONS_HEADER, v.as_bytes())];
+    let twice = vec![
+        (GRANT_ACTIONS_HEADER, GRANT_ACTION_MUTATION_DELETE),
+        (GRANT_ACTIONS_HEADER, GRANT_ACTION_MUTATION_DELETE),
+    ];
+    for bad in [
+        one(""),
+        one("derived.create"),
+        one("nvstx:mutation.delete"),
+        one("Mutation.Delete"),
+        one("mutation.delete,derived.create"),
+        twice,
+    ] {
+        let shown = format!("{bad:?}");
+        let e = args(bad).expect_err(&shown);
+        assert_eq!(e.error().code(), dm::DM_NON_CANONICAL_TEXT, "{shown}");
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+        assert_eq!((s3.http, s3.code), (400, "InvalidArgument"), "{shown}");
+    }
 }
 
 /// WP-D2-05 task 2 PR-2: RevokeDestinationGrant's head. PRESERVE: a grant's canonical text reads as that grant (oracle:

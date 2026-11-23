@@ -315,9 +315,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
     // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases; 150
     // before S4.7 folder ACL slice B's six PUT-pin cases (PutTarget.expected_head, tags 9/10); 156 before its seven
     // Complete cases (CompleteTarget.expected_head, tags 7/8); 163 before S3 If-None-Match's three cases
-    // (PutTarget.if_none_match_any tag 11, CompleteTarget.if_none_match_any tag 9)
+    // (PutTarget.if_none_match_any tag 11, CompleteTarget.if_none_match_any tag 9); 166 before S4.25's two grant cases
+    // (BucketTarget.grant_delete, tag 9)
     assert_eq!(
-        n, 166,
+        n, 168,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -452,6 +453,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "expected_generation", 7),
     // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the CREATE-only lock flag (bit 23)
     ("exec", "BucketTarget", "object_lock_enabled", 8),
+    // S4.25: the CREATE_GRANT-only delete action
+    ("exec", "BucketTarget", "grant_delete", 9),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
