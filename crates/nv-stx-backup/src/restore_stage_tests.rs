@@ -192,3 +192,212 @@ fn ct_bak_20_admit_applies_the_next_replays_the_last_and_refuses_gaps_and_stale(
     };
     assert!(full.advance(1, d0).is_none());
 }
+
+// ---- S4.18 T4-3d: the kernel's part read and batch plan (ruling Q-1 (B); nv-stx7's Q-6 content half) ----
+
+struct Crypto;
+
+impl crate::verify::TrailerCrypto for Crypto {
+    fn sha256(&self, b: &[u8]) -> [u8; 32] {
+        sha256(&[b])
+    }
+    fn verify_es256(&self, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+        false
+    }
+}
+
+/// An anchor (a part is unsigned, so its key never verifies anything here).
+fn anchor() -> crate::verify::TrustAnchor {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let mut der = crate::verify::P256_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(kp.public_key().as_ref());
+    crate::verify::TrustAnchor::from_spki_der(&der).unwrap()
+}
+
+const REPO: [u8; 16] = [0x33; 16];
+const SEQ: u64 = 9;
+
+fn repo_scope() -> crate::verify::RepositoryScope {
+    crate::verify::RepositoryScope {
+        tenant: t(),
+        namespace: n(),
+        repository: nv_stx_types::id::Id128::from_bytes(REPO).unwrap(),
+    }
+}
+
+fn ck() -> nv_stx_types::id::CheckpointId {
+    nv_stx_types::id::CheckpointId::from_bytes([0xC9; 16]).unwrap()
+}
+
+/// A stored kind-4 part of (`tenant`, `namespace`) at `seq` with `frames` as its body.
+fn part_bytes(tenant: [u8; 16], namespace: [u8; 16], seq: u64, frames: &[u8]) -> Vec<u8> {
+    use crate::container::{Container, ContainerHeader, ENCRYPTION_NONE, ObjectKind, encode};
+    encode(
+        &Container {
+            header: ContainerHeader {
+                kind: ObjectKind::SnapshotPart,
+                flags: 0,
+                tenant: TenantId::from_bytes(tenant).unwrap(),
+                namespace: NamespaceId::from_bytes(namespace).unwrap(),
+                subject: nv_stx_types::id::Id128::from_bytes(REPO).unwrap(),
+                checkpoint_seq: seq,
+                encryption_code: ENCRYPTION_NONE,
+                required_caps: Vec::new(),
+                ext: Vec::new(),
+            },
+            body: frames.to_vec(),
+            trailer: None,
+        },
+        &|b| sha256(&[b]),
+    )
+    .unwrap()
+}
+
+fn listed(index: u32, bytes: &[u8]) -> StagePart {
+    StagePart {
+        index,
+        key: crate::verify::snapshot_part_key(SEQ, &ck(), index),
+        size: bytes.len() as u64,
+        sha256: sha256(&[bytes]),
+    }
+}
+
+/// `rows` frames of `own(0x03)` values with tuples `k<i>`, plus `value_pad` extra value bytes each.
+fn frames(rows: usize, value_pad: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..rows {
+        let mut v = own(0x03);
+        v.extend(std::iter::repeat_n(0u8, value_pad));
+        snapshot::push_row(&mut out, 0x03, format!("k{i:06}").as_bytes(), &v).unwrap();
+    }
+    out
+}
+
+#[test]
+fn ct_bak_20_t43d_part_frames_allows_the_listed_part() {
+    let f = frames(3, 0);
+    let b = part_bytes(T, N, SEQ, &f);
+    assert_eq!(
+        part_frames(&listed(0, &b), &b, &repo_scope(), &anchor(), &Crypto),
+        Ok(f)
+    );
+}
+
+#[test]
+fn ct_bak_20_t43d_part_frames_allows_a_part_at_the_960_kib_read_cap() {
+    // the largest part the cap admits: frames padded so the stored container is exactly PART_READ_MAX bytes
+    let probe = part_bytes(T, N, SEQ, &frames(1, 0));
+    let overhead = probe.len() - frames(1, 0).len();
+    let mut f = Vec::new();
+    let mut i = 0usize;
+    while f.len() + overhead < PART_READ_MAX {
+        let room = PART_READ_MAX - overhead - f.len();
+        let fixed = 8 + 7 + own(0x03).len();
+        let pad = room.saturating_sub(fixed).min(100 * 1024);
+        if room < fixed {
+            break;
+        }
+        let mut v = own(0x03);
+        v.extend(std::iter::repeat_n(0u8, pad));
+        snapshot::push_row(&mut f, 0x03, format!("k{i:06}").as_bytes(), &v).unwrap();
+        i += 1;
+    }
+    let b = part_bytes(T, N, SEQ, &f);
+    assert!(b.len() <= PART_READ_MAX && b.len() + 8 + 7 + own(0x03).len() > PART_READ_MAX);
+    assert_eq!(
+        part_frames(&listed(0, &b), &b, &repo_scope(), &anchor(), &Crypto).map(|x| x.len()),
+        Ok(f.len())
+    );
+}
+
+#[test]
+fn ct_bak_20_t43d_part_frames_refuses_size_sha_scope_seq_and_key() {
+    let f = frames(3, 0);
+    let b = part_bytes(T, N, SEQ, &f);
+    let a = anchor();
+    // DENY a size the manifest does not list
+    let mut p = listed(0, &b);
+    p.size += 1;
+    assert_eq!(
+        part_frames(&p, &b, &repo_scope(), &a, &Crypto),
+        Err(StageCode::Integrity)
+    );
+    // DENY a SHA-256 the manifest does not list (one flipped byte of the stored object)
+    let mut flipped = b.clone();
+    let last = flipped.len() - 40;
+    flipped[last] ^= 1;
+    assert_eq!(
+        part_frames(&listed(0, &b), &flipped, &repo_scope(), &a, &Crypto),
+        Err(StageCode::Integrity)
+    );
+    // DENY a part of another namespace's repository, listed as if it were this one's
+    let foreign = part_bytes(T, [0x98; 16], SEQ, &f);
+    assert_eq!(
+        part_frames(&listed(0, &foreign), &foreign, &repo_scope(), &a, &Crypto),
+        Err(StageCode::ScopeMismatch)
+    );
+    // DENY a part of another sequence under this sequence's key
+    let other_seq = part_bytes(T, N, SEQ + 1, &f);
+    assert_eq!(
+        part_frames(
+            &listed(0, &other_seq),
+            &other_seq,
+            &repo_scope(),
+            &a,
+            &Crypto
+        ),
+        Err(StageCode::Integrity)
+    );
+    // DENY a key that is not a snapshot part's
+    let mut wrong_key = listed(0, &b);
+    wrong_key.key = format!("inv/{SEQ:016x}-{}/00000000.iv", "c9".repeat(16));
+    assert_eq!(
+        part_frames(&wrong_key, &b, &repo_scope(), &a, &Crypto),
+        Err(StageCode::Integrity)
+    );
+}
+
+#[test]
+fn ct_bak_20_t43d_plan_batches_golden_1000_rows_is_4_batches() {
+    // 1,000 small rows: the row cap cuts at 255, 510, 765 (golden: 255 + 255 + 255 + 235)
+    let f = frames(1_000, 0);
+    let b = plan_batches(&f).unwrap();
+    let counts: Vec<usize> = b
+        .iter()
+        .map(|r| snapshot::rows(&f[r.clone()]).unwrap().len())
+        .collect();
+    assert_eq!(counts, vec![255, 255, 255, 235]);
+    // the ranges tile the frames exactly, in order
+    assert_eq!(b.first().unwrap().start, 0);
+    assert_eq!(b.last().unwrap().end, f.len());
+    assert!(b.windows(2).all(|w| w[0].end == w[1].start));
+    // every batch passes the staging check
+    for r in &b {
+        let rows = snapshot::rows(&f[r.clone()]).unwrap();
+        assert_eq!(check_batch(&rows, &t(), &n()), Ok(()));
+    }
+}
+
+#[test]
+fn ct_bak_20_t43d_plan_batches_cuts_on_the_byte_cap_and_refuses_bad_frames() {
+    // rows of ~50 KiB: the 192 KiB byte cap allows three per batch (4 x 50 KiB is over it)
+    let f = frames(7, 50 * 1024);
+    let b = plan_batches(&f).unwrap();
+    let counts: Vec<usize> = b
+        .iter()
+        .map(|r| snapshot::rows(&f[r.clone()]).unwrap().len())
+        .collect();
+    assert_eq!(counts, vec![3, 3, 1]);
+    for r in &b {
+        let rows = snapshot::rows(&f[r.clone()]).unwrap();
+        let bytes: usize = rows.iter().map(|(_, t, v)| t.len() + v.len()).sum();
+        assert!(bytes <= MAX_BATCH_BYTES);
+    }
+    // deterministic: the same frames give the same plan
+    assert_eq!(plan_batches(&f), Some(b));
+    // empty, truncated and one row over the byte bound are refused
+    assert_eq!(plan_batches(&[]), None);
+    assert_eq!(plan_batches(&f[..f.len() - 1]), None);
+    assert_eq!(plan_batches(&frames(1, MAX_BATCH_BYTES)), None);
+}

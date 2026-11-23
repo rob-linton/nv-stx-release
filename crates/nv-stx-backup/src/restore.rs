@@ -342,6 +342,48 @@ pub fn read_seal(
 /// [`PlanRefusal`] with [`PlanCode::RepositoryIntegrity`], [`PlanCode::ScopeMismatch`] or
 /// [`PlanCode::SchemaUnsupported`].
 pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
+    checked_plan(input).map(|(plan, _)| plan)
+}
+
+/// (S4.18 T4-3d) [`check_plan`], then the snapshot parts the verified manifest lists, which staging reads and stages
+/// (ruling Q-1 (B)): part `i` must sit at exactly [`verify::snapshot_part_key`]`(seq, checkpoint, i)`, with a 32-byte
+/// SHA-256 and a size of 1 to [`crate::restore_stage::PART_READ_MAX`] bytes.
+///
+/// # Errors
+/// [`check_plan`]'s refusals, then [`PlanCode::RepositoryIntegrity`] for a part entry that breaks a rule above.
+pub fn check_stage_plan(
+    input: PlanInput<'_>,
+) -> Result<(Plan, Vec<crate::restore_stage::StagePart>), PlanRefusal> {
+    let (plan, m) = checked_plan(input)?;
+    let bad = || {
+        PlanRefusal::integrity(
+            "the manifest lists a snapshot part staging cannot read",
+            Some(RepositoryObject::Manifest),
+        )
+    };
+    let mut parts = Vec::with_capacity(m.snapshot_parts.len());
+    for (i, r) in m.snapshot_parts.iter().enumerate() {
+        let index = u32::try_from(i).map_err(|_| bad())?;
+        // SEAM-24 INV-BAK-07: only the parts the sealed manifest lists, each by its exact key (nv-stx7's Q-6)
+        if r.key != verify::snapshot_part_key(plan.seq, &plan.checkpoint_id, index)
+            || r.size == 0
+            || r.size > crate::restore_stage::PART_READ_MAX as u64
+        {
+            return Err(bad());
+        }
+        let sha256 = <[u8; 32]>::try_from(r.sha256.as_slice()).map_err(|_| bad())?;
+        parts.push(crate::restore_stage::StagePart {
+            index,
+            key: r.key.clone(),
+            size: r.size,
+            sha256,
+        });
+    }
+    Ok((plan, parts))
+}
+
+/// [`check_plan`] with the verified manifest body.
+fn checked_plan(input: PlanInput<'_>) -> Result<(Plan, crate::wire::Manifest), PlanRefusal> {
     let PlanInput {
         seq,
         seal,
@@ -428,14 +470,15 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if !unsupported.is_empty() {
         return Err(PlanRefusal::unsupported(None, unsupported));
     }
-    Ok(Plan {
+    let plan = Plan {
         seq,
         checkpoint_id: sealed.checkpoint,
         manifest_digest: sealed.manifest_digest,
         base_seq: m.base_seq,
         profile_version: m.profile_version,
         key_dependencies: u32::try_from(m.key_dependencies.len()).unwrap_or(u32::MAX),
-    })
+    };
+    Ok((plan, m))
 }
 
 /// The §6.1 code a validation refusal raises (S4.18 T4-2; §3.14.3 V3, V5 and V6).

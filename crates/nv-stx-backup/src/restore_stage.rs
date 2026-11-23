@@ -235,6 +235,77 @@ impl CompleteReport {
     }
 }
 
+/// (S4.18 T4-3d) The largest snapshot part the kernel reads for staging: the repository object bound (960 KiB, the
+/// writer's `OBJECT_MAX`), on the restore read path's own cap (nv-stx7's Q-6; the management route's 256 KiB
+/// `repository.get` cap is another path's and stays).
+pub const PART_READ_MAX: usize = 960 * 1024;
+
+/// (S4.18 T4-3d) One snapshot part a verified manifest lists ([`crate::restore::check_stage_plan`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagePart {
+    /// Its index, `0..` in manifest order.
+    pub index: u32,
+    /// Its key under the repository root ([`crate::verify::snapshot_part_key`]).
+    pub key: String,
+    /// The stored object's size.
+    pub size: u64,
+    /// The stored object's SHA-256.
+    pub sha256: [u8; 32],
+}
+
+/// (S4.18 T4-3d) The frames of snapshot part `part` read as `bytes` (ruling Q-1 (B)): the size and SHA-256 the verified
+/// manifest lists, then an unencrypted kind-4 container of `scope` at the part key's sequence.
+///
+/// # Errors
+/// [`StageCode::ScopeMismatch`] for a container of another tenant, namespace or repository; [`StageCode::Integrity`]
+/// for every other difference. Nothing is staged.
+pub fn part_frames(
+    part: &StagePart,
+    bytes: &[u8],
+    scope: &crate::verify::RepositoryScope,
+    anchor: &crate::verify::TrustAnchor,
+    crypto: &dyn crate::verify::TrailerCrypto,
+) -> Result<Vec<u8>, StageCode> {
+    // SEAM-24 INV-BAK-07: (nv-stx7's Q-6) size and SHA-256 against the verified manifest before anything is decoded
+    if u64::try_from(bytes.len()).ok() != Some(part.size) || crypto.sha256(bytes) != part.sha256 {
+        return Err(StageCode::Integrity);
+    }
+    crate::verify::snapshot_part(&part.key, bytes, scope, anchor, crypto).map_err(|r| match r {
+        crate::verify::ObjectRefused::ForeignScope => StageCode::ScopeMismatch,
+        _ => StageCode::Integrity,
+    })
+}
+
+/// (S4.18 T4-3d) The batches of one part's `frames`, deterministic: each a byte range of whole frames, in order, of at
+/// most [`MAX_BATCH_ROWS`] rows and [`MAX_BATCH_BYTES`] row bytes (tuple and value, as [`check_batch`] counts them); a
+/// frame is never split. `None` for frames that are empty, are not whole `0x10` frames, or hold one row over the byte
+/// bound.
+#[must_use]
+pub fn plan_batches(frames: &[u8]) -> Option<Vec<core::ops::Range<usize>>> {
+    let rows = crate::snapshot::rows(frames)?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut start, mut at, mut n, mut bytes) = (0usize, 0usize, 0usize, 0usize);
+    for (_, tuple, value) in rows {
+        let row = tuple.len().checked_add(value.len())?;
+        if row > MAX_BATCH_BYTES {
+            return None;
+        }
+        // SEAM-24 INV-BAK-12: a batch is bounded so one transaction stages it (SEAM-03 INV-MD-08)
+        if n == MAX_BATCH_ROWS || bytes + row > MAX_BATCH_BYTES {
+            out.push(start..at);
+            (start, n, bytes) = (at, 0, 0);
+        }
+        at = at.checked_add(8)?.checked_add(row)?;
+        n += 1;
+        bytes += row;
+    }
+    out.push(start..at);
+    Some(out)
+}
+
 #[cfg(test)]
 #[path = "restore_stage_tests.rs"]
 mod tests;
