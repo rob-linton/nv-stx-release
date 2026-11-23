@@ -662,7 +662,24 @@ impl StorageLauncher {
         // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
         // role never starts on a configuration it was not given, so a failed write launches nothing
         if let Some(c) = &self.config {
-            match c.install(STORAGE_ROLE.0, &artifact) {
+            // CP-012 PR 3 (the SEAM-19 owner's ruling P3): the release's pinned EC provider, rendered by the agent; a
+            // pin that does not resolve launches nothing (one ERROR, `not_sent`)
+            let agent = match self
+                .native
+                .as_ref()
+                .map(|n| n.storage_agent_values(&artifact))
+            {
+                None => serde_json::Map::new(),
+                Some(Ok(m)) => m,
+                Some(Err(why)) => {
+                    *lock(&self.relaunch.installed) = None;
+                    lock(&self.relaunch.retry).refusal = nv_stx_errors::dep::DEP_DEPENDENCY_MISSING
+                        .name()
+                        .map(str::to_owned);
+                    return (self.not_sent(why), Miss::NotSent);
+                }
+            };
+            match c.install(STORAGE_ROLE.0, &artifact, &agent) {
                 // XO (b): a relaunch on apply for a document with no storage entry restarts nothing; storage keeps the
                 // current.json it runs on
                 Ok(super::desired_config::Installed::NoEntry) if purpose == Purpose::Config => {

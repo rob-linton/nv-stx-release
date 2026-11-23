@@ -74,15 +74,15 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Self::Kind => "the selected release is not a native-dependency",
             Self::Removed => "the selected release was removed",
-            Self::Name => "the selected release is not named nvidia-shim",
+            Self::Name => "the selected release does not have the native-dependency name its use requires",
             Self::Manifest => "the kept manifest does not parse",
             Self::ManifestDigest => "the kept manifest does not hash to the selected digest",
             Self::ManifestMismatch => "the kept manifest is not the recorded release's",
-            Self::MissingLibrary => "the manifest lists no lib/libnvstx_nvidia_shim.so.1",
+            Self::MissingLibrary => "the manifest does not list the library its use requires",
             Self::MissingVendorPins => "the manifest lists no share/nvidia-shim/vendor-pins.toml",
             Self::FileDigest => "a listed sha256 is not 64 lowercase hex digits",
             Self::ReleaseId => "the release ID is not one plain path component",
-            Self::NotInstalled => "the release is not installed under native-deps/nvidia-shim",
+            Self::NotInstalled => "the release is not installed under native-deps/<its name>",
             Self::Escape => "the installed library is reached through a symlink or outside its release directory",
             Self::NotRegular => "the installed library is not a regular file",
             Self::Path => "the installed library's path is not a plain absolute path",
@@ -204,4 +204,86 @@ pub fn resolve(
         signature: f.signature,
         vendor_pins_digest: Sha256Text(f.vendor_pins_digest),
     })
+}
+
+/// The CP-012 erasure-coding provider's native-dependency name, which a storage release pins (the SEAM-19 owner's
+/// CP-012 PR 3 ruling, P1).
+pub const EC_PROVIDER_NAME: &str = "cp-012-ec";
+/// Its one library, as its `cdylib` record and `files[]` list it.
+pub const EC_PROVIDER_LIBRARY: &str = "lib/libnv_stx_cp_012_ec.so";
+
+/// One installed native-dependency library: its canonical path and its `files[].sha256`, the library FILE's digest
+/// (never the release's artifact digest, which pins it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledLibrary {
+    /// `<root>/<name>/<release_id>/<library>`, canonical, a regular file.
+    pub path: String,
+    /// The manifest's `files[].sha256` of the library.
+    pub sha256: [u8; 32],
+}
+
+/// The installed library `library` of the native-dependency release `name` (CP-012 PR 3, P3): the record and its kept
+/// manifest checked as [`facts`] checks the shim's (kind, not removed, `name`, the manifest hashing to the record's
+/// digest and matching its kind, name and release ID, a plain release ID), then the path checked on the file system as
+/// [`resolve`] checks the shim's.
+///
+/// # Errors
+/// [`Refusal`]: the first check that fails.
+pub fn resolve_library(
+    record: &StagedArtifactRecord,
+    manifest: &[u8],
+    native_deps_root: &Path,
+    name: &str,
+    library: &str,
+) -> Result<InstalledLibrary, Refusal> {
+    if record.kind != ArtifactKind::NativeDependency {
+        return Err(Refusal::Kind);
+    }
+    if record.staged_state != StagedState::Staged {
+        return Err(Refusal::Removed);
+    }
+    if record.name != name {
+        return Err(Refusal::Name);
+    }
+    if sha256(manifest) != record.artifact {
+        return Err(Refusal::ManifestDigest);
+    }
+    let m: ArtifactManifest = serde_json::from_slice(manifest).map_err(|_| Refusal::Manifest)?;
+    if m.artifact_kind != record.kind || m.name != record.name || m.release_id != record.release_id
+    {
+        return Err(Refusal::ManifestMismatch);
+    }
+    let sha = m
+        .files
+        .iter()
+        .find(|f| f.path == library)
+        .ok_or(Refusal::MissingLibrary)
+        .and_then(|f| parse_hex64(&f.sha256).ok_or(Refusal::FileDigest))?;
+    let rid = &m.release_id;
+    if rid.is_empty()
+        || rid.len() > MAX_RELEASE_ID
+        || rid.starts_with('.')
+        || rid.contains('/')
+        || rid.contains('\0')
+    {
+        return Err(Refusal::ReleaseId);
+    }
+    let root = native_deps_root
+        .canonicalize()
+        .map_err(|_| Refusal::NotInstalled)?
+        .join(name);
+    let release = own_canonical(&root.join(rid))?;
+    let lib = own_canonical(&release.join(library))?;
+    if !lib.starts_with(&release) {
+        return Err(Refusal::Escape);
+    }
+    let meta = std::fs::symlink_metadata(&lib).map_err(|_| Refusal::NotInstalled)?;
+    if !meta.file_type().is_file() {
+        return Err(Refusal::NotRegular);
+    }
+    let path = lib.to_str().ok_or(Refusal::Path)?.to_owned();
+    if !plain_absolute(&path) {
+        return Err(Refusal::Path);
+    }
+    Ok(InstalledLibrary { path, sha256: sha })
 }

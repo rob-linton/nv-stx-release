@@ -63,6 +63,11 @@ pub(crate) const ACTION_CONFIG_APPLY: u32 = 97;
 const REPLAYS: usize = 64;
 /// The provenance every top-level key of an applied `values` object gets in the role's file.
 pub(crate) const PROVENANCE_DESIRED: &str = "desired";
+/// The provenance of a key the agent derives itself (CP-012 PR 3, the SEAM-19 owner's ruling P3: storage's
+/// `ec_provider` from the release's pinned native-dependency); the relaunch digests skip it (condition 4).
+pub(crate) const PROVENANCE_AGENT: &str = "agent";
+/// Storage's `[ec_provider]` key (nv-stx-storage `EC_PROVIDER_KEY`), the one key the agent provides today.
+pub(crate) const EC_PROVIDER_KEY: &str = "ec_provider";
 
 /// The applied document: its generation and the checked document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,20 +675,30 @@ impl RoleConfig {
         let effective =
             nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&bytes, role)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-        let canonical = nv_stx_config::effective::canonical(&effective.values)
+        // condition 4: the agent's own keys are not the applied document's, so the digest compares only what an apply
+        // gave
+        let mut values = effective.values;
+        if let Some(o) = values.as_object_mut() {
+            o.retain(|k, _| {
+                effective.provenance.get(k).map(String::as_str) != Some(PROVENANCE_AGENT)
+            });
+        }
+        let canonical = nv_stx_config::effective::canonical(&values)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(rec::sha256(&canonical))
     }
 
     /// Renders and installs `role`'s configuration for the release `artifact`, if the applied document names the
-    /// role.
+    /// role, with `agent`'s keys merged in under provenance [`PROVENANCE_AGENT`].
     ///
     /// # Errors
-    /// Why the role must not be launched: no store, a render refusal, or an install failure.
+    /// Why the role must not be launched: no store, an applied key that is also one of `agent`'s (the release pins it),
+    /// a render refusal, or an install failure.
     pub(crate) fn install(
         &self,
         role: &str,
         artifact: &ArtifactDigest,
+        agent: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Installed, String> {
         let Some(store) = self.desired.as_ref() else {
             return Err("the desired configuration store did not open".into());
@@ -702,10 +717,23 @@ impl RoleConfig {
         };
         let text = artifact.to_string();
         let release = text.strip_prefix("sha256:").unwrap_or(&text);
-        let provenance: BTreeMap<String, String> = values
+        // the SEAM-19 owner's ruling: an applied key the agent derives from the release is refused, never overridden
+        if let Some(k) = agent.keys().find(|k| values.contains_key(*k)) {
+            return Err(format!(
+                "the applied document sets {role}'s `{k}`, which the release's pinned native dependency provides"
+            ));
+        }
+        let mut provenance: BTreeMap<String, String> = values
             .keys()
             .map(|k| (k.clone(), PROVENANCE_DESIRED.to_owned()))
             .collect();
+        provenance.extend(
+            agent
+                .keys()
+                .map(|k| (k.clone(), PROVENANCE_AGENT.to_owned())),
+        );
+        let mut values = values.clone();
+        values.extend(agent.iter().map(|(k, v)| (k.clone(), v.clone())));
         let render = |generation: u64| {
             nv_stx_config::effective::render(
                 role,
@@ -925,7 +953,7 @@ mod tests {
 
         assert_eq!(applied("k-p1-with-0001", "\"0\"", with), "\"1\"");
         assert_eq!(
-            cfg.install("storage", &release),
+            cfg.install("storage", &release, &serde_json::Map::new()),
             Ok(Installed::Generation(1))
         );
         let one = current();
@@ -935,7 +963,7 @@ mod tests {
 
         assert_eq!(applied("k-p1-without-01", "\"1\"", without), "\"2\"");
         assert_eq!(
-            cfg.install("storage", &release),
+            cfg.install("storage", &release, &serde_json::Map::new()),
             Ok(Installed::Generation(2)),
             "the generation went up"
         );
@@ -947,6 +975,112 @@ mod tests {
             two.values
         );
         assert_eq!(two.values["listener"]["port"], 9000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CP-012 PR 3 (the SEAM-19 owner's ruling P3, conditions 4 and the operator refusal): the agent's `ec_provider`
+    /// is rendered with provenance `agent`; the installed digest skips it, so it equals the applied document's; a pin
+    /// change is a new generation. DENY: an applied document that sets `ec_provider` itself is refused while the agent
+    /// provides it, and nothing is installed.
+    #[test]
+    fn cp012_the_agent_ec_provider_renders_as_agent_and_the_digest_skips_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!(
+            "nvstx-desired-cp012-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+        ));
+        let host = Arc::new(DesiredConfigHost::open(j, 1_762_400_000_000).unwrap());
+        let admin = PrincipalId::from_bytes([0x70; 16]).unwrap();
+        let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+        let plain = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000}}}]}"#;
+        let operator = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000},"ec_provider":{"library":"/x/lib.so","sha256":"00"}}}]}"#;
+        let applied = |key: &str, tag: &str, body: &[u8]| {
+            let Answer::Tagged(200, _, t) = host.apply(admin, key, Some(tag), body, &rq) else {
+                panic!("the apply was not accepted");
+            };
+            t
+        };
+        let services = d.join("services");
+        std::fs::create_dir_all(services.join("storage")).unwrap();
+        std::fs::set_permissions(
+            services.join("storage"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        let cfg = RoleConfig {
+            desired: Some(Arc::clone(&host)),
+            services_root: services.clone(),
+            preset: "empty-core@2".to_owned(),
+        };
+        let release = ArtifactDigest([0xa1; 32]);
+        let ec = |lib: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "ec_provider".to_owned(),
+                serde_json::json!({"library": lib, "sha256": "ab".repeat(32)}),
+            );
+            m
+        };
+        let current = || {
+            let b = std::fs::read(
+                services
+                    .join("storage")
+                    .join(nv_stx_runtime::effective_file::CURRENT),
+            )
+            .unwrap();
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&b, "storage")
+                .unwrap()
+        };
+
+        assert_eq!(applied("k-cp012-plain-01", "\"0\"", plain), "\"1\"");
+        // ALLOW: rendered, provenance agent; the applied key keeps provenance desired
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v1/lib.so")),
+            Ok(Installed::Generation(1))
+        );
+        let one = current();
+        assert_eq!(one.values["ec_provider"]["library"], "/v1/lib.so");
+        assert_eq!(one.provenance["ec_provider"], PROVENANCE_AGENT);
+        assert_eq!(one.provenance["listener"], PROVENANCE_DESIRED);
+        // condition 4: the installed digest is the applied document's
+        let want = storage_values_digest(host.current().map(|a| a.document).as_ref(), STORAGE);
+        assert_eq!(cfg.installed_values_digest("storage", 1).ok(), want);
+        // the same pin keeps the generation; another library (a rollback or an upgrade) is the next one
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v1/lib.so")),
+            Ok(Installed::Generation(1))
+        );
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v0/lib.so")),
+            Ok(Installed::Generation(2))
+        );
+        assert_eq!(current().values["ec_provider"]["library"], "/v0/lib.so");
+        // no pin: the file has no ec_provider (today's behaviour)
+        assert_eq!(
+            cfg.install("storage", &release, &serde_json::Map::new()),
+            Ok(Installed::Generation(3))
+        );
+        assert!(current().values.get("ec_provider").is_none());
+
+        // DENY: an operator-supplied ec_provider while the release pins one
+        assert_eq!(applied("k-cp012-operat-1", "\"1\"", operator), "\"2\"");
+        let e = cfg
+            .install("storage", &release, &ec("/v1/lib.so"))
+            .unwrap_err();
+        assert!(e.contains("`ec_provider`"), "{e}");
+        assert_eq!(current().generation, 3, "nothing installed");
+        // without a pin the operator's table renders as before
+        assert_eq!(
+            cfg.install("storage", &release, &serde_json::Map::new()),
+            Ok(Installed::Generation(4))
+        );
+        assert_eq!(current().provenance["ec_provider"], PROVENANCE_DESIRED);
         let _ = std::fs::remove_dir_all(&d);
     }
 

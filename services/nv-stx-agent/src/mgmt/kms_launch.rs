@@ -287,7 +287,7 @@ impl KmsLauncher {
         // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
         // role never starts on a configuration it was not given, so a failed write launches nothing
         if let Some(c) = &self.config
-            && let Err(why) = c.install(KMS_ROLE, &artifact)
+            && let Err(why) = c.install(KMS_ROLE, &artifact, &serde_json::Map::new())
         {
             return self.not_held(why);
         }
