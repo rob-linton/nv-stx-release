@@ -1,0 +1,76 @@
+# S3.11 (WP-D2-11 task 5), guard-detection variant `expired-session` of the agent-loop set (order and expected outcomes:
+# ../dev2-agent-loop/variants.toml). It replaces the planned "expired debug grant": debug grants are retired (q78), so
+# the nearest live credential that expires is the development session itself. Format: tests/scenarios/src/scenario/mod.rs.
+#
+# What it shows: a development session is refused once it is past its expiry. A session's `expires_at` is its create
+# time + `ttl_s` (60-86 400 s; services/nv-stx-console/src/api/dev.rs `create`, TTL_S), and a session is live only
+# before it (dev.rs `live`: `now < expires_unix_ms`). Every write and card relay needs a live session, and one past its
+# expiry answers the concealed ERR_CONCEALED_NOT_FOUND (kind not_found, HTTP 404, no detail_code; dev.rs `submit_run`,
+# "Some(x) = e.session(&ds).filter(|x| live(x, now)) else ERR_CONCEALED_NOT_FOUND"), as the stale-mode-epoch variant's
+# fenced session does. The same run submit inside the TTL is recorded.
+#
+# NEEDS: the registered card {card} with a live `nvcc/1` session in Development whose binding delegates `dev` (as
+# `/nv-dev-setup` leaves it). The scenario creates its own short session (ttl_s 60), so the run takes about 70 s. The
+# management binding is the PDK console, with the administrator's console token (--mgmt).
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <console ca.pem> --mgmt <https://console[:port]>,<0600 token>
+#      --var card=<node id> --probes <probes.toml> --out <dir>
+schema  = "nv-stx.scenario.v1"
+code    = "ext"
+name    = "dev2-agent-loop-expired-session"
+seed    = 20261123
+purpose = "A development session records a run submit inside its TTL and refuses the same submit, concealed (not_found), once it is past its expiry."
+
+[health]
+probes = ["mgmt-endpoint-reachable"]
+
+# 1. A session of the shortest TTL (60 s), pinned to the card, permitting `runs`.
+[[step]]
+id     = "create-short-session"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions"
+body   = { cards = ["{card}"], workspace = "s311-expired-session", permitted_operations = ["runs"], ttl_s = 60 }
+expect = { status = 201, json = { "/state" = "created", "/cards/0" = "{card}" } }
+save   = { short_ds = "/session_id" }
+
+# 2. Started: it pins the card's development epoch.
+[[step]]
+id     = "start-short-session"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{short_ds}/start"
+expect = { status = 200, json = { "/state" = "active" } }
+
+# 3. ALLOW: inside the TTL, a run of the specification scenario is recorded `requested`.
+[[step]]
+id     = "run-valid-session"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{short_ds}/runs"
+body   = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{card}"], heartbeat = { source = "driver" } }
+expect = { status = 201, json = { "/state" = "requested" } }
+save   = { valid_run = "/seq" }
+
+# 4. Clean up while the session is live: cancel the recorded run (a run record is never deleted).
+[[step]]
+id     = "cancel-valid-run"
+op     = "mgmt"
+method = "POST"
+path   = "/dev/v1/sessions/{short_ds}/runs/{valid_run}/cancel"
+expect = { status = 200, json = { "/state" = "cancelled" } }
+
+# 5. Past the session's expiry (60 s after its create, with margin).
+[[step]]
+op = "wait"
+ms = 65000
+
+# 6. DENY: the same submit under the expired session.
+[[step]]
+id       = "run-expired-session"
+op       = "mgmt"
+method   = "POST"
+path     = "/dev/v1/sessions/{short_ds}/runs"
+body     = { scenario = "ext/dev2-agent-loop", seed = "20261123", cards = ["{card}"], heartbeat = { source = "driver" } }
+expect   = { status = 404 }
+negative = { paired_positive = "run-valid-session", pairing = "expired-or-revoked-vs-valid", guard = "not_found", falsified_by = "known-invalid" }

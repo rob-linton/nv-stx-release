@@ -310,7 +310,7 @@ fn plan9_wait_grammar() {
         }
     }
     for verb in [
-        "plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>] \
+        "plugins install <sha256:…> [--instance <cp-NNN>] [--expected-generation <n>] [--idempotency-key <key>] \
          [--wait[=<seconds>]]",
         "plugins installations set-state <installation_id> --desired enabled|disabled --if-match <revision> \
          [--idempotency-key <key>] [--wait[=<seconds>]]",

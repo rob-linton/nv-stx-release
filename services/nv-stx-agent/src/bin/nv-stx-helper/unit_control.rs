@@ -124,7 +124,7 @@ use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
     ActivationTarget, FRONTEND_UNIT, HelperAction, HelperRequest, HelperResult, LaunchToken,
-    Outcome, UnitOp,
+    Outcome, STORAGE_WORKER_UNITS, UnitOp,
 };
 use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
@@ -327,6 +327,8 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// (CP-001 / S4.23 T2 (b) P2) `systemctl start` of one of [`STORAGE_WORKER_UNITS`], a compiled name.
+    StartWorkerUnit(&'static str),
     /// (S5.8 slice 9) `systemctl reload nv-stx-frontend.service`: HAProxy re-reads its configuration.
     ReloadFrontend,
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
@@ -359,6 +361,7 @@ impl Call {
             Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
             Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
             Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::StartWorkerUnit(u) => v(&[SYSTEMCTL, "start", u]),
             Self::ReloadFrontend => v(&[SYSTEMCTL, "reload", FRONTEND_UNIT]),
             Self::Sysusers(d) => vec![
                 SYSTEMD_SYSUSERS.to_owned(),
@@ -1019,6 +1022,8 @@ pub(crate) enum Plan {
     RoleStop(&'static RoleUnit),
     /// (S5.8 slice 9) `systemctl reload` of [`FRONTEND_UNIT`].
     FrontendReload,
+    /// (CP-001 / S4.23 T2 (b) P2) `systemctl start` of one of [`STORAGE_WORKER_UNITS`] (already active is a no-op).
+    WorkerStart(&'static str),
 }
 
 /// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
@@ -1161,6 +1166,11 @@ pub(crate) fn authorize(
     // S5.8 slice 9: the HAProxy frontend unit has its own rule, Reload only ([`authorize_frontend`])
     if unit.as_str() == FRONTEND_UNIT {
         return authorize_frontend(req, journal);
+    }
+    // CP-001 / S4.23 T2 (b) P2: the storage release's worker plumbing has its own rule, Start only
+    // ([`authorize_worker_unit`])
+    if let Some(worker) = STORAGE_WORKER_UNITS.iter().find(|u| **u == unit.as_str()) {
+        return authorize_worker_unit(h, agent, req, worker, journal);
     }
     // a role unit of the compiled set has its own rule (module doc, step 4)
     if let Some(role) = role_unit(unit.as_str()) {
@@ -1506,6 +1516,74 @@ fn authorize_frontend(
     }
     persisted_epoch(req, journal)?;
     Ok(Plan::FrontendReload)
+}
+
+/// The authority of a `UnitControl` naming one of [`STORAGE_WORKER_UNITS`] (CP-001 / S4.23 T2 (b) P2; the storage
+/// release's worker plumbing, installed not enabled by its `InstallRelease`, S4.23 T2 P3): `Start` only, with no
+/// instance token, `expected_release` equal to the storage role's admitted release (the release that installed the
+/// units) and the persisted epoch, and a `journal_seq` naming storage's current `active` `RoleActivation` record (the
+/// role launch's own binding, [`current_activation`]). `Stop`, `Restart`, `Reload` and `ReloadDropins` are refused: the
+/// agent only ever starts them before a storage launch, and a start of an active unit is systemd's no-op.
+fn authorize_worker_unit(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    unit: &'static str,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        instance_token,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
+    // SEAM-19 INV-DEP-34: one verb on a compiled unit, never a stop or restart of it
+    if *op != UnitOp::Start {
+        return Err(Refusal::refused(format!(
+            "op {} is not start: {unit} accepts start only",
+            op.as_str()
+        )));
+    }
+    if instance_token.is_some() {
+        return Err(Refusal::refused(format!(
+            "an instance_token is not accepted for {unit}"
+        )));
+    }
+    let Some(row) = role_row(ServiceRole::Storage) else {
+        return Err(Refusal::refused("the storage role has no compiled row"));
+    };
+    let release = release::admitted_role_release(
+        &ReleaseRoot {
+            root: &h.root,
+            root_path: &h.root_path,
+            state: &CARD_STATE,
+            owner_uid: h.root_uid,
+        },
+        (row.role, row.entrypoint),
+    )
+    .map_err(|e| Refusal::refused(format!("role {} has no admitted release: {e}", row.role)))?;
+    if release != *expected_release {
+        return Err(Refusal::refused(format!(
+            "expected_release is not the admitted release {release} of role {}",
+            row.role
+        )));
+    }
+    persisted_epoch(req, journal)?;
+    // bound as the storage launch it precedes is: to storage's current active record
+    current_activation(h, agent, req, row, &release, journal)?;
+    tracing::info!(
+        svc = "agent",
+        instance = "nv-stx-helper",
+        origin = "core",
+        f.unit = unit,
+        "drain-queue: storage worker unit start under storage's journalled activation"
+    );
+    Ok(Plan::WorkerStart(unit))
 }
 
 /// Whether `row` is a metadata member's (the third-party-runtime TiKV store or PD member, OQ-D0-17 (B)).
@@ -2172,6 +2250,11 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             ran(sys.run(Call::ReloadFrontend), Call::ReloadFrontend)?;
             Ok(format!("{FRONTEND_UNIT} reloaded"))
         }
+        Plan::WorkerStart(unit) => {
+            let call = Call::StartWorkerUnit(unit);
+            ran(sys.run(call), call)?;
+            Ok(format!("{unit} started (or already active)"))
+        }
     }
 }
 
@@ -2216,8 +2299,8 @@ fn act(
             epoch_current(req, journal)?;
             let mut done = install::install_release(&h.root, &owners, artifact, ports)?;
             if done.role_files {
-                // SEAM-19 OD-DEP-06: (§3.5, step 7d) install.rs wrote storage's checked role files; systemd loads them
-                // with exactly one daemon-reload, and nothing is enabled or started
+                // SEAM-19 OD-DEP-06: (§3.5, step 7d) install.rs wrote the role's checked role files (storage's or
+                // the lb's); systemd loads them with exactly one daemon-reload, and nothing is enabled or started
                 ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
                 done.detail.push_str("; systemd reloaded");
             }

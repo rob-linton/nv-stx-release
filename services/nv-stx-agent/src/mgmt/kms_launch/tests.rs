@@ -230,6 +230,7 @@ fn card(records: &[RoleActivation], observed: Observed, active: Option<bool>) ->
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        dropins: None,
     };
     Card {
         rt,
@@ -1389,4 +1390,115 @@ fn adopt_kms_never_after_a_stop_or_a_journalled_reconciliation() {
         Err(RelayError::Refused(SccRefusal::TokenMismatch))
     );
     assert_eq!(s.join().unwrap().len(), 1);
+}
+
+/// S4.27 PR-2: an admitted preset with a kms row (no shipped preset on main budgets nv-stx-kms.service yet, so the
+/// row is built here), or with `services` only.
+fn s427_p2_dropins(services: &[&str]) -> crate::mgmt::unit_requests::PresetDropins {
+    let d = nv_stx_config::preset::PresetDropIn {
+        preset: "s427-test-kms@1".into(),
+        allowed_cpus: None,
+        cpu_weight: 100,
+        cpu_quota_milli: Some(500),
+        memory_high_bytes: 469_762_048,
+        memory_max_bytes: 536_870_912,
+        memlock_bytes: 16_777_216,
+        tasks_max: 128,
+        nofile_max: 4096,
+        io_weight: 100,
+    };
+    Arc::new(
+        services
+            .iter()
+            .map(|s| ((*s).to_owned(), d.clone()))
+            .collect(),
+    )
+}
+
+/// S4.27 PR-2 ALLOW: with the admitted preset's kms row, the agent's start asks the helper for exactly
+/// `[install_unit nv-stx-kms.service (that row), UnitControl start nv-stx-kms.service]`, both bound to the standing
+/// `active` record, and holds the launch's token; a running unit's restart is preceded by the drop-in the same way.
+#[test]
+fn s427_p2_allow_kms_launch_installs_the_preset_drop_in_before_the_start() {
+    let mut c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(false),
+    );
+    let dropins = s427_p2_dropins(&[KMS_UNIT]);
+    c.launcher.dropins = Some(Arc::clone(&dropins));
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held))
+    );
+    let reqs = c.helper.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    let HelperAction::InstallUnit { unit, dropin } = &reqs[0].action else {
+        panic!("the first request is not the drop-in: {:?}", reqs[0]);
+    };
+    assert_eq!(unit.as_str(), "nv-stx-kms.service");
+    assert_eq!(Some(dropin), dropins.get("nv-stx-kms.service"));
+    assert_eq!(
+        (dropin.memory_max_bytes, dropin.memlock_bytes),
+        (536_870_912, 16_777_216)
+    );
+    assert_eq!(reqs[0].journal_seq, 2);
+    assert_eq!(launch_token(&reqs[1]).0, UnitOp::Start);
+    assert_eq!(reqs[1].journal_seq, 2);
+    assert!(c.scc.holds_launch());
+    // a restart of a running unit: drop-in first as well
+    *c.units.0.lock().unwrap() = Some(true);
+    assert_eq!(c.launcher.launch(2, A), Launched::Held);
+    let reqs = c.helper.requests();
+    assert!(matches!(reqs[2].action, HelperAction::InstallUnit { .. }));
+    assert_eq!(launch_token(&reqs[3]).0, UnitOp::Restart);
+}
+
+/// S4.27 PR-2 DENY: an `install_unit` the helper refuses or answers nothing for sends no start or restart, holds no
+/// token and leaves no copy; an admitted preset with no kms row (`DEP_PRESET_UNFIT`) queues nothing at all.
+#[test]
+fn s427_p2_deny_kms_failed_drop_in_sends_no_start() {
+    for answer in [
+        Answered::Refused(
+            Some("DEP_HELPER_REFUSED".into()),
+            "unit nv-stx-kms.service is not ...".into(),
+        ),
+        Answered::NoResult("no result within the wait".into()),
+    ] {
+        let mut c = card(
+            &[rec(ActivationState::Active, A, 1)],
+            Ok((Some(A), 1)),
+            Some(false),
+        );
+        c.launcher.dropins = Some(s427_p2_dropins(&[KMS_UNIT]));
+        c.answer(vec![answer.clone()]);
+        assert!(
+            matches!(c.launcher.launch(2, A), Launched::NotHeld(_)),
+            "{answer:?}"
+        );
+        let reqs = c.helper.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(matches!(reqs[0].action, HelperAction::InstallUnit { .. }));
+        assert!(launch_ops(&reqs).is_empty());
+        assert!(!c.scc.holds_launch());
+        assert_eq!(read_copy(&c.rt.0), None);
+    }
+    for services in [
+        &[][..],
+        &["nv-stx-lb.service", "nv-stx-storage.service"][..],
+    ] {
+        let mut c = card(
+            &[rec(ActivationState::Active, A, 1)],
+            Ok((Some(A), 1)),
+            Some(false),
+        );
+        c.launcher.dropins = Some(s427_p2_dropins(services));
+        let Launched::NotHeld(why) = c.launcher.launch(2, A) else {
+            panic!("launched without a kms row");
+        };
+        assert!(why.contains("DEP_PRESET_UNFIT"), "{why}");
+        assert!(c.helper.requests().is_empty());
+        assert!(!c.scc.holds_launch());
+        assert_eq!(read_copy(&c.rt.0), None);
+    }
 }
