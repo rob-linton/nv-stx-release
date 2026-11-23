@@ -16,10 +16,11 @@ use super::*;
 const TMPFILES: &str = "share/tmpfiles.d/nv-stx-role.conf";
 
 /// The directories the shipped storage fragment declares, in file order, written out.
-const STORAGE_DIRS: [&str; 9] = [
+const STORAGE_DIRS: [&str; 10] = [
     "/srv/nv-stx/pools",
     "/var/lib/nv-stx/storage",
     "/var/lib/nv-stx/services/storage",
+    "/var/lib/nv-stx/services/storage/webhook",
     "/var/lib/nv-stx/keys/storage",
     "/var/lib/nv-stx/producers/nvstx-storage",
     "/run/nv-stx/storage",
