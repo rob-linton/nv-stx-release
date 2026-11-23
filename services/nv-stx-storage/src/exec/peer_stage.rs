@@ -486,7 +486,7 @@ fn capability_refusal(r: Refusal) -> Refused {
     }
 }
 
-fn id16(b: &[u8]) -> Option<[u8; 16]> {
+pub(crate) fn id16(b: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(b).ok()
 }
 
@@ -501,7 +501,7 @@ fn u16_of(v: u32) -> Option<u16> {
     u16::try_from(v).ok()
 }
 
-fn representation_of(r: &pp::Representation) -> Option<Representation> {
+pub(crate) fn representation_of(r: &pp::Representation) -> Option<Representation> {
     Some(Representation {
         representation_version: u16_of(r.representation_version)?,
         chunking: ReprTag {
@@ -520,7 +520,7 @@ fn representation_of(r: &pp::Representation) -> Option<Representation> {
     })
 }
 
-fn representation_wire(r: &Representation) -> pp::Representation {
+pub(crate) fn representation_wire(r: &Representation) -> pp::Representation {
     pp::Representation {
         representation_version: u32::from(r.representation_version),
         chunking_code: u32::from(r.chunking.code),

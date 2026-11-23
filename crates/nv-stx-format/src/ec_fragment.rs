@@ -113,7 +113,8 @@ impl EcFragment {
         if zero(&self.stripe_id) {
             return Err(malformed("EC_FRAGMENT stripe_id zero"));
         }
-        // SEAM-04 INV-PF-04: an unknown coding scheme is never read with a default (OD-PF-14 provisional scheme only)
+        // SEAM-04 INV-PF-04: an unknown coding scheme is never read with a default (0x8001 v1 only, registered by
+        // the SEAM-04 owner's ruling of 21 Nov)
         if self.coding_scheme != CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL
             || self.coding_matrix_version != CODING_MATRIX_VERSION_1
         {

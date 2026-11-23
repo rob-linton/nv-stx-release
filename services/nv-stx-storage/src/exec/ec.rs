@@ -26,9 +26,16 @@ use std::sync::Arc;
 
 use nv_stx_encoded_store::store::StoreScope;
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
-use nv_stx_object_io::pipeline::ec::{CopyPlan, EcPlain, EcPlan, ec_limits};
+use nv_stx_object_io::pipeline::ec::{
+    CopyPlan, EcMember, EcPlain, EcPlan, ParityCoder, PeerPieces, ec_limits,
+};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
+use nv_stx_topology::layout::{Layout, Selected};
+use nv_stx_topology::placement::{NodeLifecycle, PoolState, TopologySnapshot};
+use nv_stx_topology::protection::{ProtectionPolicy, ProtectionScheme};
+use nv_stx_types::id::{AllocationId, NodeId};
 
+use super::peer_client::ec::{PiecePlan, PieceSlot};
 use super::{Admitted, AdmittedTarget};
 
 /// The stripe width `k'` a PUT is coded with when `n` pools take the namespace's writes under the layout `k + m`
@@ -86,18 +93,131 @@ pub(crate) fn plan<'a>(
         );
     }
     let need = usize::from(k).saturating_add(usize::from(m));
-    let pools = (0..need)
-        .map(|i| scopes.get(h.checked_add(i)? % n).cloned())
+    let members = (0..need)
+        .map(|i| {
+            let (pool, scope) = scopes.get(h.checked_add(i)? % n)?.clone();
+            Some(EcMember::Local { pool, scope })
+        })
         .collect::<Option<Vec<_>>>()?;
     Some(EcPlan {
         k,
         m,
         coder: Arc::clone(&setup.coder),
         drives,
-        pools,
+        members,
+        // every member is this node's (S4.12): no peer coordinator
+        peers: None,
         // SEAM-08 INV-RPC-24: the stripe descriptor records the worker's one current topology generation, the one the
         // stripe is written under, not the pinned placement generation
         topology_generation: crate::exec::topology_generation().get(),
+    })
+}
+
+/// S4.32 S4e: the cross-server members of one PUT's stripe, or `None` for main's path.
+///
+/// THE bound ≥ 3-server rule: only an EC layout across servers counts ([`Layout::Ec`], case E3 or E6), and
+/// `nv_stx_topology::layout::select_layout` returns one only for a cluster whose members have server bindings (never
+/// case U), with at least 3 eligible bound servers (E3: Σ min(2, p_s) ≥ 6; E6: 6), a coded body, the EC gate open and
+/// an EC value of `protection.default_layout`. There the stripe's members are placed by the cluster layout, so this
+/// node's own pool count does not bound the stripe (it replaces `crate::ec::parse_layout`'s per-node pool-root rule,
+/// which applies only to the node-local `ec_layout`). Every other selection (a 1-member `local-dev` cluster, case U,
+/// C3, D2, a closed gate, `replica3`) answers `None` and the caller keeps today's node-local path unchanged.
+///
+/// The members are `selected`'s pieces in index order, each with its node's allocation of the namespace on that pool
+/// (`allocation_of`, the catalog's); the spares are every other `Active` pool of an eligible, ready, bound member
+/// that is not this node, in (server, pool) order.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
+    )
+)]
+pub(crate) fn cluster_pieces(
+    selected: &Selected,
+    snapshot: &TopologySnapshot,
+    eligible: &[NodeId],
+    me: NodeId,
+    allocation_of: &dyn Fn(&NodeId, &DriveId) -> Option<AllocationId>,
+) -> Option<PiecePlan> {
+    // SEAM-11 INV-TOP-11: only select_layout's cross-server EC layout leaves main's path (S4.32 S4e)
+    let Layout::Ec(ec) = &selected.layout else {
+        return None;
+    };
+    let policy = ProtectionPolicy::catalogue(ec.policy.id)?;
+    let ProtectionScheme::Ec { k, m } = policy.scheme else {
+        return None;
+    };
+    let mut pieces = ec.pieces.clone();
+    pieces.sort_by_key(|p| p.index);
+    let members = pieces
+        .iter()
+        .map(|p| {
+            Some(PieceSlot {
+                node: p.node,
+                server: p.server,
+                pool: *p.pool.as_bytes(),
+                allocation: allocation_of(&p.node, p.pool.as_bytes())?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut spares = Vec::new();
+    for n in &snapshot.nodes {
+        // SEAM-11 INV-TOP-04: a spare is an eligible ready member with a server binding, never this node
+        let Some(server) = n.server else { continue };
+        if n.node == me
+            || n.lifecycle != NodeLifecycle::Member
+            || !n.instance_ready
+            || !eligible.contains(&n.node)
+        {
+            continue;
+        }
+        for p in snapshot
+            .pools
+            .iter()
+            .filter(|p| p.node == n.node && p.state == PoolState::Active)
+        {
+            if let Some(allocation) = allocation_of(&n.node, p.pool.as_bytes()) {
+                spares.push(PieceSlot {
+                    node: n.node,
+                    server,
+                    pool: *p.pool.as_bytes(),
+                    allocation,
+                });
+            }
+        }
+    }
+    spares.sort_by_key(|s| (s.server, s.pool));
+    PiecePlan::new(me, (k, m, policy.max_slots_per_domain), members, spares).ok()
+}
+
+/// S4.32 S4e: the EC plan of a cross-server stripe ([`cluster_pieces`]): its members, this node's on their WRITE scopes
+/// in `scopes`, the others staged through `peers` (the C4 stager over a clone of `pieces`), written under
+/// `topology_generation`. `None` when a local member has no scope.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
+    )
+)]
+pub(crate) fn cluster_plan<'a>(
+    pieces: &PiecePlan,
+    coder: &Arc<dyn ParityCoder>,
+    drives: &'a dyn DynDriveIo,
+    scopes: &[(DriveId, StoreScope)],
+    peers: &'a dyn PeerPieces,
+    topology_generation: u64,
+) -> Option<EcPlan<'a>> {
+    let (k, m) = pieces.shape();
+    Some(EcPlan {
+        k,
+        m,
+        coder: Arc::clone(coder),
+        drives,
+        members: pieces.ec_members(scopes)?,
+        peers: Some(peers),
+        topology_generation,
     })
 }
 
