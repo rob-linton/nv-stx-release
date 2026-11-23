@@ -304,6 +304,8 @@ impl Store {
                 self.get_in::<NamespaceKeyDomainRecord>(&dt, &domain_key(&scope))?
                     .ok_or(StoreError::Unsupported(RUNTIME_ROOTS_REFUSAL))?
             };
+            // Intended: this Conflict takes the caller's race path (decided again as an ordinary lease); with no first use
+            // offered and no version to grant, that ends refused (KEY_UNAVAILABLE, or row 3/4 for the changed domain)
             if let Some(why) = domain_refusal(&domain) {
                 return Err(StoreError::Conflict(why));
             }

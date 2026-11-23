@@ -2869,6 +2869,65 @@ mod first_use_fingerprint {
         );
     }
 
+    /// DENY (SEAM-22 owner review of S4.9 slice 1): `first_use_fingerprint` does not look at the role, so a session of
+    /// another role is offered the pending key too; only `decide_lease`, through the synthesised policy (storage only),
+    /// refuses it. A CurrentForWrite `FINGERPRINT` lease of an nv-stx-lb session (and of the other storage-hosted
+    /// roles) on a fresh key domain is refused `DENIED_ROLE` at row 4, so no grant reaches the write, and the store holds
+    /// no policy, lineage, version or lease of the key domain afterwards. PRESERVE: the storage session's same lease on
+    /// the same offer is granted.
+    #[test]
+    fn deny_a_non_storage_role_first_use_creates_nothing() {
+        let dir = TempDir::new("fp-role");
+        let store = open(&dir, &opts(5)).unwrap();
+        populate(&store);
+        let before = rows(&store, 9);
+        let first = offer(&store);
+        let e = entry(9, T0);
+        assert_eq!(
+            first_use_fingerprint_policy(&domain_rec(), fp_domain(), &e.now).allowed_roles,
+            vec![(KmsClientRole::Storage, KeyOps::FINGERPRINT)],
+            "the synthesised policy admits storage alone"
+        );
+        let view = store.view(view_ctx(e)).unwrap();
+        let with = WithFirstUseFingerprint::new(&view, Some(&first));
+        for (admitted, role) in [
+            (ServiceRole::Lb, KmsClientRole::Lb),
+            (ServiceRole::Storage, KmsClientRole::BackupWorker),
+            (ServiceRole::Storage, KmsClientRole::AuditReader),
+        ] {
+            let mut p = current(0x48);
+            p.session.recipient.admitted_role = admitted;
+            p.session.recipient.role = role;
+            assert_eq!(
+                decide_lease(&with, &p),
+                denied(DenyRow::Role, KeyStatus::DeniedRole),
+                "{role:?}"
+            );
+        }
+        // PRESERVE: the storage role on the same offer
+        assert_eq!(
+            granted(decide_lease(&with, &current(0x49))).key,
+            *first.working()
+        );
+        assert!(view.fault().is_none());
+        drop(view);
+        assert_eq!(rows(&store, 10), before, "nothing written");
+        let view = store.view(view_ctx(entry(10, T0))).unwrap();
+        assert!(view.current_version(&fp_domain()).is_none());
+        assert_eq!(view.policy_record(&fp_domain()).unwrap(), None);
+        assert!(
+            view.lineage(&scope(), first.working().key_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            view.lineage(&scope(), first.kek().key_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.fault().is_none());
+    }
+
     /// Race: two first uses decided on the same snapshot. The first commits version 1; the second finds its lineage
     /// inside the transaction and is refused `Conflict` with nothing written (never a second version 1, never a version
     /// 2); decided again as an ordinary lease it is offered nothing and granted on the winner's version 1.
