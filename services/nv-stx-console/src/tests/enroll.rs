@@ -727,13 +727,16 @@ const POLLS_PENDING_1_SLOW_DOWN_1: &str = "# HELP nvstx_console_enrollment_polls
 
 /// The budget family with no event yet (S5.16), spelled out: what `GET /v1/system/metrics` renders after the poll family.
 const BUDGET_EVENTS_NONE: &str = "# HELP nvstx_console_enrollment_budget_events_total Device-authorization creates \
-     refused by a pre-auth budget, and pending requests evicted by the per-node bound (SEAM-23 §3.4.6)\n\
+     refused by a pre-auth budget, and pending requests evicted by the per-node or console-wide bound (SEAM-23 \
+     §3.4.6)\n\
      # TYPE nvstx_console_enrollment_budget_events_total counter\n\
      nvstx_console_enrollment_budget_events_total{budget=\"source_minute\"} 0\n\
      nvstx_console_enrollment_budget_events_total{budget=\"source_hour\"} 0\n\
      nvstx_console_enrollment_budget_events_total{budget=\"node_source_day\"} 0\n\
      nvstx_console_enrollment_budget_events_total{budget=\"node_source_keys\"} 0\n\
-     nvstx_console_enrollment_budget_events_total{budget=\"node_evicted\"} 0\n";
+     nvstx_console_enrollment_budget_events_total{budget=\"node_evicted\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"source_pending\"} 0\n\
+     nvstx_console_enrollment_budget_events_total{budget=\"console_evicted\"} 0\n";
 
 /// `nvstx_console_enrollment_polls_total{answer}` (nv-stx3's ruling K1; SEAM-23 §3.4.6, SEAM-18 §3.11 and CT-TEL-20)
 /// over the real redeem route:
@@ -947,8 +950,8 @@ fn system_metrics_answers_console_admin_only_with_the_registered_sys_series() {
                 assert!(!["tenant", "namespace"].contains(&key), "{line:?}");
             }
         }
-        // the body carries the declared series: two poll answers and five budget events
-        assert_eq!(samples, 7, "{body}");
+        // the body carries the declared series: two poll answers and seven budget events
+        assert_eq!(samples, 9, "{body}");
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
@@ -1101,7 +1104,11 @@ impl Lab {
     /// A create that must be admitted: its `dz` and `device_code`.
     async fn created(&self, src: [u8; 4], card: &Card) -> (String, String) {
         let (st, body) = self.create(src, card).await;
-        assert_eq!(st, 201, "{body}");
+        let events: Vec<(&str, u64)> = crate::metrics::BudgetEvent::ALL
+            .iter()
+            .map(|e| (e.label(), self.events(*e)))
+            .collect();
+        assert_eq!(st, 201, "{body} budget events {events:?}");
         let v = val(&body);
         (
             v["device_authorization_id"].as_str().unwrap().to_owned(),
@@ -1154,6 +1161,64 @@ impl Lab {
 
     fn events(&self, e: crate::metrics::BudgetEvent) -> u64 {
         self.held.enrollment_budget.get(e)
+    }
+
+    /// The pending authorizations the store holds from the source `lo(n)`.
+    fn pending_from(&self, n: u8) -> usize {
+        let key = hex(&lo_key(n));
+        self.held
+            .store()
+            .read(|e| {
+                e.authorizations
+                    .iter()
+                    .filter(|a| {
+                        a.state == crate::store::AuthState::Pending
+                            && a.source_key_hex.as_deref() == Some(key.as_str())
+                    })
+                    .count()
+            })
+            .unwrap()
+    }
+
+    /// Every pending authorization the store holds.
+    fn pending_total(&self) -> usize {
+        self.held
+            .store()
+            .read(|e| {
+                e.authorizations
+                    .iter()
+                    .filter(|a| a.state == crate::store::AuthState::Pending)
+                    .count()
+            })
+            .unwrap()
+    }
+
+    /// The console-wide pending bound for this test (0 reads the 1024 constant).
+    fn console_cap(&self, n: usize) {
+        self.held
+            .pending_per_console_cap
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `card`'s redeem of `dz` from `src` at `poll_seq` 1: (status, `detail_code`).
+    async fn redeem_once(
+        &self,
+        src: [u8; 4],
+        card: &Card,
+        dz: &str,
+        device_code: &str,
+    ) -> (u16, String) {
+        let (st, body) = self
+            .ask_from(
+                src,
+                post(
+                    &format!("{DEVICE_AUTHORIZATIONS}/{dz}/redeem"),
+                    None,
+                    &card.redeem(dz, device_code, 1),
+                ),
+            )
+            .await;
+        (st, code(&body))
     }
 
     /// The pending authorizations an administrator lists (`?state=pending`), by `dz`.
@@ -1346,27 +1411,40 @@ fn the_21st_create_per_node_and_source_in_a_day_is_refused_and_other_traffic_is_
     });
 }
 
-/// DENY: ten creates from one source in a minute (ten nodes) are admitted and the eleventh (another node) is refused
-/// 429, creating nothing. ALLOW: that create from another source is admitted the same minute, and from the first source
-/// the next minute.
+/// DENY: ten creates from one source in a minute (eight nodes, then same-key re-creates of two of them) are admitted and
+/// the eleventh (another node) is refused 429 by the minute budget, creating nothing. The setup re-creates because the
+/// per-source pending cap of 8 (the stacked console-cap change) would otherwise refuse a ninth distinct pending request
+/// before the minute budget is reached; a re-create supersedes its own older request and still counts in the minute.
+/// ALLOW: that create from another source is admitted the same minute, and from the first source the next minute (a
+/// same-key re-create, for the same reason).
 #[test]
 fn the_per_source_budget_refuses_the_11th_create_in_a_minute() {
     use crate::metrics::BudgetEvent;
     on_lab("s516-minute", |d| async move {
         let lab = Lab::up(&d).await;
         lab.clock(T0);
-        for n in 0..10u8 {
-            lab.created(lo(5), &Card::with_node(0x60 + n)).await;
+        let cards: Vec<Card> = (0..8u8).map(|n| Card::with_node(0x60 + n)).collect();
+        for card in &cards {
+            lab.created(lo(5), card).await;
         }
+        for card in &cards[..2] {
+            lab.created(lo(5), card).await;
+        }
+        // the source holds exactly 8 pending, so the refusal below can only be the minute budget's, which is checked
+        // before the per-source pending cap
+        assert_eq!(lab.pending_from(5), 8);
         let eleventh = Card::with_node(0x6A);
         // DENY
         lab.refused(lo(5), &eleventh).await;
         assert_eq!(lab.held_for(&eleventh), 0);
         assert_eq!(lab.events(BudgetEvent::SourceMinute), 1);
-        // ALLOW: another source, then the first source a minute later
+        assert_eq!(lab.events(BudgetEvent::SourcePending), 0);
+        // ALLOW: another source, then the first source a minute later (a same-key re-create, which the minute budget
+        // would refuse in the old window; a new node would be the source's ninth pending, the per-source cap's)
         lab.created(lo(6), &eleventh).await;
         lab.clock(T0 + MINUTE);
-        lab.created(lo(5), &Card::with_node(0x6B)).await;
+        lab.created(lo(5), &cards[2]).await;
+        assert_eq!(lab.events(BudgetEvent::SourceMinute), 1);
         lab.server.abort();
     });
 }
@@ -1429,6 +1507,181 @@ fn a_full_per_node_bound_evicts_fairly_and_the_real_card_still_enrolls() {
         assert_eq!(lab.pending().await.len(), 16, "only node 0x71 is used here");
         assert_eq!(lab.events(BudgetEvent::NodeEvicted), 3);
         lab.enroll(lo(20), &real, &dz, &device_code).await;
+        lab.server.abort();
+    });
+}
+
+/// The console-wide bound at the real constants (S5.16 console cap ruling): 18 foreign sources (the size of one IPv6
+/// /59 of /64s) flood creates for distinct nodes. DENY: each source's first eight are admitted and its ninth is refused
+/// 429 by the per-source pending cap (`source_pending`), writing nothing; the console holds 144 pending, far below 1024,
+/// so nothing is evicted. ALLOW: the real card from its own source is admitted, listed pending, approves and redeems to
+/// one device.
+#[test]
+fn a_flood_from_eighteen_sources_never_refuses_a_real_card_create() {
+    use crate::metrics::BudgetEvent;
+    on_lab("s516-flood18", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        let mut node = 0x10u8;
+        for s in 30..48u8 {
+            for _ in 0..8 {
+                lab.created(lo(s), &Card::with_node(node)).await;
+                node += 1;
+            }
+            // DENY: the ninth from this source (another node), within the source's minute budget of ten
+            let ninth = Card::with_node(node);
+            node += 1;
+            lab.refused(lo(s), &ninth).await;
+            assert_eq!(lab.held_for(&ninth), 0, "a refused create creates nothing");
+            assert_eq!(lab.pending_from(s), 8);
+        }
+        assert_eq!(lab.events(BudgetEvent::SourcePending), 18);
+        assert_eq!(lab.events(BudgetEvent::SourceMinute), 0);
+        assert_eq!(lab.pending_total(), 144);
+        assert_eq!(lab.events(BudgetEvent::ConsoleEvicted), 0);
+
+        // ALLOW: the real card from its own source
+        let real = Card::with_node(0xF0);
+        let (dz, device_code) = lab.created(lo(9), &real).await;
+        assert!(lab.pending().await.contains(&dz));
+        assert_eq!(lab.pending_total(), 145);
+        lab.enroll(lo(9), &real, &dz, &device_code).await;
+        lab.server.abort();
+    });
+}
+
+/// The console-wide bound as a fair eviction (S5.16 console cap ruling), with the test bound at 24: eight light
+/// sources hold two pending each (the oldest of all), then the card's source holds eight, the card's own request its
+/// oldest (it shares its source with a flooder, the recorded residual). DENY: the next create, from a new light
+/// source, is admitted (never refused) and evicts the heavy source's oldest request, the card's, never a light
+/// source's older ones; the card's request reads cancelled and its poll answers 410 `CON_AUTHORIZATION_EXPIRED`. A
+/// second create from another new source evicts the heavy source's next oldest. ALLOW: the card's same-key re-create
+/// from its source is admitted again (evicting the heavy source's next oldest, the console staying at 24), listed
+/// pending, approves and redeems to one device.
+#[test]
+fn a_full_console_evicts_the_heaviest_source_fairly_and_a_card_re_create_gets_back_in() {
+    use crate::metrics::BudgetEvent;
+    use crate::store::AuthState;
+    on_lab("s516-console-cap", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        lab.console_cap(24);
+        let gap = || tokio::time::sleep(std::time::Duration::from_millis(3));
+        let mut node = 0x10u8;
+        let mut light = Vec::new();
+        for s in 40..48u8 {
+            for _ in 0..2 {
+                light.push(lab.created(lo(s), &Card::with_node(node)).await.0);
+                node += 1;
+                gap().await;
+            }
+        }
+        let real = Card::with_node(0xF0);
+        let (card_dz, card_code) = lab.created(lo(50), &real).await;
+        gap().await;
+        let mut heavy = Vec::new();
+        for _ in 0..7 {
+            heavy.push(lab.created(lo(50), &Card::with_node(node)).await.0);
+            node += 1;
+            gap().await;
+        }
+        assert_eq!(lab.pending_total(), 24);
+        assert_eq!(lab.pending_from(50), 8);
+        assert_eq!(lab.events(BudgetEvent::ConsoleEvicted), 0);
+
+        // DENY: a create from a new light source at the full bound evicts the heavy source's oldest, the card's
+        let first = lab.created(lo(60), &Card::with_node(node)).await.0;
+        node += 1;
+        gap().await;
+        assert_eq!(lab.state(&card_dz), Some(AuthState::Cancelled));
+        assert!(
+            light
+                .iter()
+                .all(|l| lab.state(l) == Some(AuthState::Pending))
+        );
+        assert!(
+            heavy
+                .iter()
+                .all(|h| lab.state(h) == Some(AuthState::Pending))
+        );
+        assert_eq!(lab.state(&first), Some(AuthState::Pending));
+        assert_eq!(lab.pending_total(), 24);
+        assert_eq!(lab.events(BudgetEvent::ConsoleEvicted), 1);
+        assert_eq!(
+            lab.redeem_once(lo(50), &real, &card_dz, &card_code).await,
+            (410, "CON_AUTHORIZATION_EXPIRED".to_owned())
+        );
+        // DENY: the next one, from another new source, evicts the heavy source's next oldest, never a light one
+        lab.created(lo(61), &Card::with_node(node)).await;
+        gap().await;
+        assert_eq!(lab.state(&heavy[0]), Some(AuthState::Cancelled));
+        assert!(
+            light
+                .iter()
+                .all(|l| lab.state(l) == Some(AuthState::Pending))
+        );
+        assert!(
+            heavy[1..]
+                .iter()
+                .all(|h| lab.state(h) == Some(AuthState::Pending))
+        );
+        assert_eq!(lab.pending_total(), 24);
+        assert_eq!(lab.events(BudgetEvent::ConsoleEvicted), 2);
+        assert_eq!(lab.events(BudgetEvent::SourcePending), 0);
+
+        // ALLOW: the card's same-key re-create gets back in (its source still the heaviest, at six)
+        let (dz, device_code) = lab.created(lo(50), &real).await;
+        assert_eq!(lab.state(&heavy[1]), Some(AuthState::Cancelled));
+        assert!(
+            light
+                .iter()
+                .all(|l| lab.state(l) == Some(AuthState::Pending))
+        );
+        assert!(lab.pending().await.contains(&dz));
+        assert_eq!(lab.pending_total(), 24);
+        assert_eq!(lab.events(BudgetEvent::ConsoleEvicted), 3);
+        lab.enroll(lo(50), &real, &dz, &device_code).await;
+        lab.server.abort();
+    });
+}
+
+/// The per-source pending cap (S5.16 console cap ruling). DENY: one source holding eight pending requests (eight
+/// nodes) is refused 429 (`source_pending`) for a ninth node, and for another key of one of its own nodes (not a
+/// supersede), each writing nothing. ALLOW: at eight, a same-key re-create for one of its own nodes is admitted (it
+/// supersedes its own older request, which reads cancelled, and the source stays at eight), and another source is
+/// admitted.
+#[test]
+fn a_single_source_is_held_at_eight_pending_and_its_own_re_create_is_not_refused() {
+    use crate::metrics::BudgetEvent;
+    use crate::store::AuthState;
+    on_lab("s516-source8", |d| async move {
+        let lab = Lab::up(&d).await;
+        lab.clock(T0);
+        let cards: Vec<Card> = (0..8u8).map(|n| Card::with_node(0x60 + n)).collect();
+        let mut dzs = Vec::new();
+        for card in &cards {
+            dzs.push(lab.created(lo(7), card).await.0);
+        }
+        assert_eq!(lab.pending_from(7), 8);
+        // DENY: a ninth node
+        let ninth = Card::with_node(0x68);
+        lab.refused(lo(7), &ninth).await;
+        assert_eq!(lab.held_for(&ninth), 0, "a refused create creates nothing");
+        // DENY: another key for one of its own nodes supersedes nothing
+        let other_key = Card::with_node(0x60);
+        lab.refused(lo(7), &other_key).await;
+        assert_eq!(lab.held_for(&other_key), 0);
+        assert_eq!(lab.events(BudgetEvent::SourcePending), 2);
+        assert_eq!(lab.pending_from(7), 8);
+
+        // ALLOW: the same-key re-create of one of its own nodes, at eight
+        let again = lab.created(lo(7), &cards[3]).await.0;
+        assert_eq!(lab.state(&dzs[3]), Some(AuthState::Cancelled));
+        assert_eq!(lab.state(&again), Some(AuthState::Pending));
+        assert_eq!(lab.pending_from(7), 8);
+        assert_eq!(lab.events(BudgetEvent::SourcePending), 2);
+        // ALLOW: another source
+        lab.created(lo(8), &ninth).await;
         lab.server.abort();
     });
 }
@@ -1528,7 +1781,8 @@ async fn auth_state(
 ///   (`cancelled`); the new request is approved and redeemed (200) and exactly one device is registered, under the
 ///   real card's fingerprint; another node is not held by this node's cap.
 ///
-/// Not covered here: the per-console cap of 1024 pending (`PENDING_PER_CONSOLE`; 1024 creates per run).
+/// Not covered here: the console-wide bound of 1024 pending (`PENDING_PER_CONSOLE`, a fair eviction), which
+/// `a_full_console_evicts_the_heaviest_source_fairly_and_a_card_re_create_gets_back_in` covers under a test bound.
 #[test]
 fn ct_con_35_ct_con_54_foreign_key_floods_are_capped_per_node_and_never_cancel_the_real_request() {
     let d = scratch("enroll-flood");
