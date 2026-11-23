@@ -1789,8 +1789,11 @@ mod tests {
         let mut v = ws_fixture("build-record.valid.json");
         v["artifact_kind"] = serde_json::json!("bin");
         assert!(errs(&v).ok());
-        // DENY: any other value
+        // ALLOW: `cdylib` (an in-process provider library from `dist --cdylib`, packaged as a native-dependency)
         v["artifact_kind"] = serde_json::json!("cdylib");
+        assert!(errs(&v).ok(), "{:?}", errs(&v));
+        // DENY: any other value
+        v["artifact_kind"] = serde_json::json!("staticlib");
         assert!(!errs(&v).ok(), "an unknown artifact_kind is rejected");
     }
 

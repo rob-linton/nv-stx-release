@@ -678,4 +678,4 @@ pub fn run(o: &Opts) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

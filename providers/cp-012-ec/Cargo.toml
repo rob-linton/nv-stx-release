@@ -27,6 +27,9 @@ cabi-export = ["dep:nv-stx-provider-abi"]
 # faster than A, scalar, at every cell on both arches). `--no-default-features` builds the scalar-only engine (the
 # A/B's A arm); the A/B kit's B build names this feature explicitly, so keep the name.
 simd-active = []
+# SEAM-01 §3.22 (XO ruling R-H): the named feature set of a `generic-host` build (`dist --no-default-features
+# --features generic`): the defaults (`simd-active`), never `doca`. The x86_64 `dist --cdylib` of the shipped library.
+generic = ["simd-active"]
 
 [lints]
 workspace = true
@@ -42,3 +45,6 @@ targets        = ["card"]
 owner          = "codecs"
 cp             = "CP-012"
 link-mode      = "cdylib"
+# The features `cargo xtask dist --cdylib` adds to the defaults (`simd-active`) for the shipped library: the export
+# shim only, never `doca` (OD-PF-14 (c)) and never `--no-default-features` (the scalar A arm). nv-stx7, 23 Nov 2026.
+cdylib-features = ["cabi-export"]
