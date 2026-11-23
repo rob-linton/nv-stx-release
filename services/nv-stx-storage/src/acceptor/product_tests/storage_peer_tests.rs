@@ -757,7 +757,9 @@ fn token(key: &SessionCapKey) -> Vec<u8> {
         &ReplicaWriteIssue {
             ctx: &c,
             commit_id: CommitId::from_bytes(COMMIT).unwrap(),
-            allocation: AllocationId::from_bytes(ALLOC).unwrap(),
+            allocation: nv_stx_auth::capability::ReplicaAllocation::Named(
+                AllocationId::from_bytes(ALLOC).unwrap(),
+            ),
             placement: PlacementGeneration::new(1).unwrap(),
             record_ids: &ids,
             target: ReplicaTarget {
@@ -2010,4 +2012,4 @@ mod event_routing_tests;
 
 // S4.32 S5 part 2: the copier's holder facts and its stages over this acceptor and the real dial
 #[cfg(test)]
-mod copier_dial_tests;
+pub(crate) mod copier_dial_tests;
