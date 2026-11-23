@@ -209,6 +209,10 @@ pub(in crate::exec) struct Fixture {
     pub(in crate::exec) bep: BucketEncryptionProfileId,
     /// Namespace B's BEP: a BEP the bed's namespace does not hold, so the KMS refuses `IssueDekBatch` for it.
     pub(in crate::exec) other_bep: BucketEncryptionProfileId,
+    /// S4.10c: the bed's namespace B (admitted by the KMS) and its own object-record security domain (an
+    /// `other-namespace` bed only).
+    other_scope: Option<NamespaceScope>,
+    other_security_domain: Option<SecurityDomainId>,
     /// (S4.10d) The namespace's second BEP (a `second-bep` bed only).
     pub(in crate::exec) second_bep: Option<BucketEncryptionProfileId>,
     pub(in crate::exec) security_domain: SecurityDomainId,
@@ -232,7 +236,8 @@ pub(in crate::exec) fn start_bed_with(
 }
 
 /// The bed under a scratch directory named by `tag` with the genesis `options` (each at most once: `manifest-auth`
-/// or `manifest-auth-revoked`, and (S4.10d) `second-bep`) and, with `pin`, the domain's namespace pinned to it.
+/// or `manifest-auth-revoked`, (S4.10d) `second-bep`, and (S4.10c) `other-namespace`) and, with `pin`, the domain's
+/// namespace pinned to it.
 pub(in crate::exec) fn start_bed_tagged(
     tag: &str,
     options: &[&str],
@@ -308,6 +313,14 @@ pub(in crate::exec) fn start_bed_tagged(
         scope,
         bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
         other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
+        other_scope: bed_opt(&text, "other_tenant")
+            .zip(bed_opt(&text, "other_namespace"))
+            .map(|(t, n)| NamespaceScope {
+                tenant: nv_stx_types::id::TenantId::from_bytes(t).unwrap(),
+                namespace: nv_stx_types::id::NamespaceId::from_bytes(n).unwrap(),
+            }),
+        other_security_domain: bed_opt(&text, "other_security_domain")
+            .map(|d| SecurityDomainId::from_bytes(d).unwrap()),
         second_bep: text
             .lines()
             .find_map(|l| l.strip_prefix("second_bep="))
@@ -328,6 +341,14 @@ pub(in crate::exec) fn start_bed_tagged(
         );
     }
     (bed, fixture)
+}
+
+/// (S4.10c) One optional 16-byte `name=hex` value of the bed's `bed.txt` (empty: absent).
+fn bed_opt(text: &str, k: &str) -> Option<[u8; 16]> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{k}=")))
+        .filter(|h| !h.is_empty())
+        .map(|h| id16(&unhex(h)))
 }
 
 /// One `name=hex` value of the bed's `bed.txt`.
@@ -1810,3 +1831,8 @@ pub(in crate::exec) fn sealed_rows(
         _keep: (bed, root),
     }
 }
+
+// S4.10c: the encrypted bucket a user creates (registration, PATCH, CreateBucket, read-back, sealed PUT, GET) over the
+// pinned real TiKV/PD and this module's KMS bed (`#[ignore]`, run with `--ignored`)
+#[cfg(test)]
+mod s410c;

@@ -27,7 +27,7 @@ use nv_stx_types::name::ObjectKey;
 
 use super::{DataPath, ExecHost, ExecSource};
 use crate::exec::bed_authority::ExecReads;
-use crate::exec::committed_feed::{CatalogRead, CatalogReadError, PageBound};
+use crate::exec::committed_feed::{CatalogRead, CatalogReadError, HostPage, PageBound, RowVersion};
 use crate::exec::derived::{ExtensionRef, job_read_context_until};
 use crate::meta_serve::SharedAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
@@ -64,7 +64,9 @@ pub(crate) fn job_scope(
 
 /// One page of `bucket`'s current objects in `md` under `scope` (the job's `ObjectIo` scope, whose context the caller
 /// checked names `bucket`: C3), at `at` (`None`: a fresh timestamp), strictly after `after`, within `limit` rows and
-/// `max_bytes` bytes. The scope's namespace bounds every key (INV-MD-07), the bucket lead bounds the range.
+/// `max_bytes` bytes. The scope's namespace bounds every key (INV-MD-07), the bucket lead bounds the range. (S4.25
+/// sweep) The worker's page of [`read_host_page`]; the exec server reads through that one.
+#[cfg(test)]
 pub(crate) async fn read_page<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
@@ -74,6 +76,33 @@ pub(crate) async fn read_page<M: MetadataAuthority>(
     limit: u32,
     max_bytes: usize,
 ) -> Result<(ReadTs, CatalogPage), CatalogReadError> {
+    read_host_page(md, scope, bucket, at, after, limit, max_bytes)
+        .await
+        .map(|(ts, host)| (ts, host.page))
+}
+
+/// (S4.25 sweep) The current version of the head a catalog row was built from: its generation and whether it is the
+/// key's null version. A current generation that is not 16 bytes fails the page (C4).
+fn row_version(head: &ObjectHead) -> Result<RowVersion, CatalogReadError> {
+    let generation =
+        <[u8; 16]>::try_from(head.current.as_slice()).map_err(|_| CatalogReadError::Refused)?;
+    Ok(RowVersion {
+        generation,
+        null_version: head.null_version == head.current,
+    })
+}
+
+/// (S4.25 sweep) [`read_page`], with each row's current version kept host-side ([`HostPage::versions`], one per row,
+/// read in the same snapshot as the row), for the feed's snapshot to target a served key's delete at.
+pub(crate) async fn read_host_page<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    at: Option<ReadTs>,
+    after: Option<&[u8]>,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<(ReadTs, HostPage), CatalogReadError> {
     if !(1..=MAX_CATALOG_ROWS).contains(&limit) {
         return Err(CatalogReadError::Refused);
     }
@@ -94,6 +123,7 @@ pub(crate) async fn read_page<M: MetadataAuthority>(
     let got = snap.scan(&range, want).await.map_err(snapshot_failure)?;
     let exhausted = got.len() < want as usize;
     let mut rows = Vec::new();
+    let mut versions = Vec::new();
     let mut bytes = 0usize;
     let mut passed = None;
     for (k, v) in got {
@@ -104,15 +134,16 @@ pub(crate) async fn read_page<M: MetadataAuthority>(
         };
         // C5: the page stops at its row limit or byte budget; the next page resumes after its last row
         if rows.len() >= limit as usize || bytes.saturating_add(row.size()) > max_bytes {
-            return Ok((ts, page(rows, false, None)));
+            return Ok((ts, host_page(rows, versions, false, None)));
         }
         bytes = bytes.saturating_add(row.size());
+        versions.push(row_version(&v.record)?);
         rows.push(row);
         passed = None;
     }
     // the scan's bound reached on a head the page did not answer: the next page resumes after that head
     let resume = passed.filter(|_| !exhausted).map(|k| k.as_bytes().to_vec());
-    Ok((ts, page(rows, exhausted, resume)))
+    Ok((ts, host_page(rows, versions, exhausted, resume)))
 }
 
 /// (S4.25 task 2) The current version of `key` in `bucket` at `at` under `scope` (as [`read_page`]'s, C3): its
@@ -145,8 +176,16 @@ pub(crate) async fn read_current_at<M: MetadataAuthority>(
     Ok(Some((generation, head.null_version == head.current)))
 }
 
-fn page(rows: Vec<CatalogRow>, done: bool, resume: Option<Vec<u8>>) -> CatalogPage {
-    CatalogPage { rows, done, resume }
+fn host_page(
+    rows: Vec<CatalogRow>,
+    versions: Vec<RowVersion>,
+    done: bool,
+    resume: Option<Vec<u8>>,
+) -> HostPage {
+    HostPage {
+        page: CatalogPage { rows, done, resume },
+        versions,
+    }
 }
 
 /// A store refusal as the page's: the hold past (`MD_SNAPSHOT_TOO_OLD`) is the snapshot's end, a malformed row or a
@@ -186,7 +225,7 @@ impl ExecCatalogRead {
         at: Option<ReadTs>,
         after: Option<&[u8]>,
         bound: PageBound,
-    ) -> Result<(ReadTs, CatalogPage), CatalogReadError> {
+    ) -> Result<(ReadTs, HostPage), CatalogReadError> {
         let PageBound {
             limit,
             max_bytes,
@@ -220,7 +259,7 @@ impl ExecCatalogRead {
             PublishFailure::Refused(_) | PublishFailure::Fenced => CatalogReadError::Refused,
         })?;
         let scope = job_scope(&ctx, bucket)?;
-        read_page(
+        read_host_page(
             self.meta.authority(),
             &scope,
             bucket,
@@ -300,7 +339,7 @@ impl CatalogRead for ExecCatalogRead {
         bound: PageBound,
     ) -> core::pin::Pin<
         Box<
-            dyn core::future::Future<Output = Result<(ReadTs, CatalogPage), CatalogReadError>>
+            dyn core::future::Future<Output = Result<(ReadTs, HostPage), CatalogReadError>>
                 + Send
                 + 'a,
         >,
