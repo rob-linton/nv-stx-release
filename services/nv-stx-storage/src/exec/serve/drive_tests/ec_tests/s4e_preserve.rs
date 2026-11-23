@@ -16,6 +16,9 @@ use nv_stx_cp_014_xfs_store::store::SegmentIdSource;
 
 use super::*;
 
+// S4.32 S4f PRESERVE: the GET side of the same node-local paths, byte-compared against main
+mod s4f_get;
+
 /// Segment IDs `[pool, 0x5F × 7] ++ n` for `n = 1, 2, …`, one counter per pool: no process-wide draw, and no race
 /// between two pools' writer threads for one counter.
 struct GoldenSegIds(u8, AtomicU64);
@@ -116,6 +119,25 @@ fn body_of(len: usize) -> Vec<u8> {
 /// One PUT of `path` on a fresh golden bed: the digests of its receipts, its committed rows and events, and its pools'
 /// files; and the body read back through the GET engine equals what was written.
 async fn digests(tag: &str, path: Path) -> [String; 3] {
+    let g = golden_put(tag, path).await;
+    let (got, e) = read_back(&g.bed, g.md, b"s4e/golden", g.body.len() as u64, &[]).await;
+    assert!(e.is_none(), "{path:?}: {e:?}");
+    assert!(got == g.body, "{path:?}: the body reads back exact");
+    g.digests
+}
+
+/// S4.32 S4f: one golden PUT, kept for the GET side's byte compare ([`s4f_get`]).
+struct Golden {
+    bed: Bed,
+    md: Mem,
+    body: Vec<u8>,
+    req: PutRequest,
+    /// The receipts', committed rows' and pool files' digests ([`digests`]).
+    digests: [String; 3],
+}
+
+/// The PUT of [`digests`], without its read back.
+async fn golden_put(tag: &str, path: Path) -> Golden {
     let bed = golden_bed(tag);
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -203,10 +225,13 @@ async fn digests(tag: &str, path: Path) -> [String; 3] {
         let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         sha_hex(&refs)
     };
-    let (got, e) = read_back(&bed, md, b"s4e/golden", body.len() as u64, &[]).await;
-    assert!(e.is_none(), "{path:?}: {e:?}");
-    assert!(got == body, "{path:?}: the body reads back exact");
-    [sha_hex(&[receipts.as_bytes()]), rows, pools]
+    Golden {
+        bed,
+        md,
+        body,
+        req,
+        digests: [sha_hex(&[receipts.as_bytes()]), rows, pools],
+    }
 }
 
 /// The digests of `path` on two fresh beds, asserted equal (determinism), then compared with `pinned` (main's).
