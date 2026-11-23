@@ -4785,7 +4785,7 @@ impl ScopedRange<crate::records::record_directory::SupersedingEnvelope> {
 pub const FAMILY_STRIPE_DESCRIPTOR: u8 = 0x25;
 
 /// StripeDescriptor `0x25` key (§3.4.4): `0x25 ‖ stripe_id`, plain (S4.12 slice 1, cargo feature `ec-provisional`;
-/// OD-PF-14 provisional). The stripe ID is a SEAM-02 `EcGroupId`.
+/// scheme 0x8001 registered, SEAM-04 owner ruling 21 Nov). The stripe ID is a SEAM-02 `EcGroupId`.
 #[cfg(feature = "ec-provisional")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StripeDescriptorKey {
@@ -11525,9 +11525,9 @@ pub fn staging_lease_page(
     })
 }
 
-// S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
-// stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
-// fragment from the others
+// S4.12 slice 1 (cargo feature `ec-provisional`; scheme 0x8001 registered, SEAM-04 owner ruling 21 Nov): a GET of an
+// erasure-coded record reads its stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05
+// INV-IO-28), to rebuild a lost fragment from the others
 #[cfg(feature = "ec-provisional")]
 snapshot_record!(crate::records::record_directory::StripeDescriptorBody);
 

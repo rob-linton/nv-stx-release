@@ -376,6 +376,23 @@ pub mod invoice_state {
 pub const BILLING_SYSTEM_KIND_INVOICE_NUMBER: u32 = 1;
 /// The longest `BillingSystem.key` (a number prefix) v1 admits.
 pub const MAX_BILLING_SYSTEM_KEY: usize = 64;
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The bytes a kind-1 `BillingSystem.key` begins with: its tenant's
+/// 16-byte `tenant_id`, the same raw bytes an Invoice key's `01 20 01 ‖ tenant_id` header carries.
+pub const BILLING_SYSTEM_TENANT_LEN: usize = 16;
+
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The tenant a kind-1 `BillingSystem.key` (a number prefix, its
+/// unescaped bytes) is bound to: its first [`BILLING_SYSTEM_TENANT_LEN`] bytes, a non-zero `tenant_id`.
+///
+/// # Errors
+/// A prefix shorter than a tenant ID, or one whose first 16 bytes are zero.
+pub fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], RecordError> {
+    let why = "BillingSystem key does not begin with a tenant_id";
+    let lead = key
+        .get(..BILLING_SYSTEM_TENANT_LEN)
+        .ok_or(RecordError(why))?;
+    nonzero_id(lead, why)?;
+    <[u8; 16]>::try_from(lead).map_err(|_| RecordError(why))
+}
 
 /// `0x1C` Invoice (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, TENANT scope (the key's header
 /// `01 20 01 ‖ tenant_id`), key tuple `invoice_id:id128`. This v1 carries only what the storage host checks (the
@@ -446,17 +463,34 @@ impl Invoice {
 
 /// `0x1F` BillingSystem (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, SYSTEM scope (header
 /// `01 20 00`), key tuple `kind:u8 ‖ key:esc`. v1 defines kind 1 only, the invoice number counter of one prefix.
+/// (XO tenancy ruling of 23 November 2026) A kind-1 prefix begins with its tenant's 16-byte `tenant_id`, which the
+/// value names too, so one tenant's counter is never another's.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct BillingSystem {
     /// The key's kind: [`BILLING_SYSTEM_KIND_INVOICE_NUMBER`].
     #[prost(uint32, tag = "1")]
     pub kind: u32,
-    /// The key's `key` component (its unescaped bytes): the number prefix, 1..=[`MAX_BILLING_SYSTEM_KEY`] bytes.
+    /// The key's `key` component (its unescaped bytes): the number prefix, [`BILLING_SYSTEM_TENANT_LEN`]..=
+    /// [`MAX_BILLING_SYSTEM_KEY`] bytes, beginning with `tenant_id`.
     #[prost(bytes = "vec", tag = "2")]
     pub key: Vec<u8>,
     /// The last number assigned under the prefix, never 0.
     #[prost(uint64, tag = "3")]
     pub last_number: u64,
+    /// The counter's tenant, 16 bytes, never zero: the first 16 bytes of `key`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub tenant_id: Vec<u8>,
+}
+
+impl BillingSystem {
+    /// The body's tenant.
+    ///
+    /// # Errors
+    /// A `tenant_id` that is not 16 non-zero bytes.
+    pub fn tenant(&self) -> Result<[u8; 16], RecordError> {
+        nonzero_id(&self.tenant_id, "tenant_id is not 16 non-zero bytes")?;
+        <[u8; 16]>::try_from(self.tenant_id.as_slice()).map_err(|_| RecordError("tenant_id"))
+    }
 }
 
 /// The file's rules on an `Invoice` (S4.20 P3 prerequisite).
@@ -484,6 +518,11 @@ pub fn check_billing_system(v: &BillingSystem) -> Result<(), RecordError> {
     }
     if v.key.is_empty() || v.key.len() > MAX_BILLING_SYSTEM_KEY {
         return Err(RecordError("BillingSystem key is not 1..=64 bytes"));
+    }
+    // SEAM-25 INV-BIL-17: (XO tenancy ruling of 23 November 2026) the counter is its tenant's: the prefix begins with
+    // the value's tenant_id, so the storage host's key and value tenant checks bind one to the other
+    if billing_system_key_tenant(&v.key)? != v.tenant()? {
+        return Err(RecordError("BillingSystem key names another tenant"));
     }
     // SEAM-25 INV-BIL-09: (OD-BIL-10) a counter row exists only once a number was assigned
     if v.last_number == 0 {
