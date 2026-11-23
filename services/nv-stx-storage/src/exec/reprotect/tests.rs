@@ -155,15 +155,35 @@ fn s432_s6r_owner_orders_unbound_holders_last_and_none_when_no_holder_is_live() 
 
 #[test]
 fn s432_s6r_copy_target_is_a_live_eligible_non_holder_on_a_free_server() {
-    // C3 on 1,2,3; node 3 lost; nodes 4 and 5 free: the lowest (server, node) free one
+    // C3 on 1,2,3; node 3 lost; nodes 4 and 5 free: one of them, on its own server
     let w = World::new(5).lose(3);
+    let t = copy_target(&row(&[1, 2, 3], Some(false)), &w.view()).unwrap();
+    assert!([4, 5].map(node).contains(&t.node), "{t:?}");
     assert_eq!(
-        copy_target(&row(&[1, 2, 3], Some(false)), &w.view()),
-        Some(CopyTarget {
-            node: node(4),
-            server: server(4)
-        })
+        Some(t.server),
+        w.snapshot.node(&t.node).and_then(|n| n.server)
     );
+}
+
+#[test]
+fn s432_s6r_copy_targets_rotate_per_row_and_spread_over_the_free_servers() {
+    // 64 servers; every row held on 1, 2, 3 and node 3 lost: 61 free servers (4..=64)
+    let w = World::new(64).lose(3);
+    let mut seen = BTreeSet::new();
+    for i in 0..400u32 {
+        let mut r = row(&[1, 2, 3], Some(false));
+        r.record_id = i.to_be_bytes().repeat(4);
+        let t = copy_target(&r, &w.view()).unwrap();
+        assert!(![1, 2, 3].map(node).contains(&t.node), "{t:?}");
+        assert_eq!(
+            copy_target(&r, &w.view()),
+            Some(t),
+            "the same row always picks the same target"
+        );
+        seen.insert(t.server);
+    }
+    // a lowest-first pick would use one server (pilot review HIGH-1); the rotation reaches most of the 61
+    assert!(seen.len() >= 40, "{} distinct targets", seen.len());
 }
 
 #[test]

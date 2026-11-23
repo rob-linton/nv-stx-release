@@ -23,10 +23,11 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 
+use aws_lc_rs::digest;
 use nv_stx_errors::{Deadline, NvStxError};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
@@ -137,9 +138,11 @@ pub(crate) struct CopyTarget {
     pub(crate) server: ServerId,
 }
 
-/// [`CopyTarget`] for `row` in `view`: the eligible live node with the lowest (server id, NodeId) that holds no
-/// placement of `row`, on a bound server no live holder uses. `None` when there is none (the "tolerates 0" alert's
-/// case, S6r part 3); a server that only an absent holder used is free again.
+/// [`CopyTarget`] for `row` in `view`, by DESIGN §3.3's copies rotation (as `select_copies`): the free servers (bound,
+/// used by no live holder, with an eligible live node that holds no placement of `row`) sorted by server id, walked
+/// from `H(record_id) mod S`; on that server, its lowest such NodeId. Each row starts at its own place, so the repairs
+/// of one lost server spread over every free server, never onto the lowest few (pilot review HIGH-1). `None` when
+/// there is no free server (the "tolerates 0" alert's case, S6r part 3); a server only an absent holder used is free.
 pub(crate) fn copy_target(
     row: &RecordDirectoryEntry,
     view: &ReprotectView<'_>,
@@ -150,12 +153,30 @@ pub(crate) fn copy_target(
         .filter(|n| view.is_live(n))
         .filter_map(|n| view.server(n))
         .collect();
-    view.eligible
+    let mut free: BTreeMap<ServerId, NodeId> = BTreeMap::new();
+    for n in view
+        .eligible
         .iter()
         .filter(|n| view.is_live(n) && !held.contains(n))
-        .filter_map(|n| view.server(n).map(|server| CopyTarget { node: *n, server }))
-        .filter(|t| !taken.contains(&t.server))
-        .min_by_key(|t| (t.server, t.node))
+    {
+        if let Some(server) = view.server(n).filter(|s| !taken.contains(s)) {
+            let lowest = free.entry(server).or_insert(*n);
+            *lowest = (*lowest).min(*n);
+        }
+    }
+    let len = u64::try_from(free.len()).ok().filter(|l| *l > 0)?;
+    let start = usize::try_from(row_rotation(row) % len).ok()?;
+    free.into_iter()
+        .nth(start)
+        .map(|(server, node)| CopyTarget { node, server })
+}
+
+/// The rotation of `row` (DESIGN §3.3 `H(..) mod S`, keyed by the row's record id): the first 8 bytes of its SHA-256.
+pub(crate) fn row_rotation(row: &RecordDirectoryEntry) -> u64 {
+    let d = digest::digest(&digest::SHA256, &row.record_id);
+    let mut b = [0u8; 8];
+    b.copy_from_slice(d.as_ref().get(..8).unwrap_or(&[0; 8]));
+    u64::from_be_bytes(b)
 }
 
 /// The kinds of re-protect step (DESIGN §3.7 step 4).
