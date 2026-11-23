@@ -118,3 +118,6 @@ pub(crate) mod unit_requests;
 pub(crate) mod upgrade_audit;
 // WP-D1-03 T6a: the core-upgrade routes (plan, start, view) on agent.mgmt and over the console channel
 pub(crate) mod upgrades;
+// CP-001 / S4.23 T2 (b) P1: PUT /v1/system/config/webhook-files/{webhook_file_name}, host-journal type 0x0045 and the
+// helper's install_webhook_file
+pub(crate) mod webhook_files;

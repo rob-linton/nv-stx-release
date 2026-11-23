@@ -640,6 +640,16 @@ impl Flat {
                     f.u(&format!("{p}state"), u64::from(x.state));
                     f.b(&format!("{p}loaded_digest"), &x.loaded_digest);
                 }
+                Some(Details::DepStorageWebhookFileInstalled(x)) => {
+                    let p = f.m("details.dep_storage_webhook_file_installed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.s(&format!("{p}name"), &x.name);
+                    f.u(&format!("{p}kind"), u64::from(x.kind));
+                    f.b(&format!("{p}sha256"), &x.sha256);
+                    f.u(&format!("{p}content_len"), x.content_len);
+                }
                 Some(Details::DevOsActionReconciled(x)) => {
                     let p = f.m("details.dev_os_action_reconciled");
                     if let Some(c) = &x.common {

@@ -364,6 +364,7 @@ message AuditDetails {
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
+    DepStorageWebhookFileInstalled dep_storage_webhook_file_installed = 655374; // 0x000A000E, SEAM-19 (CP-001 P1)
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -980,6 +981,17 @@ message DepUpgradeSettled {
   bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11); empty
                                                 // only in state 12 with an all-zero from_digest (settled by the
                                                 // 0x0044 from fingerprint, key 11 absent)
+}
+
+// dep.storage.webhook_file_installed (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered
+// through PUT /v1/system/config/webhook-files/{webhook_file_name}, in the batch of its host-journal type 0x0045 record.
+// The name, the kind, the SHA-256 and the length only: never the content, its base64 or a path.
+message DepStorageWebhookFileInstalled {
+  MgtCommon common = 1;                         // required
+  string name = 2;                              // 1-64 B, [a-z0-9][a-z0-9._-]{0,63}
+  uint32 kind = 3;                              // 1 key, 2 trust_anchor
+  bytes sha256 = 4;                             // 32 B, SHA-256 of the content
+  uint64 content_len = 5;                       // 1-65,536, the content's length in bytes
 }
 
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence

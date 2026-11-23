@@ -660,6 +660,9 @@ pub mod audit_details {
         /// 0x000A000D `dep.upgrade.settled` (SEAM-19).
         #[prost(message, tag = "655373")]
         DepUpgradeSettled(super::DepUpgradeSettled),
+        /// 0x000A000E `dep.storage.webhook_file_installed` (SEAM-19; CP-001 / S4.23 T2 (b) P1).
+        #[prost(message, tag = "655374")]
+        DepStorageWebhookFileInstalled(super::DepStorageWebhookFileInstalled),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -1021,6 +1024,27 @@ pub struct DepUpgradeSettled {
     /// `from_digest`: settled by the `0x0044` from fingerprint, key 11 absent.
     #[prost(bytes = "vec", tag = "6")]
     pub loaded_digest: Vec<u8>,
+}
+
+/// `DepStorageWebhookFileInstalled` (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered, in
+/// the batch of its host-journal type `0x0045` record. The name, kind, SHA-256 and length only, never the content.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageWebhookFileInstalled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1-64 bytes, `[a-z0-9][a-z0-9._-]{0,63}`: the destination name.
+    #[prost(string, tag = "2")]
+    pub name: String,
+    /// 1 key, 2 trust_anchor.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
+    /// 32 bytes: the content's SHA-256.
+    #[prost(bytes = "vec", tag = "4")]
+    pub sha256: Vec<u8>,
+    /// 1-65,536: the content's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub content_len: u64,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is

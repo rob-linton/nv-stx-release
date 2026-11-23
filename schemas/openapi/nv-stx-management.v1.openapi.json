@@ -5337,6 +5337,32 @@
         "properties": { "code": { "type": "string" }, "text": { "type": "string" } },
         "required": ["code", "text"],
         "type": "object"
+      },
+      "WebhookFileDelivered": {
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s answer (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFileDelivered`: the name, the kind, the absolute path the node wrote (<name>.key or <name>-ca.pem in /var/lib/nv-stx/services/storage/webhook), the content's SHA-256 (64 lowercase hex) and its length; never the content",
+        "properties": {
+          "bytes": { "maximum": 65536, "minimum": 1, "type": "integer" },
+          "kind": { "enum": ["key", "trust_anchor"], "type": "string" },
+          "name": { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "type": "string" },
+          "path": {
+            "pattern": "^/var/lib/nv-stx/services/storage/webhook/[a-z0-9][a-z0-9._-]{0,63}(\\.key|-ca\\.pem)$",
+            "type": "string"
+          },
+          "sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["name", "kind", "path", "sha256", "bytes"],
+        "type": "object"
+      },
+      "WebhookFilePut": {
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s body (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFilePut`. kind key is a destination's raw signing key (24-64 bytes); kind trust_anchor is one or more PEM certificates (at most 65536 bytes). content_b64 is the file's bytes as padded standard base64 (RFC 4648 §4), no whitespace; it is never logged, audited or answered",
+        "properties": {
+          "content_b64": { "maxLength": 87384, "pattern": "^[A-Za-z0-9+/]*={0,2}$", "type": "string" },
+          "kind": { "enum": ["key", "trust_anchor"], "type": "string" }
+        },
+        "required": ["kind", "content_b64"],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -8555,6 +8581,61 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-max-body-bytes": 61440,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/config/webhook-files/{webhook_file_name}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "webhook_file_name",
+          "required": true,
+          "schema": { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "type": "string" }
+        }
+      ],
+      "put": {
+        "operationId": "system.config.webhook_files.put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/WebhookFilePut" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/WebhookFileDelivered" } }
+            },
+            "description": "Written: the name, kind, path, SHA-256 and length (or the replay of the same key and body, with Idempotent-Replayed: true)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Deliver one of the storage service's webhook files (CP-001 / S4.23 T2 (b) P1): a destination's signing key (kind key, written as <name>.key) or its trust anchors (kind trust_anchor, <name>-ca.pem), directly in /var/lib/nv-stx/services/storage/webhook, mode 0600, owned by the storage service account; the caller never names a path. Guard order: an unrestricted node.admin session (401, 403) before the body is read, Idempotency-Key (400), no query (422), the name ([a-z0-9][a-z0-9._-]{0,63}, else 422 MGT_FIELD_INVALID on name), the body at most 98304 bytes (413), a replay of the same principal and key (the first answer; another body is 409), the body (kind and content_b64 only: padded standard base64; a key 24-64 bytes; trust anchors at most 65536 bytes of PEM certificates a TLS client accepts as anchors; else 422 MGT_FIELD_INVALID on kind or content_b64, never the value), then one fdatasynced host-journal batch of the 0x0045 WebhookFileDelivery record and its J1 dep.storage.webhook_file_installed audit record (action 162; name, kind, SHA-256 and length, never the content), then the helper's install_webhook_file bound to that record (temp file, fsync, rename, directory fsync). The content is never logged, audited or answered",
+        "x-nv-stx-action": "mgmt:system.config.webhook_files.put",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 98304,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
