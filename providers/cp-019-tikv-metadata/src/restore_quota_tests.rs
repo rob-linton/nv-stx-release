@@ -108,8 +108,18 @@ fn held(mem: &Mem, s: &MetadataScope) -> Option<QuotaReservation> {
 /// Restore [`R`] validated in namespace [`A`] with a grant of `allowance` (`committed` used), then started with
 /// `estimate`.
 fn granted_staging(allowance: u64, committed: i64, estimate: u64) -> (Mem, MetadataScope) {
+    granted_staging_beside(allowance, committed, 0, estimate)
+}
+
+/// As [`granted_staging`], with `others` already reserved on the shard by other holders.
+fn granted_staging_beside(
+    allowance: u64,
+    committed: i64,
+    others: u64,
+    estimate: u64,
+) -> (Mem, MetadataScope) {
     let (mem, s) = validated_restore(R);
-    grant(&mem, &s, allowance, committed, 0);
+    grant(&mem, &s, allowance, committed, others);
     started_with(&mem, &s, R, 3, &reserve(estimate), &Mutex::new(Vec::new())).unwrap();
     (mem, s)
 }
@@ -117,7 +127,17 @@ fn granted_staging(allowance: u64, committed: i64, estimate: u64) -> (Mem, Metad
 /// As [`granted_staging`], then staged as `staged_restore` stages (13 rows, one bucket of 8 restored bytes) and
 /// completed: `Staged` at generation 1.
 fn granted_staged(allowance: u64, committed: i64, estimate: u64) -> (Mem, MetadataScope) {
-    let (mem, s) = granted_staging(allowance, committed, estimate);
+    granted_staged_beside(allowance, committed, 0, estimate)
+}
+
+/// As [`granted_staged`], with `others` already reserved on the shard.
+fn granted_staged_beside(
+    allowance: u64,
+    committed: i64,
+    others: u64,
+    estimate: u64,
+) -> (Mem, MetadataScope) {
+    let (mem, s) = granted_staging_beside(allowance, committed, others, estimate);
     let batches = [frames_of(&namespace_rows()), frames(A, 0, 3)];
     let mut chain = CHAIN_ZERO;
     for (i, b) in batches.iter().enumerate() {
@@ -308,6 +328,69 @@ fn t43e_backstop_releases_an_absent_or_terminal_restores_reservation() {
     assert_eq!(reservations(&mem), 1);
     assert!(held(&mem, &s).is_some());
     assert_eq!(counter(&mem, &s), (0, 60));
+}
+
+/// D6 (the SEAM-21 owner's condition): a live restore's reservation is kept (the record re-read for update in the
+/// releasing transaction), and one start releases at most 16; the next start releases the rest.
+#[test]
+fn t43e_backstop_keeps_a_live_restores_reservation_and_stops_at_16() {
+    let (mem, s) = validated_restore(R);
+    // a live (Staging) restore 0xE1 holding 10, and 17 leaked reservations of absent restores, 1 byte each
+    plant(
+        &mem,
+        &s,
+        RestoreRecordKey { restore: rd(0xE1) }.encode(&s).unwrap(),
+        &RestoreRecord {
+            state: RestoreRecordState::Staging as i32,
+            stage_generation: 1,
+            ..planned(0xE1)
+        },
+    );
+    leaked(&mem, &s, [0x70; 16], 0xE1, 10);
+    for i in 0..17u8 {
+        leaked(&mem, &s, [0x80 + i; 16], 0x20 + i, 1);
+    }
+    grant(&mem, &s, 100, 0, 27);
+    assert_eq!(reservations(&mem), 18);
+    // SEAM-21 INV-ADM-09: 16 released, the 17th and the live restore's kept
+    started_with(&mem, &s, R, 3, &reserve(0), &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(reservations(&mem), 2);
+    assert!(
+        mem.get::<QuotaReservation>(&s, &res_key([0x70; 16]))
+            .is_some()
+    );
+    assert_eq!(counter(&mem, &s), (0, 11));
+    // a resume (the next start) releases the last leaked one; the live restore keeps its 10
+    started_with(&mem, &s, R, 4, &reserve(0), &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(reservations(&mem), 1);
+    assert_eq!(counter(&mem, &s), (0, 10));
+}
+
+/// D3 (the SEAM-21 owner's condition): the verify-time recheck counts the shard's other reservations, not this
+/// restore's sum alone, and the reserve commits in the verifying transaction with `Verified`.
+#[test]
+fn t43e_d3_true_up_recheck_counts_the_shards_other_reservations() {
+    // 50 held by others; the start reserves 4 (54 of 57); the true-up to 8 would make 58 of 57: refused
+    let (mem, s) = granted_staged_beside(57, 0, 50, 4);
+    assert_eq!(counter(&mem, &s), (0, 54));
+    let w = verify_quota(&mem, &Seen::default()).unwrap();
+    assert!(w.quota_refused);
+    assert_eq!(counter(&mem, &s), (0, 50), "the others' 50 untouched");
+    // and with nothing reserved at the start: 50 + 8 of 57 refused, of 58 admitted
+    let (mem, s) = granted_staged_beside(57, 0, 50, 0);
+    assert!(verify_quota(&mem, &Seen::default()).unwrap().quota_refused);
+    assert_eq!(counter(&mem, &s), (0, 50));
+    let (mem, s) = granted_staged_beside(58, 0, 50, 0);
+    let begins = mem.begins();
+    let w = verify_quota(&mem, &Seen::default()).unwrap();
+    // one transaction: the reserve, the counter's compare-and-set and Verified together
+    assert_eq!(mem.begins(), begins + 1);
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    assert_eq!(counter(&mem, &s), (0, 58));
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().reservation_id,
+        FRESH.to_vec()
+    );
 }
 
 #[test]

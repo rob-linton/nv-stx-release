@@ -424,6 +424,18 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     if let Some(records) = m.inventory.as_ref().map(|i| i.records).filter(|r| *r > 0) {
         unsupported.push(format!("inventory records ({records})"));
     }
+    // (S4.18 T4-3e) the restore start reserves an estimate of 0 (storage cannot see the manifest there), and this check,
+    // run at create and again at validate, is where `stored_bytes` is visible: a plan with stored bytes is refused, so
+    // no restore that would need a larger estimate ever reaches the start
+    // SEAM-21 INV-ADM-01: start reserves 0 only while stored_bytes == 0 (T4-3f carries it)
+    if let Some(bytes) = m
+        .inventory
+        .as_ref()
+        .map(|i| i.stored_bytes)
+        .filter(|b| *b > 0)
+    {
+        unsupported.push(format!("inventory stored bytes ({bytes})"));
+    }
     // SEAM-24 INV-BAK-09: a family outside the §3.7.4 table is unsupported, never restored (CT-BAK-46)
     for f in &m.families {
         if !u8::try_from(*f).is_ok_and(families::in_snapshot) {

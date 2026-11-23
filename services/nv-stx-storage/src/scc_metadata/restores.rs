@@ -1769,11 +1769,11 @@ pub(crate) fn start<O: RestoreOps>(
         tracing::error!("SCC restore start: the kernel drew no reservation ID");
         return refusal(err::ERR_INTERNAL, id);
     };
-    // The estimate is the verified manifest's `inventory.stored_bytes`. V4 (SEAM-24 ruling Q10, `check_plan`) refuses
-    // at create and validate every plan whose inventory lists a data record, and an accepted inventory's
-    // `stored_bytes` is the sum over its records (A13), so every restore that reaches a start has 0: the start reserves
-    // nothing and the verify true-up reserves the restored levels against the grant. T4-3f, which lifts that V4
-    // refusal, carries the manifest's figure here.
+    // The estimate is the verified manifest's `inventory.stored_bytes`, which this route cannot see. `check_plan`
+    // (nv-stx-backup, run at create and again at validate) refuses every plan whose inventory has stored bytes (the
+    // SEAM-21 INV-ADM-01 interim), so every restore that reaches a start has 0: the start reserves nothing and the
+    // verify true-up reserves the restored levels against the grant. T4-3f carries the manifest's figure here and
+    // lifts that refusal.
     let reserve = RestoreReserve {
         estimate: 0,
         reservation,

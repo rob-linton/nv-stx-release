@@ -633,9 +633,31 @@ fn ct_bak_28_t43b_deny_inventory_records_v4() {
         }),
         ..manifest(HOME)
     };
+    // (S4.18 T4-3e) and its stored bytes, refused by the V7 interim below
     assert_unsupported(
         &refused(plan(&repo_of(&op, &m, HOME), &a)),
-        &["inventory records (3)"],
+        &["inventory records (3)", "inventory stored bytes (4096)"],
+    );
+}
+
+/// DENY (S4.18 T4-3e, the SEAM-21 owner's D2 condition): the restore start reserves an estimate of 0 until T4-3f carries
+/// the manifest's `inventory.stored_bytes`, so a plan whose inventory has stored bytes is refused at planning (create
+/// and validate), never started with a 0 reservation; zero records with stored bytes included.
+#[test]
+fn t43e_deny_stored_bytes_while_the_start_reserves_zero() {
+    let op = key();
+    let a = anchor(&op);
+    let m = wire::Manifest {
+        inventory: Some(wire::Inventory {
+            records: 0,
+            stored_bytes: 4096,
+            ..Default::default()
+        }),
+        ..manifest(HOME)
+    };
+    assert_unsupported(
+        &refused(plan(&repo_of(&op, &m, HOME), &a)),
+        &["inventory stored bytes (4096)"],
     );
 }
 

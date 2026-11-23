@@ -11,7 +11,8 @@
 //!    decode (nv-stx2's conditions (1), (2)) and its body with the MD body codecs, and folded by
 //!    [`nv_stx_backup::restore_verify::VerifyFold`] (owner fields, §3.7.4 coverage, ruling Q10, key order, the record's
 //!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels).
-//! 4. **Pass.** The T4-3e hook ([`VerifyTrueUp`], here [`NoTrueUp`]) runs inside the transaction with the levels; the
+//! 4. **Pass.** The caller's T4-3e hook ([`VerifyTrueUp`]: the V7 [`crate::restore_quota::RestoreTrueUp`], or
+//!    [`NoTrueUp`] in tests) runs inside the transaction with the levels; the
 //!    record takes `restored_levels` and moves `Staged → Verified` by compare-and-set at the revision read, with the
 //!    caller's `bak.restore.verified` T1 row in partition 0.
 //! 5. **Refusal.** The record moves `Staged → Failed{code}` by compare-and-set with `discard_pending` (its rows are owed a
@@ -93,7 +94,8 @@ pub trait VerifyTrueUp: Sync {
     ) -> impl Future<Output = Result<(), MdError>> + Send;
 }
 
-/// No true-up (a test double's choice; storage verifies with [`crate::restore_quota::RestoreTrueUp`]).
+/// No true-up: a test double. The V7 true-up is [`crate::restore_quota::RestoreTrueUp`]; no storage path calls
+/// [`verify_stage`] yet (T4-3d wires it, with `RestoreTrueUp`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoTrueUp;
 

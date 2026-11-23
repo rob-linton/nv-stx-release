@@ -327,7 +327,9 @@ mod t43e_quota {
     //! true-up, staging failure). ALLOW: its own namespace's namespace-scope 0x60 reservation (get, insert,
     //! compare-and-set, delete, the bounded range read) and its dimension 0x0004 shard 0 0x61 counter (get,
     //! compare-and-set). DENY: another namespace's key, a bucket-scope key, another dimension or shard, a shard insert or
-    //! delete, a plain put, an unbounded or bucket-scope range read, and the same rows under BackupTicket.
+    //! delete, a plain put, an unbounded or bucket-scope range read, and the same rows under BackupTicket. Each case
+    //! runs under both scopes. The end-to-end ALLOW (the true-up under RestoreStage, the release under RestoreAdmin and
+    //! RestoreStage, each in its own namespace through this gate) is CP-019's `restore_quota_tests`.
     use super::*;
     use crate::authority::{QuotaReservationKey, QuotaScope, ScopedRange, UsageCounterShardKey};
     use crate::key::KeyRange;
@@ -428,6 +430,10 @@ mod t43e_quota {
                     "another namespace's 0x61",
                     shard_key(&s, foreign, 0x0004, 0),
                 ),
+                (
+                    "another namespace's 0x61 under its header",
+                    shard_key(&st_scope(3), foreign, 0x0004, 0),
+                ),
                 ("a bucket's 0x61", shard_key(&s, bucket(), 0x0004, 0)),
                 (
                     "another dimension",
@@ -442,6 +448,14 @@ mod t43e_quota {
                 scope_violation(
                     g.put(&k, &UsageCounterShard::default(), Some(Some(1))),
                     &format!("{p:?} {what} cas"),
+                );
+                scope_violation(
+                    g.put(&k, &UsageCounterShard::default(), Some(None)),
+                    &format!("{p:?} {what} create"),
+                );
+                scope_violation(
+                    g.delete::<UsageCounterShard>(&k),
+                    &format!("{p:?} {what} delete"),
                 );
             }
             // SEAM-03 INV-MD-02: DENY: a bucket-scope reservation of its own namespace

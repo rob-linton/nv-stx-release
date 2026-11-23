@@ -190,7 +190,8 @@ impl Shard {
             .allowance()
             .ok_or_else(|| malformed("a restore reserves on a namespace shard that is absent"))?;
         // SEAM-21 INV-ADM-03: the check and the debit are one step on the counters read for update: committed +
-        // reserved <= allowance
+        // reserved <= allowance, `reserved` being every holder's on the shard, never this restore's alone; the caller's
+        // transaction writes the shard, the reservation and (at verify) `Verified` together
         let (next, got) =
             escrow::reserve(self.c, 0, i128::from(amount), allowance).map_err(|e| {
                 if e == EscrowRefusal::Exceeded {
@@ -367,14 +368,19 @@ pub(crate) async fn release<T: GuardedTxn>(
 }
 
 /// The backstop (module docs): the namespace's kind-12 reservations whose anchor names a terminal or absent restore
-/// other than `restore` are released into `shard`. Answers how many.
+/// other than `restore` are released into `shard`, at most [`MAX_BACKSTOP`]. Answers how many.
+///
+/// Each release re-reads its restore record for update and its reservation for update at the revision the scan saw,
+/// in this (pessimistic) transaction: a restore that is live (or written concurrently) keeps its reservation, and a
+/// concurrent write of either row conflicts with this one instead of losing a reservation. `GuardedTxn::delete` has
+/// no expected revision, so the conditional delete is that lock plus the revision check.
 async fn backstop<T: GuardedTxn>(
     txn: &mut T,
     shard: &mut Shard,
     n: NamespaceId,
     restore: RestoreId,
 ) -> Result<usize, MdError> {
-    let mut leaked: Vec<(QuotaReservationKey, RestoreId)> = Vec::new();
+    let mut leaked: Vec<(QuotaReservationKey, RestoreId, u64)> = Vec::new();
     let mut after: Option<QuotaReservationKey> = None;
     'pages: for _ in 0..MAX_LOOKUP_PAGES {
         let range = ScopedRange::<QuotaReservation>::namespace_reservations(&n);
@@ -399,10 +405,14 @@ async fn backstop<T: GuardedTxn>(
                 .await?
                 .is_none_or(|r| r.record.state().is_terminal());
             if over {
-                leaked.push((*k, anchor));
                 if leaked.len() == MAX_BACKSTOP {
+                    tracing::warn!(
+                        cap = MAX_BACKSTOP,
+                        "cp-019: the start backstop hit its cap; the next start releases the rest"
+                    );
                     break 'pages;
                 }
+                leaked.push((*k, anchor, v.revision));
             }
         }
         if u32::try_from(page.len()).is_ok_and(|l| l < MAX_SCAN_READ) {
@@ -411,10 +421,24 @@ async fn backstop<T: GuardedTxn>(
         after = page.last().map(|(k, _)| *k);
     }
     let mut released = 0;
-    for (key, anchor) in leaked {
+    let mut bytes = 0u64;
+    for (key, anchor, seen) in leaked {
+        // the restore re-read for update: only one still terminal or absent loses its reservation
+        let live = txn
+            .get_for_update::<RestoreRecord>(&RestoreRecordKey { restore: anchor })
+            .await?
+            .is_some_and(|r| !r.record.state().is_terminal());
         let Some(v) = txn.get_for_update::<QuotaReservation>(&key).await? else {
             continue;
         };
+        if live || v.revision != seen {
+            tracing::warn!(
+                restore = %anchor.to_text(),
+                live,
+                "cp-019: the start backstop kept a restore reservation that moved since its scan"
+            );
+            continue;
+        }
         let amount = amount_of(&v.record, n, anchor)?;
         // SEAM-21 INV-ADM-09: a reservation whose restore is over (or gone) is released, never kept counted
         shard.give_back(amount)?;
@@ -425,6 +449,14 @@ async fn backstop<T: GuardedTxn>(
             "cp-019: the start backstop released a leaked restore reservation"
         );
         released += 1;
+        bytes = bytes.saturating_add(amount);
+    }
+    if released > 0 {
+        tracing::info!(
+            released,
+            bytes,
+            "cp-019: the start backstop released leaked restore reservations"
+        );
     }
     Ok(released)
 }
