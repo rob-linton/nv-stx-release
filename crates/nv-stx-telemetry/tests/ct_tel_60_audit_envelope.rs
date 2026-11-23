@@ -596,6 +596,12 @@ impl Flat {
                     f.s(&format!("{p}failpoint"), &x.failpoint);
                     f.b(&format!("{p}node_id"), &x.node_id);
                 }
+                Some(Details::ConEnrollmentKeyConflict(x)) => {
+                    let p = f.m("details.con_enrollment_key_conflict");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.b(&format!("{p}key_spki_sha256"), &x.key_spki_sha256);
+                    f.b(&format!("{p}source_key"), &x.source_key);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

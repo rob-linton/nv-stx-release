@@ -388,6 +388,7 @@ message AuditDetails {
     ConEnrollmentMismatch con_enrollment_mismatch = 720928;           // 0x000B0020, SEAM-23
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
     ConDevSessionFault con_dev_session_fault = 720930;                // 0x000B0022, SEAM-23 (S2.13)
+    ConEnrollmentKeyConflict con_enrollment_key_conflict = 720932;    // 0x000B0024, SEAM-23 (S5.16)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
@@ -1242,6 +1243,16 @@ message ConDevSessionFault {
   uint64 seq = 3;                               // >= 1, the fault's seq in the session
   string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
   bytes node_id = 5;                            // 16 B, the target card
+}
+
+// con.enrollment.key_conflict: a pre-authentication device-authorization create refused 429
+// CON_ENROLLMENT_BUDGET_EXHAUSTED because its (node_id, source key) already holds 3 pending requests under other keys
+// (§3.4.6; S5.16). At most one record per (node_id, source) per 10-minute window. A digest of the key, never the key.
+message ConEnrollmentKeyConflict {
+  bytes node_id = 1;                            // 16 B NodeId
+  bytes key_spki_sha256 = 2;                    // 32 B, SHA-256 of the refused request's SubjectPublicKeyInfo DER
+  bytes source_key = 3;                         // the create's source: [4, IPv4] (5 B) or [6, the IPv6 /64] (9 B);
+                                                // an IPv4-mapped IPv6 address is IPv4
 }
 
 // --- SEAM-06 members ---
