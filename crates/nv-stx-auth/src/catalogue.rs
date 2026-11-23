@@ -225,6 +225,33 @@ pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
 pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE: &str =
     "mgmt:tenants.users.s3_credentials.revoke";
 
+/// (S4.20 P3; SEAM-25 §3.17 and §3.25) The draft of one namespace's invoice for a closed billing period, `POST
+/// /v1/tenants/{tenant_id}/billing/invoices`: `mgmt:` + SEAM-17's generated `tenants.billing.invoices.create` (the route
+/// registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
+/// [`ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE`]: `system.billing-admin` is later; super administrator targets it
+/// today. Held by the built-in `system.super-admin` alone, through an Active System-scope binding; a tenant-home
+/// principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's closed implicit set
+/// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_INVOICES_CREATE: &str = "mgmt:tenants.billing.invoices.create";
+
+/// (S4.20 P3; SEAM-25 §3.17 and §3.25) The read of one invoice, `GET
+/// /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}`: `mgmt:` + SEAM-17's generated `tenants.billing.invoices.get`
+/// (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
+/// [`ACTION_TENANTS_BILLING_INVOICES_CREATE`]: `system.billing-admin` and the tenant's own billing reads are later;
+/// super administrator targets it today. Held by the built-in `system.super-admin` alone, through an Active System-scope
+/// binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's
+/// closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_INVOICES_GET: &str = "mgmt:tenants.billing.invoices.get";
+
+/// (S4.20 P3; SEAM-25 §3.17 and §3.25) The finalization of one draft invoice, `POST
+/// /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize`: `mgmt:` + SEAM-17's generated
+/// `tenants.billing.invoices.finalize` (the route registry's row; `tests/auz_catalogue.rs` checks the spelling against
+/// it). Scope System, system-only, as [`ACTION_TENANTS_BILLING_INVOICES_CREATE`]: `system.billing-admin` is later;
+/// super administrator targets it today. Held by the built-in `system.super-admin` alone, through an Active System-scope
+/// binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the system-home root's
+/// closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_BILLING_INVOICES_FINALIZE: &str = "mgmt:tenants.billing.invoices.finalize";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -473,6 +500,36 @@ pub static ACTIONS: &[ActionRow] = &[
     // credential
     ActionRow {
         id: ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P3, SEAM-25 §3.25) the S3 key create's fields: the path names the tenant, the body the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_INVOICES_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P3) the same fields: the path names the tenant and invoice, the query the namespace
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_INVOICES_GET,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.20 P3) the same fields; no reason is ruled
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -785,6 +842,10 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
             // (S3.6 slice 4) the revoke of one S3 key of a tenant user; the same grants are deferred (SEAM-14:3047)
             ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+            // (S4.20 P3, SEAM-25 §3.25) a namespace's invoice draft, read and finalize; system.billing-admin is later
+            ACTION_TENANTS_BILLING_INVOICES_CREATE,
+            ACTION_TENANTS_BILLING_INVOICES_GET,
+            ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

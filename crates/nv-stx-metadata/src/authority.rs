@@ -3612,6 +3612,47 @@ impl MetadataScope {
         Ok(s)
     }
 
+    /// (S4.20 P3) A `ProviderOwnedRecords` scope ([`Self::for_provider_owned_records`]) for a provider's ROUTE commit,
+    /// naming `actor`, the dispatch's verified principal (field 4, checked by the minting storage against the dispatch
+    /// chain): it may then also read and insert `actor`'s own namespace Idempotency `0x0B` rows and append one T1
+    /// `audit.required` event on outbox partition 0 in the same transaction (the route's idempotency record and audit
+    /// row, SEAM-17 §3.6 "Storage"; [`crate::scope_gate`]). A tick scope names no actor and writes none of them.
+    ///
+    /// # Errors
+    /// As [`Self::for_provider_owned_records`].
+    // SEAM-03 INV-MD-02: the actor is the dispatch's verified principal, never a body field
+    pub fn for_provider_owned_route_records(
+        grant: ProviderOwnedRecordsGrant,
+        commit: CommitId,
+        consumer: &str,
+        families: &[u8],
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        let mut s = Self::for_provider_owned_records(grant, commit, consumer, families)?;
+        s.profile_actor = Some(actor);
+        Ok(s)
+    }
+
+    /// (S4.20 P3) [`Self::for_provider_owned_route_records`] over a test scope no kernel minted
+    /// ([`Self::for_test_provider_owned_records`]). `test-doubles` only.
+    ///
+    /// # Errors
+    /// As [`Self::for_test_provider_owned_records`].
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_provider_owned_route_records(
+        ns: NamespaceScope,
+        commit: CommitId,
+        consumer: &str,
+        families: &[u8],
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Result<Self, MdError> {
+        let mut s =
+            Self::for_test_provider_owned_records(ns, commit, consumer, families, deadline)?;
+        s.profile_actor = Some(actor);
+        Ok(s)
+    }
+
     /// (S4.20 P1b-3a; SEAM-03 owner nv-stx5's C1-C6) The `ProviderOwnedRead` scope (purpose 50) of a kernel-minted
     /// [`ProviderOwnedReadGrant`] (consumed: one grant, one dispatch): the grant's tenant, namespace, epoch and policy
     /// generation, no principal (the actor is the grant's minting instance), the grant's deadline. `families` is the

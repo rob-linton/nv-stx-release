@@ -26,6 +26,7 @@ fn draft() -> Invoice {
         tenant_id: TENANT.to_vec(),
         invoice_id: IX.to_vec(),
         state: invoice_state::DRAFT,
+        ..Invoice::default()
     }
 }
 
@@ -196,6 +197,130 @@ fn a_counter_breaking_the_rules_is_refused() {
             decode_billing_system(&v.encode_to_vec())
                 .unwrap_err()
                 .code(),
+            "MD_VALUE_MALFORMED"
+        );
+    }
+}
+
+/// (S4.20 P3) A finalized invoice carrying the model's fields: lines, pins, watermark, labels, FinalizationRecord.
+fn finalized() -> Invoice {
+    use nv_stx_billing::records::{
+        InvoiceFinalization, InvoiceGapRef, InvoiceIntervalRef, InvoiceLineRecord,
+        InvoiceNamespaceWatermark, InvoiceRateVersion, InvoiceSourceRef, invoice_source,
+    };
+    Invoice {
+        state: invoice_state::FINALIZED,
+        revision: 2,
+        account_id: vec![0xBA; 16],
+        period_start_ms: 1_790_812_800_000,
+        period_end_ms: 1_790_816_400_000,
+        currency: "USD".into(),
+        engine: "rating-v1".into(),
+        rate_versions: vec![InvoiceRateVersion {
+            id: vec![0x71; 16],
+            state: 2,
+            digest: vec![0xD1; 32],
+        }],
+        lines: vec![InvoiceLineRecord {
+            kind: 1,
+            meter_id: "s3.requests.read".into(),
+            meter_version: 1,
+            segment_start_ms: Some(1_790_812_800_000),
+            segment_end_ms: Some(1_790_816_400_000),
+            tier_index: Some(0),
+            quantity_base_units: Some("1000000".into()),
+            unit_price_value: Some("4".into()),
+            unit_price_scale: Some(4),
+            amount_minor: "40".into(),
+            refs: vec![InvoiceSourceRef {
+                kind: invoice_source::RATE_VERSION,
+                id: vec![0x71; 16],
+                fee: String::new(),
+            }],
+        }],
+        subtotal_minor: "40".into(),
+        adjustments_total_minor: "0".into(),
+        total_minor: "40".into(),
+        draft_inputs_digest: vec![0xAB; 32],
+        watermark_period_end_ms: 1_790_816_400_000,
+        watermark: vec![InvoiceNamespaceWatermark {
+            namespace_id: vec![0x5A; 16],
+            intervals: vec![InvoiceIntervalRef {
+                namespace_id: vec![0x5A; 16],
+                start_ms: 1_790_812_800_000,
+                end_ms: 1_790_816_400_000,
+                state: 3,
+                time_quality: 3,
+                development_clock: true,
+                development_interval: false,
+                status_digest: vec![0x01; 32],
+            }],
+            intervals_digest: vec![0x02; 32],
+            gaps: vec![InvoiceGapRef {
+                gap_id: vec![0x9B; 16],
+                namespace_id: vec![0x5A; 16],
+                covered_by: vec![0x96; 16],
+            }],
+        }],
+        development_clock: true,
+        development_interval: false,
+        finalization: Some(InvoiceFinalization {
+            prefix: "INV".into(),
+            seq: 1,
+            number: "INV-2026-000001".into(),
+            finalized_at_ms: 1_790_820_000_000,
+            time_quality: 3,
+            inputs_digest: vec![0xAB; 32],
+            idempotency_key: "0011223344556677".into(),
+            actor: vec![0x9A; 16],
+            operation: vec![0x0B; 16],
+        }),
+        namespace_id: vec![0x5A; 16],
+        ..draft()
+    }
+}
+
+/// (S4.20 P3) The model fields round-trip, and a decoded body re-encodes to the very bytes stored.
+#[test]
+fn s420p3_a_finalized_invoice_round_trips_byte_identically() {
+    let v = finalized();
+    let b = encode_invoice(&v).unwrap();
+    let back = decode_invoice(&b).unwrap();
+    assert_eq!(back, v);
+    assert_eq!(encode_invoice(&back).unwrap(), b);
+    assert_eq!(back.namespace().unwrap(), Some([0x5A; 16]));
+    // a v1 body from before the fields still decodes, naming no namespace
+    assert_eq!(
+        decode_invoice(&encode_invoice(&draft()).unwrap())
+            .unwrap()
+            .namespace()
+            .unwrap(),
+        None
+    );
+}
+
+/// (S4.20 P3) DENY: a FinalizationRecord on a draft, more than 256 lines, a short namespace; ALLOW: 256 lines.
+#[test]
+fn s420p3_an_invoice_over_its_bounds_is_refused() {
+    let mut many = finalized();
+    many.lines = vec![many.lines[0].clone(); nv_stx_billing::records::MAX_INVOICE_LINES];
+    assert!(encode_invoice(&many).is_ok());
+    many.lines.push(many.lines[0].clone());
+    let bad = [
+        Invoice {
+            state: invoice_state::DRAFT,
+            ..finalized()
+        },
+        many,
+        Invoice {
+            namespace_id: vec![0x5A; 15],
+            ..finalized()
+        },
+    ];
+    for v in bad {
+        assert_eq!(encode_invoice(&v).unwrap_err().code(), "MD_VALUE_MALFORMED");
+        assert_eq!(
+            decode_invoice(&v.encode_to_vec()).unwrap_err().code(),
             "MD_VALUE_MALFORMED"
         );
     }

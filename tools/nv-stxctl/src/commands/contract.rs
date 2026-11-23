@@ -174,6 +174,32 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
     ),
+    // S4.20 P3: a namespace's invoice draft, read and finalize (SEAM-25 §3.25), cluster authority only, reachable
+    // through `api call --authority cluster` until a later slice adds the `billing` verbs
+    allow(
+        Registry,
+        "tenants.billing.invoices.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.invoices.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.invoices.finalize",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "namespaces.imports.create",

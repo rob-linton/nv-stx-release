@@ -140,6 +140,7 @@ impl Store {
                 return serde_json::to_vec(&RecordsReadAnswer {
                     rows: Vec::new(),
                     next: None,
+                    read_time: None,
                 })
                 .unwrap();
             }
@@ -166,7 +167,12 @@ impl Store {
                     })
                 })
                 .collect();
-            return serde_json::to_vec(&RecordsReadAnswer { rows, next: None }).unwrap();
+            return serde_json::to_vec(&RecordsReadAnswer {
+                rows,
+                next: None,
+                read_time: None,
+            })
+            .unwrap();
         }
         assert!(b.keys.is_none());
         let prefix = whole(&b.prefix.unwrap());
@@ -188,7 +194,12 @@ impl Store {
             })
             .collect();
         let next = (all.len() > limit).then(|| rows.last().unwrap().key.clone());
-        serde_json::to_vec(&RecordsReadAnswer { rows, next }).unwrap()
+        serde_json::to_vec(&RecordsReadAnswer {
+            rows,
+            next,
+            read_time: None,
+        })
+        .unwrap()
     }
 
     fn reads(&self) -> usize {
