@@ -33,12 +33,30 @@
 //!   finalized).
 //! - **Answer.** `BillingInvoiceView` (components.v1.json) built from the stored record, so the create, the finalize
 //!   and the get answer the same bytes for the same revision; the ETag is the invoice revision.
+//!
+//! (S4.20 P4b1) Pages, discard and the folded ETag:
+//!
+//! - **Stored form.** A draft may rate to up to 4,096 lines (the model's `MAX_LINES`) over up to [`MAX_INTERVALS`]
+//!   intervals. Its `0x1C` row holds the first 256 lines, `line_count`, the totals and digests, and each namespace's
+//!   watermark without its intervals ([`super::invoice_record::stored_form`]); a draft whose finalization would need
+//!   more than [`records::MAX_INPUT_PAGES`] pages is refused at create (`ERR_LIMIT_EXCEEDED`, nothing written).
+//! - **Finalize** re-reads the inputs and, when their digest is the draft's, rates them again (rating is pure: the
+//!   stored form of the result must be the stored draft, or the row is broken), which gives every line and interval
+//!   back; the same commit then inserts the InvoiceInputPage `0x1D` pages (`tenant ‖ 0x1D ‖ invoice_id ‖ page:u32`,
+//!   from 0, each at most 60 KiB): the lines past 256, one roll-up per (meter, interval, state) and the interval row
+//!   digests, and sets `FinalizationRecord.input_pages`. A discarded invoice is `ERR_FAILED_PREREQUISITE`.
+//! - **Get** takes the optional query word `page` (field 7): 0 (or none) answers the inline lines, `n` in
+//!   `1..=input_pages` of a finalized invoice the lines of page `n - 1` with `first_line`; any other is
+//!   `MGT_FIELD_INVALID`. A finalized invoice's ETag folds in its documents' count (`revision + n × 2^32`), so it moves
+//!   with `amount_due` and `payment_status`; a draft's stays its revision (a finalize's `If-Match`).
+//! - **Discard** (200): body `{}`, `If-Match` and `Idempotency-Key` required; Draft to Discarded only (one
+//!   compare-and-set, audited `bil.invoice.discarded`); Finalized is `BIL_INVOICE_FINALIZED`; a same-key repeat replays.
 
 use nv_stx_billing::family::LEDGER_INTERVAL_MS;
 use nv_stx_billing::meter::{self, MeterOrdinal};
 use nv_stx_billing::records::{
     self, BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem,
-    INVOICE_SCHEMA_ID, IntervalStatus,
+    INVOICE_INPUT_PAGE_SCHEMA_ID, INVOICE_SCHEMA_ID, IntervalStatus, MAX_INPUT_PAGES,
 };
 use nv_stx_billing::{Currency, Quantity, RatingEngineVersion, RoundingMode, UnitPrice};
 use nv_stx_errors::{ErrorCode, auz, err, mgt};
@@ -58,7 +76,9 @@ use nv_stx_types::id::{
 use serde::{Deserialize, Serialize};
 
 use super::closer::overlaps;
-use super::invoice_record::{from_record, interval_state, to_record};
+use super::invoice_record::{
+    from_record, interval_state, page_lines, pages_of, stored_form, to_record,
+};
 use super::model;
 use super::model::invoice::{
     DraftInputs, FinalizeRequest, GapRef, IntervalRef, Invoice, InvoiceError, InvoicePrefix,
@@ -66,7 +86,7 @@ use super::model::invoice::{
 };
 use super::model::pricing::{PriceComponent, Pricing, RatePlanVersion, RateVersionState};
 use super::model::rating::interface::{
-    BillingPeriod, IntervalState, LineKind, PlanSegment, RatingInputs, UsageRollup,
+    BillingPeriod, IntervalState, InvoiceLine, LineKind, PlanSegment, RatingInputs, UsageRollup,
 };
 use crate::limits;
 use crate::security_profile::{Forwarded, MetadataForward};
@@ -77,24 +97,34 @@ pub const CREATE_OPERATION: &str = "tenants.billing.invoices.create";
 pub const GET_OPERATION: &str = "tenants.billing.invoices.get";
 /// `POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize`.
 pub const FINALIZE_OPERATION: &str = "tenants.billing.invoices.finalize";
+/// (S4.20 P4b1) `POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard`.
+pub const DISCARD_OPERATION: &str = "tenants.billing.invoices.discard";
 /// The get's and finalize's path parameter (the agent's `PARAM_INVOICE_ID`).
 pub const PARAM_INVOICE_ID: &str = "invoice_id";
+/// (S4.20 P4b1) The get's optional query word (field 7, the agent's `QUERY_PAGE`): 0 the inline lines, `n` the lines
+/// of input page `n - 1`.
+pub const QUERY_PAGE: &str = "page";
 /// The tenant's invoice number prefix: numbers are `INV-<yyyy>-<seq:06>`, gap-free per tenant.
 pub const NUMBER_PREFIX: &str = "INV";
-/// Most ledger intervals one invoice period spans.
-pub const MAX_INTERVALS: i64 = 24;
+/// Most ledger intervals one invoice period spans: (S4.20 P4b1) a 31-day month of 1 h intervals. Its interval row
+/// digests are paged ([`records::MAX_INPUT_PAGES`] pages keep the finalize commit under 1 MiB).
+pub const MAX_INTERVALS: i64 = 744;
 /// Most finalize attempts on `MD_CONFLICT` (a concurrent finalize moved the counter or the invoice).
 pub const MAX_FINALIZE_ATTEMPTS: usize = 3;
-/// Most IntervalUsage reads one draft or finalize makes.
-const MAX_USAGE_READS: usize = 64;
+/// Most IntervalUsage reads one draft or finalize makes: (S4.20 P4b1) at least one per closed interval and priced
+/// meter of the longest period.
+const MAX_USAGE_READS: usize = 2048;
 /// Most GapRecord reads.
 const MAX_GAP_READS: usize = 4;
 /// Most rows one read asks for.
 const READ_LIMIT: u32 = 256;
+/// Most keys one point read names (storage's `MAX_RECORDS_READ`, as [`READ_LIMIT`]).
+const READ_CHUNK: usize = 256;
 const FAMILY_USAGE: u8 = 0x16;
 const FAMILY_STATUS: u8 = 0x17;
 const FAMILY_GAP: u8 = 0x1A;
 const FAMILY_INVOICE: u8 = 0x1C;
+const FAMILY_PAGE: u8 = 0x1D;
 pub(super) const FAMILY_SYSTEM: u8 = 0x1F;
 
 /// Whether `operation` is one of the invoice routes.
@@ -102,7 +132,7 @@ pub(super) const FAMILY_SYSTEM: u8 = 0x1F;
 pub fn serves(operation: &str) -> bool {
     matches!(
         operation,
-        CREATE_OPERATION | GET_OPERATION | FINALIZE_OPERATION
+        CREATE_OPERATION | GET_OPERATION | FINALIZE_OPERATION | DISCARD_OPERATION
     )
 }
 
@@ -123,6 +153,10 @@ const BUILTIN_PRICE: &str = "0.0004";
 /// # Errors
 /// `ERR_INTERNAL` when the catalogue or the currency table lacks what it names (a build defect).
 fn builtin_rate_version() -> Result<RatePlanVersion, ErrorCode> {
+    #[cfg(test)]
+    if let Some(v) = tests::RATE_VERSION.with(|v| v.borrow().clone()) {
+        return Ok(v);
+    }
     let internal = |_| err::ERR_INTERNAL;
     let usd = Currency::lookup("USD").map_err(internal)?;
     let row = meter::by_id(BUILTIN_METER).ok_or(err::ERR_INTERNAL)?;
@@ -212,6 +246,13 @@ struct View {
     engine: String,
     rate_versions: Vec<RateVersionView>,
     lines: Vec<LineView>,
+    /// (S4.20 P4b1) Every line, inline and paged.
+    line_count: String,
+    /// (S4.20 P4b1) A page past 0 only: the page and the index of its first line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_line: Option<String>,
     subtotal: String,
     adjustments_total: String,
     total: String,
@@ -266,9 +307,33 @@ struct FinalizationView {
     finalized_at_ms: String,
     time_quality: &'static str,
     inputs_digest: String,
+    /// (S4.20 P4b1) The pages the finalization wrote (none in a body from before them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_pages: Option<String>,
 }
 
-/// The view of `inv`, stored in `namespace`.
+fn line_view(l: &InvoiceLine) -> LineView {
+    LineView {
+        kind: match l.kind {
+            LineKind::Usage => "usage",
+            LineKind::Recurring => "recurring",
+            LineKind::Correction => "correction",
+            LineKind::Adjustment => "adjustment",
+            LineKind::Estimate => "estimate",
+            LineKind::TrueUp => "true_up",
+        },
+        meter: l.meter.as_ref().map(|(m, _)| m.as_str().to_owned()),
+        meter_version: l.meter.as_ref().map(|(_, v)| *v),
+        segment_start_ms: l.segment.map(|s| s.0.to_string()),
+        segment_end_ms: l.segment.map(|s| s.1.to_string()),
+        tier_index: l.tier_index,
+        quantity_base_units: l.quantity_base_units.map(|q| q.to_string()),
+        unit_price: l.unit_price.map(|p| p.amount()),
+        amount: l.amount.amount(),
+    }
+}
+
+/// The view of `inv`, stored in `namespace`: (S4.20 P4b1) its inline lines (page 0).
 fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
     let text = |r: Result<String, nv_stx_types::DomainError>| {
         r.map_err(|_| broken("an ID of the invoice"))
@@ -304,25 +369,12 @@ fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
         lines: inv
             .lines
             .iter()
-            .map(|l| LineView {
-                kind: match l.kind {
-                    LineKind::Usage => "usage",
-                    LineKind::Recurring => "recurring",
-                    LineKind::Correction => "correction",
-                    LineKind::Adjustment => "adjustment",
-                    LineKind::Estimate => "estimate",
-                    LineKind::TrueUp => "true_up",
-                },
-                meter: l.meter.as_ref().map(|(m, _)| m.as_str().to_owned()),
-                meter_version: l.meter.as_ref().map(|(_, v)| *v),
-                segment_start_ms: l.segment.map(|s| s.0.to_string()),
-                segment_end_ms: l.segment.map(|s| s.1.to_string()),
-                tier_index: l.tier_index,
-                quantity_base_units: l.quantity_base_units.map(|q| q.to_string()),
-                unit_price: l.unit_price.map(|p| p.amount()),
-                amount: l.amount.amount(),
-            })
+            .take(model::invoice::MAX_INLINE_LINES)
+            .map(line_view)
             .collect(),
+        line_count: inv.line_count.to_string(),
+        page: None,
+        first_line: None,
         subtotal: inv.subtotal.amount(),
         adjustments_total: inv.adjustments_total.amount(),
         total: inv.total.amount(),
@@ -341,6 +393,7 @@ fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
                 TimeQuality::TestClock => "test_clock",
             },
             inputs_digest: hex(&f.inputs_digest),
+            input_pages: (f.input_pages > 0).then(|| f.input_pages.to_string()),
         }),
         amount_due: None,
         payment_status: None,
@@ -575,10 +628,14 @@ impl Run<'_> {
                 })?;
             suffixes.push(hex(whole.get(header..).unwrap_or_default()));
         }
-        let a = self.read_keys(FAMILY_STATUS, suffixes.clone())?;
+        // (S4.20 P4b1) a point read takes at most READ_LIMIT keys (storage's MAX_RECORDS_READ): one read per chunk
+        let mut rows = Vec::with_capacity(suffixes.len());
+        for chunk in suffixes.chunks(READ_CHUNK) {
+            rows.extend(self.read_keys(FAMILY_STATUS, chunk.to_vec())?.rows);
+        }
         let mut out = Vec::with_capacity(starts.len());
         for (s, suffix) in starts.iter().zip(&suffixes) {
-            let row = a.rows.iter().find(|r| &r.key == suffix && !r.absent);
+            let row = rows.iter().find(|r| &r.key == suffix && !r.absent);
             let found = match row {
                 None => None,
                 Some(row) => {
@@ -782,17 +839,86 @@ impl Run<'_> {
         })
     }
 
-    /// The `0x1C` write of `invoice` as `kind` at `expected`.
+    /// The `0x1C` write of `invoice` as `kind` at `expected`: (S4.20 P4b1) its [`stored_form`].
     fn invoice_write(
         &self,
         invoice: &Invoice,
         kind: WriteKind,
         expected: Option<u64>,
     ) -> Result<RecordWrite, Stop> {
-        let body = records::encode_invoice(&to_record(invoice, &self.namespace))
-            .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let body = records::encode_invoice(&to_record(&stored_form(invoice), &self.namespace))
+            .map_err(|e| {
+                tracing::error!(
+                    reason = e.0,
+                    "cp-023: invoice route: an invoice its own check refuses"
+                );
+                Stop::Code(err::ERR_INTERNAL)
+            })?;
         let (_, key) = self.invoice_key(invoice.id.as_bytes())?;
         write(&key, INVOICE_SCHEMA_ID, &body, kind, expected)
+    }
+
+    /// (S4.20 P4b1) The `0x1D` key of `invoice`'s page `page`.
+    fn page_key(&self, invoice: &[u8; 16], page: u32) -> Result<(usize, Vec<u8>), Stop> {
+        self.key(AdminScope::Tenant(self.tenant), FAMILY_PAGE, |k| {
+            k.id(invoice)
+                .map_err(|_| Stop::Code(err::ERR_INTERNAL))?
+                .u32(page);
+            Ok(())
+        })
+    }
+
+    /// (S4.20 P4b1) The `0x1D` inserts of `pages` (insert-only, in the finalization's own commit).
+    fn page_writes(&self, pages: &[records::InvoiceInputPage]) -> Result<Vec<RecordWrite>, Stop> {
+        pages
+            .iter()
+            .map(|p| {
+                let body = records::encode_invoice_input_page(p).map_err(|e| {
+                    tracing::error!(
+                        reason = e.0,
+                        page = p.page,
+                        "cp-023: invoice route: an input page its own check refuses"
+                    );
+                    Stop::Code(err::ERR_INTERNAL)
+                })?;
+                let id = <[u8; 16]>::try_from(p.invoice_id.as_slice())
+                    .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+                let (_, key) = self.page_key(&id, p.page)?;
+                write(
+                    &key,
+                    INVOICE_INPUT_PAGE_SCHEMA_ID,
+                    &body,
+                    WriteKind::Insert,
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    /// (S4.20 P4b1) Page `page` of the finalized invoice `invoice`, read by key; a page absent or naming another key
+    /// fails the read (the finalization wrote `0..input_pages`).
+    fn page(&self, invoice: &[u8; 16], page: u32) -> Result<records::InvoiceInputPage, Stop> {
+        let (header, whole) = self.page_key(invoice, page)?;
+        let a = self.read_keys(
+            FAMILY_PAGE,
+            vec![hex(whole.get(header..).unwrap_or_default())],
+        )?;
+        let row = a
+            .rows
+            .into_iter()
+            .find(|r| !r.absent)
+            .ok_or_else(|| broken("a finalized invoice's input page absent"))?;
+        let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+        let p = records::decode_invoice_input_page(&body)
+            .map_err(|_| broken("an InvoiceInputPage body"))?;
+        // SEAM-03 INV-MD-05: ownership in key and value: the key's invoice and page, this tenant
+        if p.invoice_id.as_slice() != invoice.as_slice()
+            || p.page != page
+            || p.tenant_id.as_slice() != self.tenant.as_slice()
+        {
+            return Err(broken("an InvoiceInputPage of another key"));
+        }
+        Ok(p)
     }
 
     /// The counter's write after `counter`: an insert before the first number, else a compare-and-set at `revision`.
@@ -949,6 +1075,7 @@ fn answer(
         CREATE_OPERATION => create(&run),
         GET_OPERATION => get(&run),
         FINALIZE_OPERATION => finalize(&run),
+        DISCARD_OPERATION => discard(&run),
         _ => Err(Stop::Code(err::ERR_FEATURE_PLANNED)),
     }
 }
@@ -1032,6 +1159,18 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     };
     let inputs = run.draft_inputs(lent, period)?;
     let invoice = model::invoice::draft(&tenant, &inputs).map_err(model_stop)?;
+    // (S4.20 P4b1) a draft whose finalization would need more pages than one commit holds is refused now, nothing
+    // written: the finalize writes exactly these pages from the same inputs
+    let pages = pages_of(&invoice, &inputs.rating.usage, &run.tenant).map_err(broken)?;
+    if u32::try_from(pages.len()).map_or(true, |n| n > MAX_INPUT_PAGES) {
+        tracing::warn!(
+            provider = "cp-023",
+            pages = pages.len(),
+            lines = invoice.line_count,
+            "invoice route: the draft's input pages exceed one finalize commit; refused, nothing written"
+        );
+        return Err(Stop::Code(err::ERR_LIMIT_EXCEEDED));
+    }
     let a = run.commit(vec![run.invoice_write(
         &invoice,
         WriteKind::Insert,
@@ -1045,7 +1184,7 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
             .0
             .ok_or_else(|| broken("a replayed invoice not found"))?,
         None => Stored {
-            invoice,
+            invoice: stored_form(&invoice),
             revision: 1,
         },
     };
@@ -1058,23 +1197,84 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     answered(&stored, &run.namespace, 201, audit_ref)
 }
 
+/// (S4.20 P4b1) The get's `page` query word (field 7): absent is 0; any other word, a repeat, or a value that is not a
+/// canonical decimal below 100 is `MGT_FIELD_INVALID` (the agent checked the same).
+fn page_param(request: &DispatchRequest) -> Result<u32, Stop> {
+    let invalid = || Stop::Code(mgt::MGT_FIELD_INVALID);
+    match request.query.as_slice() {
+        [] => Ok(0),
+        [q] if q.name == QUERY_PAGE => {
+            let v = &q.value;
+            let canonical = (1..=2).contains(&v.len())
+                && v.bytes().all(|c| c.is_ascii_digit())
+                && (v == "0" || !v.starts_with('0'));
+            if canonical {
+                v.parse().map_err(|_| invalid())
+            } else {
+                Err(invalid())
+            }
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// (S4.20 P4b1) A finalized invoice's ETag: its revision folded with the count of its documents (credit notes and
+/// payment records, the bounded scan), `revision + documents × 2^32`, so the ETag moves whenever `amount_due` or
+/// `payment_status` can (a document is insert-only, so the count only grows). The agent renders it `"r<n>"`; a draft's
+/// ETag stays its revision, which is what a finalize's `If-Match` names.
+///
+/// # Errors
+/// A revision at or past 2^32 (no invoice reaches it: +1 per draft action) fails the read rather than fold ambiguously.
+fn folded_etag(revision: u64, documents: usize) -> Result<u64, Stop> {
+    let n = u64::try_from(documents).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+    if revision >= 1 << 32 {
+        return Err(broken("an invoice revision past the ETag fold"));
+    }
+    n.checked_mul(1 << 32)
+        .and_then(|d| d.checked_add(revision))
+        .ok_or_else(|| broken("an ETag fold overflow"))
+}
+
 fn get(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let id = invoice_param(run.request)?;
+    let page = page_param(run.request)?;
     let (stored, _) = run.invoice(&id)?;
     let stored = stored.ok_or(Stop::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-    if stored.invoice.state != InvoiceState::Finalized {
-        return answered(&stored, &run.namespace, 200, Vec::new());
+    let finalized = stored.invoice.state == InvoiceState::Finalized;
+    // (S4.20 P4b1) page n >= 1 is input page n - 1 of a finalized invoice; past its pages (or on a draft) the field
+    let input_pages = stored
+        .invoice
+        .finalization
+        .as_ref()
+        .map_or(0, |f| f.input_pages);
+    if page > 0 && (!finalized || page > input_pages) {
+        return Err(Stop::Code(mgt::MGT_FIELD_INVALID));
+    }
+    let mut v = view(&stored.invoice, &run.namespace)?;
+    if page > 0 {
+        let p = run.page(&id, page - 1)?;
+        let lines = page_lines(&p, stored.invoice.currency).map_err(broken)?;
+        v.lines = lines.iter().map(line_view).collect();
+        v.page = Some(page.to_string());
+        v.first_line = Some(p.first_line.to_string());
+    }
+    if !finalized {
+        return Ok(DispatchResponse {
+            status: 200,
+            body: serde_json::to_vec(&v).map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
+            etag_revision: Some(stored.invoice.revision),
+            audit_ref: Vec::new(),
+        });
     }
     // SEAM-25 INV-BIL-14: (S4.20 P4a) a finalized invoice's amount due and payment status, derived on this read from
     // its credit notes and payment records (the bounded scan), never stored; a draft shows neither
-    let (due, status) = super::document_route::settlement_of(run, &stored.invoice)?;
-    let mut v = view(&stored.invoice, &run.namespace)?;
+    let (due, status, documents) = super::document_route::settlement_of(run, &stored.invoice)?;
     v.amount_due = Some(due);
     v.payment_status = Some(status);
     Ok(DispatchResponse {
         status: 200,
         body: serde_json::to_vec(&v).map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
-        etag_revision: Some(stored.invoice.revision),
+        etag_revision: Some(folded_etag(stored.invoice.revision, documents)?),
         audit_ref: Vec::new(),
     })
 }
@@ -1113,9 +1313,14 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         if stored.invoice.state == InvoiceState::Finalized {
             return finalized_again(run, &stored, &key);
         }
+        // (S4.20 P4b1) a discarded invoice is never finalizable, before anything else is read
+        if stored.invoice.state != InvoiceState::Draft {
+            return Err(model_stop(InvoiceError::NotDraft(stored.invoice.state)));
+        }
         let (counter, counter_revision) = run.counter()?;
         let inputs = run.draft_inputs(stored.invoice.id, stored.invoice.period)?;
         let digest = model::invoice::inputs_digest(&inputs);
+        let candidate = whole_draft(&tenant, &stored.invoice, &inputs, &digest)?;
         let (now_ms, time_quality, development) = time_of(read_time.as_ref());
         let req = FinalizeRequest {
             idempotency_key: key.clone(),
@@ -1130,14 +1335,25 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
                 Mode::Production
             },
         };
-        let fin = model::invoice::finalize(&tenant, &stored.invoice, &counter, &req, &digest)
+        let mut fin = model::invoice::finalize(&tenant, &candidate, &counter, &req, &digest)
             .map_err(model_stop)?;
         // SEAM-25 OD-BIL-10: the counter the number was taken from is the one compare-and-set below
         let next = fin.commit(&counter).map_err(model_stop)?;
-        let writes = vec![
+        // SEAM-25 INV-BIL-08: (S4.20 P4b1) the immutable calculation inputs as insert-only pages in this commit: the
+        // lines past the inline ones, the per-meter roll-ups and the interval row digests
+        let pages = pages_of(&fin.invoice, &inputs.rating.usage, &run.tenant).map_err(broken)?;
+        let n_pages = u32::try_from(pages.len())
+            .ok()
+            .filter(|n| *n <= MAX_INPUT_PAGES)
+            .ok_or(Stop::Code(err::ERR_LIMIT_EXCEEDED))?;
+        if let Some(f) = fin.invoice.finalization.as_mut() {
+            f.input_pages = n_pages;
+        }
+        let mut writes = vec![
             run.invoice_write(&fin.invoice, WriteKind::Replace, Some(stored.revision))?,
             run.counter_write(&next, counter_revision)?,
         ];
+        writes.extend(run.page_writes(&pages)?);
         match run.commit(writes) {
             Ok(a) => {
                 let audit_ref = audit_bytes(&a)?;
@@ -1148,12 +1364,13 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
                         .ok_or_else(|| broken("a replayed invoice not found"))?,
                     None => Stored {
                         revision: stored.revision.saturating_add(1),
-                        invoice: fin.invoice,
+                        invoice: stored_form(&fin.invoice),
                     },
                 };
                 tracing::info!(
                     provider = "cp-023",
                     attempt,
+                    pages = n_pages,
                     number = out.invoice.number().unwrap_or(""),
                     "invoice route: finalized"
                 );
@@ -1172,6 +1389,117 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         }
     }
     Err(last.map_or(Stop::Code(md_conflict()), Stop::Answer))
+}
+
+/// (S4.20 P4b1) The draft `stored` as finalize checks it, from the inputs read now (`digest` their digest): its
+/// watermark's intervals are the ones read now (the stored row keeps none; the model re-checks precondition 3 on them).
+/// When the inputs are the draft's, the draft is rated again from them, which gives every line (the row holds the
+/// inline ones): rating is pure, so its stored form must be the stored draft's, or the row is broken. When they moved,
+/// the stored draft is answered as it is and the model refuses it (precondition 7, after 2-6).
+fn whole_draft(
+    tenant: &TenantId,
+    stored: &Invoice,
+    inputs: &DraftInputs,
+    digest: &[u8; 32],
+) -> Result<Invoice, Stop> {
+    let mut out = stored.clone();
+    for n in &mut out.watermark.namespaces {
+        let mut iv: Vec<IntervalRef> = inputs
+            .intervals
+            .iter()
+            .filter(|i| i.namespace == n.namespace)
+            .copied()
+            .collect();
+        iv.sort_by_key(|i| i.start_ms);
+        n.intervals = iv;
+    }
+    if *digest != stored.draft_inputs_digest {
+        return Ok(out);
+    }
+    let mut rerated = model::invoice::draft(tenant, inputs).map_err(model_stop)?;
+    rerated.revision = stored.revision;
+    if stored_form(&rerated) != stored_form(stored) {
+        tracing::error!(
+            provider = "cp-023",
+            stored_lines = stored.line_count,
+            rated_lines = rerated.line_count,
+            "cp-023: invoice route: a draft its own inputs do not rate to; refused"
+        );
+        return Err(broken("a draft its own inputs do not rate to"));
+    }
+    Ok(rerated)
+}
+
+/// The discard body: exactly `{}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscardBody {}
+
+/// (S4.20 P4b1) `POST …/invoices/{invoice_id}/discard` (200): a draft, at its `If-Match` revision, becomes Discarded
+/// (§3.17, drafts only), compare-and-set in one commit storage audits (`bil.invoice.discarded`). A finalized invoice is
+/// `BIL_INVOICE_FINALIZED`; a discarded one is a replay under its own key (storage's stored outcome, answered with the
+/// original `AuditRef`), else `ERR_FAILED_PREREQUISITE`. A discarded invoice is never finalized, credited or paid.
+fn discard(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    let request = run.request;
+    let _: DiscardBody = serde_json::from_slice(&request.body)
+        .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let id = invoice_param(request)?;
+    let if_match = request
+        .if_match
+        .ok_or(Stop::Code(err::ERR_PRECONDITION_REQUIRED))?;
+    request
+        .idempotency
+        .as_ref()
+        .and_then(dispatch::IdempotencyBinding::fingerprint)
+        .ok_or(Stop::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED))?;
+    let tenant =
+        TenantId::from_bytes(run.tenant).map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let (stored, _) = run.invoice(&id)?;
+    let stored = stored.ok_or(Stop::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+    match stored.invoice.state {
+        // SEAM-25 INV-BIL-08: a finalized invoice is never changed
+        InvoiceState::Finalized => return Err(model_stop(InvoiceError::Finalized)),
+        InvoiceState::Discarded => return discarded_again(run, &stored),
+        _ => {}
+    }
+    if if_match != stored.invoice.revision {
+        return Err(model_stop(InvoiceError::RevisionConflict));
+    }
+    let out = model::invoice::discard(&tenant, &stored.invoice).map_err(model_stop)?;
+    let a = run.commit(vec![run.invoice_write(
+        &out,
+        WriteKind::Replace,
+        Some(stored.revision),
+    )?])?;
+    let audit_ref = audit_bytes(&a)?;
+    let answer = match replayed_id(&a)? {
+        Some(first) => run
+            .invoice(&first)?
+            .0
+            .ok_or_else(|| broken("a replayed invoice not found"))?,
+        None => Stored {
+            revision: stored.revision.saturating_add(1),
+            invoice: stored_form(&out),
+        },
+    };
+    tracing::info!(
+        provider = "cp-023",
+        revision = answer.invoice.revision,
+        "invoice route: discarded"
+    );
+    answered(&answer, &run.namespace, 200, audit_ref)
+}
+
+/// A discard of an invoice already discarded: storage's stored outcome under this actor's key (the replay probe, a
+/// commit of no writes), else `ERR_FAILED_PREREQUISITE`.
+fn discarded_again(run: &Run<'_>, stored: &Stored) -> Result<DispatchResponse, Stop> {
+    let a = run.commit(Vec::new())?;
+    match replayed_id(&a)? {
+        Some(first) if first == *stored.invoice.id.as_bytes() => {
+            answered(stored, &run.namespace, 200, audit_bytes(&a)?)
+        }
+        _ => Err(model_stop(InvoiceError::NotDraft(InvoiceState::Discarded))),
+    }
 }
 
 pub(super) fn md_conflict() -> ErrorCode {

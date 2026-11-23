@@ -173,5 +173,33 @@ fn ct_bil_20_a_payment_record_breaking_its_rules_is_refused() {
     d.credit_note = credit_note().credit_note;
     refused(&d, "a payment carrying a credit note");
     assert!(BillingDocumentKey::from_tuple(&[2; 16]).is_err());
-    assert!(BillingDocumentKey::from_tuple(&[[4u8].as_slice(), &[7; 16]].concat()).is_err());
+    // (S4.20 P4b1) the per-invoice tuple: a kind v1 does not define, a zero invoice, the old 17-byte tuple
+    assert!(BillingDocumentKey::from_tuple(&[[4u8].as_slice(), &[7; 32]].concat()).is_err());
+    assert!(
+        BillingDocumentKey::from_tuple(&[[2u8].as_slice(), &[0; 16], &[0x97; 16]].concat())
+            .is_err()
+    );
+    assert!(BillingDocumentKey::from_tuple(&[[2u8].as_slice(), &[0x97; 16]].concat()).is_err());
+}
+
+/// (S4.20 P4b1) The key is per invoice: `doc_kind ‖ invoice_id ‖ doc_id`, the body's invoice in it, and one
+/// invoice's prefix of a kind is the tuple's first 17 bytes.
+#[test]
+fn s420p4b1_the_document_key_names_its_invoice() {
+    for d in [credit_note(), payment()] {
+        let k = d.key().unwrap();
+        let t = k.to_tuple();
+        assert_eq!(t.len(), 33);
+        assert_eq!(t[0], u8::try_from(d.doc_kind).unwrap());
+        assert_eq!(&t[1..17], d.invoice_id.as_slice());
+        assert_eq!(&t[17..], d.doc_id.as_slice());
+        assert_eq!(
+            BillingDocumentKey::invoice_prefix(k.doc_kind, &k.invoice_id),
+            <[u8; 17]>::try_from(&t[..17]).unwrap()
+        );
+        // another invoice in the body is another key
+        let mut other = d.clone();
+        other.invoice_id = vec![0x5D; 16];
+        assert_ne!(other.key().unwrap(), k);
+    }
 }

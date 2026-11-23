@@ -7,7 +7,12 @@
 //!   in the forward's origin (`ProviderOrigin.route_operation`, never the provider's bytes): `invoices.create` may only
 //!   insert a Draft, `invoices.finalize` may only move a Draft to Finalized, `credit_notes.create` may only insert one
 //!   credit note (`0x1E` doc_kind 2) with its counter move, `payment_records.create` only one payment record (doc_kind
-//!   3). A route commit naming no route operation, or one these rows do not list, is refused;
+//!   3), (S4.20 P4b1) `invoices.discard` may only move a stored Draft to Discarded (`bil.invoice.discarded`, 200, no
+//!   counter, no page). A route commit naming no route operation, or one these rows do not list, is refused;
+//! - (S4.20 P4b1) InvoiceInputPage `0x1D` rows ride only a finalization: exactly its FinalizationRecord's
+//!   `input_pages` inserts, pages `0..input_pages` each once, each naming the finalized invoice (each body at most
+//!   60 KiB, its tenant the key's: the row's own rules); a page anywhere else, a gap, a repeat or a page of another
+//!   invoice is refused before any grant. A stored Finalized or Discarded invoice is never written again;
 //! - the commit names exactly one Invoice write (`invoices.*`) or one BillingDocument insert (the document routes),
 //!   and it is one of four transitions: an insert of a Draft at revision 1 (`bil.invoice.drafted`, 201); a
 //!   compare-and-set to Finalized carrying its FinalizationRecord bound to this dispatch's principal and key
@@ -44,7 +49,7 @@ use nv_stx_billing::records::{
     BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID, BillingDocument, CREDIT_NOTE_PREFIX,
     DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD, INVOICE_SCHEMA_ID, Invoice,
     REVERSAL_MARKER_PREFIX, decode_billing_document, decode_billing_system, decode_invoice,
-    invoice_state, payment_kind,
+    decode_invoice_input_page, invoice_state, payment_kind,
 };
 use nv_stx_metadata::authority::{GuardedTxn, IdempotencyRecordKey, OutboxEventDraft};
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
@@ -63,6 +68,8 @@ pub(crate) const FINALIZE_OPERATION: &str = "tenants.billing.invoices.finalize";
 pub(crate) const CREDIT_NOTE_OPERATION: &str = "tenants.billing.credit_notes.create";
 /// (S4.20 P4a) The payment-record route's registry operation.
 pub(crate) const PAYMENT_OPERATION: &str = "tenants.billing.payment_records.create";
+/// (S4.20 P4b1) The discard route's registry operation.
+pub(crate) const DISCARD_OPERATION: &str = "tenants.billing.invoices.discard";
 /// The create route's registry `audit_code` (the event's `action`).
 pub(crate) const CREATE_ACTION: u32 = 164;
 /// The finalize route's registry `audit_code`.
@@ -71,6 +78,10 @@ pub(crate) const FINALIZE_ACTION: u32 = 165;
 pub(crate) const CREDIT_NOTE_ACTION: u32 = 166;
 /// (S4.20 P4a) The payment-record route's registry `audit_code` (granted by the XO).
 pub(crate) const PAYMENT_ACTION: u32 = 167;
+/// (S4.20 P4b1) The discard route's registry `audit_code` (the XO's number register).
+pub(crate) const DISCARD_ACTION: u32 = 172;
+/// (S4.20 P4b1) The InvoiceInputPage family (a finalized invoice's paged inputs).
+const FAMILY_PAGE: u8 = 0x1D;
 /// The Invoice family.
 const FAMILY_INVOICE: u8 = 0x1C;
 /// (S4.20 P4a) The BillingDocument family (credit notes, payment records).
@@ -85,6 +96,8 @@ pub(crate) enum RouteOp {
     InvoiceFinalize,
     CreditNoteCreate,
     PaymentCreate,
+    /// (S4.20 P4b1)
+    InvoiceDiscard,
 }
 
 impl RouteOp {
@@ -95,6 +108,7 @@ impl RouteOp {
             FINALIZE_OPERATION => Some(Self::InvoiceFinalize),
             CREDIT_NOTE_OPERATION => Some(Self::CreditNoteCreate),
             PAYMENT_OPERATION => Some(Self::PaymentCreate),
+            DISCARD_OPERATION => Some(Self::InvoiceDiscard),
             _ => None,
         }
     }
@@ -105,6 +119,7 @@ impl RouteOp {
             Self::InvoiceFinalize => FINALIZE_OPERATION,
             Self::CreditNoteCreate => CREDIT_NOTE_OPERATION,
             Self::PaymentCreate => PAYMENT_OPERATION,
+            Self::InvoiceDiscard => DISCARD_OPERATION,
         }
     }
 }
@@ -131,6 +146,8 @@ pub(crate) enum Transition {
     CreditNoteIssued,
     /// (S4.20 P4a) An insert of a payment record (doc_kind 3).
     PaymentRecorded,
+    /// (S4.20 P4b1) A compare-and-set of a Draft to Discarded.
+    Discarded,
 }
 
 impl Transition {
@@ -140,6 +157,7 @@ impl Transition {
             Self::Finalized => RouteOp::InvoiceFinalize,
             Self::CreditNoteIssued => RouteOp::CreditNoteCreate,
             Self::PaymentRecorded => RouteOp::PaymentCreate,
+            Self::Discarded => RouteOp::InvoiceDiscard,
         }
     }
     const fn action(self) -> u32 {
@@ -148,11 +166,12 @@ impl Transition {
             Self::Finalized => FINALIZE_ACTION,
             Self::CreditNoteIssued => CREDIT_NOTE_ACTION,
             Self::PaymentRecorded => PAYMENT_ACTION,
+            Self::Discarded => DISCARD_ACTION,
         }
     }
     const fn status(self) -> u32 {
         match self {
-            Self::Finalized => 200,
+            Self::Finalized | Self::Discarded => 200,
             Self::Drafted | Self::CreditNoteIssued | Self::PaymentRecorded => 201,
         }
     }
@@ -248,6 +267,9 @@ fn transition_of(
         {
             Transition::Finalized
         }
+        // SEAM-25 INV-BIL-08: (S4.20 P4b1) a discard is a compare-and-set to Discarded carrying no FinalizationRecord;
+        // `stored_rules` holds that the stored row is a Draft at the revision named
+        (Some(_), invoice_state::DISCARDED, None) if invoice.revision >= 2 => Transition::Discarded,
         _ => return Err(Refusal::Unaudited),
     };
     Ok((t, invoice))
@@ -316,7 +338,9 @@ fn counter_bound(
                 _ => false,
             }
         }
-        Some((Transition::Drafted | Transition::PaymentRecorded, _)) => counters.next().is_none(),
+        Some((Transition::Drafted | Transition::PaymentRecorded | Transition::Discarded, _)) => {
+            counters.next().is_none()
+        }
         Some((Transition::Finalized, Written::Invoice(invoice))) => {
             match (counters.next(), counters.next()) {
                 (Some(w), None) => {
@@ -335,6 +359,45 @@ fn counter_bound(
         Some(_) => false,
     };
     if ok { Ok(()) } else { Err(Refusal::Unaudited) }
+}
+
+/// SEAM-25 §3.24: (S4.20 P4b1) InvoiceInputPage `0x1D` rows are written once, only by a finalization, in its own
+/// commit: exactly the FinalizationRecord's `input_pages` inserts, pages `0..input_pages` each once (contiguous from
+/// 0), each naming the finalized invoice (its tenant is the key's by the row's own rule; its 60 KiB bound is its codec's).
+/// Any other route commit carries none.
+fn page_bound(
+    checked: &CheckedCommit,
+    transition: Option<&(Transition, Written)>,
+) -> Result<(), Refusal> {
+    let pages: Vec<&CheckedWrite> = checked
+        .writes
+        .iter()
+        .filter(|w| w.family == FAMILY_PAGE)
+        .collect();
+    let Some((Transition::Finalized, Written::Invoice(invoice))) = transition else {
+        return if pages.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::Unaudited)
+        };
+    };
+    let want = invoice.finalization.as_ref().map_or(0, |f| f.input_pages);
+    if u32::try_from(pages.len()).ok() != Some(want) {
+        return Err(Refusal::Unaudited);
+    }
+    let mut seen = vec![false; pages.len()];
+    for w in pages {
+        let p = decode_invoice_input_page(&w.body).map_err(|_| Refusal::Undecodable)?;
+        let slot = usize::try_from(p.page)
+            .ok()
+            .and_then(|at| seen.get_mut(at))
+            .ok_or(Refusal::Unaudited)?;
+        if w.expected.is_some() || p.invoice_id != invoice.invoice_id || *slot {
+            return Err(Refusal::Unaudited);
+        }
+        *slot = true;
+    }
+    Ok(())
 }
 
 /// A route commit's checks, after [`super::check_commit`] and before any grant (module docs).
@@ -360,7 +423,13 @@ pub(crate) fn check_route_commit(
         docs.next(),
     ) {
         (_, None, _, None, _) if checked.writes.is_empty() => None,
-        (RouteOp::InvoiceCreate | RouteOp::InvoiceFinalize, Some(w), None, None, _) => {
+        (
+            RouteOp::InvoiceCreate | RouteOp::InvoiceFinalize | RouteOp::InvoiceDiscard,
+            Some(w),
+            None,
+            None,
+            _,
+        ) => {
             let (t, i) = transition_of(w, &caller, ns)?;
             Some((t, Written::Invoice(i)))
         }
@@ -378,6 +447,7 @@ pub(crate) fn check_route_commit(
         return Err(Refusal::Unaudited);
     }
     counter_bound(checked, transition.as_ref(), ns)?;
+    page_bound(checked, transition.as_ref())?;
     Ok(RouteCommit { caller, transition })
 }
 
@@ -433,6 +503,18 @@ pub(crate) fn event(
                         development,
                     }),
                     nv_stx_telemetry::audit::kinds::BIL_INVOICE_FINALIZED,
+                    "invoice",
+                ),
+                // (S4.20 P4b1) ids and the revision only
+                (Transition::Discarded, _) => (
+                    Details::BilInvoiceDiscarded(proto::BilInvoiceDiscarded {
+                        common,
+                        namespace_id,
+                        invoice_id: invoice.invoice_id.clone(),
+                        revision: invoice.revision,
+                        key_fingerprint,
+                    }),
+                    nv_stx_telemetry::audit::kinds::BIL_INVOICE_DISCARDED,
                     "invoice",
                 ),
                 _ => (
@@ -659,16 +741,20 @@ async fn stored_rules<T: GuardedTxn>(
                     continue;
                 };
                 let s = decode_invoice(&body).map_err(|_| refused())?;
-                // SEAM-25 INV-BIL-08: (a) a Finalized invoice is never written again, under any expectation
-                if s.state == invoice_state::FINALIZED {
+                // SEAM-25 INV-BIL-08: (a) a Finalized invoice is never written again, under any expectation; (S4.20
+                // P4b1) nor a Discarded one (never finalized, credited or paid)
+                if s.state == invoice_state::FINALIZED || s.state == invoice_state::DISCARDED {
                     return Err(refused());
                 }
-                // (b) a finalization moves a stored Draft (at the revision it names; another revision is the store's
-                // MD_CONFLICT)
+                // (b) a finalization (or, S4.20 P4b1, a discard) moves a stored Draft (at the revision it names;
+                // another revision is the store's MD_CONFLICT)
                 if w.expected == Some(revision) && s.state != invoice_state::DRAFT {
                     return Err(refused());
                 }
             }
+            // SEAM-25 INV-BIL-08: (S4.20 P4b1, §3.24) an input page is inserted once (an existing page is the store's
+            // MD_CONFLICT); `page_bound` tied it to this finalization
+            FAMILY_PAGE => {}
             FAMILY_COUNTER => {
                 let new = decode_billing_system(&w.body).map_err(|_| refused())?;
                 let row = stored::<T, FAMILY_COUNTER, BILLING_SYSTEM_SCHEMA_ID>(t, &w.key).await?;
@@ -737,9 +823,15 @@ async fn document_rules<T: GuardedTxn>(
         return Ok(());
     };
     let reversed = <[u8; 16]>::try_from(p.reverses.as_slice()).map_err(|_| refused())?;
+    // (S4.20 P4b1) the reversed record's key is per invoice: this document's invoice (a record of another invoice is
+    // under another key, so it is not found here)
     let mut k = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_DOCUMENT)
         .map_err(|_| refused())?;
-    k.u8(3).id(&reversed).map_err(|_| refused())?;
+    k.u8(3)
+        .id(&invoice_id)
+        .map_err(|_| refused())?
+        .id(&reversed)
+        .map_err(|_| refused())?;
     let key = k.finish().map_err(|_| refused())?;
     let Some((body, _)) = stored::<T, FAMILY_DOCUMENT, BILLING_DOCUMENT_SCHEMA_ID>(t, &key).await?
     else {

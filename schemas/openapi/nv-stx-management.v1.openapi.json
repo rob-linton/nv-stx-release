@@ -414,9 +414,15 @@
         ],
         "type": "object"
       },
+      "BillingInvoiceDiscard": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard (S4.20 P4b1; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its draft revision come from the path and If-Match. Any field is 400",
+        "properties": {},
+        "type": "object"
+      },
       "BillingInvoiceDraft": {
         "additionalProperties": false,
-        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 744 intervals (S4.20 P4b1: a 31-day month). No other field (400 otherwise)",
         "properties": {
           "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "period_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
@@ -448,6 +454,11 @@
             "additionalProperties": false,
             "properties": {
               "finalized_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+              "input_pages": {
+                "description": "(S4.20 P4b1) The InvoiceInputPage 0x1D rows the finalization wrote: the lines past the first 256, the per-meter roll-ups and the interval row digests; read with the get's page=1..=input_pages",
+                "pattern": "^(0|[1-9][0-9]?)$",
+                "type": "string"
+              },
               "inputs_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
               "number": { "maxLength": 64, "type": "string" },
               "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
@@ -455,6 +466,11 @@
             },
             "required": ["number", "seq", "finalized_at_ms", "time_quality", "inputs_digest"],
             "type": "object"
+          },
+          "first_line": {
+            "description": "(S4.20 P4b1) On a page past 0: the index of its first line among all the invoice's lines",
+            "pattern": "^(0|[1-9][0-9]{0,3})$",
+            "type": "string"
           },
           "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "labels": {
@@ -465,6 +481,11 @@
             },
             "required": ["development_clock", "development_interval"],
             "type": "object"
+          },
+          "line_count": {
+            "description": "(S4.20 P4b1) Every line of the invoice, inline (page 0, at most 256) and paged",
+            "pattern": "^(0|[1-9][0-9]{0,3})$",
+            "type": "string"
           },
           "lines": {
             "items": {
@@ -486,10 +507,15 @@
               "required": ["kind", "amount"],
               "type": "object"
             },
-            "maxItems": 256,
+            "maxItems": 4096,
             "type": "array"
           },
           "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "page": {
+            "description": "(S4.20 P4b1) The page this answer's lines are: 0 the inline lines, n the lines of input page n-1",
+            "pattern": "^(0|[1-9][0-9]?)$",
+            "type": "string"
+          },
           "payment_status": {
             "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read from amount_due and never stored",
             "enum": ["unpaid", "partially_paid", "paid", "overpaid"],
@@ -11706,7 +11732,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Issue a credit note against one finalized invoice of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C, BillingDocument 0x1E and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The body is {namespace_id, invoice_id, currency, reason_code, lines}: each line names an invoice line by its index and a negative canonical exact decimal amount; any other field is 400. The agent lends exactly one kernel-minted CreditNoteId for the dispatch. The credit note takes its gap-free number INV-CN-<yyyy>-<seq:06> from the tenant's own credit-note BillingSystem 0x1F counter; its |total| is at most the invoice total less its earlier credit notes (otherwise 422 BIL_CREDIT_EXCEEDS_INVOICE, held under concurrency by the counter's compare-and-set). A draft invoice is 409 ERR_FAILED_PREREQUISITE and another currency than the invoice's 422 BIL_CURRENCY_MISMATCH. It is written insert-only as a BillingDocument 0x1E of doc_kind 2 in one transaction with its T1 audit event (bil.credit_note.issued) and the actor's idempotency record; a same-key replay answers the original credit note. Idempotency-Key is required",
+        "summary": "Issue a credit note against one finalized invoice of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C, BillingDocument 0x1E and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The body is {namespace_id, invoice_id, currency, reason_code, lines}: each line names an invoice line by its index and a negative canonical exact decimal amount; any other field is 400. The agent lends three kernel-minted CreditNoteIds for the dispatch, one per attempt of CP-023's MD_CONFLICT retry; one credit note lands. The credit note takes its gap-free number INV-CN-<yyyy>-<seq:06> from the tenant's own credit-note BillingSystem 0x1F counter; its |total| is at most the invoice total less its earlier credit notes (otherwise 422 BIL_CREDIT_EXCEEDS_INVOICE, held under concurrency by the counter's compare-and-set). A draft invoice is 409 ERR_FAILED_PREREQUISITE and another currency than the invoice's 422 BIL_CURRENCY_MISMATCH. It is written insert-only as a BillingDocument 0x1E of doc_kind 2 in one transaction with its T1 audit event (bil.credit_note.issued) and the actor's idempotency record; a same-key replay answers the original credit note. Idempotency-Key is required",
         "x-nv-stx-action": "mgmt:tenants.billing.credit_notes.create",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -11728,6 +11754,12 @@
             "name": "namespace_id",
             "required": true,
             "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "invoice_id",
+            "required": true,
+            "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
           }
         ],
         "responses": {
@@ -11747,7 +11779,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One credit note of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a credit note of another tenant or namespace, are the concealed 404. The answer is the credit note, byte-identical to the create's answer; a credit note is insert-only, so the answer carries no ETag",
+        "summary": "One credit note of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.credit_notes.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a credit note of another tenant or namespace, are the concealed 404. The answer is the credit note, byte-identical to the create's answer; a credit note is insert-only, so the answer carries no ETag. (S4.20 P4b1) A document is keyed per invoice, so the invoice_id query word (the invoice the credit note was issued against) is required; another invoice's is the concealed 404",
         "x-nv-stx-action": "mgmt:tenants.billing.credit_notes.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -11817,7 +11849,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Draft one namespace's invoice for a closed billing period (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant is the concealed 404. The body is {namespace_id, period_start_ms, period_end_ms}: period_start_ms and period_end_ms are canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals apart; any other field is 400. The agent lends exactly one kernel-minted InvoiceId for the dispatch. The draft is rated by the built-in rate plan version pinned to rating-v1 from the namespace's closed IntervalUsage 0x16 rows (an interval of the period not closed is 409 BIL_INTERVAL_NOT_CLOSED, an unresolved gap 409 BIL_UNRESOLVED_GAP) and inserted in one transaction with its T1 audit event (bil.invoice.drafted) and the actor's idempotency record; a same-key replay answers the original draft. Idempotency-Key is required",
+        "summary": "Draft one namespace's invoice for a closed billing period (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant is the concealed 404. The body is {namespace_id, period_start_ms, period_end_ms}: period_start_ms and period_end_ms are canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 744 intervals apart (S4.20 P4b1: a 31-day month; 24 before); any other field is 400. The agent lends exactly one kernel-minted InvoiceId for the dispatch. The draft is rated by the built-in rate plan version pinned to rating-v1 from the namespace's closed IntervalUsage 0x16 rows (an interval of the period not closed is 409 BIL_INTERVAL_NOT_CLOSED, an unresolved gap 409 BIL_UNRESOLVED_GAP) and inserted in one transaction with its T1 audit event (bil.invoice.drafted) and the actor's idempotency record; a same-key replay answers the original draft. Idempotency-Key is required",
         "x-nv-stx-action": "mgmt:tenants.billing.invoices.create",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -11839,6 +11871,12 @@
             "name": "namespace_id",
             "required": true,
             "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": { "pattern": "^(0|[1-9][0-9]?)$", "type": "string" }
           }
         ],
         "responses": {
@@ -11849,7 +11887,7 @@
             "description": "The invoice",
             "headers": {
               "ETag": {
-                "description": "the invoice revision, `\"r<revision>\"`",
+                "description": "the invoice revision, `\"r<revision>\"`; for a finalized invoice the revision plus its document count times 2^32",
                 "schema": { "type": "string" }
               }
             }
@@ -11864,7 +11902,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision, except that the get of a finalized invoice adds amount_due and payment_status (S4.20 P4a), derived on read from its credit notes and payment records and never stored: amount_due = total − Σ credit notes − Σ payments + Σ refunds and reversals; ETag is the invoice revision, \"r<revision>\"",
+        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision, except that the get of a finalized invoice adds amount_due and payment_status (S4.20 P4a), derived on read from its credit notes and payment records and never stored: amount_due = total − Σ credit notes − Σ payments + Σ refunds and reversals; ETag is the invoice revision, \"r<revision>\" (S4.20 P4b1: for a finalized invoice the revision plus its document count times 2^32, so the ETag changes whenever amount_due or payment_status does; a draft carries no documents, so its ETag stays the revision a finalize or discard If-Match names). (S4.20 P4b1) The invoice holds its first 256 lines inline (page 0, the default) and line_count counts them all; a finalized invoice's other lines, per-meter roll-ups and interval row digests sit in its input_pages InvoiceInputPage 0x1D rows, written once at finalization: page=<n> (1..=input_pages) answers the same view with the lines of input page n-1 (first_line their first index); a draft holds only its inline lines (its rest are rated again at finalization), and a page past input_pages is 422 MGT_FIELD_INVALID",
         "x-nv-stx-action": "mgmt:tenants.billing.invoices.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -11889,6 +11927,83 @@
           "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "invoice_id",
+          "required": true,
+          "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.invoices.discard",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceDiscard" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceView" } }
+            },
+            "description": "The discarded invoice"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Discard one draft invoice of a namespace (S4.20 P4b1; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.discard through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. Synchronous 200, as the finalize. If-Match is the draft revision, \"r<revision>\" (missing is 428, stale is 412); the body is {} (any field is 400). One transaction compare-and-sets the stored draft to discarded (revision + 1) with its T1 audit event (bil.invoice.discarded) and the actor's idempotency record; storage moves only a stored draft. A finalized invoice is 409 BIL_INVOICE_FINALIZED (correct it with a credit note); a discarded invoice is never finalized, credited or paid (409 ERR_FAILED_PREREQUISITE); a same-key replay answers the identical discarded invoice. If-Match and Idempotency-Key are required",
+        "x-nv-stx-action": "mgmt:tenants.billing.invoices.discard",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize": {
       "parameters": [
@@ -12033,6 +12148,12 @@
             "name": "namespace_id",
             "required": true,
             "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "invoice_id",
+            "required": true,
+            "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
           }
         ],
         "responses": {
@@ -12052,7 +12173,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One payment record of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.payment_records.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a payment record of another tenant or namespace, are the concealed 404. The answer is the payment record, byte-identical to the create's answer; a payment record is insert-only, so the answer carries no ETag",
+        "summary": "One payment record of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.payment_records.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and a payment record of another tenant or namespace, are the concealed 404. The answer is the payment record, byte-identical to the create's answer; a payment record is insert-only, so the answer carries no ETag. (S4.20 P4b1) A document is keyed per invoice, so the invoice_id query word (the invoice the payment record was recorded against) is required; another invoice's is the concealed 404",
         "x-nv-stx-action": "mgmt:tenants.billing.payment_records.get",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,

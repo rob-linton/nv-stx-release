@@ -1,5 +1,6 @@
-# BillingDocument (administrative 0x1E), tuple doc_kind:u8, doc_id:id128
+# BillingDocument (administrative 0x1E), tuple doc_kind:u8, invoice_id:id128, doc_id:id128
 # expect: ok
 01 20 01 11 11 11 11 11 11 11 11 11 11 11 11 11
 11 11 11 1E 01 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
 5A 5A 5A 5A 5A

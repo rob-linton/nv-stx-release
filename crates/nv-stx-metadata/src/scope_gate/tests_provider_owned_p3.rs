@@ -67,9 +67,11 @@ fn p3_the_registry_scopes_each_family() {
     ));
     assert_eq!(owned_key_scope(0x1C), Some(OwnedKeyScope::Tenant));
     assert_eq!(owned_key_scope(0x1F), Some(OwnedKeyScope::System));
-    // (S4.20 P4a) 0x1E BillingDocument is registered now (a tenant-scope family); 0x1D stays reserved
+    // (S4.20 P4a) 0x1E BillingDocument is registered now (a tenant-scope family); (S4.20 P4b1) so is 0x1D
+    // InvoiceInputPage, and 0x13 stays reserved
     assert_eq!(owned_key_scope(0x1E), Some(OwnedKeyScope::Tenant));
-    assert_eq!(owned_key_scope(0x1D), None, "a reserved tag");
+    assert_eq!(owned_key_scope(0x1D), Some(OwnedKeyScope::Tenant));
+    assert_eq!(owned_key_scope(0x13), None, "a reserved tag");
     let bil = include_str!("../../../../schemas/records/bil/families.v1.toml");
     let system: Vec<u8> = bil
         .lines()

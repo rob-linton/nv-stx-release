@@ -193,8 +193,8 @@ const INSERT_ONLY: &[WriteKind] = &[WriteKind::Insert];
 use nv_stx_billing::records::{
     BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID, BillingDocumentKey, GAP_RECORD_SCHEMA_ID,
     INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID,
-    INVOICE_SCHEMA_ID, InvoiceKey, LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID,
-    USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
+    INVOICE_INPUT_PAGE_SCHEMA_ID, INVOICE_SCHEMA_ID, InvoiceInputPageKey, InvoiceKey,
+    LEVEL_CARRY_SCHEMA_ID, USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageCorrectionKey,
 };
 
 /// family -> (provider, write kinds, schema_id, typed decode). A new row is a reviewed PR, with its arm in [`put_row`]
@@ -305,10 +305,27 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         writer: Caller::Route,
         key_tenant: None,
     },
-    // (S4.20 P4a) BillingDocument: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1E ‖ doc_kind ‖ doc_id` names no
-    // namespace), written by CP-023's management ROUTE only, INSERT-ONLY (append-only credit notes and payment
-    // records, SEAM-25 INV-BIL-10; the gate also admits doc_kind 2 and 3 only); the value names its key's tenant,
-    // doc_kind and doc_id, and its namespace is checked against the chain by `route_audit`
+    // (S4.20 P4b1) InvoiceInputPage: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1D ‖ invoice_id ‖ page:u32`),
+    // written by CP-023's management ROUTE only, INSERT-ONLY and only inside a finalization's commit (`route_audit`:
+    // pages contiguous from 0, each of the finalized invoice, as many as its FinalizationRecord names, each at most
+    // 60 KiB by its codec); the value names its key's tenant, invoice_id and page
+    FamilyRow {
+        family: 0x1D,
+        provider: super::CP_023,
+        kinds: INSERT_ONLY,
+        schema_id: INVOICE_INPUT_PAGE_SCHEMA_ID,
+        decode: decode_invoice_input_page,
+        body_namespace: None,
+        body_key: Some(invoice_input_page_names_key),
+        body_tenant: Some(invoice_input_page_tenant),
+        writer: Caller::Route,
+        key_tenant: None,
+    },
+    // (S4.20 P4a) BillingDocument: TENANT scope (its key, (S4.20 P4b1) per invoice, `01 20 01 ‖ tenant ‖ 0x1E ‖
+    // doc_kind ‖ invoice_id ‖ doc_id`, names no namespace), written by CP-023's management ROUTE only, INSERT-ONLY
+    // (append-only credit notes and payment records, SEAM-25 INV-BIL-10; the gate also admits doc_kind 2 and 3 only);
+    // the value names its key's tenant, doc_kind, invoice_id and doc_id, and its namespace is checked against the chain
+    // by `route_audit`
     FamilyRow {
         family: 0x1E,
         provider: super::CP_023,
@@ -367,6 +384,9 @@ fn put_row<T: GuardedTxn>(t: &mut T, w: &CheckedWrite) -> Result<(), MdError> {
         // SEAM-03 INV-MD-16: (S4.20 P3 prerequisite) insert-if-absent or compare-and-set at the revision read: a stale
         // expectation is MD_CONFLICT at commit and nothing of the batch applies
         0x1C => put_typed::<T, 0x1C, INVOICE_SCHEMA_ID>(t, w),
+        // SEAM-03 INV-MD-02: (S4.20 P4b1) the row admits insert only (check_write) and the gate the same: written once,
+        // in a finalization's commit (route_audit), an existing page is MD_CONFLICT and nothing of the commit applies
+        0x1D => put_typed::<T, 0x1D, INVOICE_INPUT_PAGE_SCHEMA_ID>(t, w),
         // SEAM-03 INV-MD-02: (S4.20 P4a) the row admits insert only (check_write) and the gate the same: an existing
         // key is MD_CONFLICT and nothing of the commit applies (SEAM-25 INV-BIL-10, append-only)
         0x1E => put_typed::<T, 0x1E, BILLING_DOCUMENT_SCHEMA_ID>(t, w),
@@ -393,6 +413,24 @@ fn invoice_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
         Err("the value names another key")
     }
 }
+fn decode_invoice_input_page(b: &[u8]) -> Result<(), &'static str> {
+    nv_stx_billing::records::decode_invoice_input_page(b)
+        .map(|_| ())
+        .map_err(|e| e.0)
+}
+fn invoice_input_page_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let v = nv_stx_billing::records::decode_invoice_input_page(b).map_err(|e| e.0)?;
+    v.tenant().map_err(|e| e.0)
+}
+/// (S4.20 P4b1) An InvoiceInputPage body names its key's `invoice_id ‖ page`.
+fn invoice_input_page_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let v = nv_stx_billing::records::decode_invoice_input_page(b).map_err(|e| e.0)?;
+    if v.key().map_err(|e| e.0)? == InvoiceInputPageKey::from_tuple(tuple).map_err(|e| e.0)? {
+        Ok(())
+    } else {
+        Err("the value names another key")
+    }
+}
 fn decode_billing_document(b: &[u8]) -> Result<(), &'static str> {
     nv_stx_billing::records::decode_billing_document(b)
         .map(|_| ())
@@ -402,7 +440,8 @@ fn billing_document_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
     let v = nv_stx_billing::records::decode_billing_document(b).map_err(|e| e.0)?;
     v.tenant().map_err(|e| e.0)
 }
-/// (S4.20 P4a) A BillingDocument body names its key's `doc_kind ‖ doc_id`.
+/// (S4.20 P4a) A BillingDocument body names its key's `doc_kind ‖ doc_id`; (S4.20 P4b1) and its `invoice_id`: the
+/// key's invoice is the body's.
 fn billing_document_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> {
     let v = nv_stx_billing::records::decode_billing_document(b).map_err(|e| e.0)?;
     if v.key().map_err(|e| e.0)? == BillingDocumentKey::from_tuple(tuple).map_err(|e| e.0)? {
@@ -665,12 +704,14 @@ pub(crate) const READS: &[ReadRow] = &[
     // `namespace_id ‖ interval_start_ms`; (S4.20 P3 prerequisite) the invoice routes' Invoice rows by key or as the
     // whole of the route tenant's family (an empty prefix), and the BillingSystem counter by key only, a key whose
     // prefix begins with the chain tenant's id (XO tenancy ruling of 23 November 2026; `check_key_tenant`); (S4.20 P4a)
-    // the credit-note and payment routes' BillingDocument rows by key or as the whole of the route tenant's family
+    // the credit-note and payment routes' BillingDocument rows by key or as the whole of the route tenant's family,
+    // (S4.20 P4b1) or as one invoice's documents of one kind (exactly `doc_kind ‖ invoice_id`), and the invoice get's
+    // InvoiceInputPage rows by key only
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F],
-        keys_only: &[0x17, 0x1F],
+        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F],
+        keys_only: &[0x17, 0x1D, 0x1F],
         exact_prefix: &[],
         prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
     },
@@ -2053,7 +2094,15 @@ pub(crate) fn check_records_read(
         // `header ‖ family` (an empty prefix: one tenant's rows, paged by an own-key cursor), never a narrower or other
         // prefix; a system-scope family is read by key only (its READS row)
         (None, Some(prefix), after) if key_scope == OwnedKeyScope::Tenant => {
-            if !unhex(&prefix).ok_or(Refusal::Shape)?.is_empty() {
+            let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
+            // SEAM-03 INV-MD-07: (S4.20 P4b1) a BillingDocument range may also be exactly one invoice's documents of one
+            // kind, `doc_kind ‖ invoice_id` (17 bytes, a v1 kind, a non-zero invoice): the per-invoice scan, never a
+            // narrower or other prefix
+            let invoice_prefix = r.family == 0x1E
+                && prefix.len() == BillingDocumentKey::PREFIX_LEN
+                && prefix.first().is_some_and(|k| matches!(k, 2 | 3))
+                && prefix.get(1..).is_some_and(|i| i.iter().any(|b| *b != 0));
+            if !prefix.is_empty() && !invoice_prefix {
                 return Err(Refusal::PrefixNotExact);
             }
             let after = match after {
@@ -2061,13 +2110,14 @@ pub(crate) fn check_records_read(
                 Some(a) => {
                     let a = unhex(&a).ok_or(Refusal::Shape)?;
                     check_owned_key(&whole(&a), ns, r.family)?;
+                    // SEAM-03 INV-MD-07: a cursor leaving the prefix is refused, never clamped
+                    if !a.starts_with(&prefix) {
+                        return Err(Refusal::KeyNotOwned);
+                    }
                     Some(a)
                 }
             };
-            ReadMode::Range {
-                prefix: Vec::new(),
-                after,
-            }
+            ReadMode::Range { prefix, after }
         }
         (None, Some(prefix), after) => {
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
@@ -2320,6 +2370,7 @@ pub(crate) async fn read_records<M: MetadataAuthority>(
         0x1A => read_family::<_, 0x1A, GAP_RECORD_SCHEMA_ID>(&mut t, c).await,
         0x1B => read_family::<_, 0x1B, USAGE_CORRECTION_SCHEMA_ID>(&mut t, c).await,
         0x1C => read_family::<_, 0x1C, INVOICE_SCHEMA_ID>(&mut t, c).await,
+        0x1D => read_family::<_, 0x1D, INVOICE_INPUT_PAGE_SCHEMA_ID>(&mut t, c).await,
         0x1E => read_family::<_, 0x1E, BILLING_DOCUMENT_SCHEMA_ID>(&mut t, c).await,
         0x1F => read_family::<_, 0x1F, BILLING_SYSTEM_SCHEMA_ID>(&mut t, c).await,
         _ => Err(Refusal::FamilyNotOwned.into()),

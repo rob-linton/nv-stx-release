@@ -64,6 +64,13 @@ const RID_B: [u8; 16] = [0x42; 16];
 /// (S4.20 P4a) The BillingDocument family a finalized invoice's get scans.
 const FAMILY_DOCUMENT: u8 = 0x1E;
 
+thread_local! {
+    /// (S4.20 P4b1) The rate version `builtin_rate_version` answers on this test thread (`None`: the built-in one), so
+    /// a test can rate a draft to more lines than the one built-in price gives.
+    pub(super) static RATE_VERSION: std::cell::RefCell<Option<RatePlanVersion>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // ---- the stand-in storage -----------------------------------------------------------------------------------------
 
 /// The actor's idempotency record of one key fingerprint (storage's namespace `0x0B` row).
@@ -188,10 +195,15 @@ impl Stand {
         let read_time = self.read_time.lock().unwrap().clone();
         if let Some(keys) = b.keys {
             assert!(
-                matches!(b.family, FAMILY_INVOICE | FAMILY_SYSTEM | FAMILY_STATUS),
+                matches!(
+                    b.family,
+                    FAMILY_INVOICE | FAMILY_SYSTEM | FAMILY_STATUS | FAMILY_PAGE
+                ),
                 "a point read of family {:#x}",
                 b.family
             );
+            // storage's MAX_RECORDS_READ
+            assert!(keys.len() <= 256, "a point read of more than 256 keys");
             assert!(b.prefix.is_none() && b.after.is_none());
             assert!(keys.len() <= usize::try_from(b.limit).unwrap());
             let mut out = Vec::new();
@@ -219,11 +231,13 @@ impl Stand {
                 read_time,
             };
         }
-        // (S4.20 P4a) the get of a finalized invoice scans the tenant's BillingDocuments (an empty prefix, storage's
-        // rule for a tenant-scope family)
+        // (S4.20 P4a) the get of a finalized invoice scans its BillingDocuments: (S4.20 P4b1) the invoice's own prefix
+        // `doc_kind ‖ invoice_id` (storage's rule for 0x1E)
+        let doc_prefix = |p: &[u8]| p.len() == 17 && matches!(p[0], 2 | 3) && p[1..] != [0; 16];
         assert!(
             matches!(b.family, FAMILY_USAGE | FAMILY_GAP)
-                || (b.family == FAMILY_DOCUMENT && b.prefix.as_deref() == Some("")),
+                || (b.family == FAMILY_DOCUMENT
+                    && doc_prefix(&unhex(b.prefix.as_deref().unwrap()).unwrap())),
             "a prefix read of family {:#x}",
             b.family
         );
@@ -278,11 +292,16 @@ impl Stand {
             let schema = match w.family {
                 FAMILY_INVOICE => INVOICE_SCHEMA_ID,
                 FAMILY_SYSTEM => BILLING_SYSTEM_SCHEMA_ID,
+                FAMILY_PAGE => INVOICE_INPUT_PAGE_SCHEMA_ID,
                 f => panic!("a route write of family {f:#x}"),
             };
             assert_eq!(v.header.schema_id, schema);
             writes.push((key, v.body, w.kind, w.expected_revision));
         }
+        let pages: Vec<_> = writes
+            .iter()
+            .filter(|w| validate_key(&w.0).unwrap().0.family == FAMILY_PAGE)
+            .collect();
         // storage's transition check (route_audit::check_route_commit)
         let invoices: Vec<_> = writes
             .iter()
@@ -296,8 +315,22 @@ impl Stand {
             writes.is_empty() || invoices.len() == 1,
             "a route commit names exactly one Invoice write"
         );
+        // a replay probe (no writes) is the outer route's own
+        let outer_op = match self
+            .outer
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .operation
+            .as_str()
+        {
+            CREATE_OPERATION => CREATE_OPERATION,
+            DISCARD_OPERATION => DISCARD_OPERATION,
+            _ => FINALIZE_OPERATION,
+        };
         let (operation, invoice_id) = match invoices.first() {
-            None => (FINALIZE_OPERATION, Vec::new()),
+            None => (outer_op, Vec::new()),
             Some((_, body, kind, _)) => {
                 let inv = records::decode_invoice(body).unwrap();
                 assert_eq!(
@@ -313,10 +346,19 @@ impl Stand {
                             inv.period_end_ms > inv.period_start_ms && inv.period_start_ms >= 0
                         );
                         assert!(
-                            counters.is_empty(),
-                            "a Drafted commit carries no 0x1F write"
+                            counters.is_empty() && pages.is_empty(),
+                            "a Drafted commit carries no 0x1F or 0x1D write"
                         );
                         (CREATE_OPERATION, inv.invoice_id)
+                    }
+                    // (S4.20 P4b1) storage's Discarded transition: a compare-and-set of a draft, nothing else
+                    (WriteKind::Replace, invoice_state::DISCARDED) => {
+                        assert!(inv.revision >= 2 && inv.finalization.is_none());
+                        assert!(
+                            writes.len() == 1,
+                            "a Discarded commit carries the invoice only"
+                        );
+                        (DISCARD_OPERATION, inv.invoice_id)
                     }
                     (WriteKind::Replace, invoice_state::FINALIZED) => {
                         let f = inv.finalization.as_ref().unwrap();
@@ -340,6 +382,38 @@ impl Stand {
                             f.idempotency_key,
                             idem_key_of(&fp),
                             "the FinalizationRecord's key is this dispatch's fingerprint"
+                        );
+                        // (S4.20 P4b1) storage's page bound: exactly input_pages inserts of this invoice, pages
+                        // 0..input_pages each once, each body its key's and at most 60 KiB
+                        assert_eq!(
+                            pages.len(),
+                            usize::try_from(f.input_pages).unwrap(),
+                            "the finalization's pages"
+                        );
+                        assert!(f.input_pages >= 1, "every finalize writes a page");
+                        let mut seen = Vec::new();
+                        for (key, body, kind, expected) in &pages {
+                            assert!(
+                                *kind == WriteKind::Insert && expected.is_none(),
+                                "insert-only"
+                            );
+                            assert!(body.len() <= records::MAX_INPUT_PAGE_BYTES);
+                            let p = records::decode_invoice_input_page(body).unwrap();
+                            assert_eq!(p.tenant_id, t.to_vec());
+                            assert_eq!(p.invoice_id, inv.invoice_id);
+                            let k = page_key_of(
+                                t,
+                                inv.invoice_id.as_slice().try_into().unwrap(),
+                                p.page,
+                            );
+                            assert_eq!(*key, k, "the body names its key");
+                            seen.push(p.page);
+                        }
+                        seen.sort_unstable();
+                        assert_eq!(
+                            seen,
+                            (0..f.input_pages).collect::<Vec<_>>(),
+                            "contiguous from 0"
                         );
                         (FINALIZE_OPERATION, inv.invoice_id)
                     }
@@ -466,6 +540,13 @@ fn status_key(ns: [u8; 16], start: i64) -> Vec<u8> {
 fn invoice_key_of(t: [u8; 16], id: [u8; 16]) -> Vec<u8> {
     key(AdminScope::Tenant(t), FAMILY_INVOICE, |k| {
         k.id(&id).unwrap();
+    })
+}
+
+/// (S4.20 P4b1) An input page's key: tenant header ‖ 0x1D ‖ invoice ‖ page:u32.
+fn page_key_of(t: [u8; 16], id: [u8; 16], page: u32) -> Vec<u8> {
+    key(AdminScope::Tenant(t), FAMILY_PAGE, |k| {
+        k.id(&id).unwrap().u32(page);
     })
 }
 
@@ -877,7 +958,8 @@ fn s420p3_allow_get_reads_back_and_finalize_numbers_the_first_invoice() {
     let commits = s.commits(RID);
     assert_eq!(commits.len(), 1, "one transaction");
     let w = &commits[0].writes;
-    assert_eq!(w.len(), 2);
+    // (S4.20 P4b1) and its one input page (the roll-ups and interval digests), insert-only in the same commit
+    assert_eq!(w.len(), 3);
     assert_eq!(
         (w[0].family, w[0].kind, w[0].expected_revision),
         (FAMILY_INVOICE, WriteKind::Replace, Some(1))
@@ -888,6 +970,13 @@ fn s420p3_allow_get_reads_back_and_finalize_numbers_the_first_invoice() {
         (FAMILY_SYSTEM, WriteKind::Insert, None)
     );
     assert_eq!(unhex(&w[1].key).unwrap(), counter_key_of(TA));
+    assert_eq!(
+        (w[2].family, w[2].kind, w[2].expected_revision),
+        (FAMILY_PAGE, WriteKind::Insert, None)
+    );
+    assert_eq!(unhex(&w[2].key).unwrap(), page_key_of(TA, IA, 0));
+    assert_eq!(v["finalization"]["input_pages"], "1");
+    assert_eq!(v["line_count"], "1");
     let (c, crev) = stored_counter(&s).unwrap();
     assert_eq!(
         (
@@ -1392,8 +1481,9 @@ fn s420p3_deny_malformed_requests_send_nothing() {
             422,
         ),
         (
-            "25 intervals",
-            period(&p(P0), &p(P0 + 25 * H)),
+            // (S4.20 P4b1) the cap moved from 24 to MAX_INTERVALS (744, one month of hours); its +1 is still refused
+            "745 intervals",
+            period(&p(P0), &p(P0 + (MAX_INTERVALS + 1) * H)),
             mgt::MGT_FIELD_INVALID,
             422,
         ),
@@ -1491,3 +1581,6 @@ fn s420p3_deny_a_finalize_key_reused_with_another_digest() {
     assert_refused(&r, err::ERR_IDEMPOTENCY_KEY_REUSED, "another digest");
     assert_eq!(s.snapshot(), before);
 }
+
+/// (S4.20 P4b1) Input pages, the folded ETag and discard.
+mod p4b1;

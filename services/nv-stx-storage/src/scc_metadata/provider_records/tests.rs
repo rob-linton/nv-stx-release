@@ -1316,6 +1316,8 @@ fn p1b1_deny_a_family_outside_the_table() {
             (0x1B, "cp-023", 0x1907),
             // (S4.20 P3 prerequisite) the route's Invoice and BillingSystem
             (0x1C, "cp-023", 0x1908),
+            // (S4.20 P4b1) the insert-only InvoiceInputPage (a finalization's pages)
+            (0x1D, "cp-023", 0x190B),
             // (S4.20 P4a) the insert-only BillingDocument (credit notes, payment records)
             (0x1E, "cp-023", 0x190A),
             (0x1F, "cp-023", 0x1909)
@@ -1333,7 +1335,8 @@ fn p1b1_deny_a_family_outside_the_table() {
     // (S4.20 P2-5, nv-stx5's Q4 (1)) every row admits insert and replace, except the correction: insert only, and
     // only its value repeats its whole key; (S4.20 P4a) and the BillingDocument: insert only (SEAM-25 INV-BIL-10)
     for r in FAMILIES {
-        let want: &[WriteKind] = if matches!(r.family, 0x1B | 0x1E) {
+        // (S4.20 P4b1) and the InvoiceInputPage: insert only (SEAM-25 INV-BIL-08)
+        let want: &[WriteKind] = if matches!(r.family, 0x1B | 0x1D | 0x1E) {
             &[WriteKind::Insert]
         } else {
             &[WriteKind::Insert, WriteKind::Replace]
@@ -1342,16 +1345,16 @@ fn p1b1_deny_a_family_outside_the_table() {
         // (S4.20 P3 prerequisite) and the invoice families' values name their keys too; only Invoice and (XO tenancy
         // ruling of 23 November 2026) BillingSystem name their tenant, and only BillingSystem's system-scope key names
         // one beyond its header (its prefix's first 16 bytes); (S4.20 P4a) the BillingDocument's value names its key
-        // (doc_kind, doc_id) and its tenant too
+        // (doc_kind, doc_id) and its tenant too; (S4.20 P4b1) so does the InvoiceInputPage's (invoice_id, page)
         assert_eq!(
             r.body_key.is_some(),
-            matches!(r.family, 0x1B | 0x1C | 0x1E | 0x1F),
+            matches!(r.family, 0x1B..=0x1F),
             "{:#04x}",
             r.family
         );
         assert_eq!(
             r.body_tenant.is_some(),
-            matches!(r.family, 0x1C | 0x1E | 0x1F),
+            matches!(r.family, 0x1C..=0x1F),
             "{:#04x}",
             r.family
         );
@@ -1363,7 +1366,8 @@ fn p1b1_deny_a_family_outside_the_table() {
         );
         // (S4.20 P3 prerequisite) the route writes exactly the invoice families, (S4.20 P4a) and the BillingDocument,
         // the tick every other
-        let route = matches!(r.family, 0x1C | 0x1E | 0x1F);
+        // (S4.20 P4b1) and the InvoiceInputPage
+        let route = matches!(r.family, 0x1C..=0x1F);
         assert_eq!(r.writer == Caller::Route, route, "{:#04x}", r.family);
     }
     assert_eq!(families_of("cp-005", Caller::Tick), Vec::<u8>::new());
@@ -1372,7 +1376,10 @@ fn p1b1_deny_a_family_outside_the_table() {
         families_of("cp-023", Caller::Tick),
         [0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B]
     );
-    assert_eq!(families_of("cp-023", Caller::Route), [0x1C, 0x1E, 0x1F]);
+    assert_eq!(
+        families_of("cp-023", Caller::Route),
+        [0x1C, 0x1D, 0x1E, 0x1F]
+    );
     let r = call(
         &d,
         &cp023(),
@@ -1796,3 +1803,8 @@ mod p3_audit;
 // outer route operation and judged from the stored rows in the commit's own transaction, over this same store
 #[path = "tests_p4a.rs"]
 mod p4a;
+
+// (S4.20 P4b1) InvoiceInputPage 0x1D inside a finalize only, discard tied to its route, the per-invoice 0x1E key and
+// LOW-2's cross-tenant document and marker denies, over this same store
+#[path = "tests_p4b1.rs"]
+mod p4b1;

@@ -816,6 +816,9 @@ pub mod audit_details {
         /// 0x00070029 `bil.payment.recorded` (SEAM-25; S4.20 P4a).
         #[prost(message, tag = "458793")]
         BilPaymentRecorded(super::BilPaymentRecorded),
+        /// 0x0007002A `bil.invoice.discarded` (SEAM-25; S4.20 P4b1).
+        #[prost(message, tag = "458794")]
+        BilInvoiceDiscarded(super::BilInvoiceDiscarded),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -2080,6 +2083,29 @@ pub struct BilPaymentRecorded {
     pub reverses: Vec<u8>,
     /// 8 B: the request key's SEAM-20 fingerprint, never the key.
     #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilInvoiceDiscarded` (S4.20 P4b1; SEAM-25 §3.17, INV-BIL-35): one draft invoice discarded, written by
+/// nv-stx-storage as the namespace's T1 `audit.required` event in the transaction of the Invoice 0x1C compare-and-set
+/// from Draft to Discarded; a same-key replay writes none. The invoice is the envelope's target (`resource_kind`
+/// "invoice", its InvoiceId). Ids and the revision only: never an amount or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceDiscarded {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 2: the discarded revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "5")]
     pub key_fingerprint: Vec<u8>,
 }
 

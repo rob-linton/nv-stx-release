@@ -165,8 +165,10 @@ fn the_families_fill_seam_03s_reservation_and_nothing_else() {
         in_range.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
         // S4.20 P2-2 (nv-stx5's Q2 yes of 19 Nov): IntervalStatus 0x17 and LevelCarry 0x18; S4.20 P2-5 (nv-stx5's Q4
         // yes): UsageCorrection 0x1B; S4.20 P3 prerequisite (XO ruling of 23 Nov): Invoice 0x1C and BillingSystem 0x1F;
-        // S4.20 P4a: BillingDocument 0x1E
-        vec![0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F],
+        // S4.20 P4a: BillingDocument 0x1E; S4.20 P4b1: InvoiceInputPage 0x1D
+        vec![
+            0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F
+        ],
         "the SEAM-25 families SEAM-03 registers"
     );
     // every reserved tag assigned once, in order
