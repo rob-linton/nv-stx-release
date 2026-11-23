@@ -617,6 +617,20 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_resource_policy(Some(resources))
         // the log directory the sink writes (attached above), served read-only at GET /v1/system/logs
         .with_log_dir(Some(root.join(crate::log_sink::LOG_SUBDIR)))
+        // CP-001 / S4.23 T2 (b) P1: PUT /v1/system/config/webhook-files/{name}, staged in the agent's state area
+        // (STAGED_DIR on a card) and written by the helper's install_webhook_file; without the packages store (no
+        // helper queue) the route answers ERR_DEPENDENCY_UNAVAILABLE and journals nothing
+        .with_webhook_files(packages.as_ref().map(|p| {
+            std::sync::Arc::new(mgmt::webhook_files::WebhookFiles::new(
+                node.journal.clone(),
+                root.join(nv_stx_config::webhook_file::STAGED_LEAF),
+                PathBuf::from(nv_stx_config::webhook_file::WEBHOOK_DIR),
+                std::sync::Arc::new(mgmt::webhook_files::HelperInstall::new(
+                    std::sync::Arc::clone(p),
+                )),
+                now.saturating_mul(1000),
+            ))
+        }))
         .with_packages(packages.clone())
         .with_footprint(footprint)
         // S4.22 step 2: the agent's own rss/pss, read at request time, served at GET /v1/system/metrics

@@ -341,6 +341,7 @@ const DETAILS: Shape = Shape {
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
+        (kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED, &MGT_MEMBER),
         (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
@@ -369,6 +370,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_VALIDATED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STARTED, &MGT_MEMBER),
         (kinds::BAK_RESTORE_STAGED, &LEAF),
+        (kinds::BAK_RESTORE_VERIFIED, &LEAF),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -497,6 +499,7 @@ fn member_number(d: &Details) -> u32 {
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
+        Details::DepStorageWebhookFileInstalled(_) => kinds::DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
         Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
@@ -527,6 +530,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreValidated(_) => kinds::BAK_RESTORE_VALIDATED,
         Details::BakRestoreStarted(_) => kinds::BAK_RESTORE_STARTED,
         Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
+        Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -703,6 +707,18 @@ fn failpoint_name(s: &str) -> bool {
     };
     let parts: Vec<&str> = s.split('.').collect();
     (1..=128).contains(&s.len()) && parts.len() == 3 && parts.into_iter().all(part)
+}
+
+/// The largest webhook file `dep.storage.webhook_file_installed` names (storage's trust-anchor bound, 64 KiB).
+const MAX_WEBHOOK_FILE_BYTES: u64 = 64 * 1024;
+
+/// A webhook destination name (CP-001 / S4.23 T2 (b) P1): `[a-z0-9][a-z0-9._-]{0,63}`.
+fn webhook_name_ok(s: &str) -> bool {
+    let first = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=64).contains(&s.len())
+        && s.bytes().next().is_some_and(first)
+        && s.bytes()
+            .all(|b| first(b) || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn scope_ok(s: Option<&TelemetryScope>, path: &'static str) -> Result<(), AuditCodecError> {
@@ -1486,6 +1502,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.loaded_digest",
             )
         }
+        // CP-001 / S4.23 T2 (b) P1: the destination name, the kind, the content's digest and length, never the content
+        Details::DepStorageWebhookFileInstalled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(webhook_name_ok(&m.name), "details.name")?;
+            ensure((1..=2).contains(&m.kind), "details.kind")?;
+            ensure(m.sha256.len() == 32, "details.sha256")?;
+            ensure(
+                (1..=MAX_WEBHOOK_FILE_BYTES).contains(&m.content_len),
+                "details.content_len",
+            )
+        }
         // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
         Details::DevOsActionReconciled(m) => {
             common_ok(m.common.as_ref())?;
@@ -1807,6 +1834,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(m.staged_batches >= 1, "details.staged_batches")?;
             ensure(m.stage_chain.len() == 32, "details.stage_chain")?;
             ensure(m.plan_digest.len() == 32, "details.plan_digest")
+        }
+        Details::BakRestoreVerified(m) => {
+            // SEAM-24 INV-BAK-12: Verified at a generation >= 1 over at least one staged row, the levels bounded;
+            // identifiers and numbers only
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(id16(&m.policy_id), "details.policy_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(m.plan_digest.len() == 32, "details.plan_digest")?;
+            ensure(m.rows >= 1, "details.rows")?;
+            ensure(m.buckets <= 1_024, "details.buckets")
         }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;

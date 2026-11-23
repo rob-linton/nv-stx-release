@@ -6368,8 +6368,20 @@ pub(crate) mod put_admit_gate {
     /// (S3.9) As [`build_cp007`], for `plugins/<dir>` (package `nv-stx-<dir>`) into `target/<target>`.
     #[cfg(feature = "dev-worker")]
     pub(crate) fn build_plugin(dir: &str, target: &str) -> (std::path::PathBuf, [u8; 32]) {
+        build_package(&format!("plugins/{dir}"), &format!("nv-stx-{dir}"), target)
+    }
+
+    /// (S3.10) As [`build_plugin`], for the package at `path` (relative to the repository root, with its own lockfile
+    /// and toolchain pin: `plugins/<dir>`, or a test fixture such as `tests/scenarios/ext/fixtures/hostile-worker`)
+    /// whose executable is `bin`, into `target/<target>`.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn build_package(
+        path: &str,
+        bin: &str,
+        target: &str,
+    ) -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let plugin = root.join("plugins").join(dir);
+        let plugin = root.join(path);
         assert!(
             plugin.join("Cargo.toml").is_file(),
             "harness: {} is missing (NO DATA)",
@@ -6386,10 +6398,10 @@ pub(crate) mod put_admit_gate {
             .unwrap_or_else(|e| panic!("harness: cargo did not start (NO DATA): {e}"));
         assert!(
             built.status.success(),
-            "harness: plugins/{dir} did not build (NO DATA): {}",
+            "harness: {path} did not build (NO DATA): {}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let exe = target_dir.join("debug").join(format!("nv-stx-{dir}"));
+        let exe = target_dir.join("debug").join(bin);
         let bytes = std::fs::read(&exe).unwrap();
         let mut digest = [0u8; 32];
         digest.copy_from_slice(

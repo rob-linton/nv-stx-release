@@ -106,6 +106,27 @@ def update_compression_builtin():
     return field_msg(1, enc_none()) + field_msg(2, compression_builtin())
 
 
+# S4.10b: the forwarded `metadata.namespace_security_profile.update` body CP-023 lays for a selected encryption default
+# (no compression named: the encryption default's own encoding). The provider is nv-stx-types BUILTIN_CP011_PROVIDER
+# (copied here by hand from its bytes), suite aes-256-gcm v1, no settings (field 5 empty, so not written) and their
+# digest, the SHA-256 of the empty settings' DM-CBE bytes (`00 00`), computed here with hashlib.
+BUILTIN_CP011_PACKAGE = bytes.fromhex("cd1267df142b575be1e1586ec4498a40")
+BUILTIN_CP011_RELEASE = bytes.fromhex("3ca89fa0c178db159160548c682b78ff")
+BUILTIN_CP011_DIGEST = bytes.fromhex("2a97eac09f654740c9e1e4e1f688a95eb0a8ae37a641d7f5023ae947fdc837ef")
+
+
+def update_encryption_builtin_cp011():
+    import hashlib
+    provider = (field_bytes(1, BUILTIN_CP011_PACKAGE) + field_bytes(2, BUILTIN_CP011_RELEASE)
+                + field_bytes(3, BUILTIN_CP011_DIGEST))
+    ka = (field_bytes(1, bytes([0x62] * 16)) + field_msg(2, profile_ref("kms-custody-dedicated-dpu", 1))
+          + field_msg(3, profile_ref("hybrid-kms-tls", 1)))
+    return (field_varint(1, 2) + field_msg(2, provider) + field_varint(3, AES_256_GCM)
+            + field_varint(4, AES_256_GCM_SUITE_VERSION) + field_bytes(5, b"")
+            + field_bytes(6, hashlib.sha256(b"\x00\x00").digest()) + field_msg(7, ka)
+            + field_bytes(8, bytes([0x0C] * 16)))
+
+
 FIXTURES = {
     "selected-v2.hex": selected(),
     "none-v1.hex": none_v1(),
@@ -115,6 +136,7 @@ FIXTURES = {
     "mvp-unknown-v1.hex": none_v1_mvp(0x03),
     "compression-builtin-v2.hex": compression_v2(),
     "update-compression-builtin.hex": update_compression_builtin(),
+    "update-encryption-builtin-cp011.hex": update_encryption_builtin_cp011(),
 }
 
 

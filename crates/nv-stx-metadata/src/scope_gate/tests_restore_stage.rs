@@ -258,3 +258,63 @@ fn t43a_rs_deny_another_restores_record_other_kinds_and_idempotency() {
     );
     scope_violation(g.scan_of::<RestoreRecord>(), "range read of 0xB0 kind 0x06");
 }
+
+#[test]
+fn t43b_rs_allow_staged_range_from_own_key() {
+    let s = st_scope(2, RD);
+    let g = ScopeGate::new(&s).unwrap();
+    let whole = g.staged_range().unwrap();
+    // SEAM-03 INV-MD-07: ALLOW: a page resumes just after its own last key, inside the same one range
+    let last = own(0x11, b"\x01k\x00");
+    let r = g.staged_range_from(&last).unwrap();
+    let mut start = last.clone();
+    start.push(0);
+    assert_eq!(r.start, start);
+    assert_eq!(r.end, whole.end);
+    assert!(r.start.as_slice() > last.as_slice());
+}
+
+#[test]
+fn t43b_rs_deny_range_from_foreign_key_or_other_purpose() {
+    let s = st_scope(2, RD);
+    let g = ScopeGate::new(&s).unwrap();
+    let mut header = own(0x00, b"");
+    header.pop();
+    // SEAM-03 INV-MD-07: DENY: a resume key under another restore, namespace or tenant, a 0x30 key, the bare header
+    for (what, key) in [
+        (
+            "another restore",
+            staged([1; 16], 2, RD + 1, 0x11, b"\x01k"),
+        ),
+        ("another namespace", staged([1; 16], 3, RD, 0x11, b"\x01k")),
+        ("another tenant", staged([9; 16], 2, RD, 0x11, b"\x01k")),
+        (
+            "a 0x30 key",
+            KeyBuf::namespace(&[1; 16], &[2; 16], 0x11)
+                .unwrap()
+                .finish()
+                .unwrap(),
+        ),
+        ("the bare header", header),
+        ("empty", Vec::new()),
+    ] {
+        scope_violation(g.staged_range_from(&key).map(|_| ()), what);
+    }
+    // SEAM-03 INV-MD-02: DENY: no other purpose pages the 0x31 domain, even from a key of this restore
+    let admin = MetadataScope::for_test_restore_admin(
+        tenant(),
+        ns(2),
+        CommitId::from_bytes([0x78; 16]).unwrap(),
+        deadline(),
+        Some(PrincipalId::from_bytes([0x5A; 16]).unwrap()),
+    );
+    let mut scopes = vec![admin];
+    scopes.extend(UNRESTRICTED.into_iter().map(|p| scope(p, 2)));
+    for s in scopes {
+        let g = ScopeGate::new(&s).unwrap();
+        scope_violation(
+            g.staged_range_from(&own(0x11, b"\x01k")).map(|_| ()),
+            &format!("{:?} 0x31 range from", s.purpose()),
+        );
+    }
+}
