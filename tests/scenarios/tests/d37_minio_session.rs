@@ -37,10 +37,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_testkit::guard::{
-    GuardResult, RunDefinition, default_thermal_rules, validate_definition,
+    default_thermal_rules, validate_definition, GuardResult, RunDefinition,
 };
 use nv_stx_testkit::runner::REQUIRED_GUARD_SOURCES;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -448,10 +448,9 @@ fn preserve_a_full_session_counts_and_tears_down() {
         pre["routes"],
         json!({"10.99.100.2": "tmfifo_net0", "10.99.1.2": "eno1"})
     );
-    assert!(
-        b.p(&format!("outbox/{SESSION}/raw/route-host.txt"))
-            .exists()
-    );
+    assert!(b
+        .p(&format!("outbox/{SESSION}/raw/route-host.txt"))
+        .exists());
     // the listener delta (C2, q12): the card's wildcard sshd rows are baseline; the three new rows are MinIO's SF bind
     // and its own 127.0.0.1 and [::1] rows of the port, all by MinIO's pid
     let ls = &steps(&l, "listener")[0];
@@ -875,11 +874,10 @@ fn preserve_a_pending_marker_is_cleared_then_the_session_runs() {
     let o = b.run();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(steps(&b.ledger(), "reentry")[0]["decision"], "cleared");
-    assert!(
-        b.calls()
-            .iter()
-            .any(|c| c["tool"] == "card-guard" && c["argv"][0] == "thermal-clear")
-    );
+    assert!(b
+        .calls()
+        .iter()
+        .any(|c| c["tool"] == "card-guard" && c["argv"][0] == "thermal-clear"));
 }
 
 #[test]
@@ -1177,12 +1175,10 @@ fn deny_pool_events_write_the_hold_and_the_next_session_waits() {
         assert_eq!(b.host_calls(), n, "{name}: the held session ran nothing");
         let h = read_json(&b.p("pool-hold.json"));
         assert_eq!(h["session_id"], SESSION, "{name}");
-        assert!(
-            h["clear"]
-                .as_str()
-                .unwrap()
-                .contains("operator confirms the pool")
-        );
+        assert!(h["clear"]
+            .as_str()
+            .unwrap()
+            .contains("operator confirms the pool"));
     }
 }
 
@@ -1204,10 +1200,9 @@ fn deny_a_card_side_pool_hold_without_a_local_one() {
     assert_eq!(l["teardown"], "complete", "{l}");
     product_shapes(&b, false);
     // the driver never removes the card's hold
-    assert!(
-        b.p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json")
-            .exists()
-    );
+    assert!(b
+        .p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json")
+        .exists());
 }
 
 #[test]
@@ -1754,6 +1749,29 @@ fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
     );
 }
 
+/// A pull-back that lands while MinIO is still starting (its wrapper descheduled past the guard's 1 s timer, as under
+/// train load on 23 Nov, u2645/u2688: the first try) is the guard's verdict, never `listener.health`: it is retried,
+/// and the second pull-back stops the tier and the session.
+#[test]
+fn deny_a_pull_back_during_the_arm_start_is_never_read_as_listener_health() {
+    let b = stops_at(
+        "pulled2slow",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1", "t1-minio-2": "pulled-back:1"},
+                         "wrapper_rows_delay_s": {"t1-minio-1": 1.5}}}),
+        "tier.pulled-back-twice",
+    );
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "nodata"], "{l}");
+    assert!(
+        !b.p("stub/shared/defs/t1-minio-3.json").exists(),
+        "no third try"
+    );
+}
+
 /// P2 (C4, C5): the driver SIGKILLed mid-tier (during the tier's first iperf3 run; the stub guard ignores its
 /// heartbeat, so the iperf3 server outlives the driver) leaves a ledger that `teardown` finishes: a new `run` before
 /// it is refused with no stub call; `teardown` kills the iperf3 server by its recorded PID and removes everything;
@@ -1849,10 +1867,9 @@ fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
     assert!(b.p("mnt/.nvmeof-write-test").exists());
     assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
     assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists());
-    assert!(
-        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
-            .exists()
-    );
+    assert!(b
+        .p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+        .exists());
     // a second teardown is a no-op: rc 0, nothing called
     let n = b.calls().len();
     let o = b.teardown();
