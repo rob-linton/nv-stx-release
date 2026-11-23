@@ -901,7 +901,7 @@ type Case = (
 fn s219_c19_allow_restores_and_options_exact_requests() {
     let created = format!(r#"{{"restore_id":"{RD}","state":"planned"}}"#);
     let view = format!(
-        r#"{{"restore_id":"{RD}","state":"aborted","source":{{"policy_id":"{BP}","seq":"7"}},"mode":"replace","dependencies":{{"missing_plugins":[],"missing_keys":[],"unsupported_schemas":[]}},"trust_anchor_fingerprint":"{}","stage_generation":"0"}}"#,
+        r#"{{"restore_id":"{RD}","state":"aborted","source":{{"policy_id":"{BP}","seq":"7"}},"mode":"replace","dependencies":{{"missing_plugins":[],"missing_keys":[],"unsupported_schemas":[]}},"trust_anchor_fingerprint":"{}","stage_generation":"0","discard_pending":false}}"#,
         "ab".repeat(32)
     );
     let page = r#"{"options":[{"value":"eu-west","label":"EU West","available":true}],"next_cursor":null}"#;

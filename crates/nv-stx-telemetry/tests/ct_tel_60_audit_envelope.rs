@@ -968,6 +968,16 @@ impl Flat {
                     f.b(&format!("{p}plan_digest"), &x.plan_digest);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BakRestoreStaged(x)) => {
+                    let p = f.m("details.bak_restore_staged");
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.b(&format!("{p}policy_id"), &x.policy_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.u(&format!("{p}staged_batches"), u64::from(x.staged_batches));
+                    f.u(&format!("{p}staged_rows"), x.staged_rows);
+                    f.b(&format!("{p}stage_chain"), &x.stage_chain);
+                    f.b(&format!("{p}plan_digest"), &x.plan_digest);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {

@@ -1153,8 +1153,9 @@ fn s418_t41_m3_create_get_abort_through_cp005_and_storage() {
 /// handlers, which re-read the three `NXBK` objects and run the kernel's real V1-V6 check; CP-019 is scripted.
 ///
 /// Flow: create → validate (200 validated, the three objects re-read, `bak.restore.validated`) → start (202 staging at
-/// generation "1") → start under a new key (a resume: "2") → GET staging at "2" → abort (200 aborted, the slot freed)
-/// → a second create plans again; and the deny half: another tenant's validate and start are refused by CP-005 with
+/// generation "1") → start under a new key (a resume: "2") → GET staging at "2" → (S4.18 T4-3a) 600 rows staged →
+/// abort (200 aborted, the rows discarded in three steps, `discard_pending` false, the slot freed) → a second create
+/// plans again; and the deny half: another tenant's validate and start are refused by CP-005 with
 /// nothing forwarded and nothing read, and a start relayed inside the validate route is never sent.
 #[test]
 fn s418_t42_m3_validate_start_abort_through_cp005_and_storage() {
@@ -1341,12 +1342,38 @@ fn s418_t42_m3_validate_start_abort_through_cp005_and_storage() {
         (Some("staging"), Some("2"))
     );
 
-    // 6. abort from Staging: 200 aborted, the namespace's slot freed
+    // (S4.18 T4-3a) generation 2 staged 600 rows in three batches (CP-019's stage_batch, scripted: the stage route is
+    // T4-3d's)
+    let id = fake.head.borrow().unwrap();
+    fake.stage(id, 3, 600);
+
+    // 6. abort from Staging: 200 aborted; (T4-3a, ruling Q5) the staged rows are discarded in three bounded steps after
+    // the abort committed, the last one freeing the namespace's slot
     let r = relay(dispatch::OPERATION_RESTORES_ABORT);
     let a = cp005::abort(&on(dispatch::OPERATION_RESTORES_ABORT, &rd, 0xE1), &r);
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(json(&a)["state"], "aborted");
+    assert_eq!(json(&a)["discard_pending"], false);
+    assert_eq!(fake.discards.borrow().len(), 3);
+    assert_eq!(fake.staged.borrow()[&id], 0);
     assert_eq!(*fake.head.borrow(), None);
+    let r = relay(dispatch::OPERATION_RESTORES_GET);
+    let g = cp005::get(
+        &outer(
+            dispatch::OPERATION_RESTORES_GET,
+            String::new(),
+            vec![("restore_id", rd.clone())],
+            None,
+        ),
+        &r,
+    );
+    assert_eq!(
+        (
+            json(&g)["state"].as_str(),
+            json(&g)["discard_pending"].as_bool()
+        ),
+        (Some("aborted"), Some(false))
+    );
 
     // 7. the freed slot takes a second create
     let r = relay(dispatch::OPERATION_RESTORES_CREATE);
