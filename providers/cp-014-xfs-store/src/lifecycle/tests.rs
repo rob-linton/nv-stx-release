@@ -974,3 +974,224 @@ fn pilot_bed_plain_dir_opens_a_plain_directory_pool() {
     );
     assert!(!pbed.pool().join(LOCK).exists());
 }
+
+// q192 G5 PR1: `OpenPool::create_allocation` (SEAM-04 §3.21) on a pool this process opened, both halves.
+
+/// An allocation request with first ID byte `aa` (the golden pool's own allocation is `0xA1…`).
+fn new_alloc(aa: u8, second: u8) -> crate::adopt::AllocationRequest {
+    let mut id = [0x6B; 16];
+    id[0] = aa;
+    id[1] = second;
+    crate::adopt::AllocationRequest {
+        allocation: AllocationId::from_bytes(id).unwrap(),
+        tenant: TenantId::from_bytes([0xD2; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0xD3; 16]).unwrap(),
+        generation: 4,
+        granted_by_capability: [0xD5; 16],
+    }
+}
+
+/// The bed's `a/` as adoption writes it (0700): the harness's `create_dir_all` left it at the umask's mode.
+fn a_dir_0700(bed: &Bed) {
+    std::fs::set_permissions(bed.pool().join("a"), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn alloc_scope(a: &crate::adopt::AllocationRequest, generation: u64) -> StoreScope {
+    StoreScope {
+        capability: ScopedCapabilityId::from_bytes(CAPABILITY).unwrap(),
+        tenant: a.tenant,
+        namespace: a.namespace,
+        allocation: a.allocation,
+        allocation_generation: generation,
+        ops: StoreOps::WRITE.union(StoreOps::READ),
+        writer_epoch: Some(3),
+    }
+}
+
+/// PRESERVE: on an open pool, `create_allocation` writes `a/<aa>/<hex>/ALLOC.desc` (and `t/`, `a/<aa>/`) 0700/0600
+/// by the §3.5 protocol; the store then writes and reads a record under the new allocation's scope, and a scope one
+/// generation ahead is refused. A second allocation with the same first byte reuses `a/<aa>/`.
+#[test]
+fn create_allocation_adds_an_allocation_the_open_pool_writes_to() {
+    crate::adopt::tests::require_mapped();
+    let bed = Bed::new("ca-ok");
+    a_dir_0700(&bed);
+    let pool = bed.open_with(bed.fake(), &bed.reg()).unwrap();
+    assert_eq!(pool.descriptor().pool_id, bed.desc.pool_id);
+    let req = new_alloc(0xB1, 0x01);
+    let (r, trace) =
+        pool.create_allocation_traced(&req, crate::adopt::card_proc_ids, &mut |_, _| false);
+    let d = r.unwrap();
+    let hex = crate::adopt::hex16(req.allocation.as_bytes());
+    use crate::adopt::Op;
+    // t/ and a/b1/ were absent; a/ existed
+    assert_eq!(
+        &trace[..6],
+        &[
+            Op::Mkdir("nv-stx/t".into()),
+            Op::Fsync("nv-stx".into()),
+            Op::Mkdir("nv-stx/a/b1".into()),
+            Op::Fsync("nv-stx/a".into()),
+            Op::Mkdir(format!("nv-stx/a/b1/{hex}")),
+            Op::Fsync("nv-stx/a/b1".into()),
+        ]
+    );
+    crate::adopt::tests::check_protocol_of(&trace, 1, false).unwrap();
+    assert_eq!(trace.len(), 12);
+    // the descriptor, against an oracle from the request and the pool (not from alloc_descriptor)
+    let path = bed
+        .pool()
+        .join(allocation_dir(req.allocation.as_bytes()))
+        .join("ALLOC.desc");
+    let on_disk = nv_stx_format::desc::decode_allocation_descriptor(
+        &std::fs::read(&path).unwrap(),
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(on_disk, d);
+    assert_eq!(
+        (
+            d.allocation_id,
+            d.pool_id,
+            d.tenant_id,
+            d.namespace_id,
+            d.allocation_generation
+        ),
+        (
+            *req.allocation.as_bytes(),
+            bed.desc.pool_id,
+            [0xD2; 16],
+            [0xD3; 16],
+            4
+        )
+    );
+    assert_eq!(d.state, AllocationState::Active);
+    assert_eq!(d.granted_by_capability, [0xD5; 16]);
+    assert_eq!(d.segment_generation_reserved_to, 65_536);
+    for p in [
+        bed.pool().join("t"),
+        bed.pool().join("a/b1"),
+        path.parent().unwrap().to_path_buf(),
+    ] {
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.permissions().mode() & 0o7777, 0o700, "{}", p.display());
+    }
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    // the open pool's store writes and reads under the new allocation's scope; a generation ahead is refused
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 241) as u8).collect();
+    let tlvs = [profile_context()];
+    let rec = [RecordWrite {
+        record_id: RecordId::from_bytes([0xE1; 16]).unwrap(),
+        kind: RecordKind::DataChunk,
+        security_domain: SecurityDomainId::from_bytes(DOMAIN).unwrap(),
+        representation: raw_rep(),
+        logical_length: payload.len() as u64,
+        payload: &payload,
+        tlvs: &tlvs,
+        staging_lease: StagingLeaseId::from_bytes([0xE2; 16]).unwrap(),
+    }];
+    let batch = || WriteBatch {
+        lane: LaneClass::LargeSequential,
+        media: MediaClass::Nvme,
+        records: &rec,
+        stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
+    };
+    let receipt = block_on(pool.write_records(&alloc_scope(&req, 4), batch()))
+        .unwrap()
+        .remove(0);
+    let mut buf = vec![0u8; receipt.stored_length as usize];
+    let got = block_on(pool.read_record(
+        &alloc_scope(&req, 4),
+        ReadRequest {
+            record_id: receipt.record_id,
+            security_domain: receipt.security_domain,
+            locator: receipt.locator,
+            range: None,
+        },
+        &mut buf,
+    ))
+    .unwrap();
+    assert_eq!(got.payload, &payload[..]);
+    let e = block_on(pool.write_records(&alloc_scope(&req, 5), batch())).unwrap_err();
+    assert_eq!(e.code().name(), Some("PF_OWNERSHIP_MISMATCH"));
+    // a second allocation sharing the first byte: a/b1/ is reused, not created again
+    let (r2, t2) = pool.create_allocation_traced(
+        &new_alloc(0xB1, 0x02),
+        crate::adopt::card_proc_ids,
+        &mut |_, _| false,
+    );
+    r2.unwrap();
+    assert!(
+        matches!(&t2[0], Op::Mkdir(p) if p.starts_with("nv-stx/a/b1/")),
+        "{t2:?}"
+    );
+    crate::adopt::tests::check_protocol_of(&t2, 1, false).unwrap();
+    assert_eq!(t2.len(), 8);
+}
+
+/// DENY: every refusal leaves the pool tree unchanged and performs no write-side operation: an existing allocation
+/// (this call's and the golden pool's own), a leftover temporary file, an `a/` that is not 0700, generation 0, a zero
+/// `granted_by_capability`, and the four ownership cases.
+#[test]
+fn create_allocation_refusals_write_nothing() {
+    use crate::adopt::RefusalKind as K;
+    crate::adopt::tests::require_mapped();
+    let bed = Bed::new("ca-deny");
+    let pool = bed.open_with(bed.fake(), &bed.reg()).unwrap();
+    let deny = |req: &crate::adopt::AllocationRequest, ids: crate::adopt::ProcView, want: K| {
+        let before = bed.snapshot();
+        let (r, t) = pool.create_allocation_traced(req, ids, &mut |_, _| false);
+        let e = r.expect_err("refused");
+        assert_eq!(e.kind, want, "{e:?}");
+        assert!(t.is_empty(), "{want:?}: wrote {t:?}");
+        assert_eq!(bed.snapshot(), before, "{want:?} changed the tree");
+        // the public entry maps to a registered code, the refusal its typed source
+        let ne = NvStxError::from(e);
+        assert!(
+            matches!(ne.code().name(), Some("PF_POOL_UNAVAILABLE" | "PF_IO")),
+            "{ne:?}"
+        );
+    };
+    // a/ is at the harness's 0755: refused before t/ or anything else is created
+    deny(
+        &new_alloc(0xB1, 1),
+        crate::adopt::card_proc_ids,
+        K::PoolRootMode,
+    );
+    a_dir_0700(&bed);
+    let mut golden_own = new_alloc(0xA1, 0xA1);
+    golden_own.allocation = AllocationId::from_bytes(ALLOC).unwrap();
+    std::fs::set_permissions(
+        bed.pool().join("a/a1"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    deny(&golden_own, crate::adopt::card_proc_ids, K::Exists);
+    let mut gen0 = new_alloc(0xB1, 1);
+    gen0.generation = 0;
+    deny(&gen0, crate::adopt::card_proc_ids, K::RequestInvalid);
+    let mut nocap = new_alloc(0xB1, 1);
+    nocap.granted_by_capability = [0; 16];
+    deny(&nocap, crate::adopt::card_proc_ids, K::EncodeFailed);
+    for (ids, want) in crate::adopt::tests::OWNERSHIP_CASES {
+        deny(&new_alloc(0xB1, 1), ids, want);
+    }
+    // the same allocation twice: the second refuses untouched
+    pool.create_allocation(&new_alloc(0xB1, 1)).unwrap();
+    deny(&new_alloc(0xB1, 1), crate::adopt::card_proc_ids, K::Exists);
+    // a leftover temporary file of an interrupted call is never replaced or cleaned
+    let left = new_alloc(0xB2, 1);
+    std::fs::write(
+        bed.pool().join("t").join(format!(
+            "alloc-{}.tmp",
+            crate::adopt::hex16(left.allocation.as_bytes())
+        )),
+        b"leftover",
+    )
+    .unwrap();
+    deny(&left, crate::adopt::card_proc_ids, K::Exists);
+}
