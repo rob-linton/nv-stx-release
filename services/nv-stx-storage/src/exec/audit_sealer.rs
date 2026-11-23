@@ -35,6 +35,31 @@
 //! The reserve's acks stay per seal: a committed seal of a partition acks that partition's cursor, after its commit
 //! returned, from that partition's own loop (`AuditReserve::sealed`, a maximum).
 //!
+//! S6.28 C′ (sealer coalescing; SEAM-18 owner nv-stx3's nod of 23 November 2026, conditions 1-5 and (b)). The seal rate
+//! was 0.205 seal transactions per PUT at c32 on the card (6,019 seals for 29,385 PUTs), each one TSO, one cursor
+//! look, one lock, one reverse scan and one prewrite. A pass now seals up to [`GROUP_MAX`] of a namespace's queued
+//! partitions in ONE transaction ([`AuditSealer::seal_group`]): one begin, one unlocked look at all their cursors
+//! (`get_many`), one outbox scan each, one locking read of every cursor that has work before any write (`get_many`
+//! with `lock`, SEAM-03 INV-MD-16), one batch and one cursor advance per partition, and one commit with ONE marker
+//! (SEAM-20 INV-ERR-13). The group is only a commit vehicle:
+//! - (1) every batch is built alone ([`build`]): its own events, digests, signature, `sealed_unix_ns` and clock stamp;
+//!   nothing in one partition's batch depends on another's;
+//! - (2) the "certificate chain carried since this process started" flag is kept per partition, outside the tail
+//!   cache, and a partition's first batch since the start is refused without the chain (today every signed batch
+//!   carries it, so the guard never fires; it holds the rule if that ever changes);
+//! - (3) the encoded write set of a full group is bounded at compile time below SEAM-03's 1 MiB transaction
+//!   ([`GROUP_WRITE_MAX`], INV-MD-08), and the bounds it adds are pinned against encoded bytes by the run tests;
+//! - (4) each partition's chain tail (`batch_seq`, digest, `last_audit_seq`, last order) is cached after this process
+//!   committed it, and used only while the LOCKED cursor is at the revision that commit wrote (no other seal landed
+//!   since); a failed or unknown commit outcome drops the cache of every partition of its group, and a partition that
+//!   fails alone drops its own, so the next seal reads the tail (the reverse scan) as before;
+//! - (5) after one failed group transaction its partitions seal alone, today's path, in the same pass (no lost tick);
+//!   a partition whose own reads or plan fail (a corrupt tail) fails alone and is queued for the next pass while the
+//!   others commit; no cursor moves in a commit that does not carry its partition's batch.
+//! - (b) only partitions already queued at this pass are grouped; a queued partition is never held back to fill a
+//!   group. [`SEAL_INFLIGHT`] now bounds the seal transactions a pass holds open (as before), each carrying up to
+//!   [`GROUP_MAX`] partitions, so the seal rate under backlog is at least the per-partition one.
+//!
 //! Crash and resume: a process that dies before the commit leaves the cursor and the chain as they were, and the next
 //! seal of the partition re-reads from the same `acked_order`. At the start, the replay hands the sealer every namespace
 //! it holds a carrier of, under the context the kernel minted for that carrier from the live view
@@ -115,11 +140,38 @@ const STEP_DEADLINE: Duration = Duration::from_secs(10);
 const NAMESPACES_CAP: usize = 1_024;
 /// The outbox partitions of a namespace (SEAM-03 `OUTBOX_PARTITIONS`).
 const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
-/// The partitions a pass seals at once (module doc, Concurrency), over all namespaces. Never above [`PARTITIONS`]. At
-/// the measured ~34 ms a seal, 32 at once seal ~940 batches a second; the bound keeps the pessimistic transactions the
-/// sealer holds open on the metadata store to a small fixed number, whatever the number of queued partitions.
+/// The seal transactions a pass runs at once (module doc, Concurrency and S6.28 C′), over all namespaces, each sealing
+/// up to [`GROUP_MAX`] partitions. Never above [`PARTITIONS`]. At the measured ~34 ms a seal, 32 at once seal ~940
+/// batches a second before grouping; the bound keeps the pessimistic transactions the sealer holds open on the
+/// metadata store to a small fixed number, whatever the number of queued partitions.
 pub(crate) const SEAL_INFLIGHT: usize = 32;
 const _: () = assert!(SEAL_INFLIGHT >= 1 && SEAL_INFLIGHT <= PARTITIONS as usize);
+/// S6.28 C′: the most queued partitions of one namespace one seal transaction seals (module doc).
+pub(crate) const GROUP_MAX: usize = 8;
+const _: () = assert!(GROUP_MAX >= 1 && GROUP_MAX <= PARTITIONS as usize);
+/// S6.28 C′ condition 3: the encoded bytes of one key a seal writes (AuditBatch `0x90`, OutboxConsumer `0x72`) at most;
+/// pinned against the encoded keys by `run_tests`' size test.
+const ROW_KEY_MAX: usize = 256;
+/// The encoded header fields, signature and `sealer_cert_chain` (at most `MAX_CHAIN_BYTES`, 4 KiB) a batch adds to its
+/// [`BATCH_BUDGET`] of events (each counted with its length prefix): the value codec refuses a body past
+/// [`MAX_AUDIT_BATCH_BODY`], so a written body is at most `BATCH_BUDGET + BATCH_OVERHEAD_MAX` encoded bytes (pinned
+/// with a worst-case signed batch carrying a 4 KiB chain by `run_tests`' size test).
+const BATCH_OVERHEAD_MAX: usize = MAX_AUDIT_BATCH_BODY - BATCH_BUDGET;
+const _: () = assert!(BATCH_OVERHEAD_MAX >= nv_stx_telemetry::audit::batch::MAX_CHAIN_BYTES + 2048);
+/// The encoded body of an advanced `audit-sealer` cursor at most (pinned by `run_tests`' size test).
+const CURSOR_BODY_MAX: usize = 512;
+/// The encoded key and body of a seal commit's marker at most (pinned by `run_tests`' size test).
+const MARKER_ROW_MAX: usize = 1024;
+/// S6.28 C′ condition 3 (SEAM-03 INV-MD-08): the encoded write bytes of a full group, [`GROUP_MAX`] batch rows and
+/// cursor rows and one marker, counted as CP-019's write buffer counts them (key plus body).
+pub(crate) const GROUP_WRITE_MAX: usize = GROUP_MAX
+    * (ROW_KEY_MAX + BATCH_BUDGET + BATCH_OVERHEAD_MAX + ROW_KEY_MAX + CURSOR_BODY_MAX)
+    + MARKER_ROW_MAX;
+const _: () = assert!(GROUP_WRITE_MAX < nv_stx_metadata::authority::MAX_WRITE_BYTES as usize);
+// a full group's mutations: GROUP_MAX batch rows, GROUP_MAX cursors and one marker
+const _: () = assert!(2 * GROUP_MAX < nv_stx_metadata::authority::MAX_MUTATIONS as usize);
+/// The chain tails and chain flags remembered (S6.28 C′); past it a partition reads its tail as before.
+const TAILS_CAP: usize = 16_384;
 /// OD-TEL-24 (borrowed): the infrastructure batches one tick seals at most ([`AuditSealer::seal_infra`]); 8 × 256
 /// events a second is far above the stream's membership, time-policy and grant rate, and bounds a catch-up tick.
 pub(crate) const INFRA_SEALS_PER_TICK: usize = 8;
@@ -257,36 +309,75 @@ pub(crate) struct Plan {
 ///
 /// # Errors
 /// `ERR_INTERNAL` when the cursor and the newest batch disagree, or a counter would overflow.
+#[cfg(test)]
 pub(crate) fn plan(
     prev: Option<&AuditBatch>,
+    acked: u64,
+    page: &OutboxClassPage,
+) -> Result<Option<Plan>, NvStxError> {
+    plan_from(prev.map(ChainTail::of).transpose()?, acked, page)
+}
+
+/// What the next batch of a partition chains from: its newest batch's `batch_seq`, `last_audit_seq`, `batch_digest`
+/// and outbox `last_order` (S6.28 C′: read from the newest AuditBatch row, or this process's cached copy of the batch
+/// it committed last).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTail {
+    pub(crate) batch_seq: u64,
+    pub(crate) last_audit_seq: u64,
+    pub(crate) digest: [u8; 32],
+    pub(crate) last_order: u64,
+}
+
+impl ChainTail {
+    /// The tail `b` leaves.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a batch with no outbox range or a digest that is not 32 bytes.
+    pub(crate) fn of(b: &AuditBatch) -> Result<Self, NvStxError> {
+        let Some(source_range::Range::Outbox(o)) =
+            b.source_range.as_ref().and_then(|r| r.range.as_ref())
+        else {
+            return Err(internal("the newest batch has no outbox range"));
+        };
+        let digest: [u8; 32] = b
+            .batch_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| internal("the newest batch's digest is not 32 bytes"))?;
+        Ok(Self {
+            batch_seq: b.batch_seq,
+            last_audit_seq: b.last_audit_seq,
+            digest,
+            last_order: o.last_order,
+        })
+    }
+}
+
+/// [`plan`] from the partition's chain tail (`None`: no batch yet).
+///
+/// # Errors
+/// As [`plan`].
+pub(crate) fn plan_from(
+    prev: Option<ChainTail>,
     acked: u64,
     page: &OutboxClassPage,
 ) -> Result<Option<Plan>, NvStxError> {
     let (batch_seq, first_audit_seq, prev_batch_digest) = match prev {
         None if acked == 0 => (1, 1, [0u8; 32]),
         None => return Err(internal("the cursor moved but no batch exists")),
-        Some(b) => {
-            let Some(source_range::Range::Outbox(o)) =
-                b.source_range.as_ref().and_then(|r| r.range.as_ref())
-            else {
-                return Err(internal("the newest batch has no outbox range"));
-            };
-            if o.last_order != acked {
+        Some(tail) => {
+            if tail.last_order != acked {
                 return Err(internal("the cursor and the newest batch disagree"));
             }
-            let digest: [u8; 32] = b
-                .batch_digest
-                .as_slice()
-                .try_into()
-                .map_err(|_| internal("the newest batch's digest is not 32 bytes"))?;
             (
-                b.batch_seq
+                tail.batch_seq
                     .checked_add(1)
                     .ok_or_else(|| internal("batch_seq exhausted"))?,
-                b.last_audit_seq
+                tail.last_audit_seq
                     .checked_add(1)
                     .ok_or_else(|| internal("audit_seq exhausted"))?,
-                digest,
+                tail.digest,
             )
         }
     };
@@ -344,7 +435,8 @@ pub(crate) fn scan_from(acked: u64, hint: Option<(u64, u64)>) -> u64 {
     }
 }
 
-/// What one seal transaction did.
+/// What one seal transaction of one partition did ([`AuditSealer::seal_partition`], the tests' single seal).
+#[cfg(test)]
 enum Sealed {
     /// A batch of this many events committed, its cursor now at this outbox position.
     Batch(usize, u64),
@@ -422,14 +514,67 @@ pub(crate) fn build(
 /// A namespace's (tenant, namespace) bytes.
 type NsKey = ([u8; 16], [u8; 16]);
 
-/// One claimed partition's queued work: its namespace, what it is sealed under, its skip hint and its claim (a struct,
-/// not an alias: check-layers refuses any alias naming `RequestContext`).
-struct Job<'a> {
+/// (S6.28 C′) Up to [`GROUP_MAX`] claimed partitions of one namespace, queued at this pass, sealed together: the
+/// namespace, what it is sealed under and the members (a struct, not an alias: check-layers refuses any alias naming
+/// `RequestContext`).
+struct Group<'a> {
     ns: NsKey,
     auth: Auth,
+    members: Vec<Member<'a>>,
+}
+
+/// One claimed partition of a [`Group`]: its skip hint, whether this loop sealed a batch of it, and its claim (released
+/// when the member leaves its loop).
+struct Member<'a> {
     partition: u16,
     hint: Option<(u64, u64)>,
-    claim: Claim<'a>,
+    sealed: bool,
+    /// Held while the member is in its loop; dropped (the partition released) when it leaves.
+    _claim: Claim<'a>,
+}
+
+/// (S6.28 C′) What one seal transaction did for one of its partitions.
+enum Outcome {
+    /// A batch of this many events committed, its cursor now at this outbox position.
+    Batch(usize, u64),
+    /// Nothing to seal.
+    Nothing,
+    /// Paused at the skip cap: the hint `(acked, to)` to read on from.
+    Paused(u64, u64),
+    /// This partition alone failed (its reads, its tail or its plan; a corrupt tail): nothing of it was written.
+    Failed(NvStxError),
+}
+
+/// (S6.28 C′) One partition's batch, built and encoded, ready to be written in its group's transaction.
+struct Ready {
+    /// Its index in the group.
+    at: usize,
+    partition: u16,
+    batch_seq: u64,
+    events: usize,
+    last_order: u64,
+    body: AuditBatchBody,
+    cursor: OutboxConsumer,
+    /// The cursor's locked revision (`None`: absent), the write's expectation.
+    revision: Option<u64>,
+    tail: ChainTail,
+    chain: bool,
+}
+
+/// (S6.28 C′ condition 4) A partition's chain tail as this process's last committed seal of it left it, valid only
+/// while its cursor is at `cursor_revision`, the revision that commit wrote.
+#[derive(Clone, Copy, Debug)]
+struct CachedTail {
+    cursor_revision: u64,
+    tail: ChainTail,
+}
+
+/// What one group's loop did, with its partitions counted for the pass profile.
+#[derive(Default)]
+struct GroupRun {
+    run: SealRun,
+    parts: usize,
+    sealed: usize,
 }
 
 /// What one pass seals a partition under.
@@ -567,8 +712,15 @@ pub(crate) struct AuditSealer {
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The partitions a seal loop holds now (the in-process half of the per-partition exclusion; module doc).
     sealing: Mutex<HashSet<(NsKey, u16)>>,
-    /// The partitions a pass seals at once ([`SEAL_INFLIGHT`]; 1 seals one at a time).
+    /// The seal transactions a pass runs at once ([`SEAL_INFLIGHT`]; 1 seals one at a time).
     inflight: usize,
+    /// (S6.28 C′) The partitions one seal transaction seals at most ([`GROUP_MAX`]; tests set 1, the shape before C′).
+    group: usize,
+    /// (S6.28 C′ condition 4) Each partition's chain tail as this process's last committed seal left it.
+    tails: Mutex<HashMap<(NsKey, u16), CachedTail>>,
+    /// (S6.28 C′ condition 2) The partitions this process has committed a batch carrying `sealer_cert_chain` of since
+    /// it started; never dropped with the tail cache.
+    carried: Mutex<HashSet<(NsKey, u16)>>,
     reserve: AuditReserve,
     /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
     stamp: crate::stamp::TickStamp,
@@ -604,6 +756,9 @@ impl AuditSealer {
             spaces: Mutex::new(HashMap::new()),
             sealing: Mutex::new(HashSet::new()),
             inflight: SEAL_INFLIGHT,
+            group: GROUP_MAX,
+            tails: Mutex::new(HashMap::new()),
+            carried: Mutex::new(HashSet::new()),
             reserve: AuditReserve::default(),
             stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
             mint: std::sync::OnceLock::new(),
@@ -638,6 +793,22 @@ impl AuditSealer {
     pub(crate) fn with_inflight(mut self, n: usize) -> Self {
         self.inflight = n.clamp(1, usize::from(PARTITIONS));
         self
+    }
+
+    /// The same sealer sealing at most `n` partitions in one transaction (clamped to `1..=GROUP_MAX`; tests compare 1,
+    /// one partition per transaction as before S6.28 C′, with the default).
+    #[cfg(test)]
+    pub(crate) fn with_group(mut self, n: usize) -> Self {
+        self.group = n.clamp(1, GROUP_MAX);
+        self
+    }
+
+    /// TEST ONLY: whether a chain tail of `partition` of `ns` is cached.
+    #[cfg(test)]
+    pub(crate) fn tail_cached(&self, ns: NsKey, partition: u16) -> bool {
+        self.tails
+            .lock()
+            .is_ok_and(|t| t.contains_key(&(ns, partition)))
     }
 
     /// TEST ONLY: the partitions of `ns` queued for the next pass.
@@ -1001,8 +1172,10 @@ impl AuditSealer {
         }
         // B5-18 M1: this pass's one mint per namespace queued with no context (none is held past the pass)
         let minted = self.mint_pass().await;
-        // each queued partition is claimed before its loop starts; one another pass holds stays queued for the next
-        let mut jobs: Vec<Job<'_>> = Vec::new();
+        // each queued partition is claimed before its loop starts; one another pass holds stays queued for the next.
+        // S6.28 C′ (b): a namespace's partitions queued NOW are grouped, at most `group` a transaction; none is held
+        // back to fill a group, and none not queued is added
+        let mut groups: Vec<Group<'_>> = Vec::new();
         match self.spaces.lock() {
             Ok(mut spaces) => {
                 for (ns, s) in spaces.iter_mut().filter(|(_, s)| !s.dirty.is_empty()) {
@@ -1017,129 +1190,249 @@ impl AuditSealer {
                             None => continue,
                         },
                     };
+                    let mut members = Vec::new();
                     for p in std::mem::take(&mut s.dirty) {
                         match self.claim(*ns, p) {
-                            Some(claim) => jobs.push(Job {
-                                ns: *ns,
-                                auth: auth.clone(),
+                            Some(claim) => members.push(Member {
                                 partition: p,
                                 hint: s.skip.get(&p).copied(),
-                                claim,
+                                sealed: false,
+                                _claim: claim,
                             }),
                             None => {
                                 s.dirty.insert(p);
                             }
                         }
                     }
+                    while !members.is_empty() {
+                        let rest = members.split_off(self.group.min(members.len()));
+                        groups.push(Group {
+                            ns: *ns,
+                            auth: auth.clone(),
+                            members,
+                        });
+                        members = rest;
+                    }
                 }
             }
             Err(_) => return SealRun::default(),
         }
-        // at most `inflight` partitions sealed at once, in this task (module doc, Concurrency)
-        let parts = bounded(
+        // at most `inflight` seal transactions at once, in this task (module doc, Concurrency)
+        let done = bounded(
             self.inflight,
-            jobs.into_iter().map(|job| self.seal_loop(md, job)),
+            groups.into_iter().map(|g| self.group_loop(md, g)),
         )
         .await;
         let mut run = SealRun::default();
-        for r in parts {
-            pass.parts = pass.parts.saturating_add(1);
-            if r.batches > 0 {
-                pass.sealed = pass.sealed.saturating_add(1);
-            }
-            run.batches = run.batches.saturating_add(r.batches);
-            run.events = run.events.saturating_add(r.events);
-            run.failed = run.failed.saturating_add(r.failed);
+        for g in done {
+            pass.parts = pass
+                .parts
+                .saturating_add(u64::try_from(g.parts).unwrap_or(u64::MAX));
+            pass.sealed = pass
+                .sealed
+                .saturating_add(u64::try_from(g.sealed).unwrap_or(u64::MAX));
+            run.batches = run.batches.saturating_add(g.run.batches);
+            run.events = run.events.saturating_add(g.run.events);
+            run.failed = run.failed.saturating_add(g.run.failed);
         }
         run
     }
 
-    /// One claimed partition's seal loop: batch after batch while it has more, each in its own transaction and commit.
-    /// The claim is released when the loop ends (or its future is dropped).
-    async fn seal_loop<M: MetadataAuthority>(&self, md: &M, job: Job<'_>) -> SealRun {
-        let Job {
+    /// The scope and marker bucket of one seal transaction under `auth`.
+    fn seal_scope(auth: &Auth) -> Result<(MetadataScope, Option<BucketId>), NvStxError> {
+        let step = Deadline::after(Instant::now(), STEP_DEADLINE);
+        match auth {
+            Auth::Put { ctx, bucket } => {
+                Ok((MetadataScope::for_maintenance(ctx, step), Some(*bucket)))
+            }
+            // SEAM-03 INV-MD-02: (B5-18 M1) the restricted, self-marked NamespaceAuditSeal scope of this pass's minted
+            // context, with a fresh CommitId per transaction (its reconcile identity; no marker, no bucket)
+            Auth::Minted(ctx) => mint_commit()
+                .and_then(|c| MetadataScope::for_audit_seal(ctx, c, step))
+                .map(|s| (s, None)),
+        }
+    }
+
+    /// One seal transaction over `parts` (`(partition, hint)`), its profile recorded (measurement-only).
+    async fn timed_group<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        ns: NsKey,
+        bucket: Option<BucketId>,
+        parts: &[(u16, Option<(u64, u64)>)],
+    ) -> Result<Vec<Outcome>, NvStxError> {
+        let t = super::reserve_prof::stamp();
+        // measurement-only: the seal's per-phase wall times, recording only with the stamp `t` (no further load)
+        let mut phases = super::reserve_prof::Phases::new(t);
+        let (sealed, cpu) = super::reserve_prof::cpu_timed(self.seal_group(
+            md,
+            scope,
+            ns,
+            bucket,
+            parts,
+            &mut phases,
+        ))
+        .await;
+        let events: Option<usize> = sealed.as_ref().ok().map(|o| {
+            o.iter()
+                .map(|x| match x {
+                    Outcome::Batch(n, _) => *n,
+                    _ => 0,
+                })
+                .sum()
+        });
+        let batch = sealed
+            .as_ref()
+            .is_ok_and(|o| o.iter().any(|x| matches!(x, Outcome::Batch(..))));
+        super::reserve_prof::seal(
+            t,
+            cpu,
+            match (events, batch) {
+                (Some(n), true) => super::reserve_prof::Seal::Batch(n),
+                (Some(_), false) => super::reserve_prof::Seal::Empty,
+                (None, _) => super::reserve_prof::Seal::Failed,
+            },
+        );
+        super::reserve_prof::phases(t, &phases, batch);
+        sealed
+    }
+
+    /// S6.28 C′: one group's loop. While more than one member has work, each round is ONE seal transaction over all
+    /// of them ([`Self::seal_group`]: one batch each, batch after batch while a partition has more). After a failed
+    /// group transaction (condition 5) its members seal alone, today's loop, in this same pass. A claim is released
+    /// when its member leaves the loop (or the loop's future is dropped).
+    async fn group_loop<M: MetadataAuthority>(&self, md: &M, g: Group<'_>) -> GroupRun {
+        let Group {
             ns,
             auth,
-            partition: p,
-            mut hint,
-            claim,
-        } = job;
-        // measurement-only: this partition counts in `sealer_inflight` while its loop runs
-        let _busy = super::reserve_prof::busy();
-        let mut run = SealRun::default();
-        loop {
-            let step = Deadline::after(Instant::now(), STEP_DEADLINE);
-            let (scope, bucket) = match &auth {
-                Auth::Put { ctx, bucket } => {
-                    (MetadataScope::for_maintenance(ctx, step), Some(*bucket))
-                }
-                // SEAM-03 INV-MD-02: (B5-18 M1) the restricted, self-marked NamespaceAuditSeal scope of this pass's
-                // minted context, with a fresh CommitId per transaction (its reconcile identity; no marker, no bucket)
-                Auth::Minted(ctx) => {
-                    match mint_commit().and_then(|c| MetadataScope::for_audit_seal(ctx, c, step)) {
-                        Ok(s) => (s, None),
-                        Err(e) => {
-                            tracing::warn!(partition = p, code = %e.code(), "audit sealer: no seal scope; retried next tick");
-                            run.failed = run.failed.saturating_add(1);
-                            self.requeue(ns, p);
-                            break;
-                        }
+            mut members,
+        } = g;
+        // measurement-only: each partition counts in `sealer_inflight` while its group's loop runs
+        let _busy: Vec<_> = members
+            .iter()
+            .map(|_| super::reserve_prof::busy())
+            .collect();
+        let mut out = GroupRun {
+            parts: members.len(),
+            ..GroupRun::default()
+        };
+        while members.len() > 1 {
+            let parts: Vec<(u16, Option<(u64, u64)>)> =
+                members.iter().map(|m| (m.partition, m.hint)).collect();
+            let (scope, bucket) = match Self::seal_scope(&auth) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "audit sealer: no seal scope; retried next tick");
+                    for m in members.drain(..) {
+                        out.run.failed = out.run.failed.saturating_add(1);
+                        self.requeue(ns, m.partition);
                     }
-                }
-            };
-            let t = super::reserve_prof::stamp();
-            // measurement-only: the seal's per-phase wall times, recording only with the stamp `t` (no further load)
-            let mut phases = super::reserve_prof::Phases::new(t);
-            let (sealed, cpu) = super::reserve_prof::cpu_timed(self.seal_partition(
-                md,
-                &scope,
-                ns,
-                bucket,
-                p,
-                hint,
-                &mut phases,
-            ))
-            .await;
-            super::reserve_prof::seal(
-                t,
-                cpu,
-                match &sealed {
-                    Ok(Sealed::Batch(n, _)) => super::reserve_prof::Seal::Batch(*n),
-                    Ok(Sealed::Nothing | Sealed::Paused(..)) => super::reserve_prof::Seal::Empty,
-                    Err(_) => super::reserve_prof::Seal::Failed,
-                },
-            );
-            super::reserve_prof::phases(t, &phases, matches!(sealed, Ok(Sealed::Batch(..))));
-            match sealed {
-                Ok(Sealed::Batch(n, last_order)) => {
-                    run.batches = run.batches.saturating_add(1);
-                    run.events = run.events.saturating_add(n);
-                    // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this partition's committed cursor, acked by
-                    // this partition's own loop after its commit returned, nothing else
-                    #[cfg(feature = "bed-config-source")]
-                    self.reserve.sealed(ns, p, last_order);
-                    #[cfg(not(feature = "bed-config-source"))]
-                    let _ = last_order;
-                    hint = None;
-                    self.set_skip(ns, p, None);
-                }
-                Ok(Sealed::Nothing) => break,
-                Ok(Sealed::Paused(acked, to)) => {
-                    // read on next pass, from where this one got to
-                    self.set_skip(ns, p, Some((acked, to)));
-                    self.requeue(ns, p);
                     break;
                 }
+            };
+            match self.timed_group(md, &scope, ns, bucket, &parts).await {
+                Ok(outcomes) => {
+                    members = members
+                        .into_iter()
+                        .zip(outcomes)
+                        .filter_map(|(m, o)| self.settle(ns, m, o, &mut out))
+                        .collect();
+                }
                 Err(e) => {
-                    tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
-                    run.failed = run.failed.saturating_add(1);
-                    self.requeue(ns, p);
+                    // SEAM-18 INV-TEL-02: (C′ condition 5) one failed group costs no tick: its partitions seal alone now
+                    tracing::warn!(
+                        partitions = parts.len(),
+                        code = %e.code(),
+                        "audit sealer: a group seal failed; its partitions seal alone in this pass"
+                    );
                     break;
                 }
             }
         }
-        drop(claim);
-        run
+        // alone (one member left, a group of one, or after a failed group): today's loop, one partition at a time
+        for m in members {
+            self.single_loop(md, ns, &auth, m, &mut out).await;
+        }
+        out
+    }
+
+    /// One partition sealed alone: batch after batch while it has more, each in its own transaction and commit.
+    async fn single_loop<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ns: NsKey,
+        auth: &Auth,
+        mut m: Member<'_>,
+        out: &mut GroupRun,
+    ) {
+        loop {
+            let p = m.partition;
+            let (scope, bucket) = match Self::seal_scope(auth) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(partition = p, code = %e.code(), "audit sealer: no seal scope; retried next tick");
+                    out.run.failed = out.run.failed.saturating_add(1);
+                    self.requeue(ns, p);
+                    break;
+                }
+            };
+            let outcome = match self
+                .timed_group(md, &scope, ns, bucket, &[(p, m.hint)])
+                .await
+            {
+                Ok(mut o) => o.pop().unwrap_or(Outcome::Nothing),
+                Err(e) => Outcome::Failed(e),
+            };
+            match self.settle(ns, m, outcome, out) {
+                Some(next) => m = next,
+                None => break,
+            }
+        }
+    }
+
+    /// Records one partition's `outcome` (the reserve ack after a committed batch, the skip hint, a re-queue after a
+    /// pause or a failure) and answers the member while it has more to seal; a member not answered leaves its loop.
+    fn settle<'a>(
+        &self,
+        ns: NsKey,
+        mut m: Member<'a>,
+        outcome: Outcome,
+        out: &mut GroupRun,
+    ) -> Option<Member<'a>> {
+        let p = m.partition;
+        match outcome {
+            Outcome::Batch(n, last_order) => {
+                out.run.batches = out.run.batches.saturating_add(1);
+                out.run.events = out.run.events.saturating_add(n);
+                if !m.sealed {
+                    m.sealed = true;
+                    out.sealed = out.sealed.saturating_add(1);
+                }
+                // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this partition's committed cursor, acked after its
+                // commit returned, nothing else (C′: each partition of a group its own ack)
+                #[cfg(feature = "bed-config-source")]
+                self.reserve.sealed(ns, p, last_order);
+                #[cfg(not(feature = "bed-config-source"))]
+                let _ = last_order;
+                m.hint = None;
+                self.set_skip(ns, p, None);
+                Some(m)
+            }
+            Outcome::Nothing => None,
+            Outcome::Paused(acked, to) => {
+                // read on next pass, from where this one got to
+                self.set_skip(ns, p, Some((acked, to)));
+                self.requeue(ns, p);
+                None
+            }
+            Outcome::Failed(e) => {
+                tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
+                out.run.failed = out.run.failed.saturating_add(1);
+                self.requeue(ns, p);
+                None
+            }
+        }
     }
 
     /// Queues `partition` of the known namespace `ns` for the next pass.
@@ -1162,8 +1455,9 @@ impl AuditSealer {
         }
     }
 
-    /// One seal of `partition` (module doc steps 1-4), reading from the skip `hint` when it still holds. The awaited
-    /// metadata calls are stamped into `ph` (measurement-only: `reserve_prof`'s seal-phase line; off, no clock read).
+    /// TEST ONLY: one seal of `partition` alone ([`Self::seal_group`] over one partition), reading from the skip `hint`
+    /// when it still holds, its metadata calls stamped into `ph`.
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "the seal's inputs, one each, and its measurement-only phases"
@@ -1178,66 +1472,175 @@ impl AuditSealer {
         hint: Option<(u64, u64)>,
         ph: &mut super::reserve_prof::Phases,
     ) -> Result<Sealed, NvStxError> {
+        let mut out = self
+            .seal_group(md, scope, ns, bucket, &[(partition, hint)], ph)
+            .await?;
+        match out.pop() {
+            Some(Outcome::Batch(n, last_order)) => Ok(Sealed::Batch(n, last_order)),
+            Some(Outcome::Nothing) | None => Ok(Sealed::Nothing),
+            Some(Outcome::Paused(acked, to)) => Ok(Sealed::Paused(acked, to)),
+            Some(Outcome::Failed(e)) => Err(e),
+        }
+    }
+
+    /// S6.28 C′: ONE seal transaction over `parts` (`(partition, skip hint)`, at most [`GROUP_MAX`], all queued
+    /// partitions of `ns`), module doc steps 1-4 for each: one begin, one unlocked look at every cursor, one outbox
+    /// scan each, one locking read of every cursor with work before any write (INV-MD-16), each partition's batch
+    /// built alone, every batch and cursor written, and one commit with one marker (INV-ERR-13). Answers one
+    /// [`Outcome`] per partition, in `parts` order; a partition whose own reads or plan fail is [`Outcome::Failed`]
+    /// and nothing of it is written, while the others commit. `Err`: the transaction failed as a whole (begin, the
+    /// cursor reads, a write, the commit): nothing of it is known to have landed, and the cached chain tail of every
+    /// partition in `parts` is dropped (condition 4). The awaited metadata calls are stamped into `ph`
+    /// (measurement-only: `reserve_prof`'s seal-phase line; off, no clock read).
+    ///
+    /// # Errors
+    /// The transaction's failure, as above; `ERR_INTERNAL` for more than [`GROUP_MAX`] partitions.
+    async fn seal_group<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        ns: NsKey,
+        bucket: Option<BucketId>,
+        parts: &[(u16, Option<(u64, u64)>)],
+        ph: &mut super::reserve_prof::Phases,
+    ) -> Result<Vec<Outcome>, NvStxError> {
         use super::reserve_prof::Phase;
+        // SEAM-03 INV-MD-08: (C′ condition 3) a group never passes the size GROUP_WRITE_MAX was proved for
+        if parts.is_empty() || parts.len() > GROUP_MAX {
+            return Err(internal("a seal group outside 1..=GROUP_MAX partitions"));
+        }
         let s = ph.start();
         let begun = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await;
         ph.end(Phase::Begin, s);
-        let mut t = begun?;
-        match self.queue_seal(&mut t, ns, partition, hint, ph).await {
-            Ok(Queued::Batch(batch_seq, n, last_order)) => {
-                let s = ph.start();
-                let committed = match bucket {
-                    Some(bucket) => {
-                        // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
-                        let marker = PublicationMarker {
-                            commit_id: mint_bytes::<CommitKind>()?.to_vec(),
-                            outcome: MarkerOutcome::Committed as i32,
-                            bucket_id: bucket.as_bytes().to_vec(),
-                            key: MARKER_KEY.to_vec(),
-                            generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
-                            expires_after_ns: 0,
-                        };
-                        // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
-                        commit_placed(t, MarkerPut::standalone, marker).await
-                    }
-                    // SEAM-20 INV-ERR-13: (B5-18 M1) the NamespaceAuditSeal scope is self-marked: its CommitId is the
-                    // commit's reconcile identity, and no 0x16 row (no bucket) is written
-                    None => t.commit(None).await,
-                };
-                ph.end(Phase::Commit, s);
-                committed?;
-                if let Some(fp) = self.failpoint {
-                    fp.hit(SealFailpoint::AfterCommit);
-                }
-                tracing::info!(
-                    partition,
-                    batch_seq,
-                    events = n,
-                    signed = self.signer.is_some(),
-                    "audit sealer: batch sealed"
-                );
-                Ok(Sealed::Batch(n, last_order))
+        let mut t = match begun {
+            Ok(t) => t,
+            Err(e) => {
+                self.forget(ns, parts.iter().map(|(p, _)| *p));
+                return Err(e);
             }
-            Ok(Queued::Nothing) => {
+        };
+        let queued = self.queue_group(&mut t, ns, parts, ph).await;
+        let (mut out, ready) = match queued {
+            Ok((out, ready)) if !ready.is_empty() => (out, ready),
+            Ok((out, _)) => {
                 let s = ph.start();
                 let _ = t.rollback().await;
                 ph.end(Phase::Rollback, s);
-                Ok(Sealed::Nothing)
-            }
-            Ok(Queued::Paused(acked, to)) => {
-                let s = ph.start();
-                let _ = t.rollback().await;
-                ph.end(Phase::Rollback, s);
-                Ok(Sealed::Paused(acked, to))
+                return Ok(out);
             }
             Err(e) => {
                 let s = ph.start();
                 let _ = t.rollback().await;
                 ph.end(Phase::Rollback, s);
-                Err(e)
+                self.forget(ns, parts.iter().map(|(p, _)| *p));
+                return Err(e);
             }
+        };
+        let s = ph.start();
+        let committed = match bucket {
+            Some(bucket) => match seal_marker(bucket) {
+                // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
+                Ok(marker) => commit_placed(t, MarkerPut::standalone, marker).await,
+                Err(e) => {
+                    let _ = t.rollback().await;
+                    Err(e)
+                }
+            },
+            // SEAM-20 INV-ERR-13: (B5-18 M1) the NamespaceAuditSeal scope is self-marked: its CommitId is the
+            // commit's reconcile identity, and no 0x16 row (no bucket) is written
+            None => t.commit(None).await,
+        };
+        ph.end(Phase::Commit, s);
+        if let Err(e) = committed {
+            // SEAM-18 INV-TEL-05: (C′ condition 4) a commit that failed, or whose outcome is unknown, may or may not
+            // have landed: no cached tail of any partition of the group is trusted again; the next seal reads it
+            self.forget(ns, parts.iter().map(|(p, _)| *p));
+            return Err(e);
+        }
+        if let Some(fp) = self.failpoint {
+            fp.hit(SealFailpoint::AfterCommit);
+        }
+        let group = ready.len();
+        for r in ready {
+            self.remember(ns, &r);
+            tracing::info!(
+                partition = r.partition,
+                batch_seq = r.batch_seq,
+                events = r.events,
+                group,
+                signed = self.signer.is_some(),
+                "audit sealer: batch sealed"
+            );
+            if let Some(o) = out.get_mut(r.at) {
+                *o = Outcome::Batch(r.events, r.last_order);
+            }
+        }
+        Ok(out)
+    }
+
+    /// After a commit landed `r`: its partition's chain tail, valid while the cursor stays at the revision the commit
+    /// wrote (CP-019's `next_revision`: the locked revision plus one, 1 for a cursor that was absent), and its chain
+    /// flag when the batch carried `sealer_cert_chain`.
+    fn remember(&self, ns: NsKey, r: &Ready) {
+        let written = match r.revision {
+            None => Some(1),
+            Some(rev) => rev.checked_add(1),
+        };
+        if let Ok(mut tails) = self.tails.lock() {
+            match written {
+                Some(cursor_revision)
+                    if tails.len() < TAILS_CAP || tails.contains_key(&(ns, r.partition)) =>
+                {
+                    tails.insert(
+                        (ns, r.partition),
+                        CachedTail {
+                            cursor_revision,
+                            tail: r.tail,
+                        },
+                    );
+                }
+                _ => {
+                    tails.remove(&(ns, r.partition));
+                }
+            }
+        }
+        if r.chain
+            && let Ok(mut carried) = self.carried.lock()
+            && carried.len() < TAILS_CAP
+        {
+            carried.insert((ns, r.partition));
+        }
+    }
+
+    /// Drops the cached chain tail of each of `partitions` of `ns` (C′ condition 4).
+    fn forget(&self, ns: NsKey, partitions: impl Iterator<Item = u16>) {
+        if let Ok(mut tails) = self.tails.lock() {
+            for p in partitions {
+                tails.remove(&(ns, p));
+            }
+        }
+    }
+
+    /// The cached chain tail of `partition` of `ns`, only when its LOCKED cursor is at `revision`, the one this
+    /// process's last committed seal of it wrote, and at `acked`, where that seal left it (C′ condition 4); a stale
+    /// entry is dropped.
+    fn cached_tail(
+        &self,
+        ns: NsKey,
+        partition: u16,
+        revision: Option<u64>,
+        acked: u64,
+    ) -> Option<ChainTail> {
+        let mut tails = self.tails.lock().ok()?;
+        let c = *tails.get(&(ns, partition))?;
+        if revision == Some(c.cursor_revision) && c.tail.last_order == acked {
+            Some(c.tail)
+        } else {
+            // SEAM-03 INV-MD-16: another seal (another process, or an outcome this one never learnt) moved the cursor
+            tails.remove(&(ns, partition));
+            None
         }
     }
 
@@ -1275,41 +1678,149 @@ impl AuditSealer {
         }
     }
 
-    /// Steps 1-4 inside `t`, writes queued, not committed.
-    async fn queue_seal<T: GuardedTxn + Send>(
+    /// Module doc steps 1-4 for every partition of `parts` inside `t`, writes queued, not committed: the outcome of
+    /// each partition so far (a batch ready is still [`Outcome::Nothing`] here) and the batches ready to commit.
+    /// `Err`: a step of the whole transaction failed (the cursor reads, a write); the caller rolls back.
+    async fn queue_group<T: GuardedTxn + Send>(
+        &self,
+        t: &mut T,
+        ns: NsKey,
+        parts: &[(u16, Option<(u64, u64)>)],
+        ph: &mut super::reserve_prof::Phases,
+    ) -> Result<(Vec<Outcome>, Vec<Ready>), NvStxError> {
+        use super::reserve_prof::Phase;
+        let keys: Vec<OutboxConsumerKey> = parts.iter().map(|(p, _)| consumer_key(*p)).collect();
+        let mut out: Vec<Outcome> = parts.iter().map(|_| Outcome::Nothing).collect();
+        // D36 (XO finding 1, 9 November 2026): look before locking. A seal with nothing to seal used to lock the cursor
+        // and then roll the lock back: one TiKV PessimisticRollback (a raft write and its sync) per idle seal, 0.73 per
+        // PUT at 64 KiB c1 (bed, 2141 of 2141 rollbacks). The cursors and the outbox are read unlocked first; a
+        // partition with no audit event after its cursor (or a pause) is not locked, written or committed. A cursor
+        // that moves on only ever leaves fewer events after it, so a seal that finds none here would find none under
+        // the lock. (C′) One read for every cursor of the group.
+        let s = ph.start();
+        let seen = t.get_many::<OutboxConsumer>(&keys, false).await;
+        ph.end(Phase::Get, s);
+        let seen = seen?;
+        if seen.len() != parts.len() {
+            return Err(internal(
+                "the cursor read answered another number of cursors",
+            ));
+        }
+        let mut work: Vec<(usize, OutboxClassPage, Option<u64>)> = Vec::new();
+        for (at, ((p, hint), seen)) in parts.iter().zip(&seen).enumerate() {
+            let seen_acked = seen.as_ref().map_or(0, |c| c.record.acked_order);
+            let o = match Self::scan(t, *p, seen_acked, *hint, ph).await {
+                Ok(Ok(page)) if !page.events.is_empty() => {
+                    work.push((at, page, seen.as_ref().map(|c| c.revision)));
+                    continue;
+                }
+                Ok(Ok(_)) => Outcome::Nothing,
+                Ok(Err(to)) => Outcome::Paused(seen_acked, to),
+                // (C′ condition 5) this partition alone fails; the others seal
+                Err(e) => Outcome::Failed(e),
+            };
+            if let Some(slot) = out.get_mut(at) {
+                *slot = o;
+            }
+        }
+        if work.is_empty() {
+            return Ok((out, Vec::new()));
+        }
+        // SEAM-03 INV-MD-16: every cursor row with work is locked before any is written, in ONE locking read (C′), so
+        // two sealers of a partition serialise on it; each plan is made from its locked cursor (the page read above
+        // is reused only if the cursor did not move)
+        let lock: Vec<OutboxConsumerKey> = work
+            .iter()
+            .filter_map(|(at, ..)| parts.get(*at).map(|(p, _)| consumer_key(*p)))
+            .collect();
+        let s = ph.start();
+        let locked = t.get_many::<OutboxConsumer>(&lock, true).await;
+        ph.end(Phase::Lock, s);
+        let locked = locked?;
+        if locked.len() != work.len() {
+            return Err(internal(
+                "the locking read answered another number of cursors",
+            ));
+        }
+        let mut ready = Vec::new();
+        for ((at, seen_page, seen_revision), cursor) in work.into_iter().zip(locked) {
+            let Some(&(p, hint)) = parts.get(at) else {
+                continue;
+            };
+            let o = match self
+                .prepare(t, ns, p, hint, seen_page, seen_revision, cursor, ph)
+                .await
+            {
+                Ok(Ok(mut r)) => {
+                    r.at = at;
+                    ready.push(r);
+                    continue;
+                }
+                Ok(Err(o)) => o,
+                Err(e) => {
+                    // (C′ condition 5) a corrupt tail (a gap, a foreign row) fails this partition alone
+                    self.forget(ns, core::iter::once(p));
+                    Outcome::Failed(e)
+                }
+            };
+            if let Some(slot) = out.get_mut(at) {
+                *slot = o;
+            }
+        }
+        if ready.is_empty() {
+            return Ok((out, ready));
+        }
+        // a batch is written once: a concurrent or replayed seal of the same batch_seq conflicts. Every batch first,
+        // then every cursor: a write refused here fails the whole transaction, never one partition, so no cursor moves
+        // in a commit without its batch and no batch lands without its cursor (C′ condition 5). (measurement-only: the
+        // writes are one `insert` sample, ended on any write's failure)
+        let s = ph.start();
+        let written = ready.iter().try_for_each(|r| {
+            t.put_if_revision(
+                &AuditBatchKey {
+                    stream_kind: STREAM_T1,
+                    partition: r.partition,
+                    batch_seq: r.batch_seq,
+                },
+                &r.body,
+                None,
+            )
+        });
+        if written.is_err() {
+            ph.end(Phase::Insert, s);
+        }
+        written?;
+        if let Some(fp) = self.failpoint {
+            fp.hit(SealFailpoint::BeforeCommit);
+        }
+        let written = ready
+            .iter()
+            .try_for_each(|r| t.put_if_revision(&consumer_key(r.partition), &r.cursor, r.revision));
+        ph.end(Phase::Insert, s);
+        written?;
+        Ok((out, ready))
+    }
+
+    /// One partition's batch after its cursor was locked (`cursor`): its page (the unlocked one when the cursor did
+    /// not move), its chain tail (cached, condition 4, or the newest AuditBatch row), its plan, and its batch built
+    /// alone (condition 1) and encoded. `Ok(Err(_))`: nothing to seal, or paused. `Err`: this partition fails alone.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the partition's inputs, one each, and its measurement-only phases"
+    )]
+    async fn prepare<T: GuardedTxn + Send>(
         &self,
         t: &mut T,
         (tenant, namespace): NsKey,
         partition: u16,
         hint: Option<(u64, u64)>,
+        seen_page: OutboxClassPage,
+        seen_revision: Option<u64>,
+        cursor: Option<nv_stx_metadata::authority::Versioned<OutboxConsumer>>,
         ph: &mut super::reserve_prof::Phases,
-    ) -> Result<Queued, NvStxError> {
+    ) -> Result<Result<Ready, Outcome>, NvStxError> {
         use super::reserve_prof::Phase;
-        let ck = OutboxConsumerKey {
-            consumer_id: CONSUMER.into(),
-            partition,
-        };
-        // D36 (XO finding 1, 9 November 2026): look before locking. A seal with nothing to seal used to lock the cursor
-        // and then roll the lock back: one TiKV PessimisticRollback (a raft write and its sync) per idle seal, 0.73 per
-        // PUT at 64 KiB c1 (bed, 2141 of 2141 rollbacks). The cursor and the outbox are read unlocked first; with no
-        // audit event after the cursor (or a pause) nothing is locked, written or committed. A cursor that moves on
-        // only ever leaves fewer events after it, so a seal that finds none here would find none under the lock.
-        let s = ph.start();
-        let seen = t.get::<OutboxConsumer>(&ck).await;
-        ph.end(Phase::Get, s);
-        let seen = seen?;
-        let seen_acked = seen.as_ref().map_or(0, |c| c.record.acked_order);
-        let seen_page = match Self::scan(t, partition, seen_acked, hint, ph).await? {
-            Ok(page) if !page.events.is_empty() => page,
-            Ok(_) => return Ok(Queued::Nothing),
-            Err(to) => return Ok(Queued::Paused(seen_acked, to)),
-        };
-        // SEAM-03 INV-MD-16: the cursor row is locked before it is written, so two sealers of a partition serialise on
-        // it; the plan is made from the locked cursor (the page read above is reused only if the cursor did not move)
-        let s = ph.start();
-        let cursor = t.get_for_update::<OutboxConsumer>(&ck).await;
-        ph.end(Phase::Lock, s);
-        let cursor = cursor?;
+        let ns = (tenant, namespace);
         let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
             (
                 c.record.acked_order,
@@ -1317,35 +1828,41 @@ impl AuditSealer {
                 c.record.consumer_fence,
             )
         });
-        let events = if revision == seen.as_ref().map(|c| c.revision) {
+        let events = if revision == seen_revision {
             seen_page
         } else {
             match Self::scan(t, partition, acked, hint, ph).await? {
                 Ok(page) => page,
-                Err(to) => return Ok(Queued::Paused(acked, to)),
+                Err(to) => return Ok(Err(Outcome::Paused(acked, to))),
             }
         };
         if events.events.is_empty() {
-            return Ok(Queued::Nothing);
+            return Ok(Err(Outcome::Nothing));
         }
-        let s = ph.start();
-        let last = t.last_audit_batch(STREAM_T1, partition).await;
-        ph.end(Phase::Prev, s);
-        let prev = match last? {
-            Some((k, body)) => {
-                let b = decode_batch(body.as_bytes())
-                    .map_err(|_| internal("the newest batch does not decode"))?;
-                if b.batch_seq != k.batch_seq {
-                    return Err(internal("the newest batch's key and body disagree"));
+        let tail = match self.cached_tail(ns, partition, revision, acked) {
+            Some(tail) => Some(tail),
+            None => {
+                let s = ph.start();
+                let last = t.last_audit_batch(STREAM_T1, partition).await;
+                ph.end(Phase::Prev, s);
+                match last? {
+                    Some((k, body)) => {
+                        let b = decode_batch(body.as_bytes())
+                            .map_err(|_| internal("the newest batch does not decode"))?;
+                        if b.batch_seq != k.batch_seq {
+                            return Err(internal("the newest batch's key and body disagree"));
+                        }
+                        Some(ChainTail::of(&b)?)
+                    }
+                    None => None,
                 }
-                Some(b)
             }
-            None => None,
         };
-        let Some(p) = plan(prev.as_ref(), acked, &events)? else {
-            return Ok(Queued::Nothing);
+        let Some(p) = plan_from(tail, acked, &events)? else {
+            return Ok(Err(Outcome::Nothing));
         };
         let last_order = p.last_order;
+        // SEAM-18 INV-TEL-53: (C′ condition 1) each batch its own sealing time, clock stamp, digests and signature
         let now_ns = self.stamp.unix_ns()?;
         let b = build(
             p,
@@ -1356,33 +1873,28 @@ impl AuditSealer {
             now_ns,
             self.signer.as_ref(),
         )?;
+        let chain = !b.sealer_cert_chain.is_empty();
+        // SEAM-18 INV-TEL-53: (C′ condition 2) a signed partition's first batch since this process started carries the
+        // chain, whatever the tail cache holds
+        if self.signer.is_some() && !chain && !self.chain_carried_since_start(ns, partition) {
+            return Err(internal(
+                "the first batch since the start carries no certificate chain",
+            ));
+        }
+        let tail = ChainTail::of(&b)?;
         let (batch_seq, n) = (b.batch_seq, b.events.len());
         let body = encode_batch(&b)
             .ok()
             .and_then(|bytes| AuditBatchBody::new(bytes).ok())
             .ok_or_else(|| internal("the sealed batch does not fit one MD value"))?;
-        // a batch is written once: a concurrent or replayed seal of the same batch_seq conflicts
-        // (measurement-only: the two writes are one `insert` sample, ended on either write's failure)
-        let s = ph.start();
-        let written = t.put_if_revision(
-            &AuditBatchKey {
-                stream_kind: STREAM_T1,
-                partition,
-                batch_seq,
-            },
-            &body,
-            None,
-        );
-        if written.is_err() {
-            ph.end(Phase::Insert, s);
-        }
-        written?;
-        if let Some(fp) = self.failpoint {
-            fp.hit(SealFailpoint::BeforeCommit);
-        }
-        let written = t.put_if_revision(
-            &ck,
-            &OutboxConsumer {
+        Ok(Ok(Ready {
+            at: 0,
+            partition,
+            batch_seq,
+            events: n,
+            last_order,
+            body,
+            cursor: OutboxConsumer {
                 consumer_id: CONSUMER.into(),
                 mandatory: true,
                 class_filter: vec![EventClass::AuditRequired.as_str().into()],
@@ -1394,11 +1906,38 @@ impl AuditSealer {
                 bytes_acked: through(&events.events, last_order),
             },
             revision,
-        );
-        ph.end(Phase::Insert, s);
-        written?;
-        Ok(Queued::Batch(batch_seq, n, last_order))
+            tail,
+            chain,
+        }))
     }
+
+    /// Whether this process committed a chain-carrying batch of `partition` of `ns` since it started (C′ condition 2).
+    fn chain_carried_since_start(&self, ns: NsKey, partition: u16) -> bool {
+        self.carried
+            .lock()
+            .is_ok_and(|c| c.contains(&(ns, partition)))
+    }
+}
+
+/// The `audit-sealer` cursor key of `partition`.
+fn consumer_key(partition: u16) -> OutboxConsumerKey {
+    OutboxConsumerKey {
+        consumer_id: CONSUMER.into(),
+        partition,
+    }
+}
+
+/// The marker of one seal commit under a PUT context of `bucket` (SEAM-20 INV-ERR-13: a writing commit carries its
+/// reconcile identity; C′: ONE per commit, whatever the partitions it seals), with a fresh commit ID and generation.
+fn seal_marker(bucket: BucketId) -> Result<PublicationMarker, NvStxError> {
+    Ok(PublicationMarker {
+        commit_id: mint_bytes::<CommitKind>()?.to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: MARKER_KEY.to_vec(),
+        generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
+        expires_after_ns: 0,
+    })
 }
 
 /// Outbox byte budget: the `bytes_through` of the event at `order` in `events`; `None` when that event carries none
@@ -1408,15 +1947,6 @@ pub(crate) fn through(events: &[(OutboxEventKey, OutboxEvent)], order: u64) -> O
         .iter()
         .find(|(k, _)| k.commit_order == order)
         .and_then(|(_, e)| e.bytes_through)
-}
-
-/// What [`AuditSealer::queue_seal`] queued in its transaction.
-enum Queued {
-    /// A batch `(batch_seq, events, last_order)`, written but not committed.
-    Batch(u64, usize, u64),
-    Nothing,
-    /// Paused at the skip cap, nothing written: the hint `(acked, to)`.
-    Paused(u64, u64),
 }
 
 /// A fresh storage-kernel ID of kind `K` (SEAM-02 INV-DM-24: random, never derived; an entropy failure is an error).

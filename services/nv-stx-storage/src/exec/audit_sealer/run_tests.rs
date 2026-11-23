@@ -424,6 +424,25 @@ pub(crate) struct Mem {
     /// already there is the commit's `MD_CONFLICT`), so a later transaction reads it back (`reconcile_commit`,
     /// `marker_resolution`). `false` (the default): markers are kept in [`Mem::markers`] only, as before.
     pub(crate) markers_as_rows: std::sync::atomic::AtomicBool,
+    /// S6.28 C′: the metadata-store requests the transactions made, as CP-019 makes them ([`Rpcs`]).
+    pub(crate) rpcs: Mutex<Rpcs>,
+    /// S6.28 C′: `Some(applied)`: the next commit answers `MD_AMBIGUOUS_COMMIT` (an outcome nobody knows), after
+    /// applying its writes when `applied` (it landed) or with nothing written; then cleared.
+    pub(crate) ambiguous_next: Mutex<Option<bool>>,
+    /// S6.28 C′: each applied commit's put record types (`core::any::type_name`), in commit order.
+    pub(crate) commit_types: Mutex<Vec<Vec<&'static str>>>,
+}
+
+/// S6.28 C′: the requests a transaction makes of the metadata store, counted as CP-019 sends them: a point read or a
+/// `get_many` without lock is one read (`kv_get` / `kv_batch_get`), a locking point read or a locking `get_many` is
+/// one lock request (`kv_pessimistic_lock`), an outbox read is one scan, a newest-batch read is one reverse scan; a
+/// begin is one TSO and a commit one prewrite ([`Mem::counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rpcs {
+    pub(crate) get: usize,
+    pub(crate) lock: usize,
+    pub(crate) scan: usize,
+    pub(crate) prev: usize,
 }
 
 /// One buffered write of [`Mem::last_writes`]: (key, put body or `None` for a delete, expected absent).
@@ -536,6 +555,13 @@ impl Mem {
             self.rollbacks.swap(0, Ordering::SeqCst),
         )
     }
+    /// The requests made since the last call ([`Rpcs`]).
+    pub(crate) fn rpcs(&self) -> Rpcs {
+        std::mem::take(&mut *self.rpcs.lock().unwrap())
+    }
+    fn count(&self, f: impl FnOnce(&mut Rpcs)) {
+        f(&mut self.rpcs.lock().unwrap());
+    }
     /// Rollbacks that released a lock since the last call.
     pub(crate) fn locked_rollbacks(&self) -> usize {
         self.locked_rollbacks.swap(0, Ordering::SeqCst)
@@ -636,6 +662,8 @@ pub(crate) struct MemTxn<'a> {
     gate: Box<ScopeGate>,
     id: u64,
     hold: Hold<'a>,
+    /// Inside a `get_many`: its per-key reads are not counted as requests of their own ([`Rpcs`]).
+    batching: bool,
 }
 
 impl MetadataAuthority for Mem {
@@ -681,6 +709,7 @@ impl MetadataAuthority for Mem {
                 mem: self,
                 keys: vec![],
             },
+            batching: false,
         });
         async move { t }
     }
@@ -739,13 +768,58 @@ impl GuardedTxn for MemTxn<'_> {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if !self.batching {
+            self.mem.count(|c| c.get += 1);
+        }
         let r = self.read(k);
         async move { r }
+    }
+    /// The trait's per-key reads, in `ks` order (each locking read pending once under [`Pace::yields`], as before),
+    /// counted as ONE request (S6.28 C′: CP-019 sends one `batch_get` or `batch_get_for_update`).
+    fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        self.mem.count(|c| {
+            if lock {
+                c.lock += 1;
+            } else {
+                c.get += 1;
+            }
+        });
+        async move {
+            self.batching = true;
+            let mut out = Vec::with_capacity(ks.len());
+            let mut failed = None;
+            for k in ks {
+                let r = if lock {
+                    self.get_for_update::<R>(k).await
+                } else {
+                    self.get::<R>(k).await
+                };
+                match r {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            self.batching = false;
+            match failed {
+                Some(e) => Err(e),
+                None => Ok(out),
+            }
+        }
     }
     fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if !self.batching {
+            self.mem.count(|c| c.lock += 1);
+        }
         self.locked = true;
         if let Ok(key) = k.encode(&self.scope) {
             let mut locks = self.mem.locks.lock().unwrap();
@@ -1022,6 +1096,7 @@ impl GuardedTxn for MemTxn<'_> {
         after: u64,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
+        self.mem.count(|c| c.scan += 1);
         // S6.25 (F) D3: the range read through the purpose's family gate (OutboxEvent 0x70); B5-18 M1: and its bounds,
         // as CP-019 asks them
         let gate = self
@@ -1203,6 +1278,7 @@ impl GuardedTxn for MemTxn<'_> {
         stream_kind: u8,
         partition: u16,
     ) -> impl Future<Output = Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError>> + Send {
+        self.mem.count(|c| c.prev += 1);
         // the test chains stay short: the newest of the first 64 sequence numbers; S6.25 (F) D3: through the purpose's
         // family gate (AuditBatch 0x90)
         let gate = self
@@ -1245,7 +1321,22 @@ impl GuardedTxn for MemTxn<'_> {
             if pace.yields {
                 YieldOnce::default().await;
             }
-            let r = self.apply(marker);
+            // S6.28 C′: an armed outcome nobody knows, after the writes landed or with nothing written
+            let ambiguous = self.mem.ambiguous_next.lock().unwrap().take();
+            let r = match ambiguous {
+                Some(applied) => {
+                    if applied {
+                        self.apply(marker)?;
+                    } else {
+                        // nothing landed: the transaction ends here, its locks released
+                        drop(self);
+                    }
+                    Err(ambiguous_commit(
+                        &nv_stx_types::id::CommitId::from_bytes([0xA5; 16]).unwrap(),
+                    ))
+                }
+                None => self.apply(marker),
+            };
             if pace.yields {
                 YieldOnce::default().await;
             }
@@ -1377,6 +1468,11 @@ impl MemTxn<'_> {
                 *self.mem.last_writes.lock().unwrap() = set;
             }
             self.mem.markers.lock().unwrap().extend(marker);
+            self.mem
+                .commit_types
+                .lock()
+                .unwrap()
+                .push(self.typed.iter().map(|(_, t)| *t).collect());
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();
             for (k, e) in self.emitted {
@@ -2167,10 +2263,17 @@ fn concurrent_passes_never_seal_one_partition_twice_at_once_and_every_chain_stay
     }
     let mut cx = Context::from_waker(Waker::noop());
     let mut a = pin!(sealer.run_once(&mem));
-    assert!(
-        a.as_mut().poll(&mut cx).is_pending(),
-        "pass A is mid transaction"
-    );
+    // S6.28 C′: the eight partitions are one group, whose locking read takes the cursor rows one key per poll in the
+    // double (CP-019 sends them in one request); A is polled until it holds all eight, still mid transaction
+    for _ in 0..8 {
+        assert!(
+            a.as_mut().poll(&mut cx).is_pending(),
+            "pass A is mid transaction"
+        );
+        if mem.locks_held() == 8 {
+            break;
+        }
+    }
     assert_eq!(
         mem.locks_held(),
         8,
@@ -2265,17 +2368,26 @@ fn two_sealers_on_one_partition_clash_on_its_cursor_row_and_only_one_batch_lands
     assert_eq!(assert_whole(&mem, &c, P), 5);
 }
 
-/// The kill test's fixture: a sealer sealing 4 partitions at once, partitions 0-6 holding 2..=8 audit events and
-/// partition 7 holding 300 (two batches: the 256-event close), each with its head row, each event noted by the
-/// sealer's `committed` hook (an acked one-sync write is accounted in the reserve, known from its first sight).
-fn kill_fixture() -> (Mem, Arc<RequestContext>, AuditSealer, Vec<u64>) {
+/// The kill test's fixture: a sealer running 4 seal transactions at once, each sealing up to `group` partitions
+/// (S6.28 C′: [`GROUP_MAX`], all 8 partitions in one transaction; 1, one partition per transaction as before),
+/// partitions 0-6 holding 2..=8 audit events and partition 7 holding 300 (two batches: the 256-event close), each
+/// with its head row, each event noted by the sealer's `committed` hook (an acked one-sync write is accounted in the
+/// reserve, known from its first sight).
+fn kill_fixture(group: usize) -> (Mem, Arc<RequestContext>, AuditSealer, Vec<u64>) {
     let (mem, c) = (Mem::default(), ctx());
     let s = scope(&c);
-    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY).with_inflight(4);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY)
+        .with_inflight(4)
+        .with_group(group);
     sealer.reserve().preload(0);
     let counts: Vec<u64> = (0..8u64)
         .map(|p| if p == 7 { 300 } else { p + 2 })
         .collect();
+    // S6.28 C′: the namespace seen once with nothing to seal (the restart resume looks at every partition), so the pass
+    // under test holds only the 8 partitions with work: with 248 idle partitions beside them, their groups ended
+    // inside one poll of the pass and the work group crossed several yields per poll, leaving few crash points
+    sealer.resume(&c, bucket());
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 0);
     for (p, n) in (0u16..).zip(&counts) {
         for order in 1..=*n {
             mem.publish_with_head(&s, p, order);
@@ -2297,11 +2409,20 @@ fn kill_fixture() -> (Mem, Arc<RequestContext>, AuditSealer, Vec<u64>) {
 /// cursor landed together or not at all), no lock is left, and the crashed reserve acked no partition past its durable
 /// cursor. A restarted sealer, from the durable rows alone, then seals the rest: every acked event has its audit row,
 /// exactly once, every commit wrote its own marker (distinct commit IDs and generations), and its reserve reads 0.
+/// S6.28 C′: run grouped (all 8 partitions in one transaction, k > 1) and alone (k = 1, the shape before C′). Grouped,
+/// every crash point leaves the group's 8 partitions all sealed or none (the commit is one), and every commit carries
+/// as many cursor advances as batches (no cursor moves without its batch), with one marker per commit.
 #[test]
 fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothing_uncommitted() {
+    for group in [GROUP_MAX, 1] {
+        crash_mid_concurrent_seal(group);
+    }
+}
+
+fn crash_mid_concurrent_seal(group: usize) {
     // the polls a whole pass takes
     let total = {
-        let (mem, _c, sealer, _) = kill_fixture();
+        let (mem, _c, sealer, _) = kill_fixture(group);
         let mut cx = Context::from_waker(Waker::noop());
         let mut f = pin!(sealer.run_once(&mem));
         let mut n = 0usize;
@@ -2310,15 +2431,16 @@ fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothi
         }
         n
     };
-    // two waves of four seal loops, each pending at its lock, before its commit applies and after it applied, and
-    // partition 7's second batch: at least six pending polls
+    // alone: two waves of four seal loops, each pending at its lock, before its commit applies and after it applied,
+    // and partition 7's second batch; grouped: one transaction pending at each of its 8 locks and around its commit,
+    // then partition 7's second batch: at least six pending polls either way
     assert!(total >= 6, "the fixture's pass yields ({total} polls)");
     let mut landed_partly = 0;
     #[cfg(feature = "bed-config-source")]
     let mut applied_unseen = 0;
     // every crash point, and (total + 1) the pass completed
     for polls in 0..=total + 1 {
-        let (mem, c, sealer, counts) = kill_fixture();
+        let (mem, c, sealer, counts) = kill_fixture(group);
         {
             let mut cx = Context::from_waker(Waker::noop());
             let mut f = pin!(sealer.run_once(&mem));
@@ -2333,6 +2455,14 @@ fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothi
         let durable: Vec<u64> = (0..8u16).map(|p| assert_whole(&mem, &c, p)).collect();
         if durable.iter().zip(&counts).any(|(d, n)| d > &0 && d < n) {
             landed_partly += 1;
+        }
+        // S6.28 C′ (k > 1): the group's first commit is one: all 8 partitions sealed or none
+        if group > 1 {
+            let sealed = durable.iter().filter(|d| **d > 0).count();
+            assert!(
+                sealed == 0 || sealed == 8,
+                "crash after {polls} polls: {sealed} of the group's 8 partitions sealed: {durable:?}"
+            );
         }
         // no ack before the commit: the crashed process's reserve never acked past a durable cursor
         #[cfg(feature = "bed-config-source")]
@@ -2354,7 +2484,8 @@ fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothi
         drop(sealer);
         // the restart: a new process, its reserve loaded from the rows, every partition queued at its first sight
         mem.set_pace(Pace::default());
-        let restarted = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+        let restarted =
+            AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY).with_group(group);
         // the restarted reserve notes the namespace (Unknown, loaded on the first pass) and every partition is queued
         restarted.reserve().note(&c, bucket());
         restarted.kick(&c, bucket());
@@ -2390,21 +2521,44 @@ fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothi
                 "crash after {polls} polls: partition {p}'s audit rows"
             );
         }
-        // (iv): one marker per batch row, each with its own commit ID and generation
+        // (iv): one marker per commit, each with its own commit ID and generation; every commit carries at least one
+        // batch row and exactly as many cursor advances as batch rows (C′ condition 5: no cursor moves in a commit
+        // without its batch); alone (k = 1) that is one marker per batch row, as before
         let batches: usize = (0..8u16).map(|p| chain(&mem, &c, p).1.len()).sum();
+        let commits = mem.commit_types.lock().unwrap().clone();
+        let of = |types: &[&str], t: &str| types.iter().filter(|x| **x == t).count();
+        let (batch_t, cursor_t) = (
+            core::any::type_name::<AuditBatchBody>(),
+            core::any::type_name::<OutboxConsumer>(),
+        );
+        for types in &commits {
+            assert!(
+                of(types, batch_t) >= 1 && of(types, batch_t) == of(types, cursor_t),
+                "crash after {polls} polls: a commit without its batch, or the reverse: {types:?}"
+            );
+            assert!(of(types, batch_t) <= group);
+        }
+        assert_eq!(
+            commits.iter().map(|t| of(t, batch_t)).sum::<usize>(),
+            batches,
+            "crash after {polls} polls: a batch row no commit wrote"
+        );
         let markers = mem.markers.lock().unwrap();
         assert_eq!(
             markers.len(),
-            batches,
-            "crash after {polls} polls: a commit without its batch, or the reverse"
+            commits.len(),
+            "crash after {polls} polls: a commit without its one marker"
         );
+        if group == 1 {
+            assert_eq!(markers.len(), batches);
+        }
         let ids: std::collections::BTreeSet<_> =
             markers.iter().map(|m| m.body().commit_id.clone()).collect();
         let gens: std::collections::BTreeSet<_> = markers
             .iter()
             .map(|m| m.body().generation.clone())
             .collect();
-        assert_eq!((ids.len(), gens.len()), (batches, batches));
+        assert_eq!((ids.len(), gens.len()), (markers.len(), markers.len()));
         drop(markers);
         #[cfg(feature = "bed-config-source")]
         assert_eq!(
@@ -2427,7 +2581,8 @@ fn a_crash_mid_concurrent_seal_loses_no_event_duplicates_no_batch_and_acks_nothi
 
 /// The drain fix (b): a refusal's kick queues only the partitions the reserve reads unsealed events in. Partitions 3
 /// and 9 hold events nothing queued (the reserve learnt them from a reload); DENY: the kick queues those two, not all
-/// 256 (each other one was an empty seal), and the pass after it seals them in four transactions. ALLOW (fail-safe):
+/// 256 (each other one was an empty seal), and the pass after it seals them in two transactions (S6.28 C′: one group;
+/// four, one per partition and look, before it). ALLOW (fail-safe):
 /// with no reading (Unknown) a kick, and a commit at an unknown position, still queue every partition.
 #[cfg(feature = "bed-config-source")]
 #[test]
@@ -2458,8 +2613,8 @@ fn a_refusal_kicks_only_the_partitions_with_unsealed_events() {
     assert_eq!((run.batches, run.events, run.failed), (2, 3, 0));
     assert_eq!(
         mem.counts().0,
-        4,
-        "two partitions: a batch and an empty look each"
+        2,
+        "two partitions in one group (S6.28 C′): one transaction sealing both, one empty look at both"
     );
     assert_eq!(sealer.reserve().unsealed(ns), Some(0));
     // nothing unsealed: a kick queues nothing
@@ -2473,4 +2628,611 @@ fn a_refusal_kicks_only_the_partitions_with_unsealed_events() {
     assert!(sealer.queued(ns).is_empty());
     sealer.committed_somewhere(&c, bucket());
     assert_eq!(sealer.queued(ns).len(), usize::from(PARTITIONS));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S6.28 C′: several partitions per seal transaction, chain tail cached (SEAM-18 owner nv-stx3's conditions 1-5, (b),
+// (c))
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// CT-TEL-10's reader rule (`verify_chain`) over partition `p`'s whole chain with the outbox as its source, AND over
+/// each batch ALONE from the state its predecessor left (C′ condition 1: a batch of a grouped commit verifies on its
+/// own); a signed batch's signature verifies under the leaf its own `sealer_cert_chain` carries, over its own
+/// `seal_input`. Answers the batches.
+fn verify_partition(mem: &Mem, c: &RequestContext, p: u16) -> Vec<AuditBatch> {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    use nv_stx_identity::peer_binding::leaf_spki;
+    use nv_stx_telemetry::audit::batch::{ChainStart, SourceEvent, verify_chain};
+    let s = scope(c);
+    let batches: Vec<AuditBatch> = (1..=64u64)
+        .filter_map(|batch_seq| {
+            mem.get::<AuditBatchBody>(
+                &s,
+                &AuditBatchKey {
+                    stream_kind: STREAM_T1,
+                    partition: p,
+                    batch_seq,
+                },
+            )
+        })
+        .map(|b| decode_batch(b.as_bytes()).unwrap())
+        .collect();
+    let src: Vec<(u64, Vec<u8>)> = mem
+        .outbox
+        .lock()
+        .unwrap()
+        .range((p, 0)..=(p, u64::MAX))
+        .filter(|(_, (_, e))| e.r#type == event_type(EventClass::AuditRequired))
+        .map(|(_, (k, e))| (k.commit_order, e.data.clone()))
+        .collect();
+    let src: Vec<SourceEvent<'_>> = src
+        .iter()
+        .map(|(o, d)| SourceEvent {
+            commit_order: *o,
+            data: d,
+        })
+        .collect();
+    let whole = verify_chain(&batches, ChainStart::GENESIS, Some(&src), sha).unwrap();
+    assert_eq!(whole.batches, batches.len() as u64);
+    let mut next = ChainStart::GENESIS;
+    for b in &batches {
+        let v = verify_chain(std::slice::from_ref(b), next, Some(&src), sha)
+            .unwrap_or_else(|e| panic!("partition {p} batch {} alone: {e:?}", b.batch_seq));
+        assert_eq!(v.batches, 1);
+        next = v.next;
+        if !b.signature.is_empty() {
+            let leaf = b
+                .sealer_cert_chain
+                .first()
+                .expect("a signed batch carries its leaf");
+            assert_eq!(
+                b.sealed_by.as_ref().unwrap().sealer_cert_sha256,
+                sha(leaf).to_vec()
+            );
+            let spki = leaf_spki(leaf).unwrap();
+            let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[spki.len() - 65..]);
+            assert!(
+                key.verify(&seal_input(b), &b.signature).is_ok(),
+                "partition {p} batch {}: its own signature",
+                b.batch_seq
+            );
+        }
+    }
+    assert_eq!(next, whole.next);
+    batches
+}
+
+/// The record types `t` of one commit's puts counted.
+fn of(types: &[&str], t: &str) -> usize {
+    types.iter().filter(|x| **x == t).count()
+}
+
+/// S6.28 C′ ALLOW, and CT-TEL-10 over grouped output: eight queued partitions with work seal in ONE transaction (one
+/// begin, i.e. one TSO; one cursor read; one locking read; one commit, i.e. one 1PC prewrite, with one marker),
+/// against eight of each when every partition seals alone (k = 1, the shape before C′); the outbox scans are one per
+/// partition either way. Each partition's chain continues (prev digest, contiguous audit_seq: the reader rule over the
+/// whole chain AND over every batch alone, each signature checked under the leaf its own batch carries), each cursor
+/// sits at its batch's last order, and the reserve acks every partition. With the tails cached (each cursor at the
+/// revision this process's commit wrote) the second round reads no newest batch: no reverse scan.
+#[test]
+fn c_prime_queued_partitions_seal_in_one_commit_and_every_batch_verifies_alone() {
+    for group in [GROUP_MAX, 1] {
+        let (mem, c) = (Mem::default(), ctx());
+        let (s, ns) = (scope(&c), super::super::audit_reserve::ns_key(&c));
+        let sealer = AuditSealer::new(
+            [1; 16],
+            Some(super::tests::signer()),
+            None,
+            crate::stamp::tests::ANY,
+        )
+        .with_group(group);
+        #[cfg(feature = "bed-config-source")]
+        sealer.reserve().preload(0);
+        // the namespace seen once, nothing to seal (the restart resume queues every partition)
+        sealer.resume(&c, bucket());
+        assert_eq!(block_on(sealer.run_once(&mem)).batches, 0);
+        for round in 0..2u64 {
+            for p in 0..8u16 {
+                for order in 1..=2 {
+                    mem.publish_with_head(&s, p, round * 2 + order);
+                    sealer.committed(&c, bucket(), p);
+                }
+            }
+            let _ = (mem.counts(), mem.rpcs());
+            mem.commit_types.lock().unwrap().clear();
+            let run = block_on(sealer.run_once(&mem));
+            assert_eq!(
+                (run.batches, run.events, run.failed),
+                (8, 16, 0),
+                "k = {group}, round {round}"
+            );
+            let (counts, rpcs) = (mem.counts(), mem.rpcs());
+            // each partition: a sealing transaction and an empty look after it (as before C′); grouped, both are one
+            let txns = if group == 1 { 8 } else { 1 };
+            assert_eq!(
+                counts,
+                (2 * txns, txns, txns),
+                "k = {group}, round {round}: begins, commits, rollbacks"
+            );
+            assert_eq!(
+                rpcs,
+                Rpcs {
+                    get: 2 * txns,
+                    lock: txns,
+                    scan: 16,
+                    // the first round reads each newest batch; the second continues from the cached tails
+                    prev: if round == 0 { 8 } else { 0 },
+                },
+                "k = {group}, round {round}: requests"
+            );
+            let commits = mem.commit_types.lock().unwrap().clone();
+            assert_eq!(commits.len(), txns);
+            for types in &commits {
+                let batches = of(types, core::any::type_name::<AuditBatchBody>());
+                assert_eq!(batches, 8 / txns);
+                assert_eq!(of(types, core::any::type_name::<OutboxConsumer>()), batches);
+            }
+        }
+        for p in 0..8u16 {
+            assert_eq!(
+                chain(&mem, &c, p),
+                (4, vec![(1, 1, 2, 2), (2, 3, 4, 2)]),
+                "k = {group}"
+            );
+            let batches = verify_partition(&mem, &c, p);
+            assert!(batches.iter().all(|b| !b.signature.is_empty()));
+            #[cfg(feature = "bed-config-source")]
+            assert_eq!(sealer.reserve().part(ns, p).unwrap().acked, 4);
+        }
+        // one marker per commit (INV-ERR-13), never one per partition of a group
+        assert_eq!(
+            mem.markers.lock().unwrap().len(),
+            2 * if group == 1 { 8 } else { 1 }
+        );
+        #[cfg(feature = "bed-config-source")]
+        assert_eq!(sealer.reserve().unsealed(ns), Some(0));
+        let _ = ns;
+    }
+}
+
+/// S6.28 C′ DENY (condition 4; the protected case: a chain fork or a double seal). Sealer X seals partitions 0 and 1
+/// and caches both tails; another process (sealer Y) then seals partition 1, moving its cursor past the revision X
+/// wrote. X's next group seal discards its stale tail of partition 1 (the locked cursor's revision is not its own),
+/// reads the newest batch (Y's) and continues the chain from it: batch 3, never a second batch 2 (on the stale tail X
+/// would have planned batch_seq 2 from the wrong digest). Partition 0's tail, still X's own, is used as cached.
+#[test]
+fn c_prime_a_second_sealer_moving_a_cursor_discards_the_cached_tail_and_no_batch_is_sealed_twice() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    let x = primed(&mem, &c);
+    for p in 0..2u16 {
+        mem.publish(p, 1);
+        x.committed(&c, bucket(), p);
+    }
+    assert_eq!(block_on(x.run_once(&mem)).batches, 2);
+    assert!(x.tail_cached(ns, 0) && x.tail_cached(ns, 1));
+    // another process seals partition 1
+    let y = primed(&mem, &c);
+    mem.publish(1, 2);
+    y.committed(&c, bucket(), 1);
+    let ry = block_on(y.run_once(&mem));
+    assert_eq!((ry.batches, ry.events, ry.failed), (1, 1, 0));
+    assert!(x.tail_cached(ns, 1), "X still holds its (now stale) tail");
+    mem.publish(0, 2);
+    mem.publish(1, 3);
+    x.committed(&c, bucket(), 0);
+    x.committed(&c, bucket(), 1);
+    let _ = mem.rpcs();
+    let rx = block_on(x.run_once(&mem));
+    assert_eq!((rx.batches, rx.events, rx.failed), (2, 2, 0));
+    assert_eq!(
+        mem.rpcs().prev,
+        1,
+        "only the partition another sealer moved read its newest batch"
+    );
+    assert_eq!(
+        chain(&mem, &c, 1),
+        (3, vec![(1, 1, 1, 1), (2, 2, 2, 1), (3, 3, 3, 1)])
+    );
+    assert_eq!(chain(&mem, &c, 0), (2, vec![(1, 1, 1, 1), (2, 2, 2, 1)]));
+    for p in 0..2u16 {
+        assert_whole(&mem, &c, p);
+        verify_partition(&mem, &c, p);
+    }
+}
+
+/// S6.28 C′ condition 5 and (b): a group transaction that fails costs no tick. X's group (partitions 0-2) is mid
+/// transaction, holding partition 0's cursor, when another sealer seals partition 1; X's group commit then conflicts
+/// (its read of partition 1's cursor is stale). In the SAME pass X seals each partition alone: 0 and 2 sealed, 1 found
+/// sealed already. The group's commit never landed (every commit carries one batch), no batch_seq is duplicated and
+/// no audit_seq or outbox range has a gap.
+#[test]
+fn c_prime_a_group_conflict_falls_back_to_singles_in_the_same_pass() {
+    let (mem, c) = (Mem::default(), ctx());
+    let x = primed(&mem, &c);
+    let y = primed(&mem, &c);
+    for p in 0..3u16 {
+        for order in 1..=3 {
+            mem.publish(p, order);
+        }
+        x.committed(&c, bucket(), p);
+    }
+    y.committed(&c, bucket(), 1);
+    mem.set_pace(Pace {
+        yields: true,
+        commit_delay: None,
+    });
+    let _ = mem.counts();
+    mem.commit_types.lock().unwrap().clear();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fx = pin!(x.run_once(&mem));
+    let fy = pin!(y.run_once(&mem));
+    assert!(
+        fx.as_mut().poll(&mut cx).is_pending(),
+        "X's group is mid transaction"
+    );
+    let ry = finish(fy);
+    assert_eq!((ry.batches, ry.events, ry.failed), (1, 3, 0));
+    let rx = finish(fx);
+    assert_eq!(
+        (rx.batches, rx.events, rx.failed),
+        (2, 6, 0),
+        "partitions 0 and 2 sealed alone, in the same pass"
+    );
+    // the injection fired: the group's commit (two batches) never landed; Y's and X's two singles did
+    let commits = mem.commit_types.lock().unwrap().clone();
+    assert_eq!(commits.len(), 3, "{commits:?}");
+    for types in &commits {
+        assert_eq!(of(types, core::any::type_name::<AuditBatchBody>()), 1);
+    }
+    for p in 0..3u16 {
+        assert_eq!(chain(&mem, &c, p), (3, vec![(1, 1, 3, 3)]));
+        assert_eq!(assert_whole(&mem, &c, p), 3);
+        verify_partition(&mem, &c, p);
+    }
+    assert_eq!(mem.locks_held(), 0);
+}
+
+/// S6.28 C′ condition 4: a commit whose outcome is unknown (`MD_AMBIGUOUS_COMMIT`) drops the cached tail of EVERY
+/// partition of its group, and the next seal of each reads its newest batch. (a) The commit landed: the same pass's
+/// singles find nothing left, and the next seals continue the chain from the rows. (b) It did not land: the same
+/// pass seals each partition alone from the rows. No duplicate, no gap.
+#[test]
+fn c_prime_an_unknown_commit_outcome_drops_the_groups_tails_and_the_next_seal_reads_them() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    let sealer = primed(&mem, &c);
+    let publish = |order: u64| {
+        for p in 0..2u16 {
+            mem.publish(p, order);
+            sealer.committed(&c, bucket(), p);
+        }
+    };
+    publish(1);
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 2);
+    assert!(sealer.tail_cached(ns, 0) && sealer.tail_cached(ns, 1));
+    // (a) the group's commit landed, its answer lost
+    publish(2);
+    *mem.ambiguous_next.lock().unwrap() = Some(true);
+    let run = block_on(sealer.run_once(&mem));
+    assert!(
+        mem.ambiguous_next.lock().unwrap().is_none(),
+        "the injection fired"
+    );
+    assert_eq!(
+        (run.batches, run.failed),
+        (0, 0),
+        "the landed batches are not counted as sealed; the singles found nothing left"
+    );
+    for p in 0..2u16 {
+        assert!(!sealer.tail_cached(ns, p), "partition {p}'s tail survived");
+        assert_eq!(chain(&mem, &c, p).0, 2);
+    }
+    publish(3);
+    let _ = mem.rpcs();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 2, 0));
+    assert_eq!(
+        mem.rpcs().prev,
+        2,
+        "each partition read its newest batch, not a dropped tail"
+    );
+    // (b) the group's commit did not land, its answer lost: the same pass seals each partition alone, from the rows
+    publish(4);
+    *mem.ambiguous_next.lock().unwrap() = Some(false);
+    let _ = mem.rpcs();
+    let run = block_on(sealer.run_once(&mem));
+    assert!(
+        mem.ambiguous_next.lock().unwrap().is_none(),
+        "the injection fired"
+    );
+    assert_eq!((run.batches, run.events, run.failed), (2, 2, 0));
+    assert_eq!(mem.rpcs().prev, 2);
+    for p in 0..2u16 {
+        assert_eq!(assert_whole(&mem, &c, p), 4);
+        assert_eq!(verify_partition(&mem, &c, p).len(), 4);
+    }
+}
+
+/// S6.28 C′ condition 2 (feeds CT-TEL-58): the "certificate chain carried since this process started" flag is per
+/// partition and survives a dropped tail cache; a restarted process (a new leaf) starts with no flag and its first batch
+/// of each partition carries its chain, which verifies that batch alone.
+#[test]
+fn c_prime_after_a_restart_each_partitions_first_batch_carries_the_certificate_chain() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    let signed = || {
+        AuditSealer::new(
+            [1; 16],
+            Some(super::tests::signer()),
+            None,
+            crate::stamp::tests::ANY,
+        )
+    };
+    let first = signed();
+    first.resume(&c, bucket());
+    assert_eq!(block_on(first.run_once(&mem)).batches, 0);
+    for p in 0..2u16 {
+        mem.publish(p, 1);
+        first.committed(&c, bucket(), p);
+    }
+    assert_eq!(block_on(first.run_once(&mem)).batches, 2);
+    for p in 0..2u16 {
+        assert!(first.chain_carried_since_start(ns, p));
+    }
+    assert!(
+        !first.chain_carried_since_start(ns, 2),
+        "a partition this process never sealed"
+    );
+    // an unknown outcome drops the tails, never the flags
+    for p in 0..2u16 {
+        mem.publish(p, 2);
+        first.committed(&c, bucket(), p);
+    }
+    *mem.ambiguous_next.lock().unwrap() = Some(true);
+    let _ = block_on(first.run_once(&mem));
+    for p in 0..2u16 {
+        assert!(!first.tail_cached(ns, p));
+        assert!(first.chain_carried_since_start(ns, p));
+    }
+    drop(first);
+    // the restart: a new process with a new leaf; nothing carried, nothing cached
+    let restarted = signed();
+    restarted.resume(&c, bucket());
+    for p in 0..2u16 {
+        assert!(!restarted.chain_carried_since_start(ns, p));
+        assert!(!restarted.tail_cached(ns, p));
+        mem.publish(p, 3);
+    }
+    let run = block_on(restarted.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (2, 0));
+    for p in 0..2u16 {
+        assert!(restarted.chain_carried_since_start(ns, p));
+        let batches = verify_partition(&mem, &c, p);
+        let after = batches.last().unwrap();
+        assert_eq!(after.batch_seq, 3);
+        assert_eq!(
+            after.sealer_cert_chain.len(),
+            1,
+            "the first batch after the restart carries the chain"
+        );
+        // the new leaf, not the old one
+        assert_ne!(
+            after.sealer_cert_chain, batches[0].sealer_cert_chain,
+            "partition {p}"
+        );
+    }
+}
+
+/// S6.28 C′ condition 5 and (c): a partition with a corrupt tail (a foreign row: another partition's batch under its
+/// key, whose range does not end at its cursor) fails ALONE; the group's healthy partitions commit together in the
+/// same transaction, and on the next pass it fails alone again while a healthy partition beside it seals.
+#[test]
+fn c_prime_a_corrupt_tail_fails_only_its_partition_and_the_group_seals_the_others() {
+    let (mem, c) = (Mem::default(), ctx());
+    let (s, ns) = (scope(&c), super::super::audit_reserve::ns_key(&c));
+    let x = primed(&mem, &c);
+    mem.publish(0, 1);
+    mem.publish(1, 1);
+    for order in 1..=3 {
+        mem.publish(2, order);
+    }
+    for p in 0..3u16 {
+        x.committed(&c, bucket(), p);
+    }
+    assert_eq!(block_on(x.run_once(&mem)).batches, 3);
+    drop(x);
+    // the foreign row: partition 2's first batch stored as partition 1's (its range ends at 3, the cursor at 1)
+    let key = |p: u16| {
+        AuditBatchKey {
+            stream_kind: STREAM_T1,
+            partition: p,
+            batch_seq: 1,
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    {
+        let mut rows = mem.rows.lock().unwrap();
+        let foreign = rows.get(&key(2)).unwrap().clone();
+        rows.insert(key(1), foreign);
+    }
+    // a restarted process: no cached tail hides the row
+    let z = primed(&mem, &c);
+    mem.publish(0, 2);
+    mem.publish(1, 2);
+    mem.publish(2, 4);
+    for p in 0..3u16 {
+        z.committed(&c, bucket(), p);
+    }
+    mem.commit_types.lock().unwrap().clear();
+    let run = block_on(z.run_once(&mem));
+    assert_eq!(
+        (run.batches, run.events, run.failed),
+        (2, 2, 1),
+        "the corrupt partition failed alone"
+    );
+    let commits = mem.commit_types.lock().unwrap().clone();
+    assert_eq!(
+        commits
+            .first()
+            .map(|t| of(t, core::any::type_name::<AuditBatchBody>())),
+        Some(2),
+        "the healthy partitions committed together: {commits:?}"
+    );
+    assert_eq!(
+        chain(&mem, &c, 1).0,
+        1,
+        "the corrupt partition's cursor did not move"
+    );
+    assert_eq!(z.queued(ns), vec![1], "queued again for the next pass");
+    // the next pass: it fails alone again; the healthy partition beside it is not held back
+    mem.publish(0, 3);
+    z.committed(&c, bucket(), 0);
+    let run = block_on(z.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (1, 1));
+    assert_eq!(assert_whole(&mem, &c, 0), 3);
+    assert_eq!(assert_whole(&mem, &c, 2), 4);
+    for p in [0u16, 2] {
+        verify_partition(&mem, &c, p);
+    }
+}
+
+/// S6.28 C′ condition 3 (SEAM-03 INV-MD-08), in ENCODED bytes: the largest batch body a seal writes (a BATCH_BUDGET of
+/// 12 KiB events, and of 256 small events, signed, with a full 4 KiB two-certificate chain and every field at its
+/// widest), the batch and cursor keys, the widest cursor body and a seal marker each stay within the bound
+/// [`GROUP_WRITE_MAX`] was proved with at compile time, so a full group of [`GROUP_MAX`] stays under the 1 MiB
+/// transaction. DENY: a group above [`GROUP_MAX`] is refused before any transaction begins.
+#[test]
+fn c_prime_a_full_group_stays_under_the_one_mib_transaction_in_encoded_bytes() {
+    use nv_stx_metadata::authority::{MAX_WRITE_BYTES, outbox_class_page};
+    use nv_stx_telemetry::audit::batch::MAX_CHAIN_BYTES;
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let signer = super::tests::signer();
+    let acked = u64::MAX - 1_000;
+    let mut widest = 0usize;
+    for (n, len) in [(6u64, 12 * 1024usize), (256, BATCH_BUDGET / 256 - 4)] {
+        let events: Vec<_> = (1..=n)
+            .map(|i| {
+                let (k, mut e) = event(u16::MAX, acked + i);
+                e.data = vec![0xEE; len];
+                (k, e)
+            })
+            .collect();
+        let page = outbox_class_page(events, acked, MAX_OUTBOX_READ, EventClass::AuditRequired);
+        let tail = ChainTail {
+            batch_seq: u64::MAX - 1,
+            last_audit_seq: u64::MAX - 1_000,
+            digest: [0xFF; 32],
+            last_order: acked,
+        };
+        let p = plan_from(Some(tail), acked, &page).unwrap().unwrap();
+        let mut b = build(
+            p,
+            [0xFF; 16],
+            [0xFF; 16],
+            u16::MAX,
+            [0xFF; 16],
+            i64::MAX,
+            Some(&signer),
+        )
+        .unwrap();
+        b.sealer_cert_chain = vec![vec![0x30; MAX_CHAIN_BYTES / 2]; 2];
+        let bytes = encode_batch(&b).unwrap().len();
+        assert!(
+            bytes <= BATCH_BUDGET + BATCH_OVERHEAD_MAX,
+            "{n} events of {len}: {bytes} encoded bytes"
+        );
+        widest = widest.max(bytes);
+    }
+    // the widest keys: the last partition (the key codec refuses one at or past OUTBOX_PARTITIONS), the widest seq
+    let bk = AuditBatchKey {
+        stream_kind: STREAM_T1,
+        partition: PARTITIONS - 1,
+        batch_seq: u64::MAX,
+    }
+    .encode(&s)
+    .unwrap();
+    let ck = consumer_key(PARTITIONS - 1).encode(&s).unwrap();
+    assert!(bk.len() <= ROW_KEY_MAX && ck.len() <= ROW_KEY_MAX);
+    let mut cursor = Vec::new();
+    OutboxConsumer {
+        consumer_id: CONSUMER.into(),
+        mandatory: true,
+        class_filter: vec![EventClass::AuditRequired.as_str().into()],
+        max_evidence_version: 0,
+        acked_order: u64::MAX,
+        consumer_fence: u64::MAX,
+        updated_ns: i64::MAX,
+        bytes_acked: Some(u64::MAX),
+    }
+    .encode_body(&mut cursor)
+    .unwrap();
+    assert!(cursor.len() <= CURSOR_BODY_MAX, "{}", cursor.len());
+    let m = MarkerPut::standalone(seal_marker(bucket()).unwrap()).unwrap();
+    let mut mb = Vec::new();
+    m.body().encode_body(&mut mb).unwrap();
+    let marker = m.key().encode(&s).unwrap().len() + mb.len();
+    assert!(marker <= MARKER_ROW_MAX, "{marker}");
+    let group = GROUP_MAX * (bk.len() + widest + ck.len() + cursor.len()) + marker;
+    assert!(group <= GROUP_WRITE_MAX, "{group} > {GROUP_WRITE_MAX}");
+    assert!(GROUP_WRITE_MAX < MAX_WRITE_BYTES as usize);
+    // DENY: more than GROUP_MAX partitions are refused before any transaction begins
+    let sealer = primed(&mem, &c);
+    let parts: Vec<(u16, Option<(u64, u64)>)> = (0..=GROUP_MAX as u16).map(|p| (p, None)).collect();
+    let mut ph = super::super::reserve_prof::Phases::new(None);
+    let r = block_on(sealer.seal_group(
+        &mem,
+        &s,
+        super::super::audit_reserve::ns_key(&c),
+        Some(bucket()),
+        &parts,
+        &mut ph,
+    ));
+    match r {
+        Err(e) => assert_eq!(e.code(), err::ERR_INTERNAL),
+        Ok(_) => panic!("a group above GROUP_MAX was sealed"),
+    }
+    assert_eq!(mem.counts().0, 0, "a transaction began");
+}
+
+/// S6.28 C′ (b): only partitions queued at this pass are grouped (a partition with events nothing queued is never
+/// read, let alone sealed), a lone queued partition is sealed in this pass (never held back to fill a group), and
+/// more queued partitions than a group holds are all sealed in this pass.
+#[test]
+fn c_prime_only_queued_partitions_are_grouped_and_a_queued_one_never_waits_for_a_group() {
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = super::super::audit_reserve::ns_key(&c);
+    let sealer = primed(&mem, &c);
+    for p in 0..4u16 {
+        mem.publish(p, 1);
+    }
+    sealer.committed(&c, bucket(), 0);
+    sealer.committed(&c, bucket(), 2);
+    let _ = mem.rpcs();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 2, 0));
+    assert_eq!(
+        mem.rpcs().scan,
+        4,
+        "the two queued partitions scanned twice each (the seal, the look); no other partition read"
+    );
+    assert_eq!(chain(&mem, &c, 1), (0, vec![]));
+    assert_eq!(chain(&mem, &c, 3), (0, vec![]));
+    // one queued partition alone: sealed in this pass
+    sealer.committed(&c, bucket(), 1);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (1, 0));
+    assert_eq!(chain(&mem, &c, 3), (0, vec![]));
+    // more queued partitions than one group holds: all sealed in this pass
+    for p in 8..8 + GROUP_MAX as u16 + 3 {
+        mem.publish(p, 1);
+        sealer.committed(&c, bucket(), p);
+    }
+    let _ = mem.counts();
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (GROUP_MAX + 3, 0));
+    assert_eq!(mem.counts().1, 2, "two groups, one commit each");
+    assert!(sealer.queued(ns).is_empty());
 }

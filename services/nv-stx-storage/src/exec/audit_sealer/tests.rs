@@ -74,7 +74,8 @@ fn data(order: u64) -> Vec<u8> {
     vec![u8::try_from(order).unwrap(); 40]
 }
 
-fn signer() -> SealSigner {
+/// A storage `svc` leaf signer, generated at test time (`BedCa`), never a fixture (also the run tests', S6.28 C′).
+pub(super) fn signer() -> SealSigner {
     let now = 1_793_980_000;
     let ca = BedCa::new("test-ca", now - 3600, now + 86_400).unwrap();
     let leaf = ca
