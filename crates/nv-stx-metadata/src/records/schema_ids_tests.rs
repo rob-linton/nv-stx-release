@@ -99,6 +99,7 @@ const BODIES: &[(&str, u16)] = bodies![
     principal_mirror::PrincipalMirror,
     service_assignment::ServiceAssignment,
     telemetry_assignment::TelemetryAssignment,
+    pool::PoolRecord,
     publication::ObjectHead,
     publication::ObjectVersion,
     publication::ObjectVersionOrder,

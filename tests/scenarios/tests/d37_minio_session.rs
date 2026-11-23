@@ -1754,6 +1754,29 @@ fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
     );
 }
 
+/// A pull-back that lands while MinIO is still starting (its wrapper descheduled past the guard's 1 s timer, as under
+/// train load on 23 Nov, u2645/u2688: the first try) is the guard's verdict, never `listener.health`: it is retried,
+/// and the second pull-back stops the tier and the session.
+#[test]
+fn deny_a_pull_back_during_the_arm_start_is_never_read_as_listener_health() {
+    let b = stops_at(
+        "pulled2slow",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1", "t1-minio-2": "pulled-back:1"},
+                         "wrapper_rows_delay_s": {"t1-minio-1": 1.5}}}),
+        "tier.pulled-back-twice",
+    );
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "nodata"], "{l}");
+    assert!(
+        !b.p("stub/shared/defs/t1-minio-3.json").exists(),
+        "no third try"
+    );
+}
+
 /// P2 (C4, C5): the driver SIGKILLed mid-tier (during the tier's first iperf3 run; the stub guard ignores its
 /// heartbeat, so the iperf3 server outlives the driver) leaves a ledger that `teardown` finishes: a new `run` before
 /// it is refused with no stub call; `teardown` kills the iperf3 server by its recorded PID and removes everything;
