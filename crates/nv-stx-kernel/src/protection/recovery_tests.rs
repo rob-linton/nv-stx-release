@@ -331,6 +331,34 @@ fn s418_t42_validation_codes_are_the_registered_bak_codes() {
     }
 }
 
+/// S4.18 T4-3a: each staging refusal maps to the registered code of the same name (the registry is the independent
+/// source), none of them retryable.
+#[test]
+fn s418_t43a_stage_codes_are_the_registered_bak_codes() {
+    use nv_stx_backup::restore_stage::StageCode;
+    use nv_stx_errors::{ErrorKind, RetryClass, registry};
+    for (code, ordinal, kind) in [
+        (StageCode::ScopeMismatch, 6, ErrorKind::PermissionDenied),
+        (StageCode::Integrity, 17, ErrorKind::IntegrityFailure),
+        (
+            StageCode::SchemaUnsupported,
+            18,
+            ErrorKind::UnsupportedFeature,
+        ),
+    ] {
+        let c = stage_error_code(code);
+        let e = registry::lookup(c).expect("registered");
+        assert_eq!(e.name(), code.as_str());
+        assert_eq!((c.domain(), c.ordinal()), (0x18, ordinal));
+        assert_eq!(
+            (e.kind(), e.retry()),
+            (kind, RetryClass::No),
+            "{}",
+            e.name()
+        );
+    }
+}
+
 #[test]
 fn t21b_allow_the_all_good_full_is_accepted_and_answers_the_commitment() {
     let (p, md, read) = fx(0x5EED);

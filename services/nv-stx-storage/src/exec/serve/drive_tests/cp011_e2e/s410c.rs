@@ -38,8 +38,8 @@
 //!   whose metadata read under B finds no object): A's record opened under a B context carrying A's bucket encryption
 //!   fails with its buffer zeroed. That context asks the KMS for key domain (B, A's security domain), which B holds no
 //!   key policy for: the KMS refuses the request at its key-domain row, `DENIED_ROLE`, asserted on that exact
-//!   `UnwrapDeks` sent through storage's provider (the opener renders every whole-request refusal as
-//!   `ERR_DEPENDENCY_UNAVAILABLE`, `cp011.rs` `key_refusal`). And A's envelope asked under B's OWN key domain reaches
+//!   `UnwrapDeks` sent through storage's provider (since S4.10e, #3956, the opener renders that policy deny as
+//!   the non-retryable `ERR_CONCEALED_DENIED`, `cp011.rs` `key_refusal`). And A's envelope asked under B's OWN key domain reaches
 //!   the per-envelope check, which refuses that item `NAMESPACE_MISMATCH` (A's BEP is no profile of B), no DEK.
 //!   PRESERVE: the same envelope under A's key domain unwraps, and the record opens to its plaintext under A.
 //! - PRESERVE (review M1): a bucket created before the PATCH is read back after it still `none` (the profile is read

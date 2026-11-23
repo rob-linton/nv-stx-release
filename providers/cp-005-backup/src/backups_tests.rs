@@ -312,3 +312,7 @@ fn the_get_forwards_the_checkpoint_read() {
         "ERR_DEPENDENCY_UNAVAILABLE"
     );
 }
+
+// S4.18 T5-2: the imports routes over the same stand-in forward and fixtures
+#[path = "imports_tests.rs"]
+mod imports;

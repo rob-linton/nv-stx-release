@@ -1064,6 +1064,7 @@
         "nv-stxctl capabilities show",
         "nv-stxctl config export",
         "nv-stxctl config show",
+        "nv-stxctl config webhook-file put",
         "nv-stxctl core disable",
         "nv-stxctl core enable",
         "nv-stxctl health show",
@@ -1242,6 +1243,7 @@
         "system.config.export",
         "system.config.get",
         "system.config.validate",
+        "system.config.webhook_files.put",
         "system.diagnostics.get",
         "system.footprint.get"
       ],
@@ -1370,7 +1372,13 @@
         "the_validate_route_and_answer_are_pinned",
         "the_verification_policy_forms",
         "the_view_is_cut_at_128_sorted_and_details_are_bounded",
-        "upload_complete_creates_one_operation_served_across_a_restart"
+        "upload_complete_creates_one_operation_served_across_a_restart",
+        "webhook_file_put_journals_one_batch_and_the_helper_writes_the_file",
+        "webhook_file_put_needs_node_admin",
+        "webhook_file_put_never_logs_or_journals_the_content",
+        "webhook_file_put_refuses_a_name_outside_the_grammar",
+        "webhook_file_put_refuses_bad_bodies",
+        "webhook_file_put_replays_and_refuses_a_reused_key"
       ],
       "title": "remote administration, zero-plugin boot and local recovery"
     },
@@ -2937,13 +2945,21 @@
     {
       "feature_id": "API-C11",
       "interface_class": "public-management",
-      "operations": [],
+      "operations": [
+        "namespaces.imports.create",
+        "namespaces.imports.get"
+      ],
       "requirement_refs": [
-        "COV API-C11"
+        "COV API-C11",
+        "SEAM-24 §3.16 ImportAdmission"
       ],
       "stage": "C6",
       "state": "planned",
-      "tests": [],
+      "tests": [
+        "ct_bak_30_allow_baseline_to_baseline_into_another_namespace",
+        "ct_bak_30_deny_import_into_the_source_namespace",
+        "the_imports_rows_are_cluster_backup_dispatches"
+      ],
       "title": "Operator-directed new-namespace import"
     },
     {

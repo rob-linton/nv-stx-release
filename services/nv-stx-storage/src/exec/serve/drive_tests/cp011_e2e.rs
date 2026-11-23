@@ -675,8 +675,10 @@ async fn drain(
 /// zero bytes delivered; a ciphertext byte flipped on disk (CRCs not rewritten) ends it at the CRC check, zero bytes. The
 /// same object's GET with no opener is refused as an unsupported representation before any read. And a record read
 /// back from the store does not open, leaving zeros, when one input of its open changes: a namespace AAD field,
-/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. PRESERVE: the untouched record
-/// opens to its plaintext.
+/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. S4.10e DENY: under another
+/// tenant's namespace, A's key domain is refused by the KMS on the GET's unwrap and the PUT's IssueDekBatch as
+/// `ERR_CONCEALED_DENIED` (retry `no`, S3 AccessDenied 403), with no byte released and nothing sealed. PRESERVE: the
+/// untouched record opens to its plaintext.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     const RECORD: u64 = 256 << 10;
@@ -962,7 +964,89 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
             "{name}: bytes survived a failed open"
         );
     }
-    // PRESERVE: the untouched record opens to its plaintext
+    // S4.10e DENY (nv-stx7's ruling of 22 November 2026): the namespace's admitted session asks the real KMS for a key
+    // domain its key policy does not cover (the bucket's BEP under another security domain). The KMS refuses the whole
+    // request by policy (DENIED_ROLE, SEAM-22 decide_lease's no-policy row), and both doors answer the concealed,
+    // non-retryable deny (S3 AccessDenied 403), never a retryable 503: the GET's UnwrapDeks releases no byte (the buffer
+    // is zeroed), and the PUT's IssueDekBatch seals nothing (buffer and header untouched)
+    let other_sd = SecurityDomainId::from_bytes([0xD7; 16]).unwrap();
+    assert_ne!(other_sd, f.security_domain, "harness: another key domain");
+    let other_domain_ctx = ctx_for(
+        f.scope,
+        BucketEncryptionSummary {
+            id: f.bep,
+            mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+            security_domain: other_sd,
+        },
+    );
+    let concealed = |e: &nv_stx_errors::NvStxError, what: &str| {
+        assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}: {e:?}");
+        assert_eq!(
+            e.retry(),
+            nv_stx_errors::RetryClass::No,
+            "{what}: not retryable"
+        );
+        let s3 = nv_stx_errors::map::s3::to_s3(e, nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!((s3.code, s3.http), ("AccessDenied", 403), "{what}");
+    };
+    // the record claims the other domain, so the opener's own domain check passes and the KMS decides
+    let mut other_domain_header = header.clone();
+    other_domain_header.security_domain = *other_sd.as_bytes();
+    let mut buf = stored.clone();
+    match opener.open(&other_domain_ctx, &other_domain_header, None, &mut buf) {
+        Err(OpenError::Key(e)) => concealed(&e, "UnwrapDeks under an uncovered key domain"),
+        other => panic!("UnwrapDeks under an uncovered key domain: {other:?}"),
+    }
+    assert!(
+        buf.iter().all(|b| *b == 0),
+        "a denied unwrap leaves zeros, no byte"
+    );
+    // PRESERVE: the scrub's door keeps the same KMS deny unverifiable (ERR_DEPENDENCY_UNAVAILABLE), never the
+    // ERR_CONCEALED_DENIED its scrub reads as the opener's context-guard trip (an integrity finding)
+    let scrub_open = crate::exec::audit_sealer::run_tests::scrub_open_ctx_of(
+        &other_domain_ctx,
+        f.scope,
+        other_domain_ctx.bucket().unwrap(),
+    );
+    let mut buf = stored.clone();
+    match opener.open_for_scrub(&scrub_open, &other_domain_header, None, &mut buf) {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}"),
+        other => panic!("a scrub-open under an uncovered key domain: {other:?}"),
+    }
+    assert!(buf.iter().all(|b| *b == 0), "no byte");
+    let mut denied_sealer = Cp011Sealer::new(f.keys.clone(), &other_domain_ctx, 1).unwrap();
+    let mut h = header.clone();
+    h.tlvs
+        .retain(|t| ![TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK].contains(&t.typ));
+    h.encryption_code = nv_stx_types::repr::ENCRYPTION_NONE;
+    let (before, mut buf) = (h.clone(), plain.to_vec());
+    let e = denied_sealer.seal(&mut h, &mut buf).unwrap_err();
+    concealed(&e, "IssueDekBatch under an uncovered key domain");
+    assert!(buf == plain, "a denied IssueDekBatch sealed nothing");
+    assert!(h == before, "and left the header raw");
+    // S4.10e PRESERVE (the brief's rule): another namespace's session is not admitted at HELLO (DENIED_ADMISSION, the
+    // bed admits its own namespace only), which stays the key authority unavailable with backoff, and no byte
+    let foreign_ctx = ctx_for(
+        NamespaceScope {
+            tenant: f.scope.tenant,
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0xB2; 16]).unwrap(),
+        },
+        BucketEncryptionSummary {
+            id: f.bep,
+            mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+            security_domain: f.security_domain,
+        },
+    );
+    let mut buf = stored.clone();
+    match opener.open(&foreign_ctx, &header, None, &mut buf) {
+        Err(OpenError::Key(e)) => {
+            assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+            assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+        }
+        other => panic!("a session not admitted: {other:?}"),
+    }
+    assert!(buf.iter().all(|b| *b == 0), "no byte");
+    // ALLOW (S4.10e) and PRESERVE: the own namespace's unwrap of the same untouched record opens to its plaintext
     let mut buf = stored.clone();
     opener.open(&ctx, &header, None, &mut buf).unwrap();
     assert!(buf == plain, "the record opens to its plaintext");
@@ -1313,6 +1397,38 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
         encode_descriptor(&other, true, Some(&auth)).is_err(),
         "no manifest-auth key for the domain: the write is refused"
     );
+    // S4.10e (the review's MED on the sibling path): the KMS's policy deny of that lease is the concealed,
+    // non-retryable deny on the PUT's tag and on the GET's check, never a retryable 503
+    {
+        use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth as _;
+        let denied = |e: nv_stx_errors::NvStxError, what: &str| {
+            assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}: {e:?}");
+            assert_eq!(e.retry(), nv_stx_errors::RetryClass::No, "{what}");
+        };
+        denied(
+            auth.signing_key(&other).unwrap_err(),
+            "the PUT's signing key",
+        );
+        let key = StripeAuthKey {
+            key_id: working,
+            key_version: 1,
+        };
+        denied(
+            auth.verify(&other, &key, b"descriptor", &[0; STRIPE_AUTH_TAG_LEN])
+                .unwrap_err(),
+            "the GET's tag check",
+        );
+        // PRESERVE: the key authority unreachable is still unavailable, with backoff
+        let KeyProviderHandle::Present(p) = crate::cp011::tests::unreachable_keys("s410e-desc")
+        else {
+            unreachable!()
+        };
+        let e = crate::stripe_auth::KmsDescriptorAuth::new(p)
+            .signing_key(&d)
+            .unwrap_err();
+        assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+        assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+    }
     drop(bed);
 
     let (bed, f) = start_bed_with(Some("manifest-auth-revoked"), None);

@@ -1,0 +1,412 @@
+//! SEAM-24 §3.14.2-§3.14.3 (S4.18 T4-3b): the pure verification a restore's staged `0x31` rows pass at
+//! `Staged → Verified`, and the per-bucket `restored_levels` it folds (RestoreRecord field 24, ruling Q3).
+//!
+//! A [`VerifyFold`] takes every staged row of one restore in `0x31` key order (the `(family, tuple)` order), with the
+//! [`Fact`] the caller (CP-019, which owns the MD body codecs) decoded from it, and [`VerifyFold::finish`] answers the
+//! levels or the first refusal, as a [`StageCode`] (the kernel maps it to the registered code):
+//! - `BAK_SCOPE_MISMATCH`: a value stamped for another tenant or namespace.
+//! - `BAK_SCHEMA_UNSUPPORTED`: a family §3.7.4 does not carry; (ruling Q10) a `0x40`/`0x41` ACL row, or a staged data
+//!   record (a `0x20`/`0x22`/`0x26` row, or an Object version that is not inline) until T4-3f; more rows than
+//!   [`MAX_VERIFY_ROWS`] or buckets than [`MAX_RESTORED_LEVELS`].
+//! - `BAK_REPOSITORY_INTEGRITY`: rows out of key order, a row count that is not the record's `staged_rows`, a fact that
+//!   is not its family's, and the bucket/key/version invariants I1-I4 (the plan, nv-stx5's rulings of 23 November
+//!   2026): I1 a version's key generation is its body's (CP-019 decodes the body, R1-R8); I2 every bucket a name, head,
+//!   version, order or child row names is a staged `0x03` BucketRecord; I3 a head's current version is a staged version
+//!   of its key and kind, and no version of the key is above the head's `last_version_seq`; I4 every order row and
+//!   child row (`0x14`, `0x15`, `0x17`) names a staged version (an order row of its kind). A version with no head is
+//!   not refused: a Retiring `0x11` can outlive its head.
+//!
+//! Levels (ruling Q-B): one per staged bucket, ascending, empty buckets included; `versions` counts its `0x11` rows,
+//! delete markers included, and `logical_total_bytes` sums its Object versions' `logical_length` (SEAM-21 dimension
+//! `0x0004`, the one V7 reserves and trues up). Memory is bounded: version and key identities are SHA-256 digests.
+//!
+//! No I/O.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nv_stx_types::id::{NamespaceId, TenantId};
+
+use crate::restore_stage::{StageCode, check_carried, check_value, sha256};
+
+/// The most staged rows one verification reads (256 scans of the SEAM-03 256-row bound).
+pub const MAX_VERIFY_ROWS: u64 = 65_536;
+/// The most buckets a restore's `restored_levels` holds (so the record stays under the 64 KiB MD value bound).
+pub const MAX_RESTORED_LEVELS: usize = 1_024;
+/// Domain tag of a version identity.
+const VERSION_TAG: &[u8] = b"nv-stx restore-verify version v1";
+/// Domain tag of a key identity.
+const KEY_TAG: &[u8] = b"nv-stx restore-verify key v1";
+/// Families of staged data records (ManifestPage, RecordDirectory, SupersedingEnvelope): T4-3f's (ruling Q10).
+const DATA_RECORD_FAMILIES: [u8; 3] = [0x20, 0x22, 0x26];
+
+/// An object version's entry kind (SEAM-03 `EntryKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// An object.
+    Object,
+    /// A delete marker.
+    DeleteMarker,
+}
+
+/// What the caller decoded from one staged row (its key tuple and body).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fact<'a> {
+    /// A row of any other family: only its ownership and coverage are checked.
+    Plain,
+    /// BucketNameCatalog `0x02`: the bucket its body names.
+    BucketName {
+        /// The named bucket.
+        bucket: [u8; 16],
+    },
+    /// BucketRecord `0x03`.
+    Bucket {
+        /// The key's bucket.
+        bucket: [u8; 16],
+    },
+    /// ObjectHead `0x10`.
+    Head {
+        /// The key's bucket.
+        bucket: [u8; 16],
+        /// The object key (unescaped).
+        key: &'a [u8],
+        /// The current version's generation, when the head has one, and its kind.
+        current: Option<([u8; 16], EntryKind)>,
+        /// The head's `last_version_seq`.
+        last_version_seq: u64,
+    },
+    /// ObjectVersion `0x11`.
+    Version {
+        /// The key's bucket.
+        bucket: [u8; 16],
+        /// The object key (unescaped).
+        key: &'a [u8],
+        /// The key's generation.
+        generation: [u8; 16],
+        /// The body's generation (I1).
+        body_generation: [u8; 16],
+        /// The body's kind.
+        kind: EntryKind,
+        /// The body's `version_seq`.
+        version_seq: u64,
+        /// The body's `logical_length`.
+        logical_length: u64,
+        /// Whether an Object carries its bytes inline (no manifest root).
+        inline: bool,
+    },
+    /// ObjectVersionOrder `0x19`: the version its body names.
+    Order {
+        /// The key's bucket.
+        bucket: [u8; 16],
+        /// The object key (unescaped).
+        key: &'a [u8],
+        /// The body's generation.
+        generation: [u8; 16],
+        /// The body's kind.
+        kind: EntryKind,
+    },
+    /// A version's child row (RichMetadataPage `0x14`, ObjectTags `0x15`, DerivedArtifact `0x17`).
+    Child {
+        /// The key's bucket.
+        bucket: [u8; 16],
+        /// The object key (unescaped).
+        key: &'a [u8],
+        /// The key's generation.
+        generation: [u8; 16],
+    },
+}
+
+/// One bucket's restored levels (RestoreRecord field 24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoredLevel {
+    /// The bucket.
+    pub bucket_id: [u8; 16],
+    /// Σ `logical_length` of its Object versions, current and noncurrent.
+    pub logical_total_bytes: u64,
+    /// Its `0x11` versions, delete markers included.
+    pub versions: u64,
+}
+
+/// What a passed verification answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// The rows verified (the record's `staged_rows`).
+    pub rows: u64,
+    /// One entry per staged bucket, ascending by bucket.
+    pub levels: Vec<RestoredLevel>,
+}
+
+impl Verified {
+    /// Σ `versions` over every bucket.
+    #[must_use]
+    pub fn versions(&self) -> u64 {
+        self.levels
+            .iter()
+            .fold(0u64, |n, l| n.saturating_add(l.versions))
+    }
+
+    /// Σ `logical_total_bytes` over every bucket.
+    #[must_use]
+    pub fn logical_total_bytes(&self) -> u64 {
+        self.levels
+            .iter()
+            .fold(0u64, |n, l| n.saturating_add(l.logical_total_bytes))
+    }
+}
+
+fn version_id(bucket: &[u8; 16], key: &[u8], generation: &[u8; 16]) -> [u8; 32] {
+    let len = u64::try_from(key.len()).unwrap_or(u64::MAX).to_be_bytes();
+    sha256(&[VERSION_TAG, bucket, &len, key, generation])
+}
+
+fn key_id(bucket: &[u8; 16], key: &[u8]) -> [u8; 32] {
+    let len = u64::try_from(key.len()).unwrap_or(u64::MAX).to_be_bytes();
+    sha256(&[KEY_TAG, bucket, &len, key])
+}
+
+/// Whether `fact` is the shape `family`'s rows decode to.
+fn fact_of_family(family: u8, fact: &Fact<'_>) -> bool {
+    matches!(
+        (family, fact),
+        (0x02, Fact::BucketName { .. })
+            | (0x03, Fact::Bucket { .. })
+            | (0x10, Fact::Head { .. })
+            | (0x11, Fact::Version { .. })
+            | (0x19, Fact::Order { .. })
+            | (0x14 | 0x15 | 0x17, Fact::Child { .. })
+    ) || (!matches!(
+        family,
+        0x02 | 0x03 | 0x10 | 0x11 | 0x14 | 0x15 | 0x17 | 0x19
+    ) && *fact == Fact::Plain)
+}
+
+/// The fold of one restore's staged rows (module docs).
+#[derive(Debug)]
+pub struct VerifyFold {
+    tenant: TenantId,
+    namespace: NamespaceId,
+    expected_rows: u64,
+    rows: u64,
+    prev: Option<(u8, Vec<u8>)>,
+    /// Staged buckets and their levels so far (`0x03` rows sort before every row that names a bucket but `0x02`).
+    levels: BTreeMap<[u8; 16], (u64, u64)>,
+    /// Buckets `0x02` rows named (they sort before `0x03`; checked at the end).
+    named: BTreeSet<[u8; 16]>,
+    /// Heads' current versions, checked at the end (`0x10` sorts before `0x11`).
+    currents: Vec<([u8; 32], EntryKind)>,
+    /// Heads' `last_version_seq` per key.
+    heads: BTreeMap<[u8; 32], u64>,
+    /// Staged versions and their kinds.
+    versions: BTreeMap<[u8; 32], EntryKind>,
+}
+
+impl VerifyFold {
+    /// A fold for the restore of `tenant`/`namespace` whose record counted `expected_rows` staged rows.
+    ///
+    /// # Errors
+    /// [`StageCode::SchemaUnsupported`] when `expected_rows` is above [`MAX_VERIFY_ROWS`]; [`StageCode::Integrity`]
+    /// when it is 0 (a Staged restore staged at least one batch).
+    pub fn new(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        expected_rows: u64,
+    ) -> Result<Self, StageCode> {
+        // SEAM-24 INV-BAK-12: (ruling Q-C) verification reads a bounded snapshot; past it the restore fails
+        if expected_rows > MAX_VERIFY_ROWS {
+            return Err(StageCode::SchemaUnsupported);
+        }
+        if expected_rows == 0 {
+            return Err(StageCode::Integrity);
+        }
+        Ok(Self {
+            tenant,
+            namespace,
+            expected_rows,
+            rows: 0,
+            prev: None,
+            levels: BTreeMap::new(),
+            named: BTreeSet::new(),
+            currents: Vec::new(),
+            heads: BTreeMap::new(),
+            versions: BTreeMap::new(),
+        })
+    }
+
+    /// Folds the next staged row: `family`, the key's `tuple` after the family byte, the stored `value`, and `decode`,
+    /// the caller's decoding of its [`Fact`], run only after the row passed the order, count, coverage and owner
+    /// checks (so a row refused by those is never decoded).
+    ///
+    /// # Errors
+    /// The row's [`StageCode`] (module docs), or `decode`'s; the fold is spent after one.
+    pub fn push_row<'a>(
+        &mut self,
+        family: u8,
+        tuple: &[u8],
+        value: &[u8],
+        decode: impl FnOnce() -> Result<Fact<'a>, StageCode>,
+    ) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-12: the record's own count is the inventory: never more rows than it staged
+        self.rows = self.rows.checked_add(1).ok_or(StageCode::Integrity)?;
+        if self.rows > self.expected_rows {
+            return Err(StageCode::Integrity);
+        }
+        // the 0x31 key order is the (family, tuple) order: strictly ascending, no row read twice
+        if self
+            .prev
+            .as_ref()
+            .is_some_and(|(f, t)| (*f, t.as_slice()) >= (family, tuple))
+        {
+            return Err(StageCode::Integrity);
+        }
+        self.prev = Some((family, tuple.to_vec()));
+        check_carried(family, tuple)?;
+        // SEAM-24 INV-BAK-07: every staged value is still the restore's own (owner fields, §3.14.3)
+        check_value(family, value, &self.tenant, &self.namespace)?;
+        // SEAM-24 INV-BAK-12: (ruling Q10) data records wait for T4-3f
+        if DATA_RECORD_FAMILIES.contains(&family) {
+            return Err(StageCode::SchemaUnsupported);
+        }
+        let fact = decode()?;
+        if !fact_of_family(family, &fact) {
+            return Err(StageCode::Integrity);
+        }
+        self.fold(fact)
+    }
+
+    fn bucket_known(&self, bucket: &[u8; 16]) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-26: I2, nothing is restored into a bucket the snapshot does not restore
+        if self.levels.contains_key(bucket) {
+            Ok(())
+        } else {
+            Err(StageCode::Integrity)
+        }
+    }
+
+    fn version_known(&self, id: &[u8; 32], kind: Option<EntryKind>) -> Result<(), StageCode> {
+        // SEAM-24 INV-BAK-26: I4, an order or child row of a version the snapshot does not restore is refused
+        match self.versions.get(id) {
+            Some(k) if kind.is_none_or(|want| *k == want) => Ok(()),
+            _ => Err(StageCode::Integrity),
+        }
+    }
+
+    fn fold(&mut self, fact: Fact<'_>) -> Result<(), StageCode> {
+        match fact {
+            Fact::Plain => {}
+            Fact::BucketName { bucket } => {
+                self.named.insert(bucket);
+            }
+            Fact::Bucket { bucket } => {
+                // SEAM-24 INV-BAK-12: (ruling Q-C) the levels stay under the record's bound
+                if self.levels.len() >= MAX_RESTORED_LEVELS {
+                    return Err(StageCode::SchemaUnsupported);
+                }
+                self.levels.insert(bucket, (0, 0));
+            }
+            Fact::Head {
+                bucket,
+                key,
+                current,
+                last_version_seq,
+            } => {
+                self.bucket_known(&bucket)?;
+                if let Some((generation, kind)) = current {
+                    self.currents
+                        .push((version_id(&bucket, key, &generation), kind));
+                }
+                self.heads.insert(key_id(&bucket, key), last_version_seq);
+            }
+            Fact::Version {
+                bucket,
+                key,
+                generation,
+                body_generation,
+                kind,
+                version_seq,
+                logical_length,
+                inline,
+            } => {
+                // SEAM-24 INV-BAK-26: I1, the version a key names is the body's own
+                if generation != body_generation {
+                    return Err(StageCode::Integrity);
+                }
+                // SEAM-24 INV-BAK-12: (ruling Q10) an Object whose bytes are records waits for T4-3f
+                if kind == EntryKind::Object && !inline {
+                    return Err(StageCode::SchemaUnsupported);
+                }
+                // SEAM-24 INV-BAK-26: I3, no version is above its head's last sequence
+                if self
+                    .heads
+                    .get(&key_id(&bucket, key))
+                    .is_some_and(|last| version_seq > *last)
+                {
+                    return Err(StageCode::Integrity);
+                }
+                let level = self.levels.get_mut(&bucket).ok_or(StageCode::Integrity)?;
+                level.1 = level.1.checked_add(1).ok_or(StageCode::Integrity)?;
+                if kind == EntryKind::Object {
+                    level.0 = level
+                        .0
+                        .checked_add(logical_length)
+                        .ok_or(StageCode::Integrity)?;
+                }
+                self.versions
+                    .insert(version_id(&bucket, key, &generation), kind);
+            }
+            Fact::Order {
+                bucket,
+                key,
+                generation,
+                kind,
+            } => {
+                self.bucket_known(&bucket)?;
+                self.version_known(&version_id(&bucket, key, &generation), Some(kind))?;
+            }
+            Fact::Child {
+                bucket,
+                key,
+                generation,
+            } => {
+                self.bucket_known(&bucket)?;
+                self.version_known(&version_id(&bucket, key, &generation), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The verdict after the last row.
+    ///
+    /// # Errors
+    /// [`StageCode::Integrity`] when fewer rows came than the record counted, a `0x02` name or a head's current
+    /// version names nothing staged.
+    pub fn finish(self) -> Result<Verified, StageCode> {
+        // SEAM-24 INV-BAK-12: every row the record counted was read, no fewer
+        if self.rows != self.expected_rows {
+            return Err(StageCode::Integrity);
+        }
+        // SEAM-24 INV-BAK-26: I2 for names, I3 for heads' current versions
+        if self.named.iter().any(|b| !self.levels.contains_key(b)) {
+            return Err(StageCode::Integrity);
+        }
+        for (id, kind) in &self.currents {
+            self.version_known(id, Some(*kind))?;
+        }
+        Ok(Verified {
+            rows: self.rows,
+            levels: self
+                .levels
+                .into_iter()
+                .map(
+                    |(bucket_id, (logical_total_bytes, versions))| RestoredLevel {
+                        bucket_id,
+                        logical_total_bytes,
+                        versions,
+                    },
+                )
+                .collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "restore_verify_tests.rs"]
+mod tests;

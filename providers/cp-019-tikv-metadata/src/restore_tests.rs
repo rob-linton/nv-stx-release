@@ -152,6 +152,12 @@ fn planned(r: u8) -> RestoreRecord {
         failure_code: String::new(),
         dependencies: Some(RestoreDependenciesBody::default()),
         requested_by: actor().as_bytes().to_vec(),
+        staged_batches: 0,
+        staged_rows: 0,
+        stage_chain: Vec::new(),
+        last_batch_digest: Vec::new(),
+        discard_pending: false,
+        restored_levels: Vec::new(),
     }
 }
 
@@ -624,7 +630,7 @@ fn fence_check(mem: &Mem, s: &MetadataScope, r: u8, g: u64) -> Result<(), MdErro
     };
     block_on(async {
         let mut txn = mem.begin(s, TxnOptions::publication(s.deadline())).await?;
-        let r = check_stage(&mut txn, &fence).await;
+        let r = check_stage(&mut txn, &fence).await.map(|_| ());
         let _ = txn.rollback().await;
         r
     })
@@ -875,7 +881,7 @@ fn t42_check_stage_refuses_a_stale_generation_and_an_aborted_restore() {
     };
     let e = block_on(async {
         let mut txn = mem.begin(&s, TxnOptions::publication(s.deadline())).await?;
-        let r = check_stage(&mut txn, &other).await;
+        let r = check_stage(&mut txn, &other).await.map(|_| ());
         let _ = txn.rollback().await;
         r
     })
@@ -977,3 +983,7 @@ fn t42_deny_foreign_namespace_and_wrong_purpose_write_nothing() {
     assert!(vseen.lock().unwrap().is_empty());
     assert_eq!(sseen.lock().unwrap().len(), 1);
 }
+
+// S4.18 T4-3a: staging into 0x31, completion and the discard, reusing this module's restore facts
+#[path = "restore_stage_tests.rs"]
+mod stage;

@@ -689,6 +689,33 @@ pub(crate) fn supervised(
     })
 }
 
+#[cfg(all(test, feature = "dev-worker"))]
+thread_local! {
+    /// The address policy [`grants`] gives its webhook egress on this thread instead of the production one.
+    static TEST_EGRESS_POLICY: std::cell::RefCell<Option<Arc<dyn nv_stx_net::egress::EgressPolicy>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test build only: runs `f` with every [`grants`] call on this thread giving its webhook egress `policy` in place of
+/// the production address policy (which never dials loopback, SEAM-12 INV-NET-28). The destinations, resolver, TLS
+/// configuration, clock and grant checks stay the production ones; a harness on a loopback-only host (the merge
+/// queue's `unshare -rn` leg) uses it to reach a listener of its own on 127.0.0.1.
+#[cfg(all(test, feature = "dev-worker"))]
+pub(crate) fn with_test_egress_policy<R>(
+    policy: Arc<dyn nv_stx_net::egress::EgressPolicy>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<Arc<dyn nv_stx_net::egress::EgressPolicy>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let old = self.0.take();
+            TEST_EGRESS_POLICY.with(|t| *t.borrow_mut() = old);
+        }
+    }
+    let _reset = Reset(TEST_EGRESS_POLICY.with(|t| t.borrow_mut().replace(policy)));
+    f()
+}
+
 /// (S4.23 piece B) The worker unit's host grant from `[dev_worker]`: the operator's capabilities, and an egress to the
 /// webhook destinations of the namespace each launch's key names (a key with no namespace gets none). The key files
 /// and trust anchors are read here, once, at start, by the broker's reader: a bad file stops the start, so no worker
@@ -709,6 +736,14 @@ pub(crate) fn grants(
         None => None,
         Some(h) => Some(super::resolver::webhook_reach(DEV_WORKER_TABLE, h)?),
     };
+    // test build only: a harness's address policy (`with_test_egress_policy`) in place of the production one
+    #[cfg(test)]
+    let reach = reach.map(|(set, mut net)| {
+        if let Some(p) = TEST_EGRESS_POLICY.with(|t| t.borrow().clone()) {
+            net.policy = p;
+        }
+        (set, net)
+    });
     let capabilities = w.capabilities.clone();
     Ok(Some(Arc::new(move |key: &WorkerKey| {
         // SEAM-16 INV-EXT-15: the egress is scoped to the namespace the request or event named, never another

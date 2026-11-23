@@ -972,3 +972,363 @@ fn only_a_pdk_console_delegates_dev() {
         assert!(role_delegates(ROLE_PDK, &any), "{any:?}");
     }
 }
+
+/// One `serve` of the console in `d` on a fresh port: the address, the server task and a client trusting its
+/// certificate.
+async fn serve_console(
+    d: &std::path::Path,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tokio_rustls::TlsConnector,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (console, cfg) = prepare(d, addr, None, PasswordPolicy::FLOOR).unwrap();
+    let server = tokio::spawn(crate::api::serve(
+        listener,
+        tokio_rustls::TlsAcceptor::from(cfg),
+        console,
+    ));
+    let c = client(
+        &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+        &[&rustls::version::TLS13],
+    );
+    (addr, server, c)
+}
+
+/// `card`'s create under `request_id`: the status, the `detail_code` and the body.
+async fn create_as(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    card: &Card,
+    identity: &str,
+    request_id: &str,
+) -> (u16, String, serde_json::Value) {
+    let mut b = card.create(identity, None);
+    b["request_id"] = serde_json::json!(request_id);
+    let (st, body) = ask(c, addr, post(DEVICE_AUTHORIZATIONS, None, &b))
+        .await
+        .unwrap();
+    let v = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    (st, code(&body), v)
+}
+
+/// The approve body an administrator sends for `card`, delegating `dev`.
+fn approval_for(card: &Card) -> serde_json::Value {
+    serde_json::json!({"expected_fingerprint": card.fingerprint(), "expected_request_nonce_sha256": card.nonce_sha256(),
+                       "delegated_actions": ["dev"], "reason": "lab"})
+}
+
+/// The pending authorizations an administrator lists: (`device_authorization_id`, `fingerprint`), sorted.
+async fn pending_list(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    admin: &str,
+) -> Vec<(String, String)> {
+    let path = format!("{DEVICE_AUTHORIZATIONS}?state=pending");
+    let (st, body) = ask(c, addr, get(&path, Some(admin))).await.unwrap();
+    assert_eq!(st, 200, "{body}");
+    let mut items: Vec<(String, String)> = val(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["device_authorization_id"].as_str().unwrap().to_owned(),
+                i["fingerprint"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+/// The authorization `dz`'s `state` as the administrator `admin` reads it.
+async fn auth_state(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    admin: &str,
+    dz: &str,
+) -> String {
+    let path = format!("{DEVICE_AUTHORIZATIONS}/{dz}");
+    let (_, body) = ask(c, addr, get(&path, Some(admin))).await.unwrap();
+    val(&body)["state"].as_str().unwrap_or_default().to_owned()
+}
+
+/// CT-CON-35 and CT-CON-54 (SEAM-23 §3.4.6 "Pending authorizations per `node_id` across distinct keys: 3",
+/// INV-CON-35, INV-CON-54; WP-D4-16 task 5), an enrollment flood of creates for a real card's `node_id` under foreign
+/// keys, over the real create, list, approve and redeem routes:
+/// - DENY: with the real request and two foreign keys pending for the node, a third and a fourth foreign key are 429
+///   `CON_ENROLLMENT_BUDGET_EXHAUSTED` and add no pending authorization; the budget is read from the console store
+///   (INV-CON-35), so a restarted console still refuses the next foreign key; a superseded authorization is neither
+///   approved (`CON_OWNER_CONFLICT`) nor redeemed (`CON_AUTHORIZATION_EXPIRED`).
+/// - ALLOW: no foreign create cancels the real request, which stays `pending` and listed with its fingerprint; a
+///   same-key resubmit (the same MK, a new `request_id`) is admitted at the cap and supersedes its older request
+///   (`cancelled`); the new request is approved and redeemed (200) and exactly one device is registered, under the
+///   real card's fingerprint; another node is not held by this node's cap.
+///
+/// Not covered here: the per-console cap of 1024 pending (`PENDING_PER_CONSOLE`; 1024 creates per run).
+#[test]
+fn ct_con_35_ct_con_54_foreign_key_floods_are_capped_per_node_and_never_cancel_the_real_request() {
+    let d = scratch("enroll-flood");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // the real card and four foreign keys claiming its node_id (Card::new is always node 0x21, each with its own MK)
+    let real = Card::new();
+    let foreign: Vec<Card> = (0..4).map(|_| Card::new()).collect();
+    assert!(
+        foreign
+            .iter()
+            .all(|f| f.node == real.node && f.spki() != real.spki())
+    );
+    let budget = (429, "CON_ENROLLMENT_BUDGET_EXHAUSTED".to_owned());
+    rt.block_on(async {
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+
+        // ALLOW: the real request, then two foreign keys, are admitted
+        let (st, _, v) = create_as(&c, addr, &real, &identity, "rq-real-1").await;
+        assert_eq!(st, 201, "{v}");
+        let dz_real_1 = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code_1 = v["device_code"].as_str().unwrap().to_owned();
+        for (i, f) in foreign.iter().take(2).enumerate() {
+            let (st, _, v) = create_as(&c, addr, f, &identity, &format!("rq-foreign-{i}")).await;
+            assert_eq!(st, 201, "foreign {i}: {v}");
+        }
+        // DENY: a third and a fourth foreign key are refused with the budget code
+        for (i, f) in foreign.iter().enumerate().skip(2) {
+            let (st, dc, v) = create_as(&c, addr, f, &identity, &format!("rq-foreign-{i}")).await;
+            assert_eq!((st, dc), budget.clone(), "foreign {i}: {v}");
+        }
+        // ALLOW: the real request is still pending; the node holds exactly three pending authorizations, none of
+        // them a refused key's
+        let listed = pending_list(&c, addr, &admin).await;
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let fps: Vec<&str> = listed.iter().map(|(_, fp)| fp.as_str()).collect();
+        assert!(fps.contains(&real.fingerprint().as_str()), "{listed:?}");
+        for f in &foreign[2..] {
+            assert!(!fps.contains(&f.fingerprint().as_str()), "{listed:?}");
+        }
+        assert_eq!(auth_state(&c, addr, &admin, &dz_real_1).await, "pending");
+
+        // DENY (INV-CON-35): the budget is the store's, so a restarted console refuses the next foreign key too
+        server.abort();
+        let _ = server.await;
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, dc, v) = create_as(&c, addr, &foreign[2], &identity, "rq-foreign-2b").await;
+        assert_eq!((st, dc), budget.clone(), "after the restart: {v}");
+        assert_eq!(pending_list(&c, addr, &admin).await.len(), 3);
+
+        // ALLOW: the real card's resubmit under the same MK is admitted at the cap and supersedes its older request
+        let (st, _, v) = create_as(&c, addr, &real, &identity, "rq-real-2").await;
+        assert_eq!(st, 201, "{v}");
+        let dz_real_2 = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code_2 = v["device_code"].as_str().unwrap().to_owned();
+        assert_ne!(dz_real_2, dz_real_1);
+        assert_eq!(auth_state(&c, addr, &admin, &dz_real_1).await, "cancelled");
+        let listed = pending_list(&c, addr, &admin).await;
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let ids: Vec<&str> = listed.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(
+            ids.contains(&dz_real_2.as_str()) && !ids.contains(&dz_real_1.as_str()),
+            "{listed:?}"
+        );
+
+        // DENY: the superseded request is neither approved nor redeemed
+        let approve_1 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_1}/approve");
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&approve_1, Some(&admin), &approval_for(&real)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_OWNER_CONFLICT", "{body}");
+        let redeem_1 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_1}/redeem");
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&redeem_1, None, &real.redeem(&dz_real_1, &device_code_1, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_EXPIRED", "{body}");
+
+        // ALLOW: the real card's current request is approved and redeemed, and registers one device under its key
+        let approve_2 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_2}/approve");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(&approve_2, Some(&admin), &approval_for(&real)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let redeem_2 = format!("{DEVICE_AUTHORIZATIONS}/{dz_real_2}/redeem");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(&redeem_2, None, &real.redeem(&dz_real_2, &device_code_2, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["binding_generation"], 1);
+        let devices = "/v1/system/registered-devices";
+        let (st, body) = ask(&c, addr, get(devices, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = val(&body)["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["node_id"], real.node.to_text().as_str());
+        let one = format!("{devices}/{}", real.node.to_text());
+        let (st, body) = ask(&c, addr, get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["fingerprint"].clone()),
+            (200, serde_json::json!(real.fingerprint()))
+        );
+
+        // ALLOW: another node is not held by this node's cap
+        let elsewhere = Card::with_node(0x23);
+        let (st, _, v) = create_as(&c, addr, &elsewhere, &identity, "rq-elsewhere").await;
+        assert_eq!(st, 201, "{v}");
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// CT-CON-03 and CT-CON-06, console half (SEAM-23 §3.4.4, INV-CON-03, INV-CON-04, INV-CON-06; WP-D4-16 task 5), a
+/// consumed authorization replayed over the real approve, deny and redeem routes:
+/// - ALLOW: the first redeem of the approved authorization is 200 and registers one device; a repeat at a fresh
+///   `poll_seq` with a valid proof re-delivers the same bytes, and still exactly one device is registered.
+/// - DENY: a redeem replaying the consuming `poll_seq` or one below it is `CON_REPLAY_REJECTED`; a redeem with another
+///   card's proof is `ID_KEY_POSSESSION_FAILED`; a second approve and a deny of the consumed authorization are
+///   `CON_AUTHORIZATION_CONSUMED`. None of them changes the registered device: its fingerprint stays the card's.
+///
+/// The redeem past the 10-minute re-delivery window (`CON_AUTHORIZATION_CONSUMED` at redeem) needs a console clock
+/// this harness does not inject, and is not covered here.
+#[test]
+fn ct_con_03_ct_con_06_a_consumed_authorization_is_never_redeemed_or_approved_again() {
+    let d = scratch("enroll-replay");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (card, thief) = (Card::new(), Card::new());
+    rt.block_on(async {
+        let (addr, server, c) = serve_console(&d).await;
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let (st, _, v) = create_as(&c, addr, &card, &identity, "rq-card-1").await;
+        assert_eq!(st, 201, "{v}");
+        let dz = v["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code = v["device_code"].as_str().unwrap().to_owned();
+        let path = format!("{DEVICE_AUTHORIZATIONS}/{dz}");
+        let (st, body) = ask(
+            &c,
+            addr,
+            post(
+                &format!("{path}/approve"),
+                Some(&admin),
+                &approval_for(&card),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+
+        // ALLOW: the first redeem consumes the authorization and registers the device
+        let redeem = format!("{path}/redeem");
+        let (st, first) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &card.redeem(&dz, &device_code, 5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{first}");
+        assert_eq!(auth_state(&c, addr, &admin, &dz).await, "redeemed");
+
+        // DENY: replays of the consuming poll_seq and of one below it
+        for seq in [5, 4] {
+            let (_, body) = ask(
+                &c,
+                addr,
+                post(&redeem, None, &card.redeem(&dz, &device_code, seq)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code(&body), "CON_REPLAY_REJECTED", "poll_seq {seq}: {body}");
+        }
+        // DENY: the device_code with another card's MK proof (the same node, another key)
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &thief.redeem(&dz, &device_code, 6)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{body}");
+        // DENY: the consumed authorization is not approved or denied again
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(
+                &format!("{path}/approve"),
+                Some(&admin),
+                &approval_for(&card),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_CONSUMED", "approve: {body}");
+        let reason = serde_json::json!({"reason": "replay"});
+        let (_, body) = ask(
+            &c,
+            addr,
+            post(&format!("{path}/deny"), Some(&admin), &reason),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_CONSUMED", "deny: {body}");
+        assert_eq!(auth_state(&c, addr, &admin, &dz).await, "redeemed");
+
+        // ALLOW (INV-CON-06): a fresh poll_seq with a valid proof re-delivers the same bytes
+        let (st, again) = ask(
+            &c,
+            addr,
+            post(&redeem, None, &card.redeem(&dz, &device_code, 7)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (st, again.as_str()),
+            (200, first.as_str()),
+            "a re-delivery is byte-identical"
+        );
+
+        // exactly one registered device, still the card's key
+        let devices = "/v1/system/registered-devices";
+        let (st, body) = ask(&c, addr, get(devices, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = val(&body)["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{body}");
+        let one = format!("{devices}/{}", card.node.to_text());
+        let (st, body) = ask(&c, addr, get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["fingerprint"].clone()),
+            (200, serde_json::json!(card.fingerprint()))
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
