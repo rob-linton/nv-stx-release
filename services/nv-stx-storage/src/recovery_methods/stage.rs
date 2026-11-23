@@ -1708,33 +1708,47 @@ impl<P: StagePort> StageMethods<P> {
             return Ok(());
         }
         let integrity = || Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Verify);
-        let inventory = {
-            let mut held = lease
+        let at_verify = |s: Stop| match s {
+            Stop::Fail(c, _) => Stop::Fail(c, FailStep::Verify),
+            a => a,
+        };
+        let (inventory, plan) = {
+            let held = lease
                 .held
                 .lock()
                 .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
-            match held.inventory.clone() {
-                Some(i) => i,
-                None => {
-                    // a lease the kernel holds without the plan BeginStage verified (none adopted it yet)
-                    let plan = held.plan.clone().ok_or_else(|| {
-                        tracing::warn!(restore = %lease.restore.to_text(), "recovery: a staged restore's re-read waits for its verified plan");
-                        Stop::Answer(err::ERR_DEPENDENCY_UNAVAILABLE)
-                    })?;
-                    let ctx = RepoCtx {
-                        scope: &plan.repository,
-                        anchor: &plan.anchor,
-                        crypto: &crate::scc_metadata::restores::AwsLc,
-                    };
-                    let i = Arc::new(self.inventory(lease, record, &plan, &ctx).map_err(
-                        |s| match s {
-                            Stop::Fail(c, _) => Stop::Fail(c, FailStep::Verify),
-                            a => a,
-                        },
-                    )?);
+            (held.inventory.clone(), held.plan.clone())
+        };
+        let inventory = match inventory {
+            Some(i) => i,
+            None => {
+                let plan = match plan {
+                    Some(p) => p,
+                    None => {
+                        // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2b commit E) a lease no BeginStage adopted (a restart resumed
+                        // the restore while Staged): its plan verified and loaded here exactly as BeginStage does, as the
+                        // lease's requester; a plan that fails for good fails the restore, a read that did not complete
+                        // keeps it Staged. Never left waiting, so its record lease is never renewed for ever
+                        let p = Arc::new(self.verify(lease, record).map_err(at_verify)?);
+                        if let Ok(mut held) = lease.held.lock() {
+                            held.plan.get_or_insert_with(|| Arc::clone(&p));
+                        }
+                        p
+                    }
+                };
+                let ctx = RepoCtx {
+                    scope: &plan.repository,
+                    anchor: &plan.anchor,
+                    crypto: &crate::scc_metadata::restores::AwsLc,
+                };
+                let i = Arc::new(
+                    self.inventory(lease, record, &plan, &ctx)
+                        .map_err(at_verify)?,
+                );
+                if let Ok(mut held) = lease.held.lock() {
                     held.inventory = Some(Arc::clone(&i));
-                    i
                 }
+                i
             }
         };
         let (mut missing, mut changed) = (0u32, 0u32);

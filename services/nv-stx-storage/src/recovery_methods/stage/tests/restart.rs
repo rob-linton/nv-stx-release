@@ -373,3 +373,75 @@ fn ct_bak_20_t43f2b_d_deny_an_unowned_restore_is_skipped() {
     assert_eq!(state(&e), RestoreRecordState::Staging);
     assert_eq!(e.methods.foreign.lock().unwrap().len(), 1);
 }
+
+/// S4.18 T4-3f-2b commit E (pilot review HIGH) ALLOW: a restart while Staged WITH data records (a lease no BeginStage
+/// adopted, so no verified plan held): the restart pass resumes it, verifies and loads its plan as BeginStage does, re-reads
+/// every staged record's copy and verifies it (Verified), with its one resumed row (state 5); never left waiting with
+/// its record lease renewed for ever.
+#[test]
+fn ct_bak_20_t43f2b_e_a_restart_while_staged_with_records_reloads_its_plan_and_verifies() {
+    use super::records::{rid, two_records, world};
+    let (f, recs) = two_records();
+    let mut e = world(&f, &recs, |_| {});
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    e.script
+        .verify_script
+        .lock()
+        .unwrap()
+        .push(Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    let rereads = e.script.rec.rereads.lock().unwrap().len();
+    let reads = e.script.reads.lock().unwrap().len();
+    restart(&mut e);
+    let run = e.methods.redrive_pass(None);
+    assert_eq!((run.verified, run.failed, run.retried), (1, 0, 0));
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert_eq!(
+        e.script.rec.rereads.lock().unwrap()[rereads..],
+        [rid(1), rid(2)],
+        "every staged record re-read after the restart"
+    );
+    assert!(
+        e.script.reads.lock().unwrap().len() > reads,
+        "the plan verified again from the repository"
+    );
+    assert_eq!(resumed_rows(&e), vec![5]);
+    assert!(e.script.fails.lock().unwrap().is_empty());
+    assert!(e.methods.stages.lease(&rd()).is_none(), "settled");
+}
+
+/// S4.18 T4-3f-2b commit E DENY: the same restart while Staged, its repository's seal no longer verifying (a plan that
+/// fails for good): the restore is failed closed at the verify step, never left Staged.
+#[test]
+fn ct_bak_20_t43f2b_e_deny_a_staged_restore_whose_plan_no_longer_verifies_fails() {
+    use super::records::{two_records, world};
+    let (f, recs) = two_records();
+    let mut e = world(&f, &recs, |_| {});
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    e.script
+        .verify_script
+        .lock()
+        .unwrap()
+        .push(Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(md::MD_QUORUM_UNAVAILABLE));
+    restart(&mut e);
+    // the seal's last byte flipped: its signature no longer verifies under the trust anchor
+    {
+        let mut objects = e.script.objects.lock().unwrap();
+        let seal = objects
+            .get_mut(&nv_stx_backup::verify::seal_key(SEQ))
+            .unwrap();
+        *seal.last_mut().unwrap() ^= 0x01;
+    }
+    let run = e.methods.redrive_pass(None);
+    assert_eq!((run.verified, run.failed), (0, 1));
+    assert_eq!(state(&e), RestoreRecordState::Failed);
+    assert_eq!(
+        *e.script.fails.lock().unwrap(),
+        vec![(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Verify)]
+    );
+    assert!(e.methods.stages.lease(&rd()).is_none());
+}

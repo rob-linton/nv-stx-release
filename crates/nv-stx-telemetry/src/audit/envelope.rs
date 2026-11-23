@@ -2865,7 +2865,6 @@ fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     )
 }
 
-/// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 /// `bak.restore.resumed` (S4.18 T4-3f-2b commit C; nv-stx3's SEAM-18 ruling of 23 November 2026): the cause is the
 /// details' alone, never the envelope's `reason`; a restart re-drive (cause 1) is the restore's requester's, a principal
 /// actor, and a past-TTL failure (cause 2) a system actor's.
@@ -2890,6 +2889,7 @@ fn resumed_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     ensure(ok, "actor")
 }
 
+/// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
