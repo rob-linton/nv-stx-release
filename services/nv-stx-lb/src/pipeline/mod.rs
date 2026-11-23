@@ -985,8 +985,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-07 INV-S3-07: (§3.3 "Signature failures per source") a source in its penalty is refused before any
         // credential lookup or SigV4 work, as 503 SlowDown (ADM_PREAUTH_BUDGET), never 403
         let source = sig_budget::source_key(&conn.source);
-        if self.sig_fails.refused(source, self.sig_fails.now_ms()) {
-            return fail(S3Error::code(adm::ADM_PREAUTH_BUDGET), Stage::Authn);
+        if let Some(left_ms) = self.sig_fails.penalty_left(source, self.sig_fails.now_ms()) {
+            let e = NvStxError::builder(adm::ADM_PREAUTH_BUDGET)
+                .retry_after(left_ms)
+                .build();
+            return fail(S3Error::new(e), Stage::Authn);
         }
         let header = MetaHeader {
             request_id,

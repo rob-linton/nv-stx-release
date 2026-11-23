@@ -82,9 +82,14 @@ impl SigFailBudget {
     /// Whether `source` is in its penalty at `now_ms`. A poisoned table refuses nothing (a budget never blocks a
     /// correct client on the lb's own fault).
     pub(crate) fn refused(&self, source: SourceKey, now_ms: u64) -> bool {
-        self.table
-            .lock()
-            .is_ok_and(|t| t.get(&source).is_some_and(|e| now_ms < e.until))
+        self.penalty_left(source, now_ms).is_some()
+    }
+
+    /// The milliseconds left of `source`'s penalty at `now_ms` (`None`: not in a penalty), the refusal's `Retry-After`.
+    pub(crate) fn penalty_left(&self, source: SourceKey, now_ms: u64) -> Option<u32> {
+        let t = self.table.lock().ok()?;
+        let until = t.get(&source)?.until;
+        (now_ms < until).then(|| u32::try_from(until - now_ms).unwrap_or(u32::MAX))
     }
 
     /// Counts one failure of `source` at `now_ms`; true when it starts the source's penalty.
@@ -161,6 +166,11 @@ mod tests {
         }
         assert!(b.failed(A, 2_000), "the 20th starts the penalty");
         assert!(b.refused(A, 2_000) && b.refused(A, 2_000 + PENALTY_MS - 1));
+        assert_eq!(
+            b.penalty_left(A, 2_000 + 1_000),
+            Some(29_000),
+            "its Retry-After"
+        );
         assert!(!b.refused(B, 2_000), "another source is not refused");
         assert!(!b.refused(A, 2_000 + PENALTY_MS), "the penalty ends");
         assert!(!b.failed(A, 2_000 + PENALTY_MS), "a fresh window after it");
