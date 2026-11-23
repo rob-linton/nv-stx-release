@@ -392,6 +392,29 @@
           "services": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["kms", "storage", "lb"] } }
         }
       },
+      "WebhookFilePut": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s body (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFilePut`. kind key is a destination's raw signing key (24-64 bytes); kind trust_anchor is one or more PEM certificates (at most 65536 bytes). content_b64 is the file's bytes as padded standard base64 (RFC 4648 §4), no whitespace; it is never logged, audited or answered",
+        "required": ["kind", "content_b64"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["key", "trust_anchor"] },
+          "content_b64": { "type": "string", "maxLength": 87384, "pattern": "^[A-Za-z0-9+/]*={0,2}$" }
+        }
+      },
+      "WebhookFileDelivered": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s answer (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFileDelivered`: the name, the kind, the absolute path the node wrote (<name>.key or <name>-ca.pem in /var/lib/nv-stx/services/storage/webhook), the content's SHA-256 (64 lowercase hex) and its length; never the content",
+        "required": ["name", "kind", "path", "sha256", "bytes"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+          "kind": { "type": "string", "enum": ["key", "trust_anchor"] },
+          "path": { "type": "string", "pattern": "^/var/lib/nv-stx/services/storage/webhook/[a-z0-9][a-z0-9._-]{0,63}(\\.key|-ca\\.pem)$" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "bytes": { "type": "integer", "minimum": 1, "maximum": 65536 }
+        }
+      },
       "NodeConfigValidation": {
         "type": "object",
         "additionalProperties": false,
