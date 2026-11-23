@@ -317,6 +317,10 @@ impl StagePort for Arc<Script> {
         self.reads.lock().unwrap().push(key.to_owned());
         Ok(self.objects.lock().unwrap().get(key).cloned())
     }
+    fn requester_current(&self, _: &StageLease, _: &RestoreRecord) -> Result<(), ErrorCode> {
+        // the scripted read path authorizes nothing; the product's re-check is `product`'s
+        Ok(())
+    }
     fn stage(
         &self,
         _: &StageLease,

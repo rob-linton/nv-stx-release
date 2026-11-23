@@ -28,7 +28,8 @@
 //!   clock; the handle opened against this cluster and the lease's namespace (any failure the uniform
 //!   `BAK_RESTORE_HANDLE_INVALID`; another restore's handle too); a genuine handle of another generation is
 //!   `BAK_RESTORE_STATE_CONFLICT` (ruling Q-3); the record now, `Staging` at the handle's generation and plan digest
-//!   (before any CP-019 staging call); the named part listed by the manifest and holding the batch index (else
+//!   (before any CP-019 staging call); the requester re-checked ([`StagePort::requester_current`], nv-stx7's ruling:
+//!   each batch is a revalidation boundary, never a repository re-read); the named part listed by the manifest and holding the batch index (else
 //!   `ERR_MALFORMED_MESSAGE`); the part read by its exact manifest key, at most `PART_READ_MAX` (960 KiB), its size and
 //!   SHA-256 the manifest's and its container this repository's (else the staging fails, step 1); batch `i` of the
 //!   kernel's own deterministic plan (`plan_batches`) staged by CP-019's `stage_batch`, whose content refusal fails the
@@ -285,6 +286,16 @@ pub(crate) trait StagePort: Send + Sync {
         key: &str,
         max: usize,
     ) -> Result<Option<Vec<u8>>, ErrorCode>;
+    /// (nv-stx7's ruling, review MED-1) Whether `record`'s requester, the lease's, may still read for the restore: the
+    /// owner check alone, before every `StageMetadata` batch, never a repository read.
+    ///
+    /// # Errors
+    /// The registered code of a refusal (never a pass on doubt).
+    fn requester_current(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+    ) -> Result<(), ErrorCode>;
     /// CP-019's `stage_batch` of batch `index` (`frames`).
     ///
     /// # Errors
@@ -761,6 +772,11 @@ impl<P: StagePort> StageMethods<P> {
         let (lease, fence) = self.opened(adm, &req.restore_id, &req.handle)?;
         let record = self
             .current(&lease, &fence, false)
+            .map_err(|c| self.stopped(&lease, &fence, Stop::Answer(c)))?;
+        // SEAM-14 INV-AUZ-30 OD-AUZ-07: (nv-stx7's ruling) each batch is a revalidation boundary: the requester again,
+        // never the repository re-read (the cached part stays); a refusal stages nothing
+        self.port
+            .requester_current(&lease, &record)
             .map_err(|c| self.stopped(&lease, &fence, Stop::Answer(c)))?;
         self.stage_batch(&lease, &fence, &record, &req)
             .map_err(|s| self.stopped(&lease, &fence, s))

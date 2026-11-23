@@ -1,8 +1,10 @@
-//! S4.18 T4-3d d1b: the PRODUCT restore read path ([`restore_read`], the body of `ProductStages::read_object` past its
-//! live-view read) over CP-019's in-memory backup-read world (`test_doubles::backup_read`: namespace A of the tenant
-//! holds the Destination `DEST` and the policy naming the repository, namespace B its own `DEST_B`), a fake exec
-//! repository read, and the kernel's real grant, owner check, decision acceptance and backup read mint. nv-stx7's Q-6
-//! (this is authz; CT-BAK-20):
+//! S4.18 T4-3d d1b: the PRODUCT restore read path ([`restore_read`], `ProductStages::read_object` with the live-view
+//! read as its future; [`requester_current`], `ProductStages::requester_current`'s body) over CP-019's in-memory
+//! backup-read world (`test_doubles::backup_read`: namespace A of the tenant holds the Destination `DEST` and the policy
+//! naming the repository, namespace B its own `DEST_B`), a real tokio runtime, a fake exec repository read that blocks
+//! on that runtime itself as `ExecRepositoryRead` does (so a read inside the authorization's `block_on` panics), and the
+//! kernel's real grant, owner check, decision acceptance and backup read mint. nv-stx7's Q-6 (this is authz;
+//! CT-BAK-20):
 //!
 //! - ALLOW: a listed part of more than the management route's 256 KiB and at most 960 KiB is staged through the
 //!   kernel's `BeginStage` → `StageMetadata` → `CompleteStage`, every object read through the product path at
@@ -13,10 +15,12 @@
 //!   requester revoked or moved mid-restore (its Principal row suspended, or at another state generation: the stage
 //!   stops at its next read, and goes on once it is back); a requester other than the record's; development off. The
 //!   cap: a caller asking more is read at `PART_READ_MAX`, and an object over it is `ERR_LIMIT_EXCEEDED`.
+//! - (nv-stx7's ruling, review MED-1) DENY: the requester suspended after the part read and the first staged batch;
+//!   the next `StageMetadata` is refused by the per-batch re-check, with no repository re-read and no further row
+//!   staged, and the restore stays `Staging` with its one batch, which an abort discards (`discard_pending`, T4-3a).
+//! - (review HIGH) The read runs after the authorization's `block_on`, on the calling thread.
 //! - A key not in the manifest and a size or SHA-256 mismatch are the kernel's (`super`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use core::task::{Context, Poll, Waker};
 
 use nv_stx_backup::destination::DestinationProfile;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{
@@ -32,7 +36,7 @@ use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::topology::ServiceInstanceRef;
 
 use super::*;
-use crate::recovery_methods::stage::product::restore_read;
+use crate::recovery_methods::stage::product::{requester_current, restore_read};
 use crate::scc_metadata::repository_get::{Deps, RepositoryRead};
 
 /// The loopback Destination's key prefix.
@@ -41,14 +45,6 @@ const PREFIX: &str = "backups/a";
 const ROUTE_MAX: usize = nv_stx_mgmt_api::dispatch::REPOSITORY_GET_MAX_REPLY_BYTES;
 /// Rows of the one big part: 12,000 rows of 73 bytes, about 855 KiB (asserted between the two caps).
 const BIG_ROWS: usize = 12_000;
-
-fn run<F: core::future::Future>(f: F) -> F::Output {
-    let mut f = core::pin::pin!(f);
-    match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(v) => v,
-        Poll::Pending => panic!("an in-memory read waited"),
-    }
-}
 
 fn profile() -> Vec<u8> {
     nv_stx_backup::destination_codec::encode(&DestinationProfile::development_loopback_v1(
@@ -155,20 +151,93 @@ impl RepositoryRead for Fake {
     }
 }
 
-/// The backup-read world, the live view and the fake read the product path reads through.
+/// The exec read's shape (`ExecRepositoryRead::read`): it blocks on the runtime itself, so it panics when called inside
+/// a `block_on` of that runtime.
+struct Blocking {
+    rt: tokio::runtime::Handle,
+    fake: Fake,
+}
+
+impl RepositoryRead for Blocking {
+    fn read(
+        &self,
+        ctx: Arc<RequestContext>,
+        bucket: BucketId,
+        key: ObjectKey,
+        max: usize,
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.rt
+            .block_on(async { self.fake.read(ctx, bucket, key, max) })
+    }
+}
+
+/// The backup-read world, the live view, a real runtime and the blocking fake read the product path reads through.
 struct World {
+    rt: tokio::runtime::Runtime,
     store: Mutex<MemPolicyStore>,
     fx: Mutex<LbAdapterFixture>,
     live: Mutex<Live>,
     development: bool,
-    reader: Fake,
+    reader: Blocking,
+}
+
+/// The restore row of [`record`]'s restore in A, as CP-019 stores it (`Planned`, requested by the root): what the
+/// owner's read of the restore finds.
+fn put_restore(m: &mut MemPolicyStore) {
+    use nv_stx_metadata::authority::{NamespaceKey as _, RestoreRecordKey};
+    use nv_stx_metadata::records::restore::{
+        RestoreDependenciesBody, RestoreSelectorBody, SCOPE_NAMESPACE, SELECTOR_LATEST,
+        TARGET_REPLACE,
+    };
+    let k = RestoreRecordKey { restore: rd() }
+        .encode_in(&ns_a())
+        .unwrap();
+    let r = RestoreRecord {
+        restore_id: RD.to_vec(),
+        policy_id: vec![0xB1; 16],
+        dest_id: DEST.to_vec(),
+        repository_id: REPO.to_vec(),
+        selector: Some(RestoreSelectorBody {
+            kind: SELECTOR_LATEST,
+            requested_seq: 0,
+        }),
+        resolved_seq: 1,
+        target_mode: TARGET_REPLACE,
+        scope: SCOPE_NAMESPACE,
+        trust_anchor_spki: vec![0x30; 91],
+        trust_anchor_sha256: vec![0xA5; 32],
+        checkpoint_id: vec![0xC1; 16],
+        manifest_digest: vec![0xD9; 32],
+        base_seq: 1,
+        plan_digest: vec![0x9D; 32],
+        state: RestoreRecordState::Planned as i32,
+        dependencies: Some(RestoreDependenciesBody::default()),
+        requested_by: vec![OWNER; 16],
+        ..RestoreRecord::default()
+    };
+    let v = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(&ns_a(), &k, &r).unwrap();
+    m.insert(k, v);
 }
 
 impl World {
     fn new(objects: HashMap<String, Vec<u8>>) -> Self {
         let l = local();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut m = store(profile(), profile());
+        put_restore(&mut m);
         Self {
-            store: Mutex::new(store(profile(), profile())),
+            reader: Blocking {
+                rt: rt.handle().clone(),
+                fake: Fake {
+                    objects,
+                    asked: Mutex::new(Vec::new()),
+                },
+            },
+            rt,
+            store: Mutex::new(m),
             fx: Mutex::new(fixture(None, true)),
             live: Mutex::new(Live {
                 local: l,
@@ -176,14 +245,11 @@ impl World {
                 namespaces: vec![ns_a(), ns_b()],
             }),
             development: true,
-            reader: Fake {
-                objects,
-                asked: Mutex::new(Vec::new()),
-            },
         }
     }
 
-    /// The product read of `key` for `lease`'s restore of `record`, asking `max`.
+    /// The product read of `key` for `lease`'s restore of `record`, asking `max`, from this (non-runtime) thread as the
+    /// session thread calls it: the live view a future on the runtime, the read through the blocking fake.
     fn read(
         &self,
         lease: &StageLease,
@@ -203,20 +269,34 @@ impl World {
             admission: live.admission,
             development: self.development,
         };
-        run(restore_read(
+        restore_read(
+            self.rt.handle(),
+            async { Ok::<_, ErrorCode>(live.clone()) },
             &deps,
             &self.reader,
-            &live,
             lease,
             record,
             key,
             max,
             RequestId::from_bytes([0x41; 16]).unwrap(),
-        ))
+        )
+    }
+
+    /// The product requester re-check for `lease`'s restore of `record`, on the runtime as the product port runs it.
+    fn requester_current(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+    ) -> Result<(), ErrorCode> {
+        let store = self.store.lock().unwrap();
+        let fx = self.fx.lock().unwrap();
+        let fx: &LbAdapterFixture = &fx;
+        self.rt
+            .block_on(requester_current(&*store, &fx, lease, record))
     }
 
     fn asked(&self) -> Vec<(String, usize)> {
-        self.reader.asked.lock().unwrap().clone()
+        self.reader.fake.asked.lock().unwrap().clone()
     }
 
     fn snapshots(&self) -> usize {
@@ -281,6 +361,13 @@ impl StagePort for ProductPort {
         max: usize,
     ) -> Result<Option<Vec<u8>>, ErrorCode> {
         self.world.read(lease, record, key, max)
+    }
+    fn requester_current(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+    ) -> Result<(), ErrorCode> {
+        self.world.requester_current(lease, record)
     }
     fn stage(
         &self,
@@ -540,9 +627,65 @@ fn t43d1b_deny_a_revoked_or_other_requester() {
     );
 }
 
+/// (nv-stx7's ruling, review MED-1: each batch is a revalidation boundary) DENY: the part is read and its first batch
+/// staged; the root is suspended; the next `StageMetadata` of the SAME cached part is refused by the requester re-check,
+/// with no repository re-read and no further row staged, nothing failed. The restore stays `Staging` with its one
+/// staged batch, which an abort discards (`discard_pending`; T4-3a's `s418_t43a_abort_runs_the_discard_and_frees_the_slot`
+/// and CP-019's `ct_bak_46_abort_discards_only_its_own_rows_in_bounded_steps`). A moved state generation is refused the
+/// same way. ALLOW (control): back at its verified generation the same handle stages the rest.
+#[test]
+fn t43d1b_deny_a_requester_revoked_after_the_first_batch_stops_the_next_one() {
+    // 600 rows: batches 0-2 of the one part
+    let p = product(&[600]);
+    let t = p_begin(&p).unwrap();
+    p_stage(&p, &t, 0, 0).unwrap();
+    let reads = p_asked(&p);
+    assert_eq!(reads.len(), 4, "seal, manifest, descriptor, the part");
+    let rows = p.script.record.lock().unwrap().staged_rows;
+    p.methods.port.world.principal(PRINCIPAL_SUSPENDED, PSG);
+    assert_eq!(p_stage(&p, &t, 1, 0), Err(err::ERR_CONCEALED_NOT_FOUND));
+    p.methods.port.world.principal(PRINCIPAL_ACTIVE, PSG + 1);
+    assert_eq!(p_stage(&p, &t, 1, 0), Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(p_staged(&p), vec![0]);
+    assert_eq!(p_asked(&p), reads, "no repository re-read");
+    assert!(p.script.fails.lock().unwrap().is_empty());
+    {
+        let r = p.script.record.lock().unwrap();
+        assert_eq!(r.state(), RestoreRecordState::Staging);
+        assert_eq!((r.staged_batches, r.staged_rows), (1, rows));
+    }
+    // ALLOW
+    p.methods.port.world.principal(PRINCIPAL_ACTIVE, PSG);
+    p_stage(&p, &t, 1, 0).unwrap();
+    assert!(p_stage(&p, &t, 2, 0).unwrap().done);
+    assert_eq!(p_asked(&p), reads);
+}
+
+/// (Review HIGH) The product read runs after the authorization's `block_on`, on the calling thread: through a reader that
+/// blocks on the same runtime itself (as `ExecRepositoryRead` does) the read answers its bytes. The reader is a real
+/// detector: called inside a `block_on` of that runtime, it panics (checked last, so the runtime is not reused).
+#[test]
+fn t43d1b_the_read_runs_outside_the_authorizations_block_on() {
+    let w = descriptor_world();
+    assert_eq!(
+        w.read(
+            &lease(ns_a(), owner()),
+            &record(),
+            verify::DESCRIPTOR_KEY,
+            PART_READ_MAX
+        ),
+        Ok(Some(b"NXBK".to_vec()))
+    );
+    assert_eq!(w.asked().len(), 1);
+    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.rt.block_on(async { w.reader.rt.block_on(async {}) });
+    }));
+    assert!(nested.is_err(), "a nested block_on of the runtime panics");
+}
+
 /// nv-stx7's Q-6: a revocation mid-restore stops the stage. Part 0 is staged; the root is suspended; the next part's
-/// read is refused, nothing more is staged and nothing fails (the restore still staging). Back to Active, the same
-/// handle stages part 1 and completes.
+/// batch is refused (its re-check, before any read), nothing more is staged and nothing fails (the restore still
+/// staging). Back to Active, the same handle stages part 1 and completes.
 #[test]
 fn t43d1b_deny_a_revocation_mid_restore_stops_the_stage_at_its_next_read() {
     let p = product(&[300, 10]);

@@ -238,7 +238,7 @@ pub(crate) struct Deps<'a, S, G> {
 }
 
 /// The CP-019 failure as this route answers it (R3).
-pub(super) fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
+pub(crate) fn store_code(e: &nv_stx_errors::NvStxError) -> ErrorCode {
     let c = e.code();
     if c == md::MD_QUORUM_UNAVAILABLE || c == auz::AUZ_DEPENDENCY_UNAVAILABLE {
         return c;
