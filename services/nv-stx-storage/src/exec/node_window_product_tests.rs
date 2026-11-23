@@ -235,7 +235,8 @@ fn p4a_single_holder_product_starts_no_window_and_makes_no_window_call() {
     let start = once(&src, "fnstart_product_window(");
     let decide = once(
         &src,
-        "letcount=product_holders(holders.len(),lease.as_deref());if!starts_product_window(count){return;}",
+        "letcount=product_holders(holders.len(),lease.as_deref());letcluster_on=bench.cluster_one_sync_on();\
+         letkeeps=cluster_on||starts_product_window(count);if!keeps{return;}",
     );
     let port = start + src[start..].find("letport=Arc::new(MdWindow{").unwrap();
     assert!(
@@ -893,12 +894,9 @@ fn p4d_ready_multi_holder_without_a_window_refuses_the_read() {
     let start = once(&src, "fnstart_product_window(");
     let body = &src[start..start + src[start + 3..].find("fn").unwrap()];
     let at = |n: &str| body.find(n).unwrap_or_else(|| panic!("{n}: {body}"));
-    let decided = "if!starts_product_window(count){return;}";
+    let decided = "if!keeps{return;}";
     let decide = at(decided);
-    let require = at(
-        "letcluster_on=bench.cluster_one_sync_on();letrequired=super::bench_ack::product_read_gate(cluster_on,\
-         starts_product_window(count));",
-    );
+    let require = at("letrequired=super::bench_ack::product_read_gate(cluster_on,keeps);");
     let set = at("ifrequired{bench.require_window();}");
     let node = at("letOk(node)=nv_stx_types::id::NodeId::from_bytes(");
     assert!(decide < require && require < set && set < node);
@@ -1055,10 +1053,12 @@ fn p4d_either_refusal_alone_refuses_the_barrier() {
 fn p4e_exec_start(ack: &BenchAck, ready: bool, catalog: usize) -> Option<bool> {
     let lease = ack.lease();
     let count = product_holders(catalog, lease.as_deref());
-    if !starts_product_window(count) {
+    // S6.23 S2b M1: under the setting (`ready`) every start keeps its window, whatever the count
+    let keeps = ready || starts_product_window(count);
+    if !keeps {
         return None;
     }
-    let required = super::bench_ack::product_read_gate(ready, starts_product_window(count));
+    let required = super::bench_ack::product_read_gate(ready, keeps);
     if required {
         ack.require_window();
     }
@@ -1148,10 +1148,11 @@ fn p4e_one_holder_catalog_in_a_two_member_cluster_gets_a_window_requirement() {
     );
 }
 
-/// S6.29-P4e ALLOW (multi-node product one-sync on). A node lone by both counts (a one-holder catalog with membership
-/// off, or a declared node whose membership counts one member) has the reader-only BenchAck too, but the exec start
-/// starts no window and requires none, so its reads pass the barrier with no metadata call, as before. Its PUTs take
-/// two-sync, as before (one-sync is off).
+/// S6.29-P4e ALLOW (the default setting; S6.23 S2b: before S2b this ran with the setting on, which now keeps the
+/// window, see `s623_m1_a_lone_start_under_the_setting_keeps_and_requires_its_window`). A node lone by both counts (a
+/// one-holder catalog with membership off, or a declared node whose membership counts one member) has the reader-only
+/// BenchAck too, but the exec start starts no window and requires none, so its reads pass the barrier with no metadata
+/// call, as before. Its PUTs take two-sync, as before (one-sync is off).
 #[test]
 fn p4e_lone_by_catalog_and_membership_keeps_reads_passing() {
     let undeclared = p4d_reader();
@@ -1159,7 +1160,7 @@ fn p4e_lone_by_catalog_and_membership_keeps_reads_passing() {
     declared.set_lease(p4e_lease(&[A]));
     for ack in [&undeclared, &declared] {
         assert!(ack.two_sync_everywhere(), "its PUTs take two-sync");
-        assert_eq!(p4e_exec_start(ack, true, 1), None, "no window started");
+        assert_eq!(p4e_exec_start(ack, false, 1), None, "no window started");
         assert!(!ack.window_kept());
         assert!(cross_node_barrier(ack, &ns(), bucket()), "ALLOW");
         assert!(super::bench_ack::cross_node_barrier_within(
@@ -1173,7 +1174,7 @@ fn p4e_lone_by_catalog_and_membership_keeps_reads_passing() {
     // a catalog of two in a membership of one: the membership decides, no window
     let shrunk = p4d_reader();
     shrunk.set_lease(p4e_lease(&[A]));
-    assert_eq!(p4e_exec_start(&shrunk, true, 2), None);
+    assert_eq!(p4e_exec_start(&shrunk, false, 2), None);
     assert!(cross_node_barrier(&shrunk, &ns(), bucket()));
 }
 
@@ -1348,6 +1349,14 @@ impl S623Node {
         }
     }
 
+    /// Its window's read-cache refresh (the tick thread's, every `REFRESH`): its row created or rewritten with `seen`,
+    /// and its cache of the namespace's rows leased.
+    fn refresh(&self) {
+        if let Some(w) = &self.window {
+            w.refresh(&ns(), &*self.ack);
+        }
+    }
+
     /// One pass of its `writer-lease` thread (renewal, join, Active check, release, drain and windowless passes).
     fn pass(&self) {
         let _ = super::writer_lease::renew_and_join(&self.lease, &self.rows, Some(&self.join));
@@ -1357,6 +1366,12 @@ impl S623Node {
     /// bucket listed in its row; `None` (no early place, or the listing failed: two-sync).
     fn put(&self, bucket: BucketId, key: &[u8]) -> Option<super::bench_ack::Ticket> {
         let t = self.ack.admit(bucket, key)?;
+        // S6.23 S2b M1: a windowed ack only while every member keeps a fresh row in the namespace
+        if t.is_windowed() && !self.ack.windowed_covered(&ns()) {
+            self.ack.uncovered_two_sync();
+            self.ack.finish(&t);
+            return None;
+        }
         if let Some(w) = &self.window
             && !w.ensure_listed(&ns(), bucket, &*self.ack)
         {
@@ -1398,6 +1413,16 @@ fn s623_activate(map: &super::membership_product_tests::Map, node: u8) {
     assert_eq!(m.member_state(), MemberState::Joining, "harness: joined");
     m.state = MemberState::Active as i32;
     *rev += 1;
+}
+
+/// S6.23 S2b: two rounds of every node's window refresh (the tick threads): each creates its row in the first, and
+/// each caches every row, leased, in the second.
+fn s623_refresh(nodes: &[&S623Node]) {
+    for _ in 0..2 {
+        for n in nodes {
+            n.refresh();
+        }
+    }
 }
 
 /// S6.23 S2: `nodes` start in order (each joins on its first pass), then every node runs `extra` more passes.
@@ -1550,7 +1575,9 @@ fn s623_b_two_windowed_members_ack_one_sync_at_once_both_counted_and_listed() {
         BucketId::from_bytes([0x42; 16]).unwrap(),
     );
     let (fa, fb) = (a.ack.fallbacks(), b.ack.fallbacks());
+    s623_refresh(&[&a, &b]);
     let ta = a.put(ba, b"ka").expect("A answered one-sync");
+    s623_refresh(&[&a, &b]);
     let tb = b.put(bb, b"kb").expect("B answered one-sync");
     assert_eq!(
         (a.ack.pending_all(), b.ack.pending_all()),
@@ -1678,6 +1705,8 @@ fn s623_c_a_newcomer_counts_one_sync_only_once_active() {
     assert!(port.get(&ns(), C).is_none(), "C's row lists nothing");
     let (on, _, why) = super::membership_product_tests::mode_of(&map, &c.lease, &c.join);
     assert!(!on, "{why}");
+    // the Joining newcomer's window rows exist (written once its join committed, then refreshed)
+    s623_refresh(&[&a, &b, &c]);
     let ta = a
         .put(BucketId::from_bytes([0x52; 16]).unwrap(), b"ka")
         .expect("A still answers one-sync");
@@ -1687,6 +1716,7 @@ fn s623_c_a_newcomer_counts_one_sync_only_once_active() {
     s623_activate(&map, C);
     c.pass();
     assert!(c.lease.active());
+    s623_refresh(&[&a, &b, &c]);
     let tc = c.put(bc, b"kc").expect("ALLOW: Active, C answers one-sync");
     assert!(
         port.get(&ns(), C)
@@ -1701,9 +1731,9 @@ fn s623_c_a_newcomer_counts_one_sync_only_once_active() {
 /// S6.23 S2 test d (XO condition 3, durability): with the setting on, a member that keeps NO window rows (its window
 /// not started: no node identity) is not windowed and stays demoted to two-sync beside another member (no early place,
 /// counted, the mode line two-sync naming the other member), and its start requires a window for its reads, so they
-/// refuse (retryable) instead of passing; a one-sync-off member is not windowed either. The window-keeping member
-/// beside
-/// it answers one-sync.
+/// refuse (retryable) instead of passing; a one-sync-off member is not windowed either. S6.23 S2b (M1): the
+/// window-keeping member beside it does not ack one-sync past it either: B keeps no row, so A's windowed PUT takes
+/// two-sync (counted), never a stale read on B.
 #[test]
 fn s623_d_a_member_without_window_rows_is_still_demoted_with_the_setting_on() {
     let map = s623_map(&[A, B]);
@@ -1757,11 +1787,16 @@ fn s623_d_a_member_without_window_rows_is_still_demoted_with_the_setting_on() {
         &[A, B],
     );
     assert!(r.ack.window_kept() && !r.ack.cluster_one_sync_ready() && !r.lease.windowed());
-    // ALLOW: the window-keeping member
-    let ta = a
-        .put(BucketId::from_bytes([0x62; 16]).unwrap(), b"ka")
-        .expect("A answers one-sync");
-    a.ack.finish(&ta);
+    // S6.23 S2b M1: DENY: the window-keeping member does not ack past a member without rows
+    s623_refresh(&[&a]);
+    let before = a.ack.uncovered_count();
+    assert!(
+        a.put(BucketId::from_bytes([0x62; 16]).unwrap(), b"ka")
+            .is_none(),
+        "DENY: A acked one-sync past B, which keeps no rows"
+    );
+    assert_eq!(a.ack.uncovered_count(), before + 1, "counted two-sync");
+    assert_eq!(a.ack.pending_all(), 0, "the place released");
 }
 
 /// S6.23 S2, pinned: the exec start notes the predicate on the lease once its window is set and before its rows'
@@ -1780,4 +1815,242 @@ fn s623_the_window_start_notes_the_predicate_after_the_window_is_set() {
         at("letwindowed=bench.windowed_at_start();")
             < at("spawn_ticks_after_join(windows,pending,namespaces,lease)")
     );
+}
+
+/// S6.23 S2b: `node`'s entry Active in the record, written as an older binary's would be (a member with no window rows
+/// and no node of its own in the test).
+fn s623_entry_active(map: &super::membership_product_tests::Map, node: u8) {
+    let mut r = map.record.lock().unwrap();
+    let (rec, rev) = r.as_mut().unwrap();
+    let m = rec
+        .members
+        .iter_mut()
+        .find(|m| m.node == vec![node; 16])
+        .unwrap();
+    m.state = MemberState::Active as i32;
+    m.instance_generation = 1;
+    *rev += 1;
+}
+
+/// S6.23 S2b M1 (a), the start race (review MED M1): DENY before S2b: a start that read a membership count of one
+/// (alone, or before its peer's join) kept no window, so a later peer's windowed acks were invisible to its reads.
+/// Under `one-sync-windowed` every start keeps and requires its window whatever the count: a lone declared node whose
+/// window did not start refuses its reads (fail closed), and a node that started alone keeps rows and a barrier that
+/// waits on a later peer's windowed ack (refused at the bound), never a stale read. The default setting is unchanged
+/// (a lone node keeps none).
+#[test]
+fn s623_m1_a_lone_start_under_the_setting_keeps_and_requires_its_window() {
+    let lone = p4d_reader();
+    lone.set_lease(p4e_lease(&[A]));
+    assert!(
+        !starts_product_window(product_holders(1, lone.lease().as_deref())),
+        "the count alone says lone"
+    );
+    assert_eq!(p4e_exec_start(&lone, false, 1), None, "the default setting");
+    assert_eq!(
+        p4e_exec_start(&lone, true, 1),
+        Some(true),
+        "the setting: kept and required"
+    );
+    assert!(
+        !cross_node_barrier(&lone, &ns(), bucket()),
+        "DENY: its window did not start, its reads refuse"
+    );
+    // a node that started alone, then a peer joins and acks windowed
+    let map = s623_map(&[A, B]);
+    let port = Arc::new(Rows::default());
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    s623_start(&[&a], 1);
+    assert_eq!(a.lease.ack_members(), Some(1), "A started alone");
+    assert!(a.ack.window_kept(), "kept its window anyway");
+    let b = S623Node::new(
+        &map,
+        B,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    s623_start(&[&b], 1);
+    s623_start(&[&a, &b], 2);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_start(&[&a, &b], 1);
+    s623_refresh(&[&a, &b]);
+    let bb = BucketId::from_bytes([0x71; 16]).unwrap();
+    let tb = b.put(bb, b"kb").expect("B answered one-sync, windowed");
+    assert!(tb.is_windowed());
+    let none = |_: Duration| {};
+    assert!(
+        !a.window
+            .as_ref()
+            .unwrap()
+            .hold_for(&ns(), bb, Duration::from_millis(50), &none),
+        "DENY: A's read waits on B's windowed ack"
+    );
+    assert!(
+        !super::bench_ack::cross_node_barrier_within(&a.ack, &ns(), bb, Duration::from_millis(50)),
+        "DENY: A's barrier refuses at the bound"
+    );
+    b.ack.finish(&tb);
+}
+
+/// S6.23 S2b M1 (b), a mixed-version member (review MED M1): C is an Active member with no window rows (an older binary
+/// started before the setting, or a start that kept none). DENY: neither windowed member acks one-sync past it: each
+/// windowed PUT takes two-sync, counted, its place released, nothing listed. ALLOW: once C keeps a fresh row in the
+/// namespace (it restarted on this build), the same PUT is answered one-sync. (An older binary started AFTER the
+/// setting refuses the catalog's `one-sync-windowed` value, so it serves nothing: `catalog_tests`.)
+#[test]
+fn s623_m1_b_a_member_without_rows_never_lets_a_peer_ack_past_it() {
+    let map = s623_map(&[A, B, C]);
+    let port = Arc::new(Rows::default());
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B, C],
+    );
+    let b = S623Node::new(
+        &map,
+        B,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B, C],
+    );
+    s623_start(&[&a, &b], 2);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_entry_active(&map, C);
+    s623_start(&[&a, &b], 1);
+    assert_eq!(a.lease.ack_members(), Some(3), "C is ack-capable");
+    s623_refresh(&[&a, &b]);
+    for (n, k) in [(&a, 0x81u8), (&b, 0x82)] {
+        let before = n.ack.uncovered_count();
+        assert!(
+            n.put(BucketId::from_bytes([k; 16]).unwrap(), b"k")
+                .is_none(),
+            "DENY: a windowed ack past a member with no rows"
+        );
+        assert_eq!(n.ack.uncovered_count(), before + 1, "counted");
+        assert_eq!(n.ack.pending_all(), 0, "the place released");
+    }
+    assert!(
+        port.get(&ns(), A).is_none_or(|w| w.buckets.is_empty()),
+        "nothing listed"
+    );
+    // C restarts on this build: its window rows exist and stay fresh
+    let c = S623Node::new(
+        &map,
+        C,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B, C],
+    );
+    s623_refresh(&[&a, &b, &c]);
+    let t = a
+        .put(BucketId::from_bytes([0x83; 16]).unwrap(), b"k")
+        .expect("ALLOW: every member keeps a fresh row");
+    assert!(t.is_windowed());
+    a.ack.finish(&t);
+}
+
+/// S6.23 S2b M2 (review MED M2, availability): A joined alone (its windowless flag set, a bucket listed in its own
+/// entry), then B joined while A stays under continuous PUT load. Before S2b the flag cleared only when A held no
+/// place at all, so under load B's reads of that bucket stayed refused. Now only the entry-listed places count: once
+/// A's last windowless ack is published, A's flag clears within two passes while its windowed places are still pending
+/// (they are listed in its rows), and B's peer gate is Clear.
+#[test]
+fn s623_m2_the_flag_clears_under_windowed_load_and_the_newcomer_reads() {
+    let map = s623_map(&[A, B]);
+    let port = Arc::new(Rows::default());
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    s623_start(&[&a], 2);
+    let own = |n: u8| {
+        map.record
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .0
+            .member(&[n; 16])
+            .cloned()
+            .unwrap()
+    };
+    assert!(own(A).windowless_acks, "harness: A joined alone, flagged");
+    let b1 = BucketId::from_bytes([0x91; 16]).unwrap();
+    let t1 = a
+        .put(b1, b"k1")
+        .expect("A alone answers one-sync, windowless");
+    assert!(t1.is_entry_listed() && !t1.is_windowed());
+    assert!(own(A).pending_buckets.contains(&b1.as_bytes().to_vec()));
+    let b = S623Node::new(
+        &map,
+        B,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    s623_start(&[&b], 1);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_start(&[&a, &b], 1);
+    assert!(
+        a.lease.one_sync_off() && a.lease.active(),
+        "A demoted, Active"
+    );
+    assert!(
+        !b.ack.peers_clear_for(b1),
+        "B's reads of A's listed bucket wait"
+    );
+    // continuous load: A always holds a windowed place
+    s623_refresh(&[&a, &b]);
+    let mut held = a
+        .put(BucketId::from_bytes([0x92; 16]).unwrap(), b"k2")
+        .expect("A answers windowed");
+    assert!(held.is_windowed());
+    a.ack.finish(&t1);
+    let mut passes = 0;
+    while !b.ack.peers_clear() {
+        assert!(passes < 4, "B's peer gate did not clear under load");
+        s623_refresh(&[&a, &b]);
+        let next = a
+            .put(BucketId::from_bytes([0x93 + passes; 16]).unwrap(), b"k")
+            .expect("A answers windowed under load");
+        a.ack.finish(&held);
+        held = next;
+        assert!(a.ack.pending_all() > 0, "under load");
+        a.pass();
+        b.pass();
+        passes += 1;
+    }
+    assert!(
+        !own(A).windowless_acks && own(A).pending_buckets.is_empty(),
+        "A's flag cleared"
+    );
+    assert!(
+        b.ack.peers_clear_for(b1),
+        "ALLOW: B reads A's former bucket"
+    );
+    assert_eq!(a.ack.listed_pending(), 0);
+    assert_eq!(a.ack.pending_all(), 1, "a windowed place still pending");
+    a.ack.finish(&held);
 }

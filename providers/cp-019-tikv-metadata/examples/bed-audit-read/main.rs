@@ -175,6 +175,12 @@ fn infra_line(
             out["expired_all"] = json!(m.expired_all);
             out["key_range"] = json!("whole bucket");
         }
+        // S6.23 S2b (q135): a release (and its FINAL) names its lost buckets (hex), flagged when truncated
+        if !m.released_buckets.is_empty() || m.released_buckets_truncated {
+            out["released_buckets"] =
+                json!(m.released_buckets.chunks(16).map(hex).collect::<Vec<_>>());
+            out["released_buckets_truncated"] = json!(m.released_buckets_truncated);
+        }
         out["member"] = json!(node_text(&m.member));
         out["released_by"] = json!(node_text(&m.released_by));
         out["cluster_epoch"] = json!(m.cluster_epoch);

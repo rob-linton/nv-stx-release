@@ -2896,8 +2896,8 @@ pub enum TopMembershipKeyRange {
 }
 
 /// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
-/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a key or ack, and never a
-/// bucket outside a `ListExpired` record's `expired_buckets` (q163 = B).
+/// member, on the infrastructure T2 stream, committed with the change. Never a key or ack; a bucket only in a
+/// `ListExpired` record's `expired_buckets` (q163 = B) or (S6.23 S2b) a release's `released_buckets`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopMembershipChanged {
     /// 16 bytes, the changed member's `NodeId`; required.
@@ -2944,6 +2944,15 @@ pub struct TopMembershipChanged {
     /// (q163 = B) [`TopMembershipKeyRange`]: `WholeBucket` in a `ListExpired` record, unset in every other.
     #[prost(enumeration = "TopMembershipKeyRange", tag = "13")]
     pub key_range: i32,
+    /// (S6.23 S2b, q135) `Provisional` and its `Final` only: the first of the `pending_buckets` buckets the released
+    /// member's settled window rows listed, 16-byte `BucketId`s concatenated, strictly ascending, at most 256; empty in
+    /// every other status (and in a record from before S2b).
+    #[prost(bytes = "vec", tag = "14")]
+    pub released_buckets: Vec<u8>,
+    /// (S6.23 S2b) `Provisional` and its `Final` only: the rows listed more buckets than `released_buckets` holds (it
+    /// then holds exactly 256; `pending_buckets` stays the full count); `false` in every other status.
+    #[prost(bool, tag = "15")]
+    pub released_buckets_truncated: bool,
 }
 
 /// `AdmBudgetGrantIssued` (S4.19 T3; SEAM-21 §3.8.2 content): the infrastructure authority issued a namespace's

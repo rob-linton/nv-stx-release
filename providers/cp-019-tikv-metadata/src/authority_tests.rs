@@ -2633,6 +2633,12 @@ fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
             0
         )
     );
+    // S6.23 S2b (q135): the durable record read back names the lost buckets themselves, sorted, not truncated
+    assert_eq!(
+        (m.released_buckets.as_slice(), m.released_buckets_truncated),
+        (&[[1u8; 16], [2u8; 16]].concat()[..], false),
+        "the record names the released member's buckets"
+    );
     // ALLOW: an absent head starts the stream at seq 1; lag 921 (warn) is admitted
     let (out, writes) = run(true, 7, None, false).unwrap();
     assert!(matches!(out, ReleaseOutcome::Released { audit_seq: 1, .. }));

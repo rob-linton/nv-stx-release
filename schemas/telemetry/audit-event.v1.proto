@@ -1458,9 +1458,10 @@ enum TopMembershipKeyRange {
 
 // top.membership.changed (S6.23 M6b; SEAM-11 content, nv-stx3's SEAM-18 rulings of 16 November 2026, R25 for
 // DECLARED): a storage member's ClusterMembership entry changed. Envelope: infrastructure T2 (system-scope stream,
-// partition 0), written by CP-019 in the transaction that makes the change. Counts only: never an object key or ack, and
-// never a bucket outside LIST_EXPIRED's expired_buckets. Field rules by status (expired_buckets, expired_all and
-// key_range are unset in every status but LIST_EXPIRED):
+// partition 0), written by CP-019 in the transaction that makes the change. Never an object key or ack, and never a
+// bucket outside LIST_EXPIRED's expired_buckets or (S6.23 S2b) a PROVISIONAL or FINAL record's released_buckets. Field
+// rules by status (expired_buckets, expired_all and key_range are unset in every status but LIST_EXPIRED;
+// released_buckets and released_buckets_truncated in every status but PROVISIONAL and FINAL):
 // - PROVISIONAL (another member released it): member, cluster_epoch >= 1, release_tso >= 1, released_by (never
 //   member) and pending_buckets; late_published, dropped, superseded and held_unresolved are 0.
 // - FINAL (the member's return): member, the release's cluster_epoch, release_tso and released_by, plus
@@ -1498,6 +1499,12 @@ message TopMembershipChanged {
                                                 // 256 (4096 B); empty with expired_all; else empty
   bool expired_all = 12;                        // LIST_EXPIRED only: the list was pending_all (every bucket); else false
   TopMembershipKeyRange key_range = 13;         // LIST_EXPIRED only: WHOLE_BUCKET (required); else unset
+  bytes released_buckets = 14;                  // S6.23 S2b (q135): PROVISIONAL and its FINAL only: the first of the
+                                                // pending_buckets buckets the settled rows listed, 16 B per BucketId,
+                                                // strictly ascending, at most 256 (4096 B), never more than
+                                                // pending_buckets (the full count); else empty
+  bool released_buckets_truncated = 15;         // S6.23 S2b: PROVISIONAL and FINAL only: true only when
+                                                // released_buckets holds 256 and pending_buckets is larger; else false
 }
 
 // --- SEAM-16 members ---

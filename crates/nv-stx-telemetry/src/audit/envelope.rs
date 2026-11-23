@@ -1313,7 +1313,21 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
         "details.status",
     )?;
     let expired = status == Ok(proto::TopMembershipStatus::ListExpired);
-    // SEAM-18 INV-TEL-54: (q163 = B) a bucket is named only by a LIST_EXPIRED record
+    let release = matches!(
+        status,
+        Ok(proto::TopMembershipStatus::Provisional | proto::TopMembershipStatus::Final)
+    );
+    // SEAM-18 INV-TEL-54: (S6.23 S2b) a release's lost buckets only in a PROVISIONAL record and its FINAL
+    if release {
+        ensure(released_buckets_ok(m), "details.released_buckets")?;
+    } else {
+        ensure(m.released_buckets.is_empty(), "details.released_buckets")?;
+        ensure(
+            !m.released_buckets_truncated,
+            "details.released_buckets_truncated",
+        )?;
+    }
+    // SEAM-18 INV-TEL-54: (q163 = B) an expired list is named only by a LIST_EXPIRED record
     if !expired {
         ensure(m.expired_buckets.is_empty(), "details.expired_buckets")?;
         ensure(!m.expired_all, "details.expired_all")?;
@@ -1372,6 +1386,26 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
         )?;
     }
     Ok(())
+}
+
+/// The most `BucketId`s a release's `released_buckets` lists (S6.23 S2b): 256, as a LIST_EXPIRED list; with every other
+/// field at its maximum the event stays far inside [`MAX_DETAILS_BYTES`] and [`MAX_EVENT_BYTES`].
+pub const MAX_RELEASED_BUCKETS: usize = 256;
+
+/// (S6.23 S2b, q135) A PROVISIONAL or FINAL record's `released_buckets`: 16-byte non-zero `BucketId`s, strictly
+/// ascending, at most [`MAX_RELEASED_BUCKETS`], never more than `pending_buckets` (the full count; a record from before
+/// S2b lists none); `released_buckets_truncated` only on a full list shorter than that count.
+fn released_buckets_ok(m: &proto::TopMembershipChanged) -> bool {
+    let b = &m.released_buckets;
+    let n = b.len() / 16;
+    let shape = b.len().is_multiple_of(16)
+        && n <= MAX_RELEASED_BUCKETS
+        && b.chunks(16).all(id16)
+        && b.chunks(16).zip(b.chunks(16).skip(1)).all(|(x, y)| x < y);
+    let count = usize::try_from(m.pending_buckets).unwrap_or(usize::MAX);
+    shape
+        && n <= count
+        && (!m.released_buckets_truncated || (n == MAX_RELEASED_BUCKETS && count > n))
 }
 
 /// (q163 = B) A LIST_EXPIRED record's buckets: 16-byte non-zero `BucketId`s, strictly ascending, at most 256; empty

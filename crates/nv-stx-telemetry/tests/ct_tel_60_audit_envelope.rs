@@ -1238,6 +1238,12 @@ impl Flat {
                     f.b(&format!("{p}expired_buckets"), &x.expired_buckets);
                     f.t(&format!("{p}expired_all"), x.expired_all);
                     f.e(&format!("{p}key_range"), x.key_range);
+                    // S6.23 S2b: a release's named buckets and their truncation flag
+                    f.b(&format!("{p}released_buckets"), &x.released_buckets);
+                    f.t(
+                        &format!("{p}released_buckets_truncated"),
+                        x.released_buckets_truncated,
+                    );
                 }
                 Some(Details::AdmBudgetGrantIssued(x)) => {
                     let p = f.m("details.adm_budget_grant_issued");

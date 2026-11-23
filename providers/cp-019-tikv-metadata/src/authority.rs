@@ -2221,9 +2221,16 @@ pub(crate) fn release_apply(
         ));
     }
     let mut pending_buckets = 0usize;
+    // S6.23 S2b (q135): the buckets themselves, for the durable record (bounded and sorted there)
+    let mut lost: Vec<[u8; 16]> = Vec::new();
     for ((scope, k, _), w) in windows.iter().zip(rows) {
         if let Some((w, wrev)) = w {
             pending_buckets = pending_buckets.saturating_add(w.buckets.len());
+            lost.extend(
+                w.buckets
+                    .iter()
+                    .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
+            );
             let settled = w.settled_by_release(s);
             writes.push((
                 k.clone(),
@@ -2231,8 +2238,9 @@ pub(crate) fn release_apply(
             ));
         }
     }
-    // SEAM-18 INV-TEL-02: the release's record in the same writes, or no release at all (S6.23 M6b-1)
-    let event = crate::membership_audit::release_event(
+    // SEAM-18 INV-TEL-02: the release's record in the same writes, or no release at all (S6.23 M6b-1); S6.23 S2b: it
+    // names the lost buckets, capped so the list can never refuse the release
+    let event = crate::membership_audit::release_event_listing(
         &crate::membership_audit::ReleaseFacts {
             writer,
             victim,
@@ -2240,6 +2248,7 @@ pub(crate) fn release_apply(
             pending_buckets,
             release_tso: s,
         },
+        &lost,
         audit.ids,
     )?;
     let (appended, audit_writes) = crate::membership_audit::infra_append(

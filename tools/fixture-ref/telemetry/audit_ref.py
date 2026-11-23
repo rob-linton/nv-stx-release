@@ -1115,6 +1115,19 @@ def validate_member(name, m):
         need(st in (1, 2, 3, 4, 5, 6, 7, 8), "details.status")
         # q163 = B: 8 LIST_EXPIRED, a Fenced member's expired pending bucket list, is the only status naming buckets
         xb, xall, xr = m.get("expired_buckets", b""), m.get("expired_all", False), m.get("key_range", 0)
+        # S6.23 S2b (q135): 1 PROVISIONAL and its 2 FINAL alone name the release's lost buckets: 16-byte BucketIds,
+        # strictly ascending, at most 256 and never more than pending_buckets; truncated only on a full list shorter
+        # than that count
+        rb, rt = m.get("released_buckets", b""), m.get("released_buckets_truncated", False)
+        if st in (1, 2):
+            rids = [rb[i:i + 16] for i in range(0, len(rb), 16)]
+            n, count = len(rids), m.get("pending_buckets", 0)
+            need(len(rb) % 16 == 0 and n <= 256 and all(id16(i) for i in rids)
+                 and all(a < b for a, b in zip(rids, rids[1:])) and n <= count
+                 and (not rt or (n == 256 and count > n)), "details.released_buckets")
+        else:
+            need(rb == b"", "details.released_buckets")
+            need(not rt, "details.released_buckets_truncated")
         if st != 8:
             need(xb == b"", "details.expired_buckets")
             need(not xall, "details.expired_all")
@@ -2075,6 +2088,12 @@ def goldens():
                                                   "pending_buckets": 2, "release_tso": 463_877_204_291_158_017,
                                                   "released_by": NODE}})
     g["kind-top-membership-changed"] = ev
+    # S6.23 S2b (q135): a PROVISIONAL naming the release's lost buckets (strictly ascending, never more than the full
+    # pending_buckets count; the 256-entry truncated form is held by the Rust codec tests, not a golden)
+    rv = _copy(ev)
+    rv.update(event_id=eid(202), occurred_unix_ns=T0 + 202)
+    rv["details"]["top_membership_changed"].update(released_buckets=bytes([0x0B] * 16) + bytes([0x0C] * 16))
+    g["top-membership-changed-released-buckets"] = rv
     # the FINAL (S6.23 M6b-2), written by the member itself at its return, atomically with its rejoin: its release's
     # PROVISIONAL fields repeated, its counts set, action 112 membership.reconcile
     ev = _copy(ev)
@@ -4602,6 +4621,19 @@ def refusals(g):
            lambda e: mcd(e).update(key_range=1))
     mutate("refuse-membership-declared-expired-buckets", "top-membership-changed-declared",
            "Invalid(details.expired_buckets)", lambda e: mcd(e).update(expired_buckets=bytes([0x0B] * 16)))
+    # S6.23 S2b: only a PROVISIONAL or FINAL record names its release's lost buckets, ascending, at most the count; the
+    # truncated flag only on a full list shorter than the count
+    mr = "top-membership-changed-released-buckets"
+    mutate("refuse-membership-declared-released-buckets", "top-membership-changed-declared",
+           "Invalid(details.released_buckets)", lambda e: mcd(e).update(released_buckets=bytes([0x0B] * 16)))
+    mutate("refuse-membership-declared-released-truncated", "top-membership-changed-declared",
+           "Invalid(details.released_buckets_truncated)", lambda e: mcd(e).update(released_buckets_truncated=True))
+    mutate("refuse-membership-released-descending", mr, "Invalid(details.released_buckets)",
+           lambda e: mcd(e).update(released_buckets=bytes([0x0C] * 16) + bytes([0x0B] * 16)))
+    mutate("refuse-membership-released-over-count", mr, "Invalid(details.released_buckets)",
+           lambda e: mcd(e).update(pending_buckets=1))
+    mutate("refuse-membership-released-short-truncated", mr, "Invalid(details.released_buckets)",
+           lambda e: mcd(e).update(released_buckets_truncated=True))
     # q163 = B: a LIST_EXPIRED record names the expiring member and its TSO, no count, its buckets (16-byte, non-zero,
     # strictly ascending), or every bucket with none named, and the whole-bucket key range
     mx = "top-membership-changed-list-expired"

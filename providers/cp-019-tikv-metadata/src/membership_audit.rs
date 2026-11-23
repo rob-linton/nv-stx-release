@@ -9,7 +9,9 @@
 //!   scope, partition 0; source live `storage` on the releasing node; actor the system `nv-stx-storage`; target the
 //!   released node; MGT action 111 `membership.release`; details the member, the releasing member, the record's new
 //!   cluster epoch, the release TSO and N (the buckets its settled window rows listed, a saturating `u32` count), with
-//!   status PROVISIONAL and the FINAL counts 0.
+//!   status PROVISIONAL and the FINAL counts 0. S6.23 S2b (q135): and those buckets themselves, sorted, at most
+//!   [`MAX_RELEASE_LISTED_BUCKETS`], with a truncation flag past that ([`release_event_listing`]); the FINAL repeats
+//!   them.
 //! - **The append** ([`infra_append`]): the head `0x13` is read locked (absent: `next_seq` 1); the event goes to `0x12`
 //!   at `next_seq` (a row already there is corruption: the head is locked and nothing else writes the family) and the
 //!   head to `next_seq + 1`, both in the release's writes.
@@ -119,11 +121,19 @@ fn system_scope() -> TelemetryScope {
     }
 }
 
+/// S6.23 S2b (q135; nv-stx5's size rules): the most buckets a release's record names
+/// (`TopMembershipChanged.released_buckets`), the SEAM-18 codec's own bound
+/// (`nv_stx_telemetry::audit::MAX_RELEASED_BUCKETS`, 256 x 16 B = 4 KiB). With every other field at its maximum the
+/// encoded event stays inside the codec's 12 KiB and far below half of `MAX_ADMIN_AUDIT_EVENT_BODY`, so the list can
+/// never refuse a release; past it the record is truncated (flagged) and `pending_buckets` keeps the full count.
+pub const MAX_RELEASE_LISTED_BUCKETS: usize = nv_stx_telemetry::audit::MAX_RELEASED_BUCKETS;
+
 /// The PROVISIONAL `top.membership.changed` event of `f`, unencoded.
 ///
-/// S6.23 M9-1 (nv-stx3's SEAM-18 ruling R20): in a product build `pending_buckets` is 0, because the cross-node window
-/// is shut (no NodeWindow rows) and multi-node writes are two-sync, so 0 is accurate only while the window stays shut;
-/// revisit when the window opens (S6.23 M9 part 3).
+/// S6.23 M9-1 (nv-stx3's SEAM-18 ruling R20) said a product build's `pending_buckets` is 0 while the cross-node window
+/// stays shut. S6.23 S2 opened it (`protection.ack_mode = one-sync-windowed`): `pending_buckets` is the count the
+/// victim's settled window rows listed, in a product build too, and (S2b) the release names those buckets
+/// ([`release_event_listing`]).
 #[must_use]
 pub fn release_event_unencoded(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> AuditEvent {
     AuditEvent {
@@ -249,13 +259,53 @@ pub fn list_expired_event(
     })
 }
 
-/// The encoded PROVISIONAL record of `f` (module doc).
+/// The encoded PROVISIONAL record of `f` (module doc), naming no bucket.
 ///
 /// # Errors
 /// `ERR_INTERNAL` when the SEAM-18 codec refuses the event (a wiring fault, such as a zero epoch or TSO, or a writer
 /// equal to the victim), so nothing is released without its record.
 pub fn release_event(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> Result<Vec<u8>, MdError> {
-    encode(&release_event_unencoded(f, ids)).map_err(|e| {
+    release_event_listing(f, &[], ids)
+}
+
+/// S6.23 S2b (q135; nv-stx5's size rules): `buckets` (any order, repeats allowed) as a release record names them:
+/// sorted by `BucketId` and deduplicated (so a replay or the FINAL repeats the same bytes), the first
+/// [`MAX_RELEASE_LISTED_BUCKETS`] concatenated, and whether more were left out. Never silent: the flag says so and the
+/// count (`pending_buckets`) stays whole.
+#[must_use]
+pub fn released_listing(buckets: &[[u8; 16]]) -> (Vec<u8>, bool) {
+    let set: std::collections::BTreeSet<[u8; 16]> = buckets.iter().copied().collect();
+    let truncated = set.len() > MAX_RELEASE_LISTED_BUCKETS;
+    (
+        set.iter()
+            .take(MAX_RELEASE_LISTED_BUCKETS)
+            .flat_map(|b| b.iter().copied())
+            .collect(),
+        truncated,
+    )
+}
+
+/// S6.23 S2b (q135): the encoded PROVISIONAL record of `f` naming the buckets the victim's settled window rows listed
+/// (`buckets`, [`released_listing`]: sorted, at most [`MAX_RELEASE_LISTED_BUCKETS`], truncation flagged), so the loss
+/// report is durable, not only the releasing node's WARN. `f.pending_buckets` stays the full count.
+///
+/// # Errors
+/// As [`release_event`].
+pub fn release_event_listing(
+    f: &ReleaseFacts<'_>,
+    buckets: &[[u8; 16]],
+    ids: &ReleaseAuditIds,
+) -> Result<Vec<u8>, MdError> {
+    let mut ev = release_event_unencoded(f, ids);
+    let (listed, truncated) = released_listing(buckets);
+    if let Some(AuditDetails {
+        details: Some(Details::TopMembershipChanged(m)),
+    }) = ev.details.as_mut()
+    {
+        m.released_buckets = listed;
+        m.released_buckets_truncated = truncated;
+    }
+    encode(&ev).map_err(|e| {
         tracing::error!(
             err.reason = e.reason(),
             "S6.23 M6b: the top.membership.changed record was refused by its codec; nothing is released"
@@ -420,7 +470,7 @@ pub fn infra_append(
 }
 
 /// S6.23 M6b-2: a release as its PROVISIONAL record names it, which the member's FINAL repeats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseOf {
     /// The record's cluster epoch the release committed.
     pub cluster_epoch: u64,
@@ -430,6 +480,11 @@ pub struct ReleaseOf {
     pub release_tso: u64,
     /// The releasing member.
     pub released_by: [u8; 16],
+    /// S6.23 S2b: the PROVISIONAL's `released_buckets` bytes, repeated by the FINAL (empty for a release from before
+    /// S2b).
+    pub released_buckets: Vec<u8>,
+    /// S6.23 S2b: the PROVISIONAL's `released_buckets_truncated`, repeated by the FINAL.
+    pub released_buckets_truncated: bool,
 }
 
 /// S6.23 M6b-2: over the infrastructure stream's rows (seq order, the stored SEAM-18 bytes), `member`'s last
@@ -467,10 +522,14 @@ pub fn last_release(
                     .as_slice()
                     .try_into()
                     .map_err(|_| corruption("released_by is not 16 bytes"))?,
+                released_buckets: m.released_buckets.clone(),
+                released_buckets_truncated: m.released_buckets_truncated,
             });
         }
     }
-    let done = last.is_some_and(|l: ReleaseOf| finals.contains(&l.cluster_epoch));
+    let done = last
+        .as_ref()
+        .is_some_and(|l: &ReleaseOf| finals.contains(&l.cluster_epoch));
     Ok((last, done))
 }
 
@@ -534,6 +593,9 @@ pub fn final_event(
         // nv-stx3's rulings: saturating counts, never lists
         let sat = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         m.status = proto::TopMembershipStatus::Final as i32;
+        // S6.23 S2b: the PROVISIONAL's named buckets repeated, byte for byte
+        m.released_buckets.clone_from(&r.released_buckets);
+        m.released_buckets_truncated = r.released_buckets_truncated;
         m.late_published = sat(counts.late_published);
         m.superseded = sat(counts.superseded);
         m.dropped = sat(counts.dropped);

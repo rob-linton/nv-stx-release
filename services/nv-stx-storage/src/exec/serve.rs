@@ -2393,7 +2393,14 @@ impl<S: ExecSource> ExecHost<S> {
         };
         let lease = bench.lease();
         let count = product_holders(holders.len(), lease.as_deref());
-        if !starts_product_window(count) {
+        // S6.23 S2: the cluster half of the predicate (`protection.ack_mode`, q172 default two-sync): while it is on,
+        // another member may hold windowed acks, whatever this node's own one-sync switch
+        let cluster_on = bench.cluster_one_sync_on();
+        // SEAM-05 INV-IO-01: (S6.23 S2b M1, the start race) under the setting every product start keeps its window,
+        // whatever member count it read now: a count of one read before a peer joined would otherwise leave this node
+        // windowless, reading past that peer's windowed acks
+        let keeps = cluster_on || starts_product_window(count);
+        if !keeps {
             return;
         }
         // S6.29-P4d: once multi-node product one-sync is on, this multi-holder node's cross-node read barrier
@@ -2401,11 +2408,7 @@ impl<S: ExecSource> ExecHost<S> {
         // S6.29-P4e: this is the one place that decides it, from `count` (membership when declared, else the catalog);
         // the prestart's reader-only BenchAck is unconditional on product (SKEW-STALE-READ, XO ruling 19 Nov), so a
         // one-holder catalog in a larger membership arrives here
-        // S6.23 S2: the cluster half of the predicate (`protection.ack_mode`, q172 default two-sync): while it is on,
-        // another member may hold windowed acks, whatever this node's own one-sync switch
-        let cluster_on = bench.cluster_one_sync_on();
-        let required =
-            super::bench_ack::product_read_gate(cluster_on, starts_product_window(count));
+        let required = super::bench_ack::product_read_gate(cluster_on, keeps);
         if required {
             bench.require_window();
         }

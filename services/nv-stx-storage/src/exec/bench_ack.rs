@@ -156,6 +156,9 @@ struct State {
     /// q90 Q2: each unfinished place's bucket and floor (`node_window::floor_now` when it was taken).
     floors: HashMap<u64, (BucketId, u64)>,
     total: usize,
+    /// S6.23 S2b (M2): the unfinished places taken through the windowed route (`Ticket::windowed`), a subset of
+    /// [`Self::buckets`]'s.
+    windowed: u64,
     next: u64,
     /// q87 MP2b: the latest TSO [`BenchAck::window_floor`] observed (0 before the first).
     seen_tso: u64,
@@ -382,6 +385,8 @@ pub(crate) struct BenchAck {
     /// q162 C2: eligible PUTs and Completes of a windowless process that took two-sync because their bucket could not be
     /// listed before the ack, or the flag period of their listing ended before it ([`Ticket::listed_still`]).
     unlisted_two_sync: AtomicU64,
+    /// S6.23 S2b: windowed writes that took two-sync because a member had no fresh row ([`Self::windowed_covered`]).
+    uncovered_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -1389,6 +1394,10 @@ pub(crate) struct Ticket {
     /// q162 C2: on a windowless process, its gate and the flag period the bucket's listing was made in (`None`: no
     /// windowless gate, nothing to recheck).
     listed: Option<(Arc<super::membership::Windowless>, u64)>,
+    /// S6.23 S2b: taken through the windowed route ([`BenchAck::windowed_route`], after the windowless demotion): its
+    /// bucket is listed in this node's window rows, never in its own membership entry, and its place is not one the
+    /// windowless flag clear waits for ([`BenchAck::windowless_settled`]).
+    windowed: bool,
 }
 
 impl Ticket {
@@ -1397,6 +1406,17 @@ impl Ticket {
     /// two-sync path, published before its answer). Always without a windowless gate.
     pub(crate) fn listed_still(&self) -> bool {
         self.listed.as_ref().is_none_or(|(w, p)| w.list.holds(*p))
+    }
+
+    /// S6.23 S2b: whether this place was taken through the windowed route (`Ticket::windowed`).
+    pub(crate) fn is_windowed(&self) -> bool {
+        self.windowed
+    }
+
+    /// S6.23 S2b: whether this place's bucket was listed in this process's own membership entry (`Ticket::listed`).
+    #[cfg(test)]
+    pub(crate) fn is_entry_listed(&self) -> bool {
+        self.listed.is_some()
     }
 }
 
@@ -1442,11 +1462,20 @@ impl BenchAck {
             return None;
         }
         let mut ticket = self.place(&mut s, bucket, key)?;
+        // S6.23 S2b (M2): a windowed place is counted apart under the same lock, so the windowless flag clear reads
+        // the entry-listed places alone ([`Self::windowless_settled`])
+        if self.windowed_place() {
+            ticket.windowed = true;
+            s.windowed = s.windowed.saturating_add(1);
+        }
         drop(s);
         // SEAM-05 INV-IO-01: (q162 C2, the SEAM-05 owner's conditions 1, 3 and 5) a windowless process lists the bucket on
         // its own membership entry before any one-sync ack in it, AFTER its place is taken (the post-reconcile shrink waits
         // until no place is held, so it sees this one), waiting on the CAS commit; no listing, no one-sync: the full
         // two-sync path
+        if ticket.windowed {
+            return Some(ticket);
+        }
         match self.list_before_ack(bucket) {
             Some(listed) => {
                 ticket.listed = listed;
@@ -1471,11 +1500,6 @@ impl BenchAck {
         let (Some(w), Some(lease)) = (self.windowless.get(), self.lease.get()) else {
             return Some(None);
         };
-        // S6.23 S2: a demoted windowed process lists the ack in its window rows instead ([`BenchPut::start`]); its own
-        // entry declares no windowless acks for it
-        if lease.one_sync_off() && self.windowed_route() {
-            return Some(None);
-        }
         let node = lease.node();
         let period = w.list.list(node, bucket)?;
         Some(Some((Arc::clone(w), period)))
@@ -1643,6 +1667,7 @@ impl BenchAck {
             key: key.to_vec(),
             seq,
             listed: None,
+            windowed: false,
         })
     }
 
@@ -1707,6 +1732,9 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        if t.windowed {
+            s.windowed = s.windowed.saturating_sub(1);
+        }
         super::reserve_prof::places(false, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         s.lwm_floors.remove(&t.seq);
         s.floors.remove(&t.seq);
@@ -1771,6 +1799,51 @@ impl BenchAck {
     /// `false` without a lease.
     pub(crate) fn windowed_route(&self) -> bool {
         self.lease.get().is_some_and(|l| l.windowed_ack()) && self.cluster_one_sync_ready()
+    }
+
+    /// S6.23 S2b: whether a place admitted now is a windowed one: a windowless (product) process, demoted from its
+    /// windowless one-sync ([`super::writer_lease::WriterLease::one_sync_off`]), on the windowed route
+    /// ([`Self::windowed_route`]). Its bucket is listed in this node's window rows ([`BenchPut::start`]), never in its
+    /// own membership entry.
+    fn windowed_place(&self) -> bool {
+        self.windowless.get().is_some()
+            && self.lease.get().is_some_and(|l| l.one_sync_off())
+            && self.windowed_route()
+    }
+
+    /// SEAM-05 S6.23 S2b (M1, the review's stale read): whether a windowed ack in `scope` may be sent: at this node's
+    /// last window refresh, under its live cache lease, every row of `scope` advertised the cross-node barrier and was
+    /// fresh, and at least the membership record's ack-capable members have one
+    /// (`super::node_window::NodeWindows::holders_advertise`, the Complete's q79 C10 test, here in every build). So a
+    /// member that keeps no rows (an older binary started before the setting, a start with no node identity) or whose
+    /// rows went stale makes every windowed ack two-sync instead of acking past its reads. `false` with no window, no
+    /// lease or no record read (fail closed).
+    pub(crate) fn windowed_covered(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        let Some(members) = self.lease.get().and_then(|l| l.ack_members()) else {
+            return false;
+        };
+        self.window
+            .get()
+            .is_some_and(|w| w.holders_advertise(scope, members))
+    }
+
+    /// S6.23 S2b: a windowed write took two-sync because a member of the cluster had no fresh row in its namespace
+    /// ([`Self::windowed_covered`]; counted, one DEBUG line).
+    pub(crate) fn uncovered_two_sync(&self) {
+        let n = self
+            .uncovered_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(
+            n,
+            "S6.23 S2b: a cluster member keeps no fresh window row in this namespace; this windowed write takes two-sync"
+        );
+    }
+
+    /// The count of [`Self::uncovered_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn uncovered_count(&self) -> u64 {
+        self.uncovered_two_sync.load(Ordering::Relaxed)
     }
 
     /// SEAM-05 S6.29-P4d: from now on this process's cross-node read barrier refuses while it keeps no window (fail
@@ -2084,6 +2157,17 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
+    /// S6.23 S2b (M2): [`Self::pending_all`] less the windowed places (their buckets are listed in this node's window
+    /// rows, never in its own membership entry), in one read under the state lock: the places the windowless flag
+    /// clear waits for ([`Self::windowless_settled`]).
+    pub(crate) fn listed_pending(&self) -> u64 {
+        let s = self.lock();
+        let all = s.buckets.values().fold(0u64, |n, q| {
+            n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
+        });
+        all.saturating_sub(s.windowed)
+    }
+
     /// S6.20 E3b-3 (nv-stx5, exact pending): [`Self::pending`] summed over EVERY bucket this process holds places
     /// for, in one pass under one lock. Not restricted to the buckets a namespace's reading has seen, so a place of a
     /// bucket the reserve never noted counts at once (other namespaces' places count too: an overcount, the safe
@@ -2358,7 +2442,7 @@ impl BenchAck {
     /// no answered write kept unpublished for a later start ([`super::bench_replay::GivenUp`]): a kept ack's only copy
     /// is on this node, so its bucket stays listed and its member is not released by silence.
     pub(crate) fn windowless_settled(&self) -> bool {
-        self.pending_all() == 0
+        self.listed_pending() == 0
             && !self.replay_pending()
             && self.given_up.get().is_none_or(|g| g.is_empty())
     }
@@ -4751,10 +4835,17 @@ impl BenchPut {
         lease: StagingLeaseId,
     ) -> Option<Slot> {
         let ticket = self.ack.admit(bucket, key)?;
+        let windowed = ticket.is_windowed();
         let place = Pending {
             ack: Arc::clone(&self.ack),
             ticket,
         };
+        // SEAM-05 INV-IO-01: (S6.23 S2b M1) a windowed ack only while every member keeps a fresh row in this namespace;
+        // otherwise two-sync (the place is released with `place`)
+        if windowed && !self.ack.windowed_covered(scope) {
+            self.ack.uncovered_two_sync();
+            return None;
+        }
         // q90 Q2: listed before the stamp; the place (taken above) keeps the bucket in every rewrite until it finishes
         if let Some(w) = self.ack.window.get()
             && !w.ensure_listed(scope, bucket, &*self.ack)
