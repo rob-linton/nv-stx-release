@@ -3528,7 +3528,7 @@
       "BillingInvoiceDraft": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 744 intervals (S4.20 P4b1: a 31-day month). No other field (400 otherwise)",
         "required": ["namespace_id", "period_start_ms", "period_end_ms"],
         "properties": {
           "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3542,10 +3542,16 @@
         "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize (S4.20 P3; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its revision come from the path and If-Match. Any field is 400",
         "properties": {}
       },
+      "BillingInvoiceDiscard": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard (S4.20 P4b1; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its draft revision come from the path and If-Match. Any field is 400",
+        "properties": {}
+      },
       "BillingInvoiceView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned",
+        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision, except amount_due and payment_status (S4.20 P4a), present only on the get of a finalized invoice. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned. amount_due and payment_status (S4.20 P4a) are present only on the get of a finalized invoice, derived on read from its credit notes and payment records and never stored: amount_due = total − Σ credit notes − Σ payments + Σ refunds and reversals, a canonical exact decimal string that may be negative",
         "required": ["invoice_id", "tenant_id", "namespace_id", "state", "revision", "period_start_ms", "period_end_ms", "currency", "engine", "rate_versions", "lines", "subtotal", "adjustments_total", "total", "draft_inputs_digest", "labels"],
         "properties": {
           "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -3572,7 +3578,7 @@
           },
           "lines": {
             "type": "array",
-            "maxItems": 256,
+            "maxItems": 4096,
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -3612,9 +3618,108 @@
               "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
               "finalized_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
               "time_quality": { "type": "string", "enum": ["qualified", "unqualified", "test_clock"] },
-              "inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+              "inputs_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "input_pages": { "type": "string", "pattern": "^(0|[1-9][0-9]?)$", "description": "(S4.20 P4b1) The InvoiceInputPage 0x1D rows the finalization wrote: the lines past the first 256, the per-meter roll-ups and the interval row digests; read with the get's page=1..=input_pages" }
+            }
+          },
+          "line_count": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$", "description": "(S4.20 P4b1) Every line of the invoice, inline (page 0, at most 256) and paged" },
+          "page": { "type": "string", "pattern": "^(0|[1-9][0-9]?)$", "description": "(S4.20 P4b1) The page this answer's lines are: 0 the inline lines, n the lines of input page n-1" },
+          "first_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$", "description": "(S4.20 P4b1) On a page past 0: the index of its first line among all the invoice's lines" },
+          "amount_due": { "type": "string", "maxLength": 64, "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read and never stored: total − Σ credit notes − Σ payments + Σ refunds and reversals; may be negative" },
+          "payment_status": { "type": "string", "enum": ["unpaid", "partially_paid", "paid", "overpaid"], "description": "(S4.20 P4a) Present only on the get of a finalized invoice, derived on read from amount_due and never stored" }
+        }
+      },
+      "BillingCreditNoteIssue": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/credit-notes (S4.20 P4a; SEAM-25 §3.17 and §3.25): a credit note against one finalized invoice of the namespace of the path's tenant. currency is the invoice's; reason_code is closed; each line names an invoice line by its index (invoice_line, a decimal string) and a negative canonical exact decimal amount. No other field (400 otherwise)",
+        "required": ["namespace_id", "invoice_id", "currency", "reason_code", "lines"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "reason_code": { "type": "string", "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"] },
+          "lines": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["invoice_line", "amount"],
+              "properties": {
+                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,2})$" },
+                "amount": { "type": "string", "maxLength": 64 }
+              }
             }
           }
+        }
+      },
+      "BillingCreditNoteView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One credit note of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25), the same bytes from the create and the get; insert-only. number is its gap-free INV-CN-<yyyy>-<seq:06> from the tenant's credit-note counter and seq that counter's value. Money (each line amount, total) is a canonical exact decimal string in currency, never a number, and negative. issued_at_ms is the issue time in epoch milliseconds as a decimal string",
+        "required": ["credit_note_id", "tenant_id", "namespace_id", "invoice_id", "number", "seq", "currency", "reason_code", "lines", "total", "issued_at_ms"],
+        "properties": {
+          "credit_note_id": { "type": "string", "pattern": "^cd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "number": { "type": "string", "maxLength": 64 },
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "reason_code": { "type": "string", "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"] },
+          "lines": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["invoice_line", "amount"],
+              "properties": {
+                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,2})$" },
+                "amount": { "type": "string", "maxLength": 64 }
+              }
+            }
+          },
+          "total": { "type": "string", "maxLength": 64 },
+          "issued_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" }
+        }
+      },
+      "BillingPaymentRecordCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/payment-records (S4.20 P4a; SEAM-25 §3.17 and §3.25): a payment against one finalized invoice of the namespace of the path's tenant. kind is an external payment reference, a manual entry, a refund or a reversal; amount is a positive canonical exact decimal in currency; received_at_ms is epoch milliseconds as a decimal string. external_reference (at most 256 bytes) is refused 422 BIL_PAYMENT_SECRET_REJECTED when it looks like card data; reverses names the reversed payment record of a reversal. No other field (400 otherwise)",
+        "required": ["namespace_id", "invoice_id", "kind", "currency", "amount", "received_at_ms"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": { "type": "string", "enum": ["external_reference", "manual_entry", "refund", "reversal"] },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "amount": { "type": "string", "maxLength": 64 },
+          "received_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "external_reference": { "type": "string", "maxLength": 256 },
+          "reverses": { "type": "string", "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BillingPaymentRecordView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One payment record of a namespace (S4.20 P4a; SEAM-25 §3.17 and §3.25), the same bytes from the create and the get; insert-only. amount is a positive canonical exact decimal string in currency, never a number; received_at_ms and recorded_at_ms are epoch milliseconds as decimal strings. external_reference and reverses are present only when the create carried them",
+        "required": ["payment_record_id", "tenant_id", "namespace_id", "invoice_id", "kind", "currency", "amount", "received_at_ms", "recorded_at_ms"],
+        "properties": {
+          "payment_record_id": { "type": "string", "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": { "type": "string", "enum": ["external_reference", "manual_entry", "refund", "reversal"] },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "amount": { "type": "string", "maxLength": 64 },
+          "received_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "recorded_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "external_reference": { "type": "string", "maxLength": 256 },
+          "reverses": { "type": "string", "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$" }
         }
       },
       "RacksSnapshot": {

@@ -575,13 +575,11 @@ const OWED_VERBS: &[(&str, Owed)] = &[
 /// Why a recovery session verb's ALLOW is owed: the stack has no recovery policy, so no session can be issued.
 const RECOVERY_SESSION: &str = "needs a recovery session (the recovery fixture)";
 /// The S3-served verbs (nv-stx-lb, SigV4; not agent.mgmt): their rows are the tier-B scenario's, run on a real bed
-/// (tools/bench/s219s15/) under the register row s219s15. Once the counted run lands, the records PR sets `evidence`
-/// to `Evidence::Run("evidence/runs/<dir>")`.
+/// (tools/bench/s219s15/) under the register rows s219s15 and s219s15c; `evidence` is the counted run (row s219s15c,
+/// booking #337).
 const S3_ROWS: Owed = Owed::Elsewhere {
     scenario: "tests/scenarios/s3/ctl-s3-verbs/scenario.toml",
-    evidence: Evidence::Pending {
-        register_row: "s219s15",
-    },
+    evidence: Evidence::Run("evidence/runs/s219s15-20261123T164235Z-b337"),
 };
 
 /// The approval register a [`Evidence::Pending`] entry names its row in.

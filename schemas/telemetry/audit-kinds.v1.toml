@@ -1058,7 +1058,9 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # 0x00070023 = `mgt.frontend_config.internal_read` (S5.8 slice 9, below); 0x00070024 =
 # `mgt.namespace.security_domain_registered` (S4.10b2-1, below); 0x00070025 = `mgt.recovery.reconciled` (S2.12 N1,
 # below); 0x00070026 = `bil.invoice.drafted` and 0x00070027 = `bil.invoice.finalized` (S4.20 P3, below; nv-stx3,
-# 23 November 2026); 0x00070028 is the next free code.
+# 23 November 2026); 0x00070028 = `bil.credit_note.issued` and 0x00070029 = `bil.payment.recorded` (S4.20 P4a, below;
+# nv-stx3, 23 November 2026); 0x0007002A = `bil.invoice.discarded` (S4.20 P4b1, below; nv-stx3, 24 November 2026);
+# 0x0007002B is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1327,6 +1329,54 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#BilInvoiceFinalized"
 owner_seam     = "SEAM-25"
 arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited before it is acknowledged); SEAM-18 §3.6 (allocation by nv-stx3, 23 November 2026)"
+
+# S4.20 P4a: a super administrator's credit note against a finalized invoice (POST /v1/tenants/{tenant_id}/billing/
+# credit-notes), written by nv-stx-storage as the T1 `audit.required` outbox event (outbox partition 0) of the
+# namespace in the same transaction as the BillingDocument 0x1E insert (doc_kind 2, a credit note) and the
+# BillingSystem 0x1F credit-note number counter write (route-origin records.commit); a same-key replay writes none.
+# Actor the dispatch's principal, target the credit note (`resource_kind` "credit_note", resource_id the 16-byte
+# CreditNoteId), `action` 166 (`tenants.billing.credit_notes.create`). Ids, counters and the gap-free number only,
+# never an amount, a line, a reason text or a key. Code 0x00070028, the ledger's next free code (above).
+[[kind]]
+code           = 0x00070028
+name           = "bil.credit_note.issued"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilCreditNoteIssued"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited before it is acknowledged); SEAM-18 §3.6 (allocation by nv-stx3, 23 November 2026)"
+
+# S4.20 P4a: a super administrator's payment record against an invoice (POST /v1/tenants/{tenant_id}/billing/
+# payment-records), written by nv-stx-storage as the T1 `audit.required` outbox event (outbox partition 0) of the
+# namespace in the same transaction as the BillingDocument 0x1E insert (doc_kind 3, a payment record; no counter)
+# (route-origin records.commit); a same-key replay writes none. Actor the dispatch's principal, target the payment
+# record (`resource_kind` "payment_record", resource_id the 16-byte PaymentRecordId), `action` 167
+# (`tenants.billing.payment_records.create`). Ids and codes only, never an amount, the external reference (never
+# logged or audited) or a key. Code 0x00070029.
+[[kind]]
+code           = 0x00070029
+name           = "bil.payment.recorded"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilPaymentRecorded"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited before it is acknowledged); SEAM-18 §3.6 (allocation by nv-stx3, 23 November 2026)"
+
+# S4.20 P4b1: a super administrator's discard of a draft invoice (POST /v1/tenants/{tenant_id}/billing/invoices/
+# {invoice_id}/discard), written by nv-stx-storage as the T1 `audit.required` outbox event (outbox partition 0) of the
+# namespace in the same transaction as the Invoice 0x1C compare-and-set from Draft to Discarded (route-origin
+# records.commit); a same-key replay writes none. Actor the dispatch's principal, target the invoice (`resource_kind`
+# "invoice", resource_id the 16-byte InvoiceId), `action` 172 (`tenants.billing.invoices.discard`, XO number
+# register). Ids and the revision only, never an amount or a key. Code 0x0007002A (SEAM-18 owner grant, 24 November
+# 2026); 0x0007002B is the next free code.
+[[kind]]
+code           = 0x0007002A
+name           = "bil.invoice.discarded"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilInvoiceDiscarded"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited before it is acknowledged); SEAM-18 §3.6 (allocation by nv-stx3, 24 November 2026)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes

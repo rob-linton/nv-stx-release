@@ -1,0 +1,64 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.18, §3.19 and §3.24 `BillingDocument` (ADMINISTRATIVE family 0x1E, tenant scope) value body v1, schema_id
+// 0x190A (OD-BIL-12; S4.20 P4a). Key tuple after the family byte (S4.20 P4b1, per invoice): `doc_kind:u8`,
+// `invoice_id:id128`, `doc_id:id128` (schemas/records/bil/families.v1.toml), so one invoice's documents of a kind are one
+// contiguous range; the key's administrative header is the tenant's `01 20 01 ‖ tenant_id`. v1
+// defines doc_kind 2 (a credit note, `doc_id` a CreditNoteId 0x0097) and doc_kind 3 (a payment record, `doc_id` a
+// PaymentRecordId 0x0098); kinds 1, 4 and 5 (adjustment, reconciliation, export) are refused until they are defined.
+// Written only by CP-023's management ROUTE (records.commit, route origin), INSERT-ONLY: never a replace, a plain put or
+// a delete (append-only histories, INV-BIL-10; a mistake is a new document: a payment Reversal, a later credit note).
+// Rust: `nv_stx_billing::records` (hand-written from this file, prost).
+//
+// Rules (`nv_stx_billing::records::decode_billing_document`, refusals are MD_VALUE_MALFORMED):
+// - `doc_kind` is 2 or 3 and `doc_kind ‖ invoice_id ‖ doc_id` equal the key's (the storage host refuses a write and releases no
+//   read where they differ); `tenant_id` is the key's tenant (checked against the dispatch chain on write and read);
+// - `tenant_id`, `doc_id`, `namespace_id`, `invoice_id` and `actor` are 16 non-zero bytes; `currency` is three
+//   upper-case letters; `idempotency_key` is the SEAM-20 key fingerprint's 16 lowercase hex digits (never the key);
+// - doc_kind 2 carries `credit_note` and no `payment`: `prefix` is "INV-CN", `seq` >= 1, `number` is
+//   `INV-CN-<yyyy>-<seq:06>` (1..=64 bytes), 1..=256 `lines` with distinct `invoice_line` indexes below 256, each
+//   `amount_minor` a canonical i128 decimal below zero, `total_minor` their exact sum, `reason_code` 1..=5;
+// - doc_kind 3 carries `payment` and no `credit_note`: `kind` 1..=4, `amount_minor` a canonical i128 decimal above
+//   zero, `external_reference` at most 256 bytes (screened for card data by CP-023 before any write, INV-BIL-15),
+//   `reverses` empty, or (kind 4 only, and then required) the 16-byte PaymentRecordId of the reversed record.
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message BillingDocument {
+  uint32 doc_kind = 1;                       // the key's doc_kind: 2 credit note, 3 payment record
+  bytes tenant_id = 2;                       // the key's tenant, 16 bytes, non-zero
+  bytes doc_id = 3;                          // the key's doc_id: CreditNoteId or PaymentRecordId, 16 bytes, non-zero
+  bytes namespace_id = 4;                    // the namespace of the invoice (the route's chain namespace), 16 bytes
+  bytes invoice_id = 5;                      // the finalized invoice the document is issued against, 16 bytes
+  string currency = 6;                       // ISO 4217, the invoice's
+  bytes actor = 7;                           // the issuing PrincipalId, 16 bytes
+  string idempotency_key = 8;                // the SEAM-20 key fingerprint's lowercase hex (16 digits)
+  CreditNoteBody credit_note = 9;            // doc_kind 2 only
+  PaymentRecordBody payment = 10;            // doc_kind 3 only
+}
+
+message CreditNoteBody {
+  string prefix = 1;                         // "INV-CN": the counter BillingSystem kind 1 key is tenant_id ‖ prefix
+  uint64 seq = 2;                            // gap-free per tenant, >= 1
+  string number = 3;                         // INV-CN-<yyyy>-<seq:06>
+  repeated CreditLineRecord lines = 4;       // 1..=256, distinct invoice_line
+  string total_minor = 5;                    // the exact sum of the lines, minor units, < 0
+  uint32 reason_code = 6;                    // 1 billing_error, 2 service_credit, 3 goodwill, 4 duplicate_charge, 5 other
+  int64 issued_at_ms = 7;                    // storage's trusted time of the issuing read, Unix ms
+}
+
+message CreditLineRecord {
+  uint32 invoice_line = 1;                   // index into the invoice's lines, < 256
+  string amount_minor = 2;                   // minor units, canonical i128 decimal, < 0
+}
+
+message PaymentRecordBody {
+  uint32 kind = 1;                           // 1 external_reference, 2 manual_entry, 3 refund, 4 reversal
+  string amount_minor = 2;                   // minor units, canonical i128 decimal, > 0
+  string external_reference = 3;             // <= 256 bytes, opaque; never logged or audited
+  int64 received_at_ms = 4;                  // when the payment was received (the caller's), Unix ms, >= 0
+  int64 recorded_at_ms = 5;                  // storage's trusted time of the recording read, Unix ms
+  bytes reverses = 6;                        // kind 4 only: the reversed PaymentRecordId, 16 bytes
+}

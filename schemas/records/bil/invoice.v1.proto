@@ -16,7 +16,11 @@
 //   SEAM-02 InvoiceId (0x0095);
 // - `state` is an `InvoiceState` code: 1 Draft, 2 Finalizing, 3 Finalized, 4 Discarded (§3.17);
 // - (S4.20 P3) at most 256 `lines`, 16 `rate_versions` and 16 `watermark` namespaces; `namespace_id` empty (a body from
-//   before the field) or 16 non-zero bytes; `finalization` only when `state` is 3 Finalized (INV-BIL-08).
+//   before the field) or 16 non-zero bytes; `finalization` only when `state` is 3 Finalized (INV-BIL-08);
+// - (S4.20 P4b1) `line_count` 0 or at least the inline `lines`, at most 4096; `finalization.input_pages` at most 14.
+//   A body holds its first 256 lines; a draft over 256 holds no more (finalization rates the same inputs again) and a
+//   finalized invoice's rest sit in its 0x1D InvoiceInputPage rows. The stored watermark carries each namespace's
+//   intervals digest and gaps; the per-interval status row digests sit in the 0x1D pages.
 //
 // (S4.20 P3) Fields 4-21 carry CP-023's invoice model (`nv_stx_cp_023_admin::billing::invoice_record` maps the model to
 // this body and back; a decoded body re-encodes to the same bytes). Amounts are minor units and quantities base units,
@@ -48,6 +52,7 @@ message Invoice {
   bool development_interval = 19;            // a development-run interval was rated
   InvoiceFinalization finalization = 20;     // written once, state Finalized only
   bytes namespace_id = 21;                   // the namespace rated (the route's chain namespace), 16 bytes
+  uint32 line_count = 22;                    // (S4.20 P4b1) all lines, inline and paged, <= 4096; 0 = `lines` holds all
 }
 
 message InvoiceRateVersion {
@@ -110,4 +115,5 @@ message InvoiceFinalization {
   string idempotency_key = 7;                // the SEAM-20 key fingerprint, lowercase hex
   bytes actor = 8;                           // PrincipalId, 16 bytes
   bytes operation = 9;                       // OperationId, 16 bytes
+  uint32 input_pages = 10;                   // (S4.20 P4b1) the 0x1D InvoiceInputPage count written, <= 14
 }

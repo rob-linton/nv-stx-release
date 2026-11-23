@@ -193,6 +193,15 @@ pub const BIL_INVOICE_DRAFTED: u32 = 0x0007_0026;
 /// `bil.invoice.finalized` (owner SEAM-25).
 pub const BIL_INVOICE_FINALIZED: u32 = 0x0007_0027;
 
+/// `bil.credit_note.issued` (owner SEAM-25).
+pub const BIL_CREDIT_NOTE_ISSUED: u32 = 0x0007_0028;
+
+/// `bil.payment.recorded` (owner SEAM-25).
+pub const BIL_PAYMENT_RECORDED: u32 = 0x0007_0029;
+
+/// `bil.invoice.discarded` (owner SEAM-25).
+pub const BIL_INVOICE_DISCARDED: u32 = 0x0007_002A;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -1045,6 +1054,33 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BilInvoiceFinalized",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
+        code: BIL_CREDIT_NOTE_ISSUED,
+        name: "bil.credit_note.issued",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilCreditNoteIssued",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
+        code: BIL_PAYMENT_RECORDED,
+        name: "bil.payment.recorded",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilPaymentRecorded",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-25",
+    },
+    KindRow {
+        code: BIL_INVOICE_DISCARDED,
+        name: "bil.invoice.discarded",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BilInvoiceDiscarded",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-25",
     },

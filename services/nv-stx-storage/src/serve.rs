@@ -1095,6 +1095,8 @@ pub(crate) async fn product_prestart(
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // q193 (b): group DELETE transactions, off unless `object_meta_group_delete = true`
+                .with_delete_group(cfg.object_meta_group_delete)
                 // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
                 .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.4 slice 2: the scrub at `[scrub] bytes_per_s` (absent or 0: off)
@@ -1152,6 +1154,8 @@ pub(crate) async fn product_prestart(
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
                     // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
                     ack.set_chained(cfg.object_meta_one_sync_chained);
+                    // S6.21 gap 3d': multi-record one-sync for an UploadPart, off unless the key turns it on
+                    ack.set_multipart_parts(cfg.object_meta_one_sync_multipart_parts);
                 }
                 // S6.29-P4d (XO ruling 19 Nov): the reader-only BenchAck above is unconditional on product, the
                 // superset of P4d's gated one; behind `bench_ack::product_read_gate` the exec start also requires a
@@ -1602,7 +1606,20 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
     let (host, sealer, attempts, development, clock) = exec?;
-    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts, clock))
+    // (S4.18 T4-3d) the restore read path decides with the configured CP-018 release only, as repository.get
+    #[cfg(all(feature = "backup-loopback", feature = "provider-cp-018"))]
+    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+    #[cfg(all(feature = "backup-loopback", not(feature = "provider-cp-018")))]
+    let authz = None;
+    Some(host.recovery_methods(
+        development,
+        rp.release_digest,
+        sealer,
+        attempts,
+        clock,
+        #[cfg(feature = "backup-loopback")]
+        authz,
+    ))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.
@@ -1647,6 +1664,7 @@ async fn start_and_serve(
         ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
         ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
         ack.set_chained(cfg.object_meta_one_sync_chained);
+        ack.set_multipart_parts(cfg.object_meta_one_sync_multipart_parts);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;

@@ -11856,12 +11856,14 @@ mod tests {
             // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
             // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
             // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B and (S4.20 P2-5, nv-stx's Q8b YES)
-            // UsageCorrectionId 0x009C, and (S4.20 P3 prerequisite, XO ruling of 23 November 2026) InvoiceId 0x0095
+            // UsageCorrectionId 0x009C, and (S4.20 P3 prerequisite, XO ruling of 23 November 2026) InvoiceId 0x0095,
+            // and (S4.20 P4a, XO ruling of 24 November 2026) CreditNoteId 0x0097 and PaymentRecordId 0x0098 for the
+            // route lend
             if pkg == "nv-stx-agent" {
                 let pilot = agent_pilot_issued(ids_rs, &l);
                 assert_eq!(
                     pilot,
-                    BTreeSet::from([0x009B, 0x009C, 0x0095]),
+                    BTreeSet::from([0x009B, 0x009C, 0x0095, 0x0097, 0x0098]),
                     "AGENT_PILOT_ISSUED"
                 );
                 want.extend(pilot);
