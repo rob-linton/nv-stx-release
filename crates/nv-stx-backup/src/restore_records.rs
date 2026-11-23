@@ -35,7 +35,7 @@ use nv_stx_types::id::{NamespaceId, TenantId};
 use crate::container::{ENCRYPTION_NONE, ObjectKind};
 use crate::inventory::{self, Entry, OP_PRESENT};
 use crate::restore::{Plan, PlanRefusal, RepositoryObject};
-use crate::restore_stage::{MAX_BATCH_BYTES, MAX_BATCH_ROWS, StageCode};
+use crate::restore_stage::{MAX_BATCH_BYTES, MAX_BATCH_ROWS, PART_READ_MAX, StageCode, StagePart};
 use crate::restore_verify::MAX_VERIFY_ROWS;
 use crate::verify::{self, ObjectRefused, RepositoryScope, TrailerCrypto, TrustAnchor};
 use crate::wire;
@@ -43,9 +43,6 @@ use crate::wire;
 /// Whether record staging writes record bytes yet. Off until T4-3f-2 item 4 (StageMetadata stages a batch's records):
 /// while off, a checkpoint whose inventory lists any record is V4 (`BAK_SCHEMA_UNSUPPORTED`) end to end.
 pub const RECORD_STAGING: bool = false;
-/// The largest repository part the kernel reads for a restore: the writer's object bound (960 KiB), on the restore
-/// read path's own cap (nv-stx7's Q-6); never raised, and an over-cap part is refused, never split.
-pub const PART_READ_MAX: usize = 960 * 1024;
 /// The most record bytes (Σ `stored_len`) one staging batch writes (CP-005's 30 s nested wait, Q-S16-1).
 pub const MAX_BATCH_RECORD_BYTES: u64 = 32 << 20;
 
@@ -81,19 +78,6 @@ pub fn v4_record_items(
     out
 }
 
-/// One repository part a verified manifest lists for staging to read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepoPart {
-    /// Its index, `0..` in manifest order.
-    pub index: u32,
-    /// Its key under the repository root.
-    pub key: String,
-    /// The stored object's size.
-    pub size: u64,
-    /// The stored object's SHA-256.
-    pub sha256: [u8; 32],
-}
-
 /// The inventory commitment a verified manifest signs, and the parts it lists ([`record_plan`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordPlan {
@@ -104,7 +88,7 @@ pub struct RecordPlan {
     /// `inventory.stored_bytes`.
     pub stored_bytes: u64,
     /// The inventory parts, in order (empty when there are no records).
-    pub parts: Vec<RepoPart>,
+    pub parts: Vec<StagePart>,
 }
 
 /// The record plan of `plan`'s verified manifest `inventory`: its commitment, and each inventory part at exactly
@@ -117,12 +101,8 @@ pub fn record_plan(
     plan: &Plan,
     inventory: Option<&wire::Inventory>,
 ) -> Result<RecordPlan, PlanRefusal> {
-    let bad = || {
-        PlanRefusal::integrity(
-            "the manifest lists an inventory part staging cannot read",
-            Some(RepositoryObject::Manifest),
-        )
-    };
+    let why = "the manifest lists an inventory part staging cannot read";
+    let bad = || PlanRefusal::integrity(why, Some(RepositoryObject::Manifest));
     let Some(inv) = inventory.filter(|i| i.records > 0 || !i.parts.is_empty()) else {
         return Ok(RecordPlan::default());
     };
@@ -130,24 +110,11 @@ pub fn record_plan(
         return Err(bad());
     }
     let merkle_root = <[u8; 32]>::try_from(inv.merkle_root.as_slice()).map_err(|_| bad())?;
-    let mut parts = Vec::with_capacity(inv.parts.len());
-    for (i, r) in inv.parts.iter().enumerate() {
-        let index = u32::try_from(i).map_err(|_| bad())?;
-        // SEAM-24 INV-BAK-07: only the parts the sealed manifest lists, each by its exact key (nv-stx7's Q-6)
-        if r.key != verify::inventory_part_key(plan.seq, &plan.checkpoint_id, index)
-            || r.size == 0
-            || r.size > PART_READ_MAX as u64
-        {
-            return Err(bad());
-        }
-        let sha256 = <[u8; 32]>::try_from(r.sha256.as_slice()).map_err(|_| bad())?;
-        parts.push(RepoPart {
-            index,
-            key: r.key.clone(),
-            size: r.size,
-            sha256,
-        });
-    }
+    let parts = crate::restore::listed_parts(
+        &inv.parts,
+        &|i| verify::inventory_part_key(plan.seq, &plan.checkpoint_id, i),
+        why,
+    )?;
     Ok(RecordPlan {
         merkle_root,
         records: inv.records,

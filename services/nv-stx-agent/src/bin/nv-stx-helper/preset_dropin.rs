@@ -5,7 +5,10 @@
 //! 1. the unit must be the `.service` of a row of the compiled provider-unit table
 //!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS`, the units `UnitControl` controls, or (OQ-D0-17 (B) slice 3,
 //!    review L4) a metadata member's role unit (`META_ROLE_UNITS`: `nv-stx-tikv.service`, `nv-stx-pd.service`), whose
-//!    start and restart `UnitControl` refuses until this drop-in is rendered; any other unit is refused;
+//!    start and restart `UnitControl` refuses until this drop-in is rendered, or (S4.27 PR-2) a role unit of the
+//!    compiled `ROLE_UNITS` table (`nv-stx-kms.service`, `nv-stx-storage.service`, `nv-stx-lb.service`), whose limits
+//!    the agent renders from the admitted preset's row before it asks for the role's start or restart; any other unit
+//!    is refused;
 //! 2. the values must pass [`PresetDropIn::check`] (the parser already ran it; the authority re-checks), and an
 //!    `allowed_cpus` list must lie within the node's online CPUs (`/sys/devices/system/cpu/online`, read beneath the
 //!    root; unreadable is refused, never a pass);
@@ -23,7 +26,7 @@ use nv_stx_config::preset::{META_ROLE_UNITS, PRESET_DROPIN, PresetDropIn};
 
 use crate::fsview::{self, Kind};
 use crate::queue::{Refusal, errno};
-use crate::unit_control::{Call, Host, Systemctl, ran, write_dropin_named};
+use crate::unit_control::{Call, Host, ROLE_UNITS, RoleUnit, Systemctl, ran, write_dropin_named};
 
 /// The node's online CPUs, relative to `/`.
 const ONLINE_CPUS_REL: &str = "sys/devices/system/cpu/online";
@@ -31,18 +34,21 @@ const ONLINE_CPUS_REL: &str = "sys/devices/system/cpu/online";
 /// The most bytes read from it.
 const MAX_ONLINE_BYTES: u64 = 4096;
 
-/// The compiled service `unit` names: a provider-unit row's service, or (OQ-D0-17 (B) slice 3, review L4) a metadata
-/// member's role unit ([`META_ROLE_UNITS`]); else the refusal naming it.
+/// The compiled service `unit` names: a provider-unit row's service, (OQ-D0-17 (B) slice 3, review L4) a metadata
+/// member's role unit ([`META_ROLE_UNITS`]), or (S4.27 PR-2) a role unit of [`ROLE_UNITS`]; else the refusal naming
+/// it.
 fn row_of(unit: &UnitName) -> Result<&'static str, Refusal> {
     // SEAM-19 INV-DEP-34: only a unit of a compiled table, never a unit the request invents
     INTERIM_PROVIDER_UNITS
         .iter()
         .map(|r: &'static InterimProviderUnit| r.service)
         .chain(META_ROLE_UNITS.iter().copied())
+        // SEAM-19 INV-DEP-27: a role's limits come from its preset row's drop-in, so a role unit takes one too
+        .chain(ROLE_UNITS.iter().map(|r: &'static RoleUnit| r.unit))
         .find(|s| *s == unit.as_str())
         .ok_or_else(|| {
             Refusal::refused(format!(
-                "unit {} is not the service of a compiled provider-unit row or a metadata member's unit, so it is not a unit the helper writes a preset drop-in for",
+                "unit {} is not the service of a compiled provider-unit row, a role unit or a metadata member's unit, so it is not a unit the helper writes a preset drop-in for",
                 unit.as_str()
             ))
         })

@@ -640,7 +640,7 @@ fn ct_bak_28_t43b_deny_inventory_records_v4() {
         &["inventory records (3)"],
     );
     // (S4.18 T4-3f-2a) the record plan refuses it the same way while record staging is off (item 4 not landed)
-    let r = check_record_plan(input(&repo_of(&op, &m, HOME), &a, HOME)).unwrap_err();
+    let r = check_stage_plan(input(&repo_of(&op, &m, HOME), &a, HOME)).unwrap_err();
     assert_unsupported(&r, &["inventory records (3)"]);
 }
 
@@ -650,7 +650,8 @@ fn ct_bak_28_t43f2_allow_record_plan_of_a_checkpoint_without_records() {
     let op = key();
     let a = anchor(&op);
     let repo = repo_of(&op, &manifest(HOME), HOME);
-    let (p, records) = check_record_plan(input(&repo, &a, HOME)).unwrap();
+    let (p, parts, records) = check_stage_plan(input(&repo, &a, HOME)).unwrap();
+    assert!(parts.is_empty());
     assert_eq!(p, plan(&repo, &a).unwrap());
     assert_eq!(records, crate::restore_records::RecordPlan::default());
 }
@@ -1039,4 +1040,84 @@ fn t42_next_stage_generation_never_wraps() {
         next_stage_generation(u64::MAX),
         Err(DomainError::GenerationOverflow)
     );
+}
+
+fn receipt(key: String, size: u64, sha256: Vec<u8>) -> wire::Receipt {
+    wire::Receipt {
+        key,
+        size,
+        sha256,
+        ..wire::Receipt::default()
+    }
+}
+
+/// (T4-3d, ruling Q-1 (B)) ALLOW: the verified manifest's snapshot parts, each at its exact key, come back with the
+/// plan check_plan gives.
+#[test]
+fn t43d_stage_plan_lists_the_manifests_snapshot_parts() {
+    let op = key();
+    let a = anchor(&op);
+    let ck = CheckpointId::from_bytes(CK).unwrap();
+    let mut m = manifest(HOME);
+    m.snapshot_parts = vec![
+        receipt(verify::snapshot_part_key(SEQ, &ck, 0), 100, vec![0xA0; 32]),
+        receipt(verify::snapshot_part_key(SEQ, &ck, 1), 7, vec![0xA1; 32]),
+    ];
+    let r = repo_of(&op, &m, HOME);
+    let (p, parts, records) = check_stage_plan(input(&r, &a, HOME)).unwrap();
+    assert_eq!(records, crate::restore_records::RecordPlan::default());
+    assert_eq!(p, plan(&r, &a).unwrap());
+    assert_eq!(
+        parts,
+        vec![
+            crate::restore_stage::StagePart {
+                index: 0,
+                key: "snap/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000000.sp".into(),
+                size: 100,
+                sha256: [0xA0; 32],
+            },
+            crate::restore_stage::StagePart {
+                index: 1,
+                key: "snap/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000001.sp".into(),
+                size: 7,
+                sha256: [0xA1; 32],
+            },
+        ]
+    );
+}
+
+/// (T4-3d, nv-stx7's Q-6) DENY: a part entry out of place, of another key, empty, over the read cap or without a
+/// 32-byte digest is repository integrity, and nothing is listed.
+#[test]
+fn t43d_stage_plan_refuses_a_part_entry_it_cannot_read() {
+    let op = key();
+    let a = anchor(&op);
+    let ck = CheckpointId::from_bytes(CK).unwrap();
+    let k = |i| verify::snapshot_part_key(SEQ, &ck, i);
+    let cap = crate::restore_stage::PART_READ_MAX as u64;
+    for (why, parts) in [
+        ("index 1 first", vec![receipt(k(1), 1, vec![1; 32])]),
+        (
+            "an inventory key",
+            vec![receipt(
+                verify::inventory_part_key(SEQ, &ck, 0),
+                1,
+                vec![1; 32],
+            )],
+        ),
+        ("empty", vec![receipt(k(0), 0, vec![1; 32])]),
+        ("over the cap", vec![receipt(k(0), cap + 1, vec![1; 32])]),
+        ("short digest", vec![receipt(k(0), 1, vec![1; 31])]),
+    ] {
+        let mut m = manifest(HOME);
+        m.snapshot_parts = parts;
+        let r = repo_of(&op, &m, HOME);
+        let e = check_stage_plan(input(&r, &a, HOME)).expect_err(why);
+        assert_integrity(&e, Some(RepositoryObject::Manifest));
+    }
+    // the cap itself is admitted
+    let mut m = manifest(HOME);
+    m.snapshot_parts = vec![receipt(k(0), cap, vec![1; 32])];
+    let r = repo_of(&op, &m, HOME);
+    assert!(check_stage_plan(input(&r, &a, HOME)).is_ok());
 }

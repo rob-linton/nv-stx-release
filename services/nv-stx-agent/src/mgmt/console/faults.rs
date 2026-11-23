@@ -50,7 +50,9 @@
 //! `after{ms}`, every evaluation from arm receipt + ms on. The journal's sites ([`journal_point`]) apply `delay{ms}`
 //! (the calling thread sleeps, holding the journal), `error{code}` (an I/O error naming the code: the append's
 //! outcome is unknown and the journal read-only until a restart, as for a real failure) and `crash` (the process
-//! aborts).
+//! aborts). The console channel's site ([`channel_point`], S3.11) applies `drop_connection` only: an install or update
+//! request ([`install_or_update`]) the route served is never answered, the channel's stream is reset and the card
+//! reconnects, so the console reconciles by the request's own keys.
 //!
 //! Logs: one info per armed or disarmed fault (failpoint, seq, lifetime); a warn per limit refusal and per hit. No body,
 //! key or token.
@@ -89,6 +91,9 @@ pub(crate) const MGT_JOURNAL_AFTER_APPEND_BEFORE_FSYNC: &str =
 #[cfg(any(test, feature = "dev-failpoints"))]
 pub(crate) const MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY: &str =
     "mgt.journal.after_persist_before_reply";
+/// S3.11: the console channel's install or update request, served and not yet answered (SEAM-20 §3.28, CT-ERR-31).
+#[cfg(any(test, feature = "dev-failpoints"))]
+pub(crate) const CON_CHANNEL_DROP_MID_OP: &str = "con.channel.drop_mid_op";
 
 /// An action kind a failpoint site may apply (the `FaultAction` codes without their arguments).
 #[cfg(any(test, feature = "dev-failpoints"))]
@@ -97,6 +102,7 @@ pub(crate) enum ActionKind {
     Delay,
     Error,
     Crash,
+    DropConnection,
 }
 
 #[cfg(any(test, feature = "dev-failpoints"))]
@@ -107,6 +113,7 @@ impl ActionKind {
             Self::Delay => "delay",
             Self::Error => "error",
             Self::Crash => "crash",
+            Self::DropConnection => "drop_connection",
         }
     }
 }
@@ -133,6 +140,12 @@ pub(crate) const FAILPOINTS: &[Failpoint] = &[
         name: MGT_JOURNAL_AFTER_PERSIST_BEFORE_REPLY,
         process: "nv-stx-agent",
         actions: &[ActionKind::Delay, ActionKind::Error, ActionKind::Crash],
+    },
+    // S3.11: the console channel's own point ([`channel_point`])
+    Failpoint {
+        name: CON_CHANNEL_DROP_MID_OP,
+        process: "nv-stx-agent",
+        actions: &[ActionKind::DropConnection],
     },
     // S2.13 PR-3: SEAM-05 §3.29 points armed in nv-stx-storage over the SCC (module doc, "Storage points")
     Failpoint {
@@ -167,8 +180,8 @@ fn kind_of(a: &FaultAction) -> Option<ActionKind> {
         FaultAction::Delay { .. } => Some(ActionKind::Delay),
         FaultAction::Error { .. } => Some(ActionKind::Error),
         FaultAction::Crash => Some(ActionKind::Crash),
+        FaultAction::DropConnection => Some(ActionKind::DropConnection),
         FaultAction::KillProcess
-        | FaultAction::DropConnection
         | FaultAction::ExhaustBudget { .. }
         | FaultAction::WithholdDestination
         | FaultAction::Reorder { .. } => None,
@@ -930,16 +943,7 @@ pub(crate) fn journal_point(
     let Some(f) = registry.and_then(|r| r.fire(point, Instant::now())) else {
         return Ok(());
     };
-    let kind = kind_of(&f.action).map_or("unsupported", ActionKind::name);
-    tracing::warn!(
-        f.failpoint = point,
-        f.dev_session_id = %nv_stx_types::id::DevSessionId::from_bytes(f.key.dev_session)
-            .map_or_else(|_| "invalid".to_owned(), |d| d.to_text()),
-        f.seq = f.key.seq,
-        f.hits = f.hits,
-        f.action = kind,
-        "dev fault injected"
-    );
+    log_hit(point, &f);
     match f.action {
         FaultAction::Delay { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
         FaultAction::Error { code } => {
@@ -956,6 +960,53 @@ pub(crate) fn journal_point(
         | FaultAction::Reorder { .. } => {}
     }
     Ok(())
+}
+
+/// One hit of `point`, logged before its action applies (failpoint, session, `seq`, hits, the action's kind).
+#[cfg(feature = "dev-failpoints")]
+fn log_hit(point: &str, f: &Fired) {
+    let kind = kind_of(&f.action).map_or("unsupported", ActionKind::name);
+    tracing::warn!(
+        f.failpoint = point,
+        f.dev_session_id = %nv_stx_types::id::DevSessionId::from_bytes(f.key.dev_session)
+            .map_or_else(|_| "invalid".to_owned(), |d| d.to_text()),
+        f.seq = f.key.seq,
+        f.hits = f.hits,
+        f.action = kind,
+        "dev fault injected"
+    );
+}
+
+/// Whether a console channel request is an install or update in flight, the requests `con.channel.drop_mid_op`
+/// interrupts (S3.11; SEAM-20 §3.28 "channel loss during install/update", CT-ERR-31): a delegated route call that is
+/// not a `GET`, in group `packages` (the release's upload: reserve, chunks, complete), `installations` (the
+/// installation's create, update, removal and revoke) or `core_upgrade` (the core's upload, the core and service
+/// upgrades' plan and start). Reads, and every other group, never reach the point.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn install_or_update(
+    method: &str,
+    group: nv_stx_console_proto::action_groups::ActionGroup,
+) -> bool {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    method != "GET"
+        && matches!(
+            group,
+            ActionGroup::Packages | ActionGroup::Installations | ActionGroup::CoreUpgrade
+        )
+}
+
+/// The console channel's failpoint site (S3.11; `dev-failpoints` only): fires `con.channel.drop_mid_op` in `registry`
+/// (none handed over: nothing) for an install or update request ([`install_or_update`]) its route has served and the
+/// card has not yet answered. `true` when it fired with `drop_connection` (the only action [`FAILPOINTS`] lets arm it):
+/// the caller resets the channel's stream with no RESPONSE, as a lost connection would, so the console holds a call
+/// whose outcome is unknown while the card holds what the route did. Every hit is logged first.
+#[cfg(feature = "dev-failpoints")]
+pub(crate) fn channel_point(registry: Option<&FaultRegistry>) -> bool {
+    let Some(f) = registry.and_then(|r| r.fire(CON_CHANNEL_DROP_MID_OP, Instant::now())) else {
+        return false;
+    };
+    log_hit(CON_CHANNEL_DROP_MID_OP, &f);
+    matches!(f.action, FaultAction::DropConnection)
 }
 
 #[cfg(test)]
@@ -1016,9 +1067,13 @@ mod tests {
         assert_eq!(compiled, file);
         for (name, process, _) in &file {
             assert!(valid_failpoint(name), "{name}");
-            // each process's own domain: the agent's journal, storage's SEAM-05 §3.29 IO steps (S2.13 PR-3)
+            // each process's own domain: the agent's journal and (S3.11) its console channel, storage's SEAM-05 §3.29
+            // IO steps (S2.13 PR-3)
             match process.as_str() {
-                "nv-stx-agent" => assert!(name.starts_with("mgt.journal."), "{name}"),
+                "nv-stx-agent" => assert!(
+                    name.starts_with("mgt.journal.") || name.starts_with("con.channel."),
+                    "{name}"
+                ),
                 STORAGE => assert!(name.starts_with("io.w"), "{name}"),
                 other => panic!("{name}: process {other}"),
             }

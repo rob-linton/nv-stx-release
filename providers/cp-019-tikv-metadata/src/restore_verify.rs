@@ -643,6 +643,8 @@ async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
             stage_generation: fence.generation,
             code: CODE_QUOTA_EXCEEDED.to_owned(),
             discard_pending: record.discard_pending,
+            // (S4.18 T4-3d) the batches staged when the true-up refused them (the record's cursor)
+            batches_staged: u64::from(record.staged_batches),
         })?,
     )
     .await?;
@@ -757,6 +759,8 @@ where
                     stage_generation: fence.generation,
                     code: code.as_str().to_owned(),
                     discard_pending: record.discard_pending,
+                    // (S4.18 T4-3d) the batches staged when the verification refused them (the record's cursor)
+                    batches_staged: u64::from(record.staged_batches),
                 })?,
             )
             .await?;

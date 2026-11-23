@@ -14,6 +14,11 @@ mint = []
 # `replica-write-mint` enables it (SEAM-01 [mint] "nv-stx-auth/mint-replica-write"), so the storage build, which
 # Cargo unifies it into, can mint no kind but its own
 mint-replica-write = []
+# S4.32 S2f: `capability::mint_peer_fetch` (kind 7 `PeerFetch`) and the header and MAC it shares, and nothing else
+# (it does not enable `mint`). Only nv-stx-kernel's `peer-fetch-mint` enables it (SEAM-01 [mint]
+# "nv-stx-auth/mint-peer-fetch"); like `mint-replica-write`, Cargo unifies it into the storage build, which can then mint
+# kind 7 (FETCH only, no other kind)
+mint-peer-fetch = []
 
 [dependencies]
 # SEAM-03 OD-MD-25 (a): PolicyGuardKey and PolicyGuardSet are declared in nv-stx-types and re-exported by `guard`

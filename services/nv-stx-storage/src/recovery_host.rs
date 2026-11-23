@@ -43,7 +43,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nv_stx_backup::recovery_family::{
-    BUILD_CHECKPOINT, EXPORT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS,
+    BUILD_CHECKPOINT, EXPORT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS, STAGE_RESTORE,
 };
 use nv_stx_errors::backoff::{BackoffPolicy, Jitter};
 use nv_stx_errors::{ErrorCode, err};
@@ -105,6 +105,76 @@ pub(crate) trait RecoveryMethods: Send + Sync {
     /// # Errors
     /// The registered code the `RESPONSE` carries.
     fn handle(&self, method: u16, body: &[u8]) -> Result<Vec<u8>, ErrorCode>;
+
+    /// (S4.18 T4-3d) Answers `method` for the admitted session `admission`: the session thread calls this for every
+    /// `REQUEST`. Only the restore stage methods read the admission; every other method is [`Self::handle`].
+    ///
+    /// # Errors
+    /// The registered code the `RESPONSE` carries.
+    fn handle_admitted(
+        &self,
+        admission: &SessionAdmission,
+        method: u16,
+        body: &[u8],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let _ = admission;
+        self.handle(method, body)
+    }
+}
+
+/// (S4.18 T4-3d; the SEAM-13 owner's ruling 2) What the open session proved about CP-005 in its `HELLO`: the admitted
+/// release digest and the account from the `HELLO`'s own `SCM_CREDENTIALS`, with the peer's pid, under a session epoch
+/// that is new for every session this process opens. Built only by [`open`], after `handshake_dialled` passed and the
+/// session's credentials were checked; no other code can make one, so a restore stage method reached any other way
+/// has no admission to present.
+// SEAM-16 INV-EXT-80: SEAM-13 interim: provider admission = nvpv/1 release digest + SCM_CREDENTIALS uid until SEAM-13 :126 provider identity
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionAdmission {
+    epoch: u64,
+    release_digest: [u8; 32],
+    uid: u32,
+    pid: u32,
+}
+
+/// The next session epoch (process-wide: the stage leases are process-wide too).
+static SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl SessionAdmission {
+    /// The admission of a session whose `HELLO` passed with `release_digest` and `uid` proved, from peer `pid`.
+    fn admitted(release_digest: [u8; 32], uid: u32, pid: u32) -> Self {
+        Self {
+            epoch: SESSION_EPOCH.fetch_add(1, Ordering::Relaxed),
+            release_digest,
+            uid,
+            pid,
+        }
+    }
+
+    /// The session's epoch: a stage lease adopted under it is this session's only.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The admitted release digest the session's `HELLO` proved.
+    pub(crate) fn release_digest(&self) -> [u8; 32] {
+        self.release_digest
+    }
+
+    /// The account the session's `HELLO` credentials proved.
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// The peer's pid at the `HELLO`.
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// A test session's admission (stage method tests drive the methods without a socket).
+    #[cfg(test)]
+    pub(crate) fn for_test(release_digest: [u8; 32], uid: u32) -> Self {
+        Self::admitted(release_digest, uid, std::process::id())
+    }
 }
 
 /// Every host method answered `ERR_FEATURE_PLANNED` (T2-1c serves them).
@@ -119,7 +189,8 @@ impl RecoveryMethods for PlannedMethods {
 
 /// One kernel dispatch for the session thread, with where its answer goes.
 enum Command {
-    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]) or (S4.18 T5-1) `Export` ([`EXPORT`]), `method`, with its family body.
+    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]), (S4.18 T5-1) `Export` ([`EXPORT`]) or (S4.18 T4-3d) `StageRestore`
+    /// ([`STAGE_RESTORE`]), `method`, with its family body.
     BuildCheckpoint {
         method: u16,
         body: Vec<u8>,
@@ -308,7 +379,22 @@ impl RecoveryHost {
         self.send(EXPORT, body, ids, deadline)
     }
 
-    /// Queues the kernel dispatch `method` and waits for its answer (the two dispatches above).
+    /// (S4.18 T4-3d) Sends `StageRestore` ([`STAGE_RESTORE`]) with `body` (a `wire::StageRestoreRequest`) and waits for
+    /// CP-005's answer within `deadline`, as [`Self::build_checkpoint`] does; CP-005's stager calls the stage host
+    /// methods nested in it.
+    ///
+    /// # Errors
+    /// As [`Self::build_checkpoint`].
+    pub(crate) fn stage_restore(
+        &self,
+        body: &[u8],
+        ids: DispatchIds,
+        deadline: Duration,
+    ) -> Result<DispatchReply, ChannelError> {
+        self.send(STAGE_RESTORE, body, ids, deadline)
+    }
+
+    /// Queues the kernel dispatch `method` and waits for its answer (the three dispatches above).
     fn send(
         &self,
         method: u16,
@@ -441,7 +527,7 @@ fn run(
     while !shared.stop.load(Ordering::Acquire) {
         shared.state.store(DIALLING, Ordering::Release);
         match open(cfg, &mut dial) {
-            Ok((session, watch, family)) => {
+            Ok((session, watch, family, admission)) => {
                 failures = 0;
                 shared.state.store(OPEN, Ordering::Release);
                 tracing::info!(
@@ -449,7 +535,9 @@ fn run(
                     family = FAMILY_ID,
                     "recovery: CP-005 session open"
                 );
-                match serve(session, &watch, family, rx, wake, shared, methods) {
+                match serve(
+                    session, &watch, family, &admission, rx, wake, shared, methods,
+                ) {
                     Ok(()) => break,
                     Err(e) => ended(&shared.state, "the CP-005 session ended", &e),
                 }
@@ -466,11 +554,12 @@ fn run(
     refuse_queued(rx);
 }
 
-/// Dials, keeps a clone of the stream for `poll`, and runs the `HELLO`.
+/// Dials, keeps a clone of the stream for `poll`, runs the `HELLO`, and (S4.18 T4-3d) records what it proved as the
+/// session's [`SessionAdmission`].
 fn open(
     cfg: &RecoveryProviderConfig,
     dial: &mut impl FnMut(&Path) -> Result<Dialled, ChannelError>,
-) -> Result<(HostSession, UnixStream, u16), ChannelError> {
+) -> Result<(HostSession, UnixStream, u16, SessionAdmission), ChannelError> {
     let dialled = dial(&cfg.socket)?;
     let watch = dialled
         .try_clone_stream()
@@ -482,15 +571,29 @@ fn open(
         let _ = session.shutdown(SHUTDOWN_GRACE);
         return Err(ChannelError::Unavailable("family not negotiated".into()));
     };
-    Ok((session, watch, family))
+    // SEAM-16 INV-EXT-80: SEAM-13 interim: provider admission = nvpv/1 release digest + SCM_CREDENTIALS uid until SEAM-13 :126 provider identity
+    let Some(pid) = session.peer_pid() else {
+        // the dialled HELLO checks the account whenever one is expected, so this is unreachable; refused all the same
+        let _ = session.shutdown(SHUTDOWN_GRACE);
+        return Err(ChannelError::Unavailable(
+            "the provider's credentials were not checked".into(),
+        ));
+    };
+    let admission = SessionAdmission::admitted(cfg.release_digest, cfg.provider_uid, pid);
+    Ok((session, watch, family, admission))
 }
 
 /// Serves one open session: queued dispatches, and provider `REQUEST`s when `watch` is readable. `Ok` when the last
 /// handle was dropped (`SHUTDOWN` sent), the error when the session ended.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the open session's own parts and the thread's shared handles"
+)]
 fn serve(
     mut session: HostSession,
     watch: &UnixStream,
     family: u16,
+    admission: &SessionAdmission,
     rx: &Receiver<Command>,
     wake: &UnixStream,
     shared: &Shared,
@@ -501,7 +604,7 @@ fn serve(
     loop {
         loop {
             match rx.try_recv() {
-                Ok(cmd) => dispatch(&mut session, family, &declared, cmd, methods),
+                Ok(cmd) => dispatch(&mut session, family, &declared, admission, cmd, methods),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     let _ = session.shutdown(SHUTDOWN_GRACE);
@@ -531,7 +634,7 @@ fn serve(
             drain(wake);
         }
         if readable {
-            request(&mut session, &declared, methods)?;
+            request(&mut session, &declared, admission, methods)?;
         }
     }
 }
@@ -541,6 +644,7 @@ fn dispatch(
     session: &mut HostSession,
     family: u16,
     declared: &[(u16, u16)],
+    admission: &SessionAdmission,
     cmd: Command,
     methods: &dyn RecoveryMethods,
 ) {
@@ -552,7 +656,11 @@ fn dispatch(
         reply,
     } = cmd;
     let mut serve = |req: NestedRequest<'_>| {
-        NestedAnswer::Respond(methods.handle(req.method, req.body).map_err(code_name))
+        NestedAnswer::Respond(
+            methods
+                .handle_admitted(admission, req.method, req.body)
+                .map_err(code_name),
+        )
     };
     let r = session.dispatch_serving(
         family,
@@ -582,13 +690,14 @@ fn dispatch(
 fn request(
     session: &mut HostSession,
     declared: &[(u16, u16)],
+    admission: &SessionAdmission,
     methods: &dyn RecoveryMethods,
 ) -> Result<(), ChannelError> {
     match session.next_request(FRAME_READY, FRAME_WITHIN, declared)? {
         Incoming::Idle => {}
         Incoming::Request(req) => {
             let method = req.method;
-            let answer = methods.handle(method, &req.body);
+            let answer = methods.handle_admitted(admission, method, &req.body);
             if let Err(code) = &answer {
                 tracing::info!(
                     provider = "cp-005",

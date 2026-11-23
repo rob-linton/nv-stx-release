@@ -18,7 +18,11 @@ use std::collections::HashMap;
 
 use aws_lc_rs::{digest, hmac};
 use nv_stx_types::Cbe;
-#[cfg(any(feature = "mint", feature = "mint-replica-write"))]
+#[cfg(any(
+    feature = "mint",
+    feature = "mint-replica-write",
+    feature = "mint-peer-fetch"
+))]
 use nv_stx_types::canon::Writer;
 use nv_stx_types::canon::{Reader, StructCode};
 #[cfg(feature = "mint")]
@@ -56,7 +60,7 @@ const MAC_DOMAIN: &[u8] = b"NXCAP1";
 const DEVICE_LABEL: &[u8] = b"nvstx-cap-device-v1";
 const TAG_LEN: usize = 32;
 
-/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-6 and 13-15; the others are value forms
+/// `CapKind` (SEAM-14 §3.15). The token form of this version carries kinds 1-7 and 13-15; the others are value forms
 /// or arrive with their ops mapping, and are refused as tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -77,6 +81,13 @@ pub enum CapKind {
     /// [`ReplicaWriteBinding`] (struct `0x1405`), never an object version. Only [`verify_replica_write`] accepts it;
     /// [`verify`], [`verify_bucket_admin`] and [`verify_writer_lock`] refuse it.
     ReplicaWrite = 6,
+    /// 7 (S4.32 slice S2f, SEAM-14 §3.15 table row "storage kernel → peer storage, encoded record fetch"; the SEAM-08
+    /// owner nv-stx8's decision of 23 November 2026, token form owed in the docs PR), the coordinator storage kernel →
+    /// one peer storage holder: return the stored encoded bytes of named records (SEAM-08 C4 `FetchSource`). Its ops are
+    /// exactly [`CapOps::FETCH`], never `READ`; it binds a [`PeerFetchBinding`] (struct `0x1406`) with its purpose, and
+    /// is not renewable. Only [`verify_peer_fetch`] accepts it; [`verify`], [`verify_replica_write`],
+    /// [`verify_bucket_admin`] and [`verify_writer_lock`] refuse it.
+    PeerFetch = 7,
     /// 13, lb kernel → storage worker: create or delete one bucket (`CreateBucket` / `DeleteBucket`). Its body binds a
     /// [`BucketAdminBinding`] (struct `0x1403`) instead of the SEAM-02 `CapabilityBinding`, because a bucket has no
     /// key or generation; only [`verify_bucket_admin`] accepts it, and [`verify`] refuses it.
@@ -103,6 +114,7 @@ impl CapKind {
             4 => Self::MetadataRead,
             5 => Self::ObjectDelete,
             6 => Self::ReplicaWrite,
+            7 => Self::PeerFetch,
             13 => Self::BucketAdmin,
             14 => Self::ObjectMetadata,
             15 => Self::WriterLock,
@@ -121,6 +133,8 @@ impl CapKind {
             Self::ObjectDelete => CapOps::DELETE.0 | CapOps::RETENTION_BYPASS.0,
             // S4.32 S2: a peer stage is exactly STAGE (no publication: publication is the coordinator's CP-019 transaction)
             Self::ReplicaWrite => CapOps::STAGE.0,
+            // S4.32 S2f: a peer fetch is exactly FETCH (the stored bytes, never a decoded read)
+            Self::PeerFetch => CapOps::FETCH.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
             // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
             // (S4.6 Object Lock slice 2) or RETENTION, alone or with RETENTION_BYPASS
@@ -172,7 +186,11 @@ impl CapOps {
     /// `x-amz-bypass-governance-retention: true`; only beside [`CapOps::RETENTION`], so storage never takes the bypass
     /// from the target alone (SEAM-06 §3.14.2).
     pub const RETENTION_BYPASS: Self = Self(1 << 13);
-    const KNOWN: u32 = 0x3FFF;
+    /// Bit 14 (S4.32 slice S2f; the SEAM-08 owner nv-stx8's decision of 23 November 2026): return the stored encoded
+    /// bytes of named records to a peer storage kernel (kind 7 only). It authorizes no decode, no `READ` of an object
+    /// and no write.
+    pub const FETCH: Self = Self(1 << 14);
+    const KNOWN: u32 = 0x7FFF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -377,7 +395,11 @@ impl SessionCapKey {
         self.key_id
     }
 
-    #[cfg(any(feature = "mint", feature = "mint-replica-write"))]
+    #[cfg(any(
+        feature = "mint",
+        feature = "mint-replica-write",
+        feature = "mint-peer-fetch"
+    ))]
     fn tag(&self, header: &[u8], body: &[u8]) -> hmac::Tag {
         let k = hmac::Key::new(hmac::HMAC_SHA256, self.key.as_slice());
         let mut ctx = hmac::Context::with_key(&k);
@@ -490,11 +512,16 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
 }
 
 /// The DM-CBE `CapHeader` both minters write, after the shared field checks (ops for the kind, a non-zero device
-/// digest). Shared with `mint_replica_write` (feature `mint-replica-write`, which exposes no other minter).
-#[cfg(any(feature = "mint", feature = "mint-replica-write"))]
+/// digest). Shared with `mint_replica_write` (feature `mint-replica-write`) and `mint_peer_fetch` (feature
+/// `mint-peer-fetch`), each of which exposes no other minter.
+#[cfg(any(
+    feature = "mint",
+    feature = "mint-replica-write",
+    feature = "mint-peer-fetch"
+))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "the header's fields in their declared order, shared by mint, mint_bucket_admin and mint_replica_write"
+    reason = "the header's fields in their declared order, shared by mint, mint_bucket_admin, mint_replica_write and mint_peer_fetch"
 )]
 fn encode_header(
     kind: CapKind,
@@ -541,10 +568,11 @@ pub fn mint(req: &MintRequest<'_>, key: &SessionCapKey) -> Result<Vec<u8>, AuthE
         return Err(invalid());
     }
     // a BucketAdmin token binds a bucket, never an object version (mint_bucket_admin); a WriterLock token binds a
-    // lock identity (mint_writer_lock); a ReplicaWrite token binds a peer stage (mint_replica_write)
+    // lock identity (mint_writer_lock); a ReplicaWrite token binds a peer stage (mint_replica_write); a PeerFetch token
+    // binds a peer fetch (mint_peer_fetch)
     if matches!(
         req.kind,
-        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite
+        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite | CapKind::PeerFetch
     ) {
         return Err(invalid());
     }
@@ -1018,10 +1046,10 @@ fn run(
     let header = decode_header(&mut r)?;
     // a BucketAdmin token binds no object: only verify_bucket_admin accepts it; a WriterLock token neither: only
     // verify_writer_lock accepts it (SEAM-14 owner's condition, 9 November 2026); a ReplicaWrite token neither: only
-    // verify_replica_write accepts it (S4.32 S2)
+    // verify_replica_write accepts it (S4.32 S2); a PeerFetch token neither: only verify_peer_fetch accepts it (S2f)
     if matches!(
         header.kind,
-        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite
+        CapKind::BucketAdmin | CapKind::WriterLock | CapKind::ReplicaWrite | CapKind::PeerFetch
     ) {
         return Err(invalid().into());
     }
@@ -1898,6 +1926,10 @@ pub fn verify_writer_lock(
 // Kind 6, ReplicaWrite (S4.32 slice S2): the peer-stage token, in its own module.
 mod replica_write;
 pub use replica_write::*;
+
+// Kind 7, PeerFetch (S4.32 slice S2f): the peer-fetch token, in its own module.
+mod peer_fetch;
+pub use peer_fetch::*;
 
 /// SEAM-14 0.25 (D36 D9-3b): the head's `StagePass` (unit tests, because the seed is private). The tokens are the
 /// independent reference's (`tools/fixture-ref/capability_token_ref.py`, CT-AUZ-62's vectors in nv-stx-kernel), so no

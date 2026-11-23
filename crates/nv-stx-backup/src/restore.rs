@@ -348,18 +348,58 @@ pub fn check_plan(input: PlanInput<'_>) -> Result<Plan, PlanRefusal> {
     checked_plan(input).map(|(plan, _)| plan)
 }
 
-/// (S4.18 T4-3f-2a) [`check_plan`], then the record plan of the verified manifest's inventory
-/// ([`crate::restore_records::record_plan`]): its commitment and the inventory parts staging reads, each at exactly
-/// [`verify::inventory_part_key`].
+/// (S4.18 T4-3d, T4-3f-2a) [`check_plan`], then what staging reads from the verified manifest (ruling Q-1 (B)): the
+/// snapshot parts, part `i` at exactly [`verify::snapshot_part_key`]`(seq, checkpoint, i)`, and the record plan of its
+/// inventory ([`crate::restore_records::record_plan`]), inventory part `i` at exactly [`verify::inventory_part_key`];
+/// each part with a 32-byte SHA-256 and a size of 1 to [`crate::restore_stage::PART_READ_MAX`] bytes.
 ///
 /// # Errors
-/// [`check_plan`]'s refusals, then [`PlanCode::RepositoryIntegrity`] for an inventory part entry that breaks a rule.
-pub fn check_record_plan(
+/// [`check_plan`]'s refusals, then [`PlanCode::RepositoryIntegrity`] for a part entry that breaks a rule above.
+pub fn check_stage_plan(
     input: PlanInput<'_>,
-) -> Result<(Plan, crate::restore_records::RecordPlan), PlanRefusal> {
+) -> Result<
+    (
+        Plan,
+        Vec<crate::restore_stage::StagePart>,
+        crate::restore_records::RecordPlan,
+    ),
+    PlanRefusal,
+> {
     let (plan, m) = checked_plan(input)?;
+    let parts = listed_parts(
+        &m.snapshot_parts,
+        &|i| verify::snapshot_part_key(plan.seq, &plan.checkpoint_id, i),
+        "the manifest lists a snapshot part staging cannot read",
+    )?;
     let records = crate::restore_records::record_plan(&plan, m.inventory.as_ref())?;
-    Ok((plan, records))
+    Ok((plan, parts, records))
+}
+
+/// The parts `refs` a verified manifest lists, part `i` at exactly `key(i)` with a 32-byte SHA-256 and a size of 1 to
+/// [`crate::restore_stage::PART_READ_MAX`] bytes; `why` names the refusal.
+pub(crate) fn listed_parts(
+    refs: &[crate::wire::Receipt],
+    key: &dyn Fn(u32) -> String,
+    why: &'static str,
+) -> Result<Vec<crate::restore_stage::StagePart>, PlanRefusal> {
+    let bad = || PlanRefusal::integrity(why, Some(RepositoryObject::Manifest));
+    let mut parts = Vec::with_capacity(refs.len());
+    for (i, r) in refs.iter().enumerate() {
+        let index = u32::try_from(i).map_err(|_| bad())?;
+        // SEAM-24 INV-BAK-07: only the parts the sealed manifest lists, each by its exact key (nv-stx7's Q-6)
+        if r.key != key(index) || r.size == 0 || r.size > crate::restore_stage::PART_READ_MAX as u64
+        {
+            return Err(bad());
+        }
+        let sha256 = <[u8; 32]>::try_from(r.sha256.as_slice()).map_err(|_| bad())?;
+        parts.push(crate::restore_stage::StagePart {
+            index,
+            key: r.key.clone(),
+            size: r.size,
+            sha256,
+        });
+    }
+    Ok(parts)
 }
 
 /// [`check_plan`] with the verified manifest body.

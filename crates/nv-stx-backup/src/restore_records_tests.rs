@@ -8,7 +8,7 @@
 //! - CT-BAK-20 scope: DENY a record of another namespace (`BAK_SCOPE_MISMATCH`); ALLOW the restore's own.
 //! - V4: ALLOW a plaintext inventory with records once staging is on; DENY envelopes or key dependencies; with staging
 //!   off (this commit set) every record is refused. The record plan's parts each sit at their exact key.
-//! - Weighted batches: with weight 0 exactly T4-3d's batches (the oracle is T4-3d d1b's `plan_batches`, copied below);
+//! - Weighted batches: with weight 0 exactly T4-3d's batches (golden row counts; `plan_batches` is the weight-0 case);
 //!   the 32 MiB record bound holds.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -205,7 +205,7 @@ fn inventory_of(parts: &[Vec<Entry>]) -> (RecordPlan, Vec<Vec<u8>>) {
         parts: objects
             .iter()
             .enumerate()
-            .map(|(i, o)| RepoPart {
+            .map(|(i, o)| StagePart {
                 index: u32::try_from(i).unwrap(),
                 key: verify::inventory_part_key(SEQ, &ck, u32::try_from(i).unwrap()),
                 size: o.len() as u64,
@@ -538,32 +538,6 @@ fn ct_bak_28_t43f2_record_plan_parts_at_exact_keys() {
     deny(&|i| i.records = 0);
 }
 
-/// T4-3d d1b's `plan_batches` (origin/PR/s418-t4-3d1b-part-read 6deaaa8728, restore_stage.rs:284), verbatim: the
-/// oracle the weighted planner must equal with every weight 0. Replaced by the real function when d1b lands.
-fn d1b_plan_batches(frames: &[u8]) -> Option<Vec<Range<usize>>> {
-    let rows = crate::snapshot::rows(frames)?;
-    if rows.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    let (mut start, mut at, mut n, mut bytes) = (0usize, 0usize, 0usize, 0usize);
-    for (_, tuple, value) in rows {
-        let row = tuple.len().checked_add(value.len())?;
-        if row > MAX_BATCH_BYTES {
-            return None;
-        }
-        if n == MAX_BATCH_ROWS || bytes + row > MAX_BATCH_BYTES {
-            out.push(start..at);
-            (start, n, bytes) = (at, 0, 0);
-        }
-        at = at.checked_add(8)?.checked_add(row)?;
-        n += 1;
-        bytes += row;
-    }
-    out.push(start..at);
-    Some(out)
-}
-
 fn frames_of(sizes: &[usize]) -> Vec<u8> {
     let mut out = Vec::new();
     for (i, s) in sizes.iter().enumerate() {
@@ -576,14 +550,25 @@ fn frames_of(sizes: &[usize]) -> Vec<u8> {
 #[test]
 fn t43f2_weighted_batches_equal_d1_at_weight_zero_and_bound_record_bytes() {
     let zero = |_: u8, _: &[u8], _: &[u8]| Some(0);
-    for sizes in [
-        vec![10; 600],
-        (0..900).map(|i| (i * 37) % 4000).collect::<Vec<_>>(),
-        vec![100_000, 100_000, 90_000, 1, 1],
-        vec![MAX_BATCH_BYTES - 4],
+    // golden row counts of T4-3d's rule (255 rows, 192 KiB of tuple + value bytes), computed outside this crate; the
+    // weight-0 batches are exactly `restore_stage::plan_batches`'s (its own golden: 1000 rows = 4 batches)
+    for (sizes, want) in [
+        (vec![10; 600], vec![255, 255, 90]),
+        (
+            (0..900).map(|i| (i * 37) % 4000).collect::<Vec<_>>(),
+            vec![103, 102, 101, 101, 101, 100, 99, 98, 95],
+        ),
+        (vec![100_000, 100_000, 90_000, 1, 1], vec![1, 4]),
+        (vec![MAX_BATCH_BYTES - 4], vec![1]),
     ] {
         let f = frames_of(&sizes);
-        assert_eq!(plan_batches_weighted(&f, &zero), d1b_plan_batches(&f));
+        let b = plan_batches_weighted(&f, &zero).unwrap();
+        let rows_in = |r: &Range<usize>| crate::snapshot::rows(&f[r.clone()]).unwrap().len();
+        assert_eq!(b.iter().map(rows_in).collect::<Vec<_>>(), want);
+        assert_eq!(b.first().map(|r| r.start), Some(0));
+        assert_eq!(b.last().map(|r| r.end), Some(f.len()));
+        assert!(b.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(crate::restore_stage::plan_batches(&f), Some(b));
     }
     assert_eq!(plan_batches_weighted(&[], &zero), None);
     assert_eq!(plan_batches_weighted(&[0x99], &zero), None);

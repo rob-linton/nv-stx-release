@@ -492,6 +492,36 @@ fn tally(report: &mut RepositoryReport, key: &str, checked: Result<Verified, Obj
     }
 }
 
+/// (S4.18 T4-3d) The checks of [`verify_repository_object`] for a snapshot part read under `key` ([`snapshot_part_key`]):
+/// an unencrypted kind-4 container of `scope` at the key's sequence. Returns its body (the §3.10.3 frames).
+pub(crate) fn snapshot_part(
+    key: &str,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<Vec<u8>, ObjectRefused> {
+    let (v, c) = verify_container(bytes, anchor, crypto).map_err(ObjectRefused::Object)?;
+    let (kind, seq, _) = key_kind(key).ok_or(ObjectRefused::UnknownKey)?;
+    if kind != ObjectKind::SnapshotPart || v.kind != kind {
+        return Err(ObjectRefused::KindMismatch);
+    }
+    if seq != Some(v.checkpoint_seq) {
+        return Err(ObjectRefused::SeqMismatch);
+    }
+    // SEAM-24 INV-BAK-07: one namespace per repository; a part of another scope is never staged
+    if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    // SEAM-24 INV-BAK-09: a part of a backup without explicit-none encryption is never read as plaintext
+    if v.encryption_code != container::ENCRYPTION_NONE {
+        return Err(ObjectRefused::Object(Refused::Container(
+            ContainerError::UnknownEncryption(v.encryption_code),
+        )));
+    }
+    Ok(c.body)
+}
+
 /// The checks of [`verify_repository_object`]; a manifest comes back with its decoded body.
 pub(crate) fn repository_object(
     key: &str,

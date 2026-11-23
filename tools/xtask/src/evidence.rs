@@ -1846,6 +1846,45 @@ mod tests {
         assert!(errs(&rec("Unsupported")).has("absent capability"));
     }
 
+    /// WP-D2-11 unit check (S3.11), through `evidence validate`'s own entry point: ALLOW a well-formed one-card
+    /// `real-card` record labelled `single-card`, and the same record as a fault run whose precheck is its passing
+    /// positive; DENY a negative without a paired positive, a fault run without a passing positive precheck, and a
+    /// single-card record claiming `multi-card`.
+    #[test]
+    fn wp_d2_11_evidence_rules_allow_and_deny() {
+        let valid = fixture("run-record.valid.json");
+        assert!(errs(&valid).ok(), "{:?}", errs(&valid));
+        let mut fault = valid.clone();
+        fault["fault_injection"] = serde_json::json!({"fault": "storage stop mid-PUT", "positive_precheck": "a-permitted"});
+        fault["assertions"][1]["pairing"] = serde_json::json!("InjectedFailureVsIntactRoundTrip");
+        assert!(errs(&fault).ok(), "{:?}", errs(&fault));
+        // DENY: the negative names no paired positive
+        let mut unpaired = valid.clone();
+        unpaired["assertions"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("paired_positive");
+        assert!(errs(&unpaired).has("no pairing or paired_positive"));
+        // DENY: the fault run's precheck is the negative, then an assertion that does not exist
+        for precheck in ["a-denied", "a-missing"] {
+            let mut f = fault.clone();
+            f["fault_injection"]["positive_precheck"] = serde_json::json!(precheck);
+            assert!(
+                errs(&f).has("fault run without a passing positive precheck"),
+                "{precheck}: {:?}",
+                errs(&f)
+            );
+        }
+        // DENY: one card claiming multi-card, with and without the single-card label
+        let mut multi = valid.clone();
+        multi["level"] = serde_json::json!("multi-card");
+        assert!(errs(&multi).has("level multi-card with 1 distinct card(s)"));
+        assert!(errs(&multi).has("multi-card with the `single-card` dev limitation"));
+        multi["dev_limitations"] =
+            serde_json::json!(["doca-3.5.0098-dev-only", "development-mode"]);
+        assert!(errs(&multi).has("level multi-card with 1 distinct card(s)"));
+    }
+
     #[test]
     fn ct_ws_15_run_record_validated_by_testkit() {
         assert!(

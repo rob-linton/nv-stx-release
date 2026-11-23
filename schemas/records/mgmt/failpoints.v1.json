@@ -20,6 +20,14 @@
       "site": "the host journal's batch append: the batch is durable and committed, the caller not yet answered; an error is the lost reply of a durable write (outcome unknown, the journal read-only until a restart)"
     },
     {
+      "name": "con.channel.drop_mid_op",
+      "process": "nv-stx-agent",
+      "armed_by": "dev.faults.arm",
+      "actions": ["drop_connection"],
+      "seam": "SEAM-23",
+      "site": "S3.11, the card's nvcc/1 console channel (services/nv-stx-agent mgmt::console_channel), CT-ERR-31's channel loss during install/update: a delegated route request that is not a GET, in group packages (a release's upload reserve, chunk or complete), installations (an installation's create, update, removal or revoke) or core_upgrade (a core upload, a core or service upgrade's plan or start), has been served by its route and is not yet answered; drop_connection resets the channel's stream with no RESPONSE, so whatever the route did stands, the console holds a call of unknown outcome (its rollout waits channel_unavailable with ERR_OUTCOME_UNKNOWN), the card reconnects with its normal backoff and the console's replay under the same keys answers what was done; reads and every other group never reach the point"
+    },
+    {
       "name": "ext.hook.timeout",
       "process": "nv-stx-storage",
       "armed_by": "bed-env",
