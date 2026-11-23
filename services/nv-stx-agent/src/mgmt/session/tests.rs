@@ -1051,6 +1051,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/system/config/validate",
         "POST /v1/system/console-bindings",
         "POST /v1/system/console-bindings/{binding_id}/credentials/renew",
+        "POST /v1/system/console-bindings/{binding_id}/credentials/revoke",
         "POST /v1/system/observability/config/validate",
         "POST /v1/system/plugin-installations",
         "POST /v1/system/plugin-installations/{installation_id}/revoke",
@@ -1075,8 +1076,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
-    // 5 = the console renew beside the unregister, the two recovery-policy rows and the node claim (S5.5 slice 2)
-    assert_eq!(local_only.len(), 5, "the LocalOnly rows: {local_only:?}");
+    // 6 = the console renew and revoke (S5.16 slice 3) beside the unregister, the two recovery-policy rows and the node
+    // claim (S5.5 slice 2)
+    assert_eq!(local_only.len(), 6, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
