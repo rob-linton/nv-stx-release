@@ -519,7 +519,9 @@ fn run(
                     family = FAMILY_ID,
                     "recovery: CP-005 session open"
                 );
-                match serve(session, &watch, family, &admission, rx, wake, shared, methods) {
+                match serve(
+                    session, &watch, family, &admission, rx, wake, shared, methods,
+                ) {
                     Ok(()) => break,
                     Err(e) => ended(&shared.state, "the CP-005 session ended", &e),
                 }

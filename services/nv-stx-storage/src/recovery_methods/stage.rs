@@ -198,19 +198,16 @@ impl OpenStages {
         self.get(restore).filter(|l| l.session == Some(epoch))
     }
 
-    /// Adopts `lease` (its restore at its generation, if still held) to session `epoch` with `plan` verified now.
-    fn adopt(&self, lease: &StageLease, epoch: u64, plan: Arc<StagePlan>, bases: Vec<u32>) -> bool {
+    /// Adopts `lease` (its restore at its generation, if still held) to session `epoch` with `held` (the plan verified
+    /// now, and the parts located and read for it).
+    fn adopt(&self, lease: &StageLease, epoch: u64, held: Held) -> bool {
         let Ok(mut m) = self.held.lock() else {
             return false;
         };
         match m.get_mut(lease.restore.as_bytes()) {
             Some(l) if l.generation == lease.generation => {
                 l.session = Some(epoch);
-                l.held = Arc::new(Mutex::new(Held {
-                    plan: Some(plan),
-                    bases,
-                    loaded: None,
-                }));
+                l.held = Arc::new(Mutex::new(held));
                 true
             }
             _ => false,
@@ -220,8 +217,7 @@ impl OpenStages {
     /// Forgets `lease` (its restore at its generation only: a newer start's lease stays).
     fn forget(&self, lease: &StageLease) {
         if let Ok(mut m) = self.held.lock()
-            && m
-                .get(lease.restore.as_bytes())
+            && m.get(lease.restore.as_bytes())
                 .is_some_and(|l| l.generation == lease.generation)
         {
             m.remove(lease.restore.as_bytes());
@@ -514,7 +510,8 @@ impl<P: StagePort> StageMethods<P> {
                 Some(p) if p.index == next_u32 => p,
                 _ => self.load(lease, record, plan, next_u32)?,
             };
-            let count = u32::try_from(part.batches.len()).map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
+            let count =
+                u32::try_from(part.batches.len()).map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
             let base = held.bases[next]
                 .checked_add(count)
                 .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
@@ -549,7 +546,11 @@ impl<P: StagePort> StageMethods<P> {
             generation,
         };
         if !fenced(&record, &fence, RestoreRecordState::Staging) {
-            return Err(self.stopped(&lease, &fence, Stop::Answer(bak::BAK_RESTORE_STATE_CONFLICT)));
+            return Err(self.stopped(
+                &lease,
+                &fence,
+                Stop::Answer(bak::BAK_RESTORE_STATE_CONFLICT),
+            ));
         }
         let plan = self
             .verify(&lease, &record)
@@ -581,7 +582,8 @@ impl<P: StagePort> StageMethods<P> {
         )
         .map_err(|e| e.code())?;
         let plan = Arc::new(plan);
-        if !self.stages.adopt(&lease, adm.epoch(), Arc::clone(&plan), held.bases) {
+        held.plan = Some(Arc::clone(&plan));
+        if !self.stages.adopt(&lease, adm.epoch(), held) {
             return Err(bak::BAK_RESTORE_STATE_CONFLICT);
         }
         tracing::info!(
@@ -636,7 +638,10 @@ impl<P: StagePort> StageMethods<P> {
         };
         let sealed = plan::read_seal(seq, seal_bytes, &anchor, &crypto)
             .map_err(|_| Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage))?;
-        let manifest = read(&nv_stx_backup::verify::manifest_key(seq, &sealed.checkpoint))?;
+        let manifest = read(&nv_stx_backup::verify::manifest_key(
+            seq,
+            &sealed.checkpoint,
+        ))?;
         let descriptor = read(nv_stx_backup::verify::DESCRIPTOR_KEY)?;
         let (p, parts) = plan::check_stage_plan(PlanInput {
             seq,
@@ -663,8 +668,8 @@ impl<P: StagePort> StageMethods<P> {
         {
             return Err(Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Stage));
         }
-        let plan_digest =
-            <[u8; 32]>::try_from(record.plan_digest.as_slice()).map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
+        let plan_digest = <[u8; 32]>::try_from(record.plan_digest.as_slice())
+            .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?;
         Ok(StagePlan {
             seq,
             checkpoint: p.checkpoint_id,
@@ -673,7 +678,8 @@ impl<P: StagePort> StageMethods<P> {
             repository: RepositoryScope {
                 tenant: lease.scope.tenant,
                 namespace: lease.scope.namespace,
-                repository: Id128::from_bytes(*repository.as_bytes()).map_err(|_| Stop::Answer(err::ERR_INTERNAL))?,
+                repository: Id128::from_bytes(*repository.as_bytes())
+                    .map_err(|_| Stop::Answer(err::ERR_INTERNAL))?,
             },
             anchor,
         })
@@ -761,7 +767,10 @@ impl<P: StagePort> StageMethods<P> {
             held.loaded = Some(self.load(lease, record, &plan, req.part)?);
         }
         let base = held.bases[req.part as usize];
-        let loaded = held.loaded.as_ref().ok_or(Stop::Answer(err::ERR_INTERNAL))?;
+        let loaded = held
+            .loaded
+            .as_ref()
+            .ok_or(Stop::Answer(err::ERR_INTERNAL))?;
         let local = (req.batch_index - base) as usize;
         let range = loaded
             .batches
