@@ -1,0 +1,240 @@
+//! SEAM-24 §3.14.2-§3.14.3 (S4.18 T4-3a): the pure rules of restore staging into MD domain `0x31`.
+//!
+//! - [`check_batch`] judges one staging batch: the SnapshotPart rows (§3.10.3 kind 4 frames, [`crate::snapshot`]) a
+//!   staging writer copies verbatim under `0x31 ‖ tenant ‖ namespace ‖ restore_id`. A family §3.7.4 excludes or holds,
+//!   a `0xB0` kind it does not carry, a sealed value and (ruling Q10) a staged `0x40`/`0x41` row are
+//!   `BAK_SCHEMA_UNSUPPORTED`; a value owned by another tenant or namespace is `BAK_SCOPE_MISMATCH`; an empty batch, one
+//!   over [`MAX_BATCH_ROWS`] or [`MAX_BATCH_BYTES`], rows not strictly ascending and a value that is not an MD value of
+//!   its frame's family are `BAK_REPOSITORY_INTEGRITY`.
+//! - [`batch_digest`] is the batch's content digest (no generation in it, so a resume at `g + 1` re-sends the same
+//!   batch under the same digest); [`next_chain`] folds it into the restore's stage chain.
+//! - [`StageCursor`] is the restore record's staging progress (fields 25-28): [`StageCursor::admit`] makes a batch
+//!   idempotent per (restore, generation, batch index) and the cursor survives a start's `g → g + 1` (ruling Q4).
+//! - [`CompleteReport`] is what a staging writer claims at `Staging → Staged`; it must equal the cursor.
+//!
+//! No I/O. SHA-256 is the workspace provider's (aws-lc-rs, already this crate's edge for the export codec).
+
+use nv_stx_types::id::{NamespaceId, TenantId};
+
+use crate::families::{self, Coverage};
+use crate::snapshot::Row;
+
+/// The most rows one batch stages: with the restore record, one transaction's 256 mutations (SEAM-03 INV-MD-08).
+pub const MAX_BATCH_ROWS: usize = 255;
+/// The most frame bytes (tuple and value) one batch stages: the storage snapshot page's row-byte bound.
+pub const MAX_BATCH_BYTES: usize = 192 * 1024;
+/// The domain tag of [`batch_digest`].
+pub const BATCH_DIGEST_TAG: &[u8] = b"nv-stx restore-stage-batch v1";
+/// The domain tag of [`next_chain`].
+pub const CHAIN_TAG: &[u8] = b"nv-stx restore-stage-chain v1";
+/// The stage chain before the first batch.
+pub const CHAIN_ZERO: [u8; 32] = [0; 32];
+
+/// SEAM-02/SEAM-03 Namespace domain class byte, the only domain a staged value's MD header may name (ruling Q1 (a)).
+const DOMAIN_NAMESPACE: u8 = 0x30;
+/// §3.5 `value_protection` explicit none.
+const PROTECTION_NONE: u8 = 0x01;
+/// §3.5 `value_protection` sealed.
+const PROTECTION_SEALED: u8 = 0x02;
+/// The §3.5 fixed bytes a staged value must carry before its ownership stamp ends (magic .. `owner_namespace`).
+const OWNER_END: usize = 44;
+/// Namespace families §3.7.4 backs up but staging refuses until CP-018's parse lands (ruling Q10, T4-3f).
+const UNPARSED_FAMILIES: [u8; 2] = [0x40, 0x41];
+
+/// Why a batch is refused; nothing of it is staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageCode {
+    /// `BAK_SCHEMA_UNSUPPORTED`: a family, kind or protection staging does not carry.
+    SchemaUnsupported,
+    /// `BAK_SCOPE_MISMATCH`: a value owned by another tenant or namespace.
+    ScopeMismatch,
+    /// `BAK_REPOSITORY_INTEGRITY`: a batch that is not a well-formed, bounded, ordered run of MD values.
+    Integrity,
+}
+
+impl StageCode {
+    /// The registered code name (`schemas/errors/bak.v1.toml`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SchemaUnsupported => "BAK_SCHEMA_UNSUPPORTED",
+            Self::ScopeMismatch => "BAK_SCOPE_MISMATCH",
+            Self::Integrity => "BAK_REPOSITORY_INTEGRITY",
+        }
+    }
+}
+
+/// Whether `value` is a §3.5 MD value of `family` that staging may carry for `tenant`/`namespace`.
+fn check_value(
+    family: u8,
+    value: &[u8],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+) -> Result<(), StageCode> {
+    let head = value.get(..OWNER_END).ok_or(StageCode::Integrity)?;
+    if head.get(..3) != Some(b"MD\x01".as_slice())
+        || head.get(3) != Some(&DOMAIN_NAMESPACE)
+        || head.get(4) != Some(&family)
+    {
+        return Err(StageCode::Integrity);
+    }
+    // SEAM-24 INV-BAK-07: a value stamped for another tenant or namespace is never staged here
+    if head.get(12..28) != Some(tenant.as_bytes().as_slice())
+        || head.get(28..44) != Some(namespace.as_bytes().as_slice())
+    {
+        return Err(StageCode::ScopeMismatch);
+    }
+    // SEAM-24 INV-BAK-08: T4-3a stages explicit-none values only; a sealed one waits for its key path, never opened
+    match head.get(5).copied() {
+        Some(PROTECTION_NONE) => Ok(()),
+        Some(PROTECTION_SEALED) => Err(StageCode::SchemaUnsupported),
+        _ => Err(StageCode::Integrity),
+    }
+}
+
+/// Whether `rows` may be staged as one batch for `tenant`/`namespace` (module docs).
+///
+/// # Errors
+/// The first [`StageCode`] a row breaks; nothing of the batch is staged.
+pub fn check_batch(
+    rows: &[Row<'_>],
+    tenant: &TenantId,
+    namespace: &NamespaceId,
+) -> Result<(), StageCode> {
+    if rows.is_empty() || rows.len() > MAX_BATCH_ROWS {
+        return Err(StageCode::Integrity);
+    }
+    let bytes = rows.iter().try_fold(0usize, |n, (_, t, v)| {
+        n.checked_add(t.len())?.checked_add(v.len())
+    });
+    if bytes.is_none_or(|b| b > MAX_BATCH_BYTES) {
+        return Err(StageCode::Integrity);
+    }
+    let mut prev: Option<(u8, &[u8])> = None;
+    for &(family, tuple, value) in rows {
+        // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
+        if UNPARSED_FAMILIES.contains(&family) {
+            return Err(StageCode::SchemaUnsupported);
+        }
+        // SEAM-24 INV-BAK-07: only what §3.7.4 backs up is restored (CT-BAK-46's table)
+        let carried = match families::coverage(family) {
+            Coverage::Included | Coverage::MetadataOnly => true,
+            Coverage::Kinds(kinds) => tuple.first().is_some_and(|k| kinds.contains(k)),
+            Coverage::Held | Coverage::Excluded => false,
+        };
+        if !carried {
+            return Err(StageCode::SchemaUnsupported);
+        }
+        // the 0x31 key order is the (family, tuple) order: strictly ascending, so no row is staged twice
+        if prev.is_some_and(|p| p >= (family, tuple)) {
+            return Err(StageCode::Integrity);
+        }
+        prev = Some((family, tuple));
+        check_value(family, value, tenant, namespace)?;
+    }
+    Ok(())
+}
+
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut c = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    for p in parts {
+        c.update(p);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(c.finish().as_ref());
+    out
+}
+
+/// SHA-256 over [`BATCH_DIGEST_TAG`] ‖ `frames` (the batch's §3.10.3 kind 4 frames): its content only, no generation.
+#[must_use]
+pub fn batch_digest(frames: &[u8]) -> [u8; 32] {
+    sha256(&[BATCH_DIGEST_TAG, frames])
+}
+
+/// The stage chain after a batch of digest `digest`: SHA-256 over [`CHAIN_TAG`] ‖ `prev` ‖ `digest`.
+#[must_use]
+pub fn next_chain(prev: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    sha256(&[CHAIN_TAG, prev, digest])
+}
+
+/// What [`StageCursor::admit`] answers for one batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// The next batch: stage it and advance the cursor.
+    Apply,
+    /// The last batch staged again with the same content: answer it, write nothing.
+    Replay,
+    /// A gap, an older batch or the last index with other content: refused (`BAK_RESTORE_STATE_CONFLICT`).
+    Conflict,
+}
+
+/// A restore record's staging progress (RestoreRecord fields 25-28).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageCursor {
+    /// Batches staged.
+    pub batches: u32,
+    /// Rows staged.
+    pub rows: u64,
+    /// The stage chain ([`CHAIN_ZERO`] before the first batch).
+    pub chain: [u8; 32],
+    /// The last batch's digest (zero before the first batch).
+    pub last_digest: [u8; 32],
+}
+
+impl StageCursor {
+    /// The cursor of a restore that staged nothing.
+    pub const EMPTY: Self = Self {
+        batches: 0,
+        rows: 0,
+        chain: CHAIN_ZERO,
+        last_digest: [0; 32],
+    };
+
+    /// Whether batch `index` of digest `digest` is the next one, a replay of the last one, or refused.
+    #[must_use]
+    pub fn admit(&self, index: u32, digest: &[u8; 32]) -> Admit {
+        // SEAM-24 INV-BAK-12: (ruling Q4) one batch per index; the cursor, not the generation, says which is next
+        if index == self.batches {
+            Admit::Apply
+        } else if self.batches > 0 && index == self.batches - 1 && *digest == self.last_digest {
+            Admit::Replay
+        } else {
+            Admit::Conflict
+        }
+    }
+
+    /// The cursor after staging `rows` rows of a batch of digest `digest`; `None` on a counter overflow.
+    #[must_use]
+    pub fn advance(&self, rows: u32, digest: [u8; 32]) -> Option<Self> {
+        Some(Self {
+            batches: self.batches.checked_add(1)?,
+            rows: self.rows.checked_add(u64::from(rows))?,
+            chain: next_chain(&self.chain, &digest),
+            last_digest: digest,
+        })
+    }
+}
+
+/// What a staging writer claims at `Staging → Staged`: every batch, row and the chain it staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompleteReport {
+    /// Batches staged.
+    pub batches: u32,
+    /// Rows staged.
+    pub rows: u64,
+    /// The stage chain.
+    pub chain: [u8; 32],
+}
+
+impl CompleteReport {
+    /// Whether this report is exactly `c`'s progress, with at least one batch staged.
+    #[must_use]
+    pub fn matches(&self, c: &StageCursor) -> bool {
+        // SEAM-24 INV-BAK-12: a restore is Staged only with what its record counted, never a writer's claim alone
+        c.batches >= 1 && self.batches == c.batches && self.rows == c.rows && self.chain == c.chain
+    }
+}
+
+#[cfg(test)]
+#[path = "restore_stage_tests.rs"]
+mod tests;

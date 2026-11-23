@@ -325,6 +325,117 @@ fn the_section_3_12_checks_refuse_each_case_and_serve_the_paired_one() {
     assert_eq!(p.seq(&update_req(1, 1)), Err(err::ERR_MALFORMED_MESSAGE));
 }
 
+/// The channel glue for a `con.delegation.update` request (`console_channel`'s request arm): the §3.12 checks of `r`,
+/// received at `received` and checked at `now`, then, only if they pass, the journalled update.
+fn serve_update(
+    card: &DelegationCard,
+    a: &mut SessionAuth,
+    r: &ChannelRequest,
+    received: Instant,
+    now: Instant,
+) -> Result<(), ErrorCode> {
+    match a.authorize(r, received, now, (ModeCode::Production, 1))? {
+        ConsoleOp::DelegationUpdate(u) => {
+            let answer = update_delegation(
+                &card.store,
+                DelegationCard::binding_id(),
+                a.delegation_revision,
+                &u,
+            )?;
+            a.delegated(&answer);
+            Ok(())
+        }
+        other => panic!("not a delegation update: {other:?}"),
+    }
+}
+
+/// CT-CON-15 (SEAM-23 §3.12 checks 2-5, INV-CON-15, INV-CON-42; WP-D4-16 task 5), card half: a console request that
+/// would journal (`con.delegation.update`, which writes `0x8021` and `con.delegation.updated` when dispatched) is
+/// refused before dispatch, with nothing journalled, when it names
+/// - another card: `CON_TARGET_MISMATCH` (check 2);
+/// - a stale binding generation, credential generation or delegation revision: `CON_BINDING_STALE` (check 3);
+/// - a credential generation at or below the binding's revoked floor: `CON_CREDENTIAL_REVOKED` (check 3);
+/// - a request ID this session already admitted: `CON_REPLAY_REJECTED` (check 4);
+/// - a `ttl_ms` that ran out on the card's monotonic clock since receipt: `CON_REQUEST_EXPIRED` (check 5).
+///
+/// ALLOW: the correctly targeted request at the current generations, a fresh request ID and inside its TTL runs and
+/// journals its one batch (the `0x8021` update at revision 2 and its audit record); a request received long ago but
+/// checked inside its TTL also runs.
+#[test]
+fn ct_con_15_a_mistargeted_stale_replayed_or_expired_request_is_refused_before_dispatch() {
+    let card = DelegationCard::new("ct-con-15");
+    let mut a = card.auth();
+    let before = card.frames();
+    let now = Instant::now();
+
+    // DENY, check 2: another card
+    let mut other = update_req(1, 1);
+    other.target = node(LAST + 1);
+    // DENY, check 3: stale generations and revision
+    let mut stale_g = update_req(2, 1);
+    stale_g.binding_generation = NonZeroU64::new(2).unwrap();
+    let mut stale_cg = update_req(3, 1);
+    stale_cg.credential_generation = NonZeroU64::new(2).unwrap();
+    let stale_rev = update_req(4, 2);
+    for (tag, r, want) in [
+        ("target", &other, con::CON_TARGET_MISMATCH),
+        ("binding generation", &stale_g, con::CON_BINDING_STALE),
+        ("credential generation", &stale_cg, con::CON_BINDING_STALE),
+        ("revision", &stale_rev, con::CON_BINDING_STALE),
+    ] {
+        assert_eq!(serve_update(&card, &mut a, r, now, now), Err(want), "{tag}");
+        assert_eq!(card.frames(), before, "{tag}: nothing journalled");
+    }
+    // DENY, check 5: past the TTL on the card's clock (the request ID is remembered by check 4 first)
+    let late = update_req(5, 1);
+    let expired_at = now + Duration::from_millis(late.ttl_ms + 1);
+    assert_eq!(
+        serve_update(&card, &mut a, &late, now, expired_at),
+        Err(con::CON_REQUEST_EXPIRED)
+    );
+    assert_eq!(card.frames(), before, "expired: nothing journalled");
+
+    // DENY, check 3: the binding's revoked floor covers the session's credential generation
+    let mut t = card
+        .store
+        .current(DelegationCard::binding_id())
+        .expect("the channel target");
+    t.revoked_credential_floor = Some(1);
+    let mut revoked = SessionAuth::new(&t, false);
+    assert_eq!(
+        serve_update(&card, &mut revoked, &update_req(6, 1), now, now),
+        Err(con::CON_CREDENTIAL_REVOKED)
+    );
+    assert_eq!(card.frames(), before, "revoked: nothing journalled");
+
+    // ALLOW: the correctly targeted request, received earlier and still inside its TTL, runs and journals one batch
+    let good = update_req(7, 1);
+    let inside = now + Duration::from_millis(good.ttl_ms);
+    assert_eq!(serve_update(&card, &mut a, &good, now, inside), Ok(()));
+    assert_eq!(
+        card.frames(),
+        before + 2,
+        "the 0x8021 update and its audit record"
+    );
+    assert_eq!(card.latest().established.unwrap().delegation_revision, 2);
+    assert_eq!(a.delegation_revision, 2);
+
+    // DENY, check 4: the admitted request's ID replayed (at the new revision, so only the replay check refuses it)
+    let replay = update_req(7, 2);
+    assert_eq!(
+        serve_update(&card, &mut a, &replay, now, now),
+        Err(con::CON_REPLAY_REJECTED)
+    );
+    assert_eq!(card.frames(), before + 2, "replay: nothing journalled");
+    // ALLOW: the same request under a fresh ID runs
+    assert_eq!(
+        serve_update(&card, &mut a, &update_req(9, 2), now, now),
+        Ok(())
+    );
+    assert_eq!(card.frames(), before + 4);
+    assert_eq!(card.latest().established.unwrap().delegation_revision, 3);
+}
+
 #[test]
 fn only_current_plus_one_journals_with_its_audit_record_and_an_exact_replay_journals_nothing() {
     let card = DelegationCard::new("deleg-apply");
