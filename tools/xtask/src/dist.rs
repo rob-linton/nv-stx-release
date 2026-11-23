@@ -2567,6 +2567,68 @@ mod tests {
         }
     }
 
+    /// S4e-1 (the SEAM-04 owner's ruling of 21 November 2026, condition (b)): every product storage build carries the
+    /// 0x8001 stripe codec, whatever the write layout. The oracle is cargo's resolver over the real manifests (`cargo
+    /// tree`), not the feature closure the manifests declare. For x86_64 and aarch64, storage's `default` (bluefield) and
+    /// `generic` graphs resolve nv-stx-format and nv-stx-object-io with `ec-provisional`, and nv-stx-metadata with it
+    /// (R11 reads a `stripe` reference). PRESERVE (not vacuous): storage's zero-provider graph
+    /// (`--no-default-features`) resolves all three without it.
+    #[test]
+    fn s4e_every_product_storage_build_carries_the_0x8001_codec() {
+        const EC: &str = "ec-provisional";
+        let resolved = |target: &str, features: Option<&str>| {
+            let mut c = Command::new("cargo");
+            c.current_dir(crate::root()).args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                "-f",
+                "{p}|{f}",
+                "-p",
+                "nv-stx-storage",
+                "--target",
+                target,
+            ]);
+            if let Some(f) = features {
+                c.arg("--no-default-features");
+                if !f.is_empty() {
+                    c.args(["--features", f]);
+                }
+            }
+            parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+        };
+        let has_ec = |g: &[Node], pkg: &str| {
+            g.iter()
+                .find(|x| x.name == pkg)
+                .unwrap_or_else(|| panic!("harness: {pkg} is not in the graph"))
+                .features
+                .iter()
+                .any(|f| f == EC)
+        };
+        for target in [X86_64, AARCH64] {
+            for (set, features) in [("default", None), ("generic", Some("generic"))] {
+                let g = resolved(target, features);
+                for pkg in ["nv-stx-format", "nv-stx-object-io", "nv-stx-metadata"] {
+                    assert!(
+                        has_ec(&g, pkg),
+                        "{target} {set}: {pkg} resolves without {EC}"
+                    );
+                }
+            }
+            let zero = resolved(target, Some(""));
+            for pkg in ["nv-stx-format", "nv-stx-object-io", "nv-stx-metadata"] {
+                assert!(
+                    !has_ec(&zero, pkg),
+                    "{target} zero-provider: {pkg} has {EC}"
+                );
+            }
+        }
+    }
+
     /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): CP-019's bed seeds, the system principal's login rows among
     /// them (`bed_system_seed`), compile only under its `bed-config-source`, and no product or generic build dist makes
     /// reaches that feature. DENY, over the real manifests: for every first-party package, every build `build_matrix`
