@@ -185,6 +185,7 @@ fn s432_s5e_e3_at_three_servers_by_two_pools() {
         ProtectionPolicyId::Ec4p2Server1,
         &members_of(&receipts),
         &c.snapshot(),
+        Some(&c.snapshot()),
     )
     .expect("W6 passes");
     // the layout's coverage (field 16's source; S5e part 2 writes it, behind `coverage_writable`, inside S5's W1)
@@ -214,6 +215,7 @@ fn s432_s5e_e6_at_six_servers() {
         ProtectionPolicyId::Ec4p2Server2,
         &members_of(&receipts),
         &c.snapshot(),
+        Some(&c.snapshot()),
     )
     .expect("W6 passes");
     let cov = &run.selected.coverage;
@@ -290,8 +292,13 @@ fn s432_s5e_w6_refuses_three_pieces_on_one_server() {
         at(p2, 0),
         at(p2, 1),
     ];
-    let why = recheck_pieces(ProtectionPolicyId::Ec4p2Server1, &three_on_one, &snapshot)
-        .expect_err("3 pieces on one server");
+    let why = recheck_pieces(
+        ProtectionPolicyId::Ec4p2Server1,
+        &three_on_one,
+        &snapshot,
+        Some(&snapshot),
+    )
+    .expect_err("3 pieces on one server");
     assert!(!why.is_empty());
     let two_each = [
         at(c0, 0),
@@ -301,5 +308,61 @@ fn s432_s5e_w6_refuses_three_pieces_on_one_server() {
         at(p2, 0),
         at(p2, 1),
     ];
-    recheck_pieces(ProtectionPolicyId::Ec4p2Server1, &two_each, &snapshot).expect("2, 2, 2");
+    recheck_pieces(
+        ProtectionPolicyId::Ec4p2Server1,
+        &two_each,
+        &snapshot,
+        Some(&snapshot),
+    )
+    .expect("2, 2, 2");
+}
+
+/// S4.32 S5e part 2 (#4028 review M3, DESIGN §3.5 rule 2): the W6 re-check takes each member's placement epoch from the
+/// W1 snapshot the layout was SELECTED from and checks it against the view read AGAIN at W6, never one snapshot against
+/// itself.
+/// - DENY: a member's node whose placement epoch moved between the selection and the re-check is refused
+///   (`StaleNodeEpoch`, that member's index); no fresh view at all is refused.
+/// - ALLOW: the same stripe with nothing moved passes.
+#[test]
+fn s432_s5e2_w6_refuses_a_member_whose_epoch_moved_since_selection() {
+    use nv_stx_topology::protection::Infeasibility;
+
+    let c = cluster("w6-epoch", 2, 3);
+    let selected_at = c.snapshot();
+    let at = |n: &Node, j: usize| (node(n.node), n.pools[j].0);
+    let (c0, p1, p2) = (&c.coord, &c.peers[0], &c.peers[1]);
+    let stripe = [
+        at(c0, 0),
+        at(c0, 1),
+        at(p1, 0),
+        at(p1, 1),
+        at(p2, 0),
+        at(p2, 1),
+    ];
+    let policy = ProtectionPolicyId::Ec4p2Server1;
+    // ALLOW: the fresh W6 view, nothing moved
+    let fresh = c.snapshot();
+    recheck_pieces(policy, &stripe, &selected_at, Some(&fresh)).expect("unchanged: passes");
+    // DENY: the first peer's placement epoch moved after the selection (members 2 and 3 are on it)
+    let mut moved = c.snapshot();
+    let v = moved
+        .nodes
+        .iter_mut()
+        .find(|v| v.node == node(p1.node))
+        .unwrap();
+    v.placement_epoch = v.placement_epoch.next().unwrap();
+    let why = recheck_pieces(policy, &stripe, &selected_at, Some(&moved))
+        .expect_err("a member's epoch moved since the selection");
+    let stale: Vec<u8> = why
+        .iter()
+        .filter_map(|w| match w {
+            Infeasibility::StaleNodeEpoch { index } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stale, vec![2, 3], "the moved node's members: {why:?}");
+    // the pre-fix reading (epochs and check from ONE snapshot) could not see it: the moved view against itself passes
+    recheck_pieces(policy, &stripe, &moved, Some(&moved)).expect("one snapshot sees no move");
+    // DENY: no fresh view, nothing to re-check against
+    assert!(recheck_pieces(policy, &stripe, &selected_at, None).is_err());
 }

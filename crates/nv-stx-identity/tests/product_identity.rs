@@ -215,6 +215,8 @@ fn allow_the_provisioned_identity_loads() {
         assert_eq!(id.bundle().generation(), 3);
         assert_eq!(id.bundle().trust_domain(), td);
         assert_eq!(*id.node_id().as_bytes(), NODE);
+        // q192 G5: the verified role, which CP-019's Pool writer takes as its caller's
+        assert_eq!(id.role(), ServiceRole::Storage);
         assert_eq!(id.key_name(), KEY);
         assert_eq!(id.chain().len(), 1);
         assert!(!format!("{id:?}").contains("PRIVATE"));

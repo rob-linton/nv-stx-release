@@ -273,6 +273,30 @@ pub(crate) struct ConfiguredRow {
     pub(crate) node_id: [u8; 16],
     pub(crate) pool_id: [u8; 16],
     pub(crate) fs_uuid: [u8; 16],
+    /// (q192 G5) `POOL.desc`'s generation when a Pool `0x08` record names the pool (`open` refuses another); `None`
+    /// for a catalog-only row.
+    pub(crate) pool_generation: Option<u64>,
+    /// (q192 G5) Which registration source named the row.
+    pub(crate) source: RowSource,
+}
+
+/// (q192 G5) The registration source of a [`ConfiguredRow`]: the signed catalog's `pools[]`, the infrastructure Pool
+/// `0x08` record, or both in agreement (one row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, all(feature = "data-path", not(feature = "bed-config-source")))),
+    allow(
+        dead_code,
+        reason = "only a product data-path build reads the Pool 0x08 records"
+    )
+)]
+pub(crate) enum RowSource {
+    /// A catalog row (or the bed file's) alone.
+    Catalog,
+    /// A Pool `0x08` record alone.
+    Record,
+    /// A catalog row and a record that agree on every field.
+    Both,
 }
 
 impl ConfiguredRow {
@@ -284,7 +308,45 @@ impl ConfiguredRow {
             pool_id: self.pool_id,
             fs_uuid: self.fs_uuid,
             attachment,
+            pool_generation: self.pool_generation,
         }
+    }
+
+    /// (q192 G5) A Pool `0x08` record's row (CP-019's registration source), under the catalog's `cluster`.
+    #[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
+    pub(crate) fn from_record(
+        cluster: [u8; 16],
+        r: &nv_stx_metadata::records::pool::PoolRow,
+    ) -> Self {
+        Self {
+            mount: r.mount.clone(),
+            declared: r.attachment,
+            cluster_id: cluster,
+            node_id: *r.node.as_bytes(),
+            pool_id: *r.pool.as_bytes(),
+            fs_uuid: r.fs_uuid,
+            pool_generation: Some(r.pool_generation),
+            source: RowSource::Record,
+        }
+    }
+
+    /// (q192 G5) The names of the registration fields on which a catalog row and a record of one pool differ; never
+    /// the values.
+    #[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
+    pub(crate) fn differing_fields(&self, other: &Self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (same, name) in [
+            (self.cluster_id == other.cluster_id, "cluster_id"),
+            (self.node_id == other.node_id, "node_id"),
+            (self.mount == other.mount, "mount"),
+            (self.fs_uuid == other.fs_uuid, "fs_uuid"),
+            (self.declared == other.declared, "attachment"),
+        ] {
+            if !same {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// A bed file's or a signed catalog's pool row (SEAM-03 0.28 §3.16 item (e); `BedPoolRow` is `CatalogPoolRow`).
@@ -300,8 +362,52 @@ impl ConfiguredRow {
             node_id: *r.node.as_bytes(),
             pool_id: *r.pool.as_bytes(),
             fs_uuid: r.fs_uuid,
+            pool_generation: None,
+            source: RowSource::Catalog,
         }
     }
+}
+
+/// A pool ID as lowercase hex (refusal lines carry it; it is an identifier, never a secret).
+fn pool_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// (q192 G5) The registration rows of both sources: every catalog row, and every Pool `0x08` record beside them. A
+/// record that names a catalog row's pool and agrees with it on every field makes that one row [`RowSource::Both`],
+/// carrying the record's `POOL.desc` generation. A record that names it and disagrees on any field is kept as a second
+/// row of that pool, so [`row_for`] refuses the pool (`registration-sources-disagree`, fail closed); the disagreement is
+/// logged once here, at `warn`, with the pool ID and the field NAMES only. A record of a pool no catalog row names is
+/// registered by the record alone.
+#[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
+pub(crate) fn merge_registrations(
+    catalog: Vec<ConfiguredRow>,
+    records: Vec<ConfiguredRow>,
+) -> Vec<ConfiguredRow> {
+    let mut out = catalog;
+    for rec in records {
+        let same_pool = out
+            .iter_mut()
+            .find(|c| c.source == RowSource::Catalog && c.pool_id == rec.pool_id);
+        match same_pool {
+            Some(c) => {
+                let fields = c.differing_fields(&rec);
+                if fields.is_empty() {
+                    c.source = RowSource::Both;
+                    c.pool_generation = rec.pool_generation;
+                } else {
+                    tracing::warn!(
+                        pool = %pool_hex(&rec.pool_id),
+                        fields = %fields.join(","),
+                        "storage: a pool's catalog row and its Pool 0x08 record disagree; the pool is refused (fail closed)"
+                    );
+                    out.push(rec);
+                }
+            }
+            None => out.push(rec),
+        }
+    }
+    out
 }
 
 /// A mount as log text: `Path`'s `Debug`, so a control character is escaped, never written raw (§8a, §8b LOW 3).
@@ -327,10 +433,7 @@ pub(crate) fn refusal_fields(
     let none = || "none".to_owned();
     let (pool, declared) = row.map_or_else(
         || (none(), none()),
-        |r| {
-            let hex = r.pool_id.iter().map(|b| format!("{b:02x}")).collect();
-            (hex, format!("{:?}", r.declared))
-        },
+        |r| (pool_hex(&r.pool_id), format!("{:?}", r.declared)),
     );
     (
         pool,
@@ -351,13 +454,21 @@ fn row_for<'a>(
     let mut it = rows
         .iter()
         .filter(|r| r.mount == mount && r.node_id == own_node);
+    // q192 G5: two rows of one mount or one pool from different sources are a catalog row and a Pool 0x08 record that
+    // disagree (`merge_registrations` keeps both): the pool is refused under its own kind, fail closed
+    const DISAGREE: &str = "registration-sources-disagree";
     let row = match (it.next(), it.next()) {
         (None, _) if rows.iter().any(|r| r.mount == mount) => return Err("foreign-node"),
         (None, _) => return Err("no-registration-row"),
+        (Some(a), Some(b)) if a.source != b.source => return Err(DISAGREE),
         (Some(_), Some(_)) => return Err("duplicate-mount"),
         (Some(r), None) => r,
     };
-    if rows.iter().filter(|r| r.pool_id == row.pool_id).count() > 1 {
+    let mut same_pool = rows.iter().filter(|r| r.pool_id == row.pool_id);
+    if same_pool.clone().count() > 1 {
+        if same_pool.any(|r| r.source != row.source) {
+            return Err(DISAGREE);
+        }
         return Err("duplicate-pool");
     }
     Ok(row)
@@ -450,7 +561,9 @@ pub(crate) struct CatalogPoolRows {
         allow(dead_code, reason = "a bed build has no product opening")
     )]
     cluster: [u8; 16],
-    rows: Option<Vec<ConfiguredRow>>,
+    /// The rows, or the rule that refuses every mount: no catalog (`DEP_CONFIG_INVALID`), or (q192 G5) the Pool `0x08`
+    /// records could not be read (their error code).
+    rows: Result<Vec<ConfiguredRow>, &'static str>,
 }
 
 #[cfg(any(test, not(feature = "bed-config-source")))]
@@ -458,8 +571,29 @@ impl CatalogPoolRows {
     /// No catalog: the cluster is unknown (IDs are never zero, so discovery owns no descriptor) and every mount refuses.
     pub(crate) const NONE: Self = Self {
         cluster: [0; 16],
-        rows: None,
+        rows: Err("DEP_CONFIG_INVALID"),
     };
+
+    /// (q192 G5) The catalog's rows with the infrastructure Pool `0x08` records read once at start beside them
+    /// ([`merge_registrations`]: a pool is registered when a catalog row or a record names it, and refused when both do
+    /// and disagree). Records that could not be read (`Err(code)`) refuse every mount with that code: a record might
+    /// disagree with a catalog row, so the catalog alone is never used in their place (fail closed). Without a catalog
+    /// every mount stays refused (the cluster is unknown), records or not.
+    #[cfg(any(test, feature = "data-path"))]
+    pub(crate) fn with_records(
+        self,
+        records: Result<Vec<nv_stx_metadata::records::pool::PoolRow>, &'static str>,
+    ) -> Self {
+        let cluster = self.cluster;
+        let rows = self.rows.and_then(|catalog| {
+            let records = records?
+                .iter()
+                .map(|r| ConfiguredRow::from_record(cluster, r))
+                .collect();
+            Ok(merge_registrations(catalog, records))
+        });
+        Self { cluster, rows }
+    }
 
     /// The stand-ins' catalog rows under the catalog's cluster; [`Self::NONE`] without a catalog.
     #[cfg(feature = "provider-cp-019")]
@@ -471,12 +605,11 @@ impl CatalogPoolRows {
         let cluster = *c.cluster().as_bytes();
         Self {
             cluster,
-            rows: Some(
-                c.pools()
-                    .iter()
-                    .map(|r| ConfiguredRow::from_row(cluster, r))
-                    .collect(),
-            ),
+            rows: Ok(c
+                .pools()
+                .iter()
+                .map(|r| ConfiguredRow::from_row(cluster, r))
+                .collect()),
         }
     }
 }
@@ -484,8 +617,51 @@ impl CatalogPoolRows {
 #[cfg(any(test, not(feature = "bed-config-source")))]
 impl PoolRowSource for CatalogPoolRows {
     fn rows(&self) -> Result<Vec<ConfiguredRow>, &'static str> {
-        self.rows.clone().ok_or("DEP_CONFIG_INVALID")
+        self.rows.clone()
     }
+}
+
+/// (q192 G5) The bound on the start's one read of the Pool `0x08` records: a store that does not answer within it
+/// refuses every configured mount (`MD_DEADLINE`), never a catalog-only registration.
+#[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
+pub(crate) const POOL_RECORDS_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// (q192 G5) Storage start's one read of the infrastructure Pool `0x08` records, through CP-019's registration source
+/// (`infra_registry`: one snapshot, bounded, every record checked). Storage has no live reload: a record written later
+/// is seen at the next start (the adopt route relaunches storage). Every node's records are answered; [`row_for`] keeps
+/// this node's. A failure is logged and answered as its error code, which refuses every mount.
+///
+/// # Errors
+/// The error code of the read's refusal (`MD_DEADLINE` after [`POOL_RECORDS_READ_TIMEOUT`]).
+#[cfg(any(test, all(feature = "data-path", not(feature = "bed-config-source"))))]
+pub(crate) async fn read_pool_records<
+    S: nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
+>(
+    store: &S,
+) -> Result<Vec<nv_stx_metadata::records::pool::PoolRow>, &'static str> {
+    use nv_stx_cp_019_tikv_metadata::infra_registry::{FamilyRead, read_infra_records};
+    use nv_stx_cp_019_tikv_metadata::pool_record::PoolFamily;
+    let read = async {
+        read_infra_records(store, &[FamilyRead::of::<PoolFamily>()])
+            .await?
+            .rows::<PoolFamily>()
+    };
+    let code = match tokio::time::timeout(POOL_RECORDS_READ_TIMEOUT, read).await {
+        Ok(Ok(rows)) => {
+            tracing::info!(
+                records = rows.len(),
+                "storage: the Pool 0x08 records were read once at start (q192 G5)"
+            );
+            return Ok(rows);
+        }
+        Ok(Err(e)) => e.code().name().unwrap_or("MD_AUTHORITY_UNAVAILABLE"),
+        Err(_) => "MD_DEADLINE",
+    };
+    tracing::warn!(
+        err.code = code,
+        "storage: the Pool 0x08 records could not be read at start; every configured pool is refused (fail closed)"
+    );
+    Err(code)
 }
 
 /// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback): the record of a bed plain-directory pool. Nothing is read from

@@ -59,6 +59,8 @@ fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> 
             expected_generation: 0,
             object_lock_enabled: false,
             grant_delete: false,
+            grant_source_bucket: vec![],
+            grant_grantee: vec![],
         })),
     });
     wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
@@ -407,6 +409,8 @@ fn lock_configuration_targets_name_their_bucket_and_operation() {
             grant_id: vec![],
             object_lock_enabled: false,
             grant_delete: false,
+            grant_source_bucket: vec![],
+            grant_grantee: vec![],
         };
         let Ok(BucketAdminTarget::Delete { bucket }) = crate::exec::bucket::target_of(&t) else {
             panic!("a bucket target");

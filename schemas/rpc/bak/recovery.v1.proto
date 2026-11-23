@@ -486,3 +486,90 @@ message RepositoryDescriptor {
   bytes writer_spki_sha256 = 6;         // SHA-256 of the writer's (storage svc leaf's) DER SubjectPublicKeyInfo
   uint32 format_major = 7;              // the NXBK format_major, 1
 }
+
+// S4.18 T4-3d restore staging (SEAM-24 §3.6 RestoreHost, §3.14.2; DISPATCH 0x0203 StageRestore, host methods
+// 0x021F BeginStage, 0x0220 StageMetadata, 0x0221 CompleteStage). The kernel reads every snapshot part itself, checks it
+// against the sealed manifest it verified, slices it into batches (at most 255 rows and 192 KiB of row bytes, a frame
+// never split) and stages them; CP-005 names a restore, a part and a batch index, never a key's bytes.
+
+// StageRestore (kernel -> CP-005 DISPATCH): stage the restore the kernel started at `stage_generation`.
+message StageRestoreRequest {
+  bytes restore_id = 1;
+  uint64 stage_generation = 2;
+}
+
+// StageRestore reply: what CP-005 tallied; the kernel trusts only its own record.
+message StageRestoreReport {
+  bytes restore_id = 1;
+  uint64 stage_generation = 2;
+  StageProgress progress = 3;
+}
+
+// A restore's staging progress (the RestoreRecord cursor, fields 25-28).
+message StageProgress {
+  uint32 batches = 1;
+  uint64 rows = 2;
+  bytes chain = 3;                    // 32 bytes; all zero before the first batch
+  bytes last_digest = 4;              // 32 bytes; all zero before the first batch
+}
+
+// One snapshot part the verified manifest lists.
+message StagePart {
+  uint32 index = 1;                   // 0.. in manifest order
+  string key = 2;                     // under the repository root: snap/<seq:016x>-<ck:032x>/<index:08x>.sp
+  uint64 size = 3;
+  bytes sha256 = 4;
+}
+
+// BeginStage request.
+message BeginStageRequest {
+  bytes restore_id = 1;
+  uint64 stage_generation = 2;
+}
+
+// BeginStage reply: the sealed kind-4 restore handle (177 bytes) and what it stages.
+message StageTicket {
+  bytes handle = 1;
+  bytes restore_id = 2;
+  uint64 stage_generation = 3;
+  bytes tenant = 4;
+  bytes namespace = 5;
+  uint64 seq = 6;
+  bytes checkpoint_id = 7;
+  bytes plan_digest = 8;
+  uint64 expires_at_ms = 9;           // the handle's expiry; never renewed (a new BeginStage gives a new handle)
+  StageProgress cursor = 10;
+  repeated StagePart parts = 11;
+  uint32 resume_part = 12;            // the part holding batch `cursor.batches` (parts.len() when every batch is staged)
+}
+
+// StageMetadata request: stage batch `batch_index` (the restore's cursor index), which part `part` holds.
+message StageMetadataRequest {
+  bytes restore_id = 1;
+  bytes handle = 2;
+  uint32 batch_index = 3;
+  uint32 part = 4;
+}
+
+// StageMetadata reply.
+message StageAck {
+  uint32 batch_index = 1;
+  uint32 rows = 2;
+  bool replayed = 3;                  // the last batch again with the same content: nothing written
+  uint32 next_part = 4;
+  uint32 next_batch_index = 5;
+  bool done = 6;                      // the batch was the last of the last part: CompleteStage next
+}
+
+// CompleteStage request: the writer's claim, which must equal the record's cursor.
+message CompleteStageRequest {
+  bytes restore_id = 1;
+  bytes handle = 2;
+  StageProgress report = 3;
+}
+
+// CompleteStage reply.
+message StageCompleted {
+  uint32 state = 1;                   // the RestoreRecord state code (Staged)
+  uint64 stage_generation = 2;
+}

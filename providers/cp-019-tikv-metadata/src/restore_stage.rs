@@ -173,6 +173,8 @@ pub struct StagingFailedFacts {
     pub code: String,
     /// Whether `0x31` rows are left to discard (the head is then kept).
     pub discard_pending: bool,
+    /// (S4.18 T4-3d) The batches the restore had staged when it failed (the record's cursor).
+    pub batches_staged: u64,
 }
 
 /// The caller's `bak.restore.staged` row (partition 0).
@@ -514,6 +516,7 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
         stage_generation: fence.generation,
         code: code.to_owned(),
         discard_pending: record.discard_pending,
+        batches_staged: u64::from(record.staged_batches),
     })?;
     let at = emit_one(txn, draft).await?;
     written(fence.restore, &record, Some(at), false)
@@ -631,7 +634,82 @@ async fn pending_of<T: GuardedTxn>(
     Ok(held.record.discard_pending.then_some(open))
 }
 
+/// (S4.18 T4-3d) The scope's restore record now, read in one read-only transaction under its `RestoreStage` scope:
+/// what the storage kernel checks a presented stage fence against before any staging call (`None`: no such record).
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `MD_DEADLINE`; the store's class.
+pub async fn staging_record<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+) -> Result<Option<RestoreRecord>, MdError> {
+    let (_, _, rd) = stage_scope(scope, None)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let answer = txn
+        .get::<RestoreRecord>(&RestoreRecordKey { restore: rd })
+        .await
+        .map(|r| r.map(|r| r.record));
+    let _ = txn.rollback().await;
+    answer
+}
+
 impl crate::authority::TikvAuthority {
+    /// (S4.18 T4-3d) The scope's restore record ([`staging_record`]).
+    ///
+    /// # Errors
+    /// As [`staging_record`].
+    pub async fn restore_staging_record(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<Option<RestoreRecord>, MdError> {
+        staging_record(self, scope).await
+    }
+
+    /// (S4.18 T4-3d) Stages one batch ([`stage_batch`]).
+    ///
+    /// # Errors
+    /// As [`stage_batch`].
+    pub async fn restore_stage_batch(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        index: u32,
+        frames: &[u8],
+    ) -> Result<StageWritten, MdError> {
+        stage_batch(self, scope, fence, index, frames).await
+    }
+
+    /// (S4.18 T4-3d) Completes the staging ([`complete_stage`]).
+    ///
+    /// # Errors
+    /// As [`complete_stage`].
+    pub async fn restore_complete_stage<F: StagedAudit>(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        report: &CompleteReport,
+        audit: F,
+    ) -> Result<StageWritten, MdError> {
+        complete_stage(self, scope, fence, report, audit).await
+    }
+
+    /// (S4.18 T4-3d) Fails the staging ([`fail_staging`]).
+    ///
+    /// # Errors
+    /// As [`fail_staging`].
+    pub async fn restore_fail_staging<F: StagingFailedAudit>(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        code: &str,
+        audit: F,
+    ) -> Result<StageWritten, MdError> {
+        fail_staging(self, scope, fence, code, audit).await
+    }
+
     /// One bounded discard step of the scope's restore ([`discard_step`]).
     ///
     /// # Errors

@@ -24,6 +24,9 @@ committed version's bytes). No other host method is called.
 `derive_on_commit`, in this order; any `Err` is an author error the host retries and then dead-letters, and it never
 changes the acknowledged PUT:
 
+0. The input selector: an event whose key is under `.nvstx-derived/` returns success at once, with no read and no
+   output (see below).
+
 1. The event must be delivered as a job (`ev.job()`), else `not delivered as a job: no derived output can be
    written`.
 2. The job must name a destination grant (`ev.output_grant()`), else `the job names no destination grant`.
@@ -36,9 +39,22 @@ changes the acknowledged PUT:
    data (`refused`).
 
 The output key is `.nvstx-derived/cp-008/<source key>/v<seq>.summary.json` (`output_key`): one key per version, so an
-overwrite never replaces an older version's summary and two versions delivered out of order never collide. Keys under
-the generated prefix `.nvstx-derived/` are never dispatched to the committed feed again, so CP-008 never triggers on
-its own outputs.
+overwrite never replaces an older version's summary and two versions delivered out of order never collide.
+
+CP-008 never triggers on its own outputs, for two separate reasons:
+
+- **The kernel's derived-origin marker.** A derived publication's committed event carries the kernel's derived-origin
+  marker (`Committed::is_derived`, `crates/nv-stx-object-io/src/pipeline/committed_event.rs`), which a client cannot
+  forge, and the host never dispatches such an event (SEAM-16 INV-EXT-35). This is what keeps outputs from being
+  delivered. The `.nvstx-derived/` prefix is not a security boundary: a client's own object under it is an ordinary
+  client object, and the host delivers its event.
+- **CP-008's input selector excludes the output prefix** (WP-D2-09 design). `derive_on_commit` (and so
+  `derive_on_request`) first checks the event's key (`selected`): a key under `.nvstx-derived/`, a client's object
+  included, is skipped with success, before step 1 below. Nothing is read and no output is opened, so a client object
+  there never yields a nested `.nvstx-derived/cp-008/.nvstx-derived/…` summary. A reprocessing request (`job.requested`)
+  naming such a key is skipped the same way. Tests:
+  `unit_a_key_under_the_generated_prefix_is_skipped_with_no_read_and_no_output` (deny) and
+  `unit_an_ordinary_key_is_selected` (allow).
 
 The idempotency key passed to `begin_output` is the SHA-256 of the format name, a zero byte, the output key, a zero
 byte and the summary bytes. A redelivery of the same version with the same bytes therefore asks for the same output

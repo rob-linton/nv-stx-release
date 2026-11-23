@@ -320,6 +320,73 @@ fn sign_manifest_reaches_storage_only_from_the_holding_cp005_session() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Host methods that record the admission each provider request arrives with (and refuse a request without one).
+#[derive(Default)]
+struct Admissions(Mutex<Vec<(u16, SessionAdmission)>>);
+
+impl RecoveryMethods for Admissions {
+    fn handle(&self, _method: u16, _body: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+        Err(err::ERR_UNSUPPORTED)
+    }
+
+    fn handle_admitted(
+        &self,
+        admission: &SessionAdmission,
+        method: u16,
+        _body: &[u8],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        self.0.lock().unwrap().push((method, *admission));
+        Ok(Vec::new())
+    }
+}
+
+/// S4.18 T4-3d (the SEAM-13 owner's ruling 2, SEAM-16 INV-EXT-80): every provider request of the open session reaches
+/// storage's host methods with the session's admission: the release digest its `HELLO` proved, the account its
+/// credentials proved (this process's, CP-005 runs in a thread here), the peer's pid, and one epoch for the session.
+#[test]
+fn t43d_provider_requests_carry_the_sessions_admission() {
+    use nv_stx_backup::recovery_family::{BEGIN_STAGE, STAGE_METADATA};
+    let d = tmp("adm");
+    let uid = own_uid(&d);
+    let sock = d.join("nvpv.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let requester = Requester::new();
+    let pr = requester.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut session = Cp005Like {
+            requester: pr.clone(),
+            nested: Arc::default(),
+        };
+        nvpv::serve_session(&mut s, &cp005(uid).hello(), Some(uid), &mut session, &pr)
+    });
+    let seen = Arc::new(Admissions::default());
+    let host = RecoveryHost::start_with(
+        Some(&config(&sock, uid)),
+        HostSession::dial,
+        Arc::clone(&seen) as Arc<dyn RecoveryMethods>,
+    )
+    .expect("a thread");
+    assert_eq!(settled(&host), SessionState::Open);
+    for m in [BEGIN_STAGE, STAGE_METADATA] {
+        assert_eq!(request(&requester, m).status, "", "{m:#06x}");
+    }
+    let seen = seen.0.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
+        vec![BEGIN_STAGE, STAGE_METADATA]
+    );
+    for (_, a) in &seen {
+        assert_eq!(a.release_digest(), DIGEST);
+        assert_eq!(a.uid(), uid);
+        assert_eq!(a.pid(), std::process::id());
+        assert_eq!(a.epoch(), seen[0].1.epoch());
+    }
+    drop(host);
+    assert!(provider.join().unwrap().is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn deny_a_provider_of_another_account_gets_no_session_and_no_dispatch() {
     let d = tmp("peer");

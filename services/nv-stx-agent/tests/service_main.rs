@@ -522,10 +522,15 @@ mod bed {
         assert!(ok, "harness: kill {sig} failed (NO DATA)");
     }
 
-    /// The summed voluntary + nonvoluntary context switches of the child's threads except the watchdog pinger
+    /// The summed (voluntary, nonvoluntary) context switches of the child's threads except the watchdog pinger
     /// (thread name `nv-stx-watchdog`); `None` if the child is gone or `/proc` cannot be read (NO DATA).
-    pub(super) fn ctxt_switches(pid: u32) -> Option<u64> {
-        let mut total = 0u64;
+    ///
+    /// Only the voluntary count is the agent's own wakeups: a thread that parks and is woken. The nonvoluntary
+    /// count is preemption by other runnable work on the host, so it grows with the builder's load, not with
+    /// anything the agent does. The idle bound reads the voluntary count only; the nonvoluntary count is printed as a
+    /// diagnostic.
+    pub(super) fn ctxt_switches(pid: u32) -> Option<(u64, u64)> {
+        let (mut voluntary, mut nonvoluntary) = (0u64, 0u64);
         for t in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
             let t = t.ok()?.path();
             let comm = std::fs::read_to_string(t.join("comm")).ok()?;
@@ -534,15 +539,14 @@ mod bed {
             }
             let status = std::fs::read_to_string(t.join("status")).ok()?;
             for line in status.lines() {
-                if let Some(v) = line
-                    .strip_prefix("voluntary_ctxt_switches:")
-                    .or_else(|| line.strip_prefix("nonvoluntary_ctxt_switches:"))
-                {
-                    total += v.trim().parse::<u64>().ok()?;
+                if let Some(v) = line.strip_prefix("voluntary_ctxt_switches:") {
+                    voluntary += v.trim().parse::<u64>().ok()?;
+                } else if let Some(v) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                    nonvoluntary += v.trim().parse::<u64>().ok()?;
                 }
             }
         }
-        Some(total)
+        Some((voluntary, nonvoluntary))
     }
 
     /// Whether `pid` has a handler installed for SIGTERM (`SigCgt` bit 14).
@@ -1020,8 +1024,8 @@ fn a_stop_during_startup_is_honoured_before_ready() {
 }
 
 /// Idle (SEAM-19 §3.23, off-card proxy; the [ARCH] idle numbers stay the card's CT): after READY, with a 1 s ping,
-/// only `WATCHDOG=1` datagrams arrive, and the child's threads other than the pinger stay within a context-switch
-/// bound proportional to the pings (each ping is one liveness round trip through the runtime). A periodic task of its
+/// only `WATCHDOG=1` datagrams arrive, and the child's threads other than the pinger stay within a voluntary
+/// context-switch bound proportional to the pings (each ping is one liveness round trip through the runtime). A periodic task of its
 /// own (the mutant: a 50 ms tick) breaks the bound. A child gone mid-window, or a `/proc` read failure, is NO DATA.
 #[cfg(feature = "bed-probe-root")]
 #[test]
@@ -1054,21 +1058,26 @@ fn an_idle_agent_wakes_only_for_the_watchdog() {
         child.try_wait().unwrap().is_none(),
         "harness: the agent exited mid-window (NO DATA)"
     );
-    let used = end
-        .checked_sub(start)
-        .expect("harness: a thread exited mid-window, the counts are not comparable (NO DATA)");
+    let (used, preempted) = match (end.0.checked_sub(start.0), end.1.checked_sub(start.1)) {
+        (Some(v), Some(n)) => (v, n),
+        _ => panic!("harness: a thread exited mid-window, the counts are not comparable (NO DATA)"),
+    };
     // clean runs on the x86 builder measured 6 switches for 3 pings (2 per ping: the worker woken for the liveness
     // task, and its return to park); k = 4 per ping plus a slack of 10 leaves headroom, while a 50 ms tick adds ~60
-    // (recorded in the verification manifest)
+    // (recorded in the verification manifest). The bound is on VOLUNTARY switches only: preemptions (nonvoluntary)
+    // follow the host's load, not the agent, and evicted merge-queue units when they were summed in (21-23 Nov).
     let bound = pings * 4 + 10;
-    eprintln!("idle window: {pings} pings, {used} non-watchdog context switches (bound {bound})");
+    eprintln!(
+        "idle window: {pings} pings, {used} voluntary non-watchdog context switches (bound {bound}), \
+         {preempted} nonvoluntary (diagnostic, not bounded)"
+    );
     assert!(
         (2..=4).contains(&pings),
         "harness: {pings} pings in 3 s at a 1 s interval (NO DATA)"
     );
     assert!(
         used <= bound,
-        "{used} context switches > {bound} for {pings} pings"
+        "{used} voluntary context switches > {bound} for {pings} pings ({preempted} nonvoluntary)"
     );
     bed::kill(&child, "-TERM");
     let st = wait_exit(&mut child, Duration::from_secs(5));

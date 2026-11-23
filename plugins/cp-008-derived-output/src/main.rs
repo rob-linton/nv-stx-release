@@ -4,8 +4,14 @@
 //! Its `#[hook("object.committed")]` runs after the PUT was acknowledged, so its answer never changes that PUT (SEAM-16
 //! INV-EXT-24). Run as a job, it opens the one output the host allows per job under [`CommittedEvent::output_grant`],
 //! writes the summary, closes it with the bytes' SHA-256, and acknowledges; the host then publishes it through its
-//! `PublicationSink`, rechecking the grant, authority, locks, retention, quota and the job fence (INV-EXT-26/33). The
-//! output key is under `.nvstx-derived/`, so the committed feed never dispatches the output itself (no self-trigger).
+//! `PublicationSink`, rechecking the grant, authority, locks, retention, quota and the job fence (INV-EXT-26/33).
+//!
+//! No self-trigger, in two halves. The kernel's derived-origin marker on the committed event (written only by a derived
+//! publication, never forgeable by a client) keeps the host from dispatching any derived output, this one included
+//! (INV-EXT-35); the `.nvstx-derived/` prefix is not that boundary, and a client's own object under it is an ordinary
+//! committed object the host delivers. In addition, this plugin's input selector excludes its output prefix (WP-D2-09
+//! design): an event or reprocessing request whose key is under [`GENERATED_PREFIX`], a client's object included, is
+//! skipped with success, before any read and with no output ([`selected`]), so CP-008 never summarises a summary.
 //!
 //! The summary is RFC 8785 canonical JSON. It summarises what the event carries: bucket, key, length, content type,
 //! the CP-007 `schema-version` user metadata when present, and the committed version's kind and ordinal
@@ -45,7 +51,8 @@ const MAX_KEY_LEN: usize = 128;
 const MAX_DEPTH: usize = 64;
 
 /// (S3.9 slice 5a) An authorised explicit reprocessing request for one pinned version (`job.requested`): the same
-/// summary of that version, written as the job's derived output under its grant (a new version of the same key).
+/// summary of that version, written as the job's derived output under its grant (a new version of the same key). A
+/// request naming a key under [`GENERATED_PREFIX`] is skipped the same way as a committed event ([`selected`]).
 #[hook("job.requested")]
 fn derive_on_request(ev: &CommittedEvent) -> Result<(), Reason> {
     derive_on_commit(ev)
@@ -57,6 +64,10 @@ fn derive_on_request(ev: &CommittedEvent) -> Result<(), Reason> {
 /// once the attempts are spent. Neither ever changes the acknowledged PUT.
 #[hook("object.committed")]
 fn derive_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
+    // the input selector first: a key under the output prefix reads nothing and writes nothing
+    if !selected(ev.key()) {
+        return Ok(());
+    }
     let Some(job) = ev.job() else {
         return Err(Reason::new(
             "not delivered as a job: no derived output can be written",
@@ -97,6 +108,14 @@ nv_stx_plugin_sdk::plugin!(
     derive_on_commit,
     derive_on_request
 );
+
+/// The input selector (WP-D2-09 design: "The input selector excludes the output prefix"): `false` for a key under
+/// [`GENERATED_PREFIX`], whoever wrote it, so its event is skipped with success, no read and no output (never a nested
+/// `.nvstx-derived/cp-008/.nvstx-derived/…` summary). The prefix is not a security boundary: the host's derived-origin
+/// marker, not this check, keeps derived outputs from being dispatched.
+fn selected(key: &str) -> bool {
+    !key.starts_with(GENERATED_PREFIX)
+}
 
 /// A host refusal as the hook's reason: its registered code only, never object data.
 fn refused(e: HostError) -> Reason {
@@ -603,6 +622,46 @@ mod author_unit_tests {
             b".nvstx-derived/cp-008/data/x.csv/v3.summary.json".to_vec()
         );
         assert_ne!(output_key("data/x.csv", 3), output_key("data/x.csv", 4));
+    }
+
+    /// The input selector, DENY: an event (or reprocessing request) for a key under the generated prefix, a client's
+    /// object or a CP-008 summary, is skipped with success before anything else. The event is built with `::new`, so it
+    /// has no source handle and no job: any read would be the "no source handle" error and any output the "not
+    /// delivered as a job" error, so `Ok(())` shows that nothing was read and nothing written.
+    #[test]
+    fn unit_a_key_under_the_generated_prefix_is_skipped_with_no_read_and_no_output() {
+        for key in [
+            ".nvstx-derived/x",
+            ".nvstx-derived/cp-008/a/v1.summary.json",
+            ".nvstx-derived/",
+        ] {
+            assert!(!selected(key), "{key}");
+            let e = ev(key, 94, &[], "application/json").with_version(1, VersionKind::Versioned);
+            assert_eq!(derive_on_commit(&e), Ok(()), "object.committed {key}");
+            assert_eq!(derive_on_request(&e), Ok(()), "job.requested {key}");
+        }
+    }
+
+    /// The input selector, ALLOW: an ordinary key, including one that only resembles the prefix, is selected and goes
+    /// on to the job checks (here the "not delivered as a job" author error, as with no selector); the golden summary
+    /// test above pins what such a key's job writes.
+    #[test]
+    fn unit_an_ordinary_key_is_selected() {
+        for key in [
+            "data/2026/report.json",
+            ".nvstx-derived",
+            "nvstx-derived/x",
+            "a/.nvstx-derived/x",
+            ".NVSTX-DERIVED/x",
+        ] {
+            assert!(selected(key), "{key}");
+            let e = ev(key, 1, &[], "text/plain").with_version(1, VersionKind::Versioned);
+            let not_a_job = Err(Reason::new(
+                "not delivered as a job: no derived output can be written",
+            ));
+            assert_eq!(derive_on_commit(&e), not_a_job, "object.committed {key}");
+            assert_eq!(derive_on_request(&e), not_a_job, "job.requested {key}");
+        }
     }
 
     /// DENY half: an event that is not a job writes nothing and is an author error (retried, then dead-lettered),
