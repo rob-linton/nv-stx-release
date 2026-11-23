@@ -1742,6 +1742,9 @@ impl<S: ExecSource> ExecHost<S> {
             lineage,
             time,
             authz,
+            // S4.25 task 2: a job's version delete frees the removed bytes as a DELETE of this host does
+            metered: super::route_put::metered(self.metering),
+            retention_time: super::derived::product_retention_time,
             #[cfg(test)]
             between: None,
         })

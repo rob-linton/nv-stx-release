@@ -106,6 +106,43 @@ pub struct DeleteRequest<'a> {
     pub metered: bool,
 }
 
+/// (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`, INV-EXT-26/33) The job a proposed version delete runs
+/// under, as [`super::publication::PublishJob`] is a derived publication's: its row and its DestinationGrant row are
+/// locked in the delete's own transaction, so a cancelled or taken-over job, or a revoked grant, deletes nothing.
+pub trait DeleteJob: Send + Sync + core::fmt::Debug {
+    /// The job's row key.
+    fn key(&self) -> nv_stx_metadata::authority::JobKey;
+    /// The DestinationGrant `0x44` row that authorises the delete (SEAM-14 §3.16).
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey;
+    /// Admits this attempt for the job row and the grant row as it read them (both locked; `None` when absent): the
+    /// caller's fence and grant checks. Nothing is written to either row.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the delete ends with it (never `MD_CONFLICT`).
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    ) -> Result<(), NvStxError>;
+    /// Admits this attempt for the BucketRecord it read (the fenced read): the caller's check that the bucket policy
+    /// its rights decision bound is still the bucket's (SEAM-05 G2), so a policy change committed since refuses it
+    /// retryably.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written.
+    fn admit_bucket(&self, bucket: &BucketRecord) -> Result<(), NvStxError>;
+}
+
+/// (S4.25 task 2) What a job's proposed version delete adds to a version DELETE: its job, and the qualified time a
+/// retention is judged at (`None`: unqualified, so any retention defers the delete, `LK_TIME_UNQUALIFIED`).
+#[derive(Clone, Copy, Debug)]
+pub struct JobDelete<'a> {
+    /// The job and its grant, admitted in the transaction.
+    pub job: &'a dyn DeleteJob,
+    /// The time a retention is judged at.
+    pub retention_now: Option<super::versioning::QualifiedTime>,
+}
+
 /// The delete marker a DELETE wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrittenMarker {
@@ -260,6 +297,10 @@ async fn free<T: GuardedTxn + Send>(
 }
 
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the attempt's keys and outputs, one each, plus a job's rechecks"
+)]
 async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
@@ -268,6 +309,7 @@ async fn attempt<T: GuardedTxn + Send>(
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
     stamp: OrderStamp,
+    job: Option<&JobDelete<'_>>,
 ) -> Result<Attempted, NvStxError> {
     *stage = "bucket_read";
     // R2: a key DELETE removes the current version only in an unversioned bucket. A key DELETE's token is the same as a
@@ -290,8 +332,26 @@ async fn attempt<T: GuardedTxn + Send>(
     // S4.6 slice 3c: a DELETE naming a version removes that version and never writes a marker, whatever the provider's
     // disposition for a key DELETE; the refusals above (an Enabled or Suspended bucket with no provider bound or
     // answering) hold for it too
+    // S4.25 task 2 (SEAM-16 INV-EXT-33, SEAM-14 §3.16): a job's proposed delete locks its job row and its grant row in
+    // this transaction and is admitted on them, so a cancelled or taken-over job or a revoked grant deletes nothing
+    if let Some(j) = job {
+        *stage = "job_lock";
+        let row = txn
+            .get_for_update::<nv_stx_metadata::records::job::Job>(&j.job.key())
+            .await?;
+        let grant = txn
+            .get_for_update::<nv_stx_metadata::records::destination_grant::DestinationGrant>(
+                &j.job.grant(),
+            )
+            .await?;
+        j.job.admit(
+            row.as_ref().map(|r| &r.record),
+            grant.as_ref().map(|g| &g.record),
+        )?;
+        j.job.admit_bucket(&bucket.record)?;
+    }
     if names_a_version(req) {
-        return delete_named(txn, req, head_key, version_key, stage, events)
+        return delete_named(txn, req, head_key, version_key, stage, events, job)
             .await
             .map(|root| (root, None));
     }
@@ -493,6 +553,7 @@ async fn delete_named<T: GuardedTxn + Send>(
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
+    job: Option<&JobDelete<'_>>,
 ) -> Result<Option<ManifestRootRef>, NvStxError> {
     *stage = "head_lock";
     let head = txn
@@ -517,15 +578,29 @@ async fn delete_named<T: GuardedTxn + Send>(
     if !as_named || !is_live(&version.record, &head.record.null_version) {
         return Err(refuse(io::IO_NOT_FOUND));
     }
+    // S4.25 task 2: a job's proposal deletes only the version still current, read and locked in this transaction (a
+    // version written since the job resolved it refuses the delete: never on a stale version)
+    if job.is_some() && head.record.current != generation {
+        return Err(refuse(io::IO_PRECONDITION_FAILED));
+    }
     // SEAM-05 INV-IO-33: the destructive gate (SEAM-03 R5 condition 3, INV-MD-44/45): the version's field 64, read in
     // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
     // state with no owner bound fails closed, as 3c's lock condition did. SEAM-06 §3.14.2: only a verified
-    // RETENTION_BYPASS token lifts a GOVERNANCE retention here (the provider decides; a hold or COMPLIANCE never)
-    super::versioning::removal_gate(
-        req.versioning,
-        &version.record.provider_attachment,
-        req.bypass_governance,
-    )?;
+    // RETENTION_BYPASS token lifts a GOVERNANCE retention here (the provider decides; a hold or COMPLIANCE never).
+    // S4.25 task 2: a job's proposal never bypasses, and its retention is judged at the job's qualified time (a
+    // retention not definitely past protects; unqualified time defers)
+    match job {
+        Some(j) => super::versioning::removal_gate_at(
+            req.versioning,
+            &version.record.provider_attachment,
+            j.retention_now,
+        )?,
+        None => super::versioning::removal_gate(
+            req.versioning,
+            &version.record.provider_attachment,
+            req.bypass_governance,
+        )?,
+    }
     // SEAM-21 INV-ADM-03: (owner ruling R7, as the key DELETE above) the removed version's bytes leave a limited
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
@@ -917,6 +992,37 @@ pub async fn delete_current_ordered<Md: MetadataAuthority>(
     req: &DeleteRequest<'_>,
     stamp: OrderStamp,
 ) -> Result<DeleteOutcome, NvStxError> {
+    delete_as(md, req, stamp, None).await
+}
+
+/// (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`) A job's proposed version delete: the version DELETE of
+/// [`delete_current`] for the version `req.generation` the context's selector names, with the job's rechecks in the
+/// same transaction: the job row at its fence and the grant ([`DeleteJob::admit`]), the version still the key's
+/// current one, and the version's legal hold and retention judged at `job.retention_now` (SEAM-06; never early, and
+/// unqualified time defers). Nothing is deleted unless all of them pass in the transaction that deletes it.
+///
+/// # Errors
+/// As [`delete_current`], and: `IO_PRECONDITION_FAILED` when another version is the key's current one (written since
+/// the job resolved it); the job's own refusal; `LK_TIME_UNQUALIFIED` (retryable) for a retention at unqualified time;
+/// the provider's `LK_LEGAL_HOLD_ACTIVE`, `LK_RETENTION_ACTIVE` or `LK_COMPLIANCE_IMMUTABLE`; `ERR_INTERNAL` for a
+/// context that names no version.
+pub async fn delete_job_version<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+    job: JobDelete<'_>,
+) -> Result<DeleteOutcome, NvStxError> {
+    if !names_a_version(req) {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    delete_as(md, req, OrderStamp::None, Some(&job)).await
+}
+
+async fn delete_as<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+    job: Option<&JobDelete<'_>>,
+) -> Result<DeleteOutcome, NvStxError> {
     // SEAM-14 INV-AUZ-13: (S4.18 T2-1c-1, nv-stx7's write-only condition) a backup writer's context never deletes: the
     // concealed miss, before anything is read or written
     if req.ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
@@ -970,6 +1076,7 @@ pub async fn delete_current_ordered<Md: MetadataAuthority>(
             &mut stage,
             &mut events,
             stamp,
+            job,
         )
         .await
         {
