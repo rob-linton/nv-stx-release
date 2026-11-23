@@ -59,7 +59,9 @@
 //! a pointer that is absent, makes the step [`StepResult::PreconditionFailed`]: the run stops there as
 //! `HarnessFailure`, its `harness_failure` naming the step and the precondition's `reason` (or `absent`) and pointer,
 //! never a value. Like any stop, every later step is `not-run` and nothing more is sent (no S3 request); the step
-//! records no assertion, its `save`s are not taken, and cleanup runs as always.
+//! records no assertion, its `save`s are not taken, and cleanup runs as always. A `precondition.missing` refusal
+//! (S3.11: that status with that problem `detail_code`) is judged before the step's `expect` and stops the run the same
+//! way, its `harness_failure` naming the step, the `reason`, the status and the code.
 //!
 //! Lock steps (`op = "lock"`, S5.12): one `POST /{bucket}/{key}?x-nv-stx-lock-<lock>` with `Content-Length: 0`, sent
 //! and judged as an S3 step. Its `lock_token`, `expected_counter` and `reason` (and a `put`'s `lock_token`) are filled
@@ -2414,6 +2416,24 @@ async fn mgmt_step(
     r.observed_status = Some(a.status);
     r.observed_body_bytes = Some(a.body.len() as u64);
     r.observed_code = code.clone();
+    // S3.11: the refusal that says the fixture is missing ends the run before `expect` is judged
+    if let Some(m) = s
+        .precondition
+        .as_ref()
+        .and_then(|p| p.missing.as_ref().map(|m| (p, m)))
+        && a.status == m.1.status
+        && problem
+            .and_then(|d| d.get("detail_code"))
+            .and_then(serde_json::Value::as_str)
+            == Some(m.1.detail_code.as_str())
+    {
+        r.result = StepResult::PreconditionFailed;
+        r.detail = Some(format!(
+            "{}: precondition.missing: the answer is {} {}",
+            m.0.reason, m.1.status, m.1.detail_code
+        ));
+        return;
+    }
     let (result, detail) = match &s.negative {
         None => judge_mgmt(
             r.expected_status,

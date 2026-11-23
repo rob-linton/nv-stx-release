@@ -1987,6 +1987,36 @@ caller's trusted time, then the feed and decision checks; only it returns an `Ad
 crate-private (INV-ID-08). Its first consumer is SEAM-12 0x0004 `cp020.telemetry.checkpoint`, which accepts
 `plugin-worker/q/cp-020`.
 
+**Storage-to-storage C4 peers** [PROPOSED] (nv-stx7's Q3b ruling, 21 November 2026; as built by #3885 3d6fc730ee,
+#3893 e46784153e and #3900 a25f0b79e1). Routing-only membership is not enough for C4: a node whose SEAM-11 `0x22`
+member entry is Fenced or Removed must lose C4 in both directions. In `services/nv-stx-storage`:
+- **The admitted set** (`src/acceptor/peer_admitted.rs:1-19`, `:36-55`) holds the peer `NodeId`s whose `0x22` entry is
+  in any state but Fenced, Removed or unspecified, this node excluded; a node the record does not name is not admitted,
+  and an empty set admits no one. One set is shared by the C4 acceptor and the dialler, and it never writes
+  membership, fences a node or deletes a replica (INV-ID-11).
+- **HELLO, both directions.** The acceptor refuses a Storage-role HELLO from a node outside the set with
+  `ID_ADMISSION_MISSING`, before HELLO_ACK, with one warn naming the role and the node (`storage_peer.rs:13-15`,
+  `:160-176`); the dialler refuses such a node before any connect (`peer_dial.rs:27-30`, `:309-316`, `:746-754`).
+- **Close on leave, revocation and expiry.** A set update marks every live session of a departed node; the acceptor
+  sees the mark within one receive slice and closes with GOAWAY `REVOKED`, then SESSION_ERROR `ID_ADMISSION_MISSING`,
+  never answering a stage in flight; a dialler's request in flight ends with `CallError::NotAdmitted`. A Ready C4
+  session is also held, on every receive turn and before each answer, to both sides' decisions as on an lb session:
+  the dialler checks the same before each request and again after its response arrives. A revoked, expired or
+  untrusted-time side closes it with `ID_ADMISSION_REVOKED`, `ID_ADMISSION_EXPIRED` or
+  `ID_TIME_UNTRUSTED` (GOAWAY `ADMISSION_REFRESH_FAILED` for an expiry) (`storage_peer.rs:18-22`, `:204-236`,
+  `:268-300`; `peer_dial.rs:536-559`).
+- **Tests:** `src/acceptor/product_tests/storage_peer_tests.rs` (`s432_c4_hello_from_fenced_peer_is_refused_on_accept`,
+  the Removed twin, `s432_c4_dial_to_fenced_or_removed_peer_is_refused`,
+  `s432_c4_live_session_closes_when_peer_leaves_admitted_set`, `s432_c4_active_peer_connects_both_directions`,
+  `s432_c4_revoked_peer_mid_session_is_refused`, `s432_c4_expired_admission_closes_session`; PRESERVE
+  `s432_lb_hello_unaffected_by_peer_admitted_set`).
+
+**Where main differs from the ruling.** At 3bda878b50 no product start wires the C4 peers or feeds the set: only
+tests call `ProcessCtx::with_storage_peers`, `refresh_from_record` has no product caller, and both modules are
+`dead_code` outside tests (`peer_admitted.rs:20-26`; `storage_peer.rs:5-6`, `:27-33`). So a product storage refuses
+every Storage-role HELLO with `ID_ROLE_MISMATCH`, as before, and the set is not yet fed from `0x22` (owed to S4.32
+S5).
+
 Per-stream checks of namespace scope remain in the consuming seam (SEAM-08 §3.8, SEAM-15, SEAM-09). Identity
 rules those checks rely on [ARCH]:
 
@@ -3810,4 +3840,5 @@ A change to this seam updates, in the same change set:
 | 1.0 | 8 November 2026 | #1385 (S4.17 slice 2, lane nv-stx7): §3.17 states the development `verifier.api` callers (`MK` session only for `OpenChallenge`/`SubmitEvidence`, an associated node's `agent` leaf only for `RequestServiceAdmission`, any other pairing `ID_ROLE_MISMATCH`) and the card's `agent` leaf issued at mode entry by `DevRoot::issue_agent_identity` and held in memory only. The `RequestServiceAdmission` row describes the development path as built: frames 0x05/0x06, `DEV_SERVICE_ROLES`, the worker's proof check over `svc_pop_message` with no CSR, the re-check in `DevRoot::issue_admitted` (INV-ID-41) and `AdmissionSigner::sign_service` under the self-approval guard. OD-ID-17's role list gains `verifier`, `agent` and `kms` (`DEV_ROOT_ROLES`). `ID_ROLE_MISMATCH` already has its §6.1 row. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 14 November 2026 | XO ruling of 14 November 2026 (SEAM-13 owner nv-stx7; #2397, CT-CON-42): §6.1 and §3.15 check 2 split certificate validity by side. `ID_CERT_EXPIRED` is a certificate past its notAfter (± skew). A certificate before its notBefore is `ID_TIME_UNTRUSTED`: this clock is behind, so the retry is `backoff` after time recovers, not renewal. Anchor and chain failures stay `ID_CERT_CHAIN_INVALID`. As built: the agent's console dial (`console_contact.rs` `handshake_refusal`, #2397); `nv-stx-identity`'s `names.rs` `chain_error`, the svc issuing-CA window in `signing.rs` and `service_peer`'s rustls mapping (`CertificateError::NotValidYet`) follow in the owner's identity PR. The console credential's tolerance of a card clock behind the console's (`credential.rs`) is unchanged. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 14 November 2026 | #2402 (S1.18 root login, lane nv-stx2; SEAM-13 owner read OK, 14 November 2026): the tenant-bootstrap statement v1 (`schemas/records/id/tenant-bootstrap.v1.cddl`, `nv-stx-identity::bootstrap`) is keys 1-12, every key required under strict keys. Key 11 is `root_login` (a name, 1..255 bytes) and key 12 is `root_password_phc` (text, 1..=128 bytes, an Argon2id PHC verifier, never a password). The version stays 1: a statement without keys 11 and 12, or with any other key, is refused whole (fail closed), so a bed latched before #2402 is re-provisioned. `TenantBootstrap`'s `Debug` prints neither field, and the provisioning tool writes the statement 0600. Storage checks the verifier against SEAM-14 §3.4 before its latch (SEAM-14, SEAM-03). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 23 November 2026 | Daily docs 20261123b. (1) §3.15 "Storage-to-storage C4 peers" (nv-stx7's Q3b ruling, 21 November 2026; R13), recorded as built by #3885 (3d6fc730ee), #3893 (e46784153e) and #3900 (a25f0b79e1): the C4 admitted set holds the peers whose SEAM-11 `0x22` entry is neither Fenced, Removed nor unspecified (own node excluded, empty admits no one); a HELLO from a node outside it is refused `ID_ADMISSION_MISSING` before HELLO_ACK and the dialler refuses it before any connect; a live session closes within one receive slice when its peer leaves the set (GOAWAY `REVOKED`, SESSION_ERROR `ID_ADMISSION_MISSING`), and on a revoked, expired or untrusted-time decision of either side. Where main differs from the ruling: no product start wires the C4 peers or feeds the set from `0x22` yet (tests only), so a product storage still refuses every Storage-role HELLO with `ID_ROLE_MISMATCH`. |
 <!-- nv-stx:seam-changelog end -->

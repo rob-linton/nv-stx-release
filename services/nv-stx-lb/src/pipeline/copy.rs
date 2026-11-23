@@ -20,6 +20,15 @@
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
 //!
+//! Encryption (S4.10d, nv-stx5's SEAM-05 ruling of 22 November 2026): a CopyObject into an encrypted bucket re-seals.
+//! The source is read through the GET path (storage opens it under the source's key; the plaintext is in lb memory
+//! only for the copy, bounded by [`COPY_LIMIT`]), and the destination is written through the same `begin_put` and
+//! windows as a client PutObject, so storage's PUT seals it under the destination bucket's BEP and security domain
+//! (`route_put` → `cp011::sealer_for`, from the bucket context storage re-derives from its own authority). The
+//! source's records are never touched: no rewrap and no shared record. An encrypted source into an unencrypted
+//! destination, any UploadPartCopy touching an encrypted bucket, and a compressed destination stay refused
+//! ([`refuse_encrypted`]).
+//!
 //! Pilot limits: the bytes are gathered whole, so a source over [`COPY_LIMIT`] is refused (`501`); CopyObject's own
 //! limit (5 GiB, OD-S3-20) is above it.
 
@@ -122,23 +131,45 @@ fn internal(stage: Stage) -> Failed {
     (S3Error::code(err::ERR_INTERNAL), stage)
 }
 
-/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09; SEAM-07 §3.16): a copy whose source or destination bucket is encrypted is
-/// refused `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, read or
-/// written. Otherwise a copy out of an encrypted bucket would decrypt its records through the GET and write them as
-/// raw records, and a copy into one would reach a PUT or part path that does not reseal what it read. CopyObject and
-/// UploadPartCopy, either side, every pair of profiles. S4.8 task 3: a copy INTO a compressed bucket is refused alike
-/// (the copy path does not serve compression yet); a copy out of one reads decoded bytes and writes them as any PUT.
-fn refuse_encrypted(src: &Side, dst: &Side) -> Result<(), Failed> {
+/// Which copy a [`refuse_encrypted`] check is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyOp {
+    /// CopyObject: a whole-object PUT of the destination.
+    Object,
+    /// UploadPartCopy: an UploadPart of the destination upload.
+    Part,
+}
+
+/// The profile pairs a copy does not serve, refused `ERR_UNSUPPORTED` (501 NotImplemented, `Stage::Relay`) after both
+/// decisions and before the source is resolved, read or written (SEAM-05 INV-IO-09; SEAM-07 §3.16).
+///
+/// - ALLOWED (S4.10d, nv-stx5's SEAM-05 ruling Q1-Q3 of 22 November 2026): a CopyObject whose destination is
+///   encrypted and whose source is encrypted or `none`. Its write is a plain PutObject that storage seals under the
+///   destination bucket's BEP (module doc); a destination whose sealer is missing or refuses fails that PUT with an
+///   explicit error and writes nothing (`route_put`, `cp011::sealer_for`). A copy between two raw buckets, and a copy
+///   out of a compressed bucket (it reads decoded bytes and writes them as any PUT), are served as before.
+/// - REFUSED: a CopyObject from an encrypted source into an unencrypted destination; an UploadPartCopy with either side
+///   encrypted; any copy into a compressed bucket (S4.8 task 3).
+fn refuse_encrypted(op: CopyOp, src: &Side, dst: &Side) -> Result<(), Failed> {
     let encrypted = |s: &Side| !matches!(s.decided.bucket.encryption.mode, EncryptionSummary::None);
-    let compressed = !matches!(
+    let refused = || Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
+    // SEAM-05 INV-IO-09: the copy path does not compress its write; a compressed destination stays refused until the
+    // slice that serves a compressed copy (S4.8 task 3)
+    if !matches!(
         dst.decided.bucket.compression,
         nv_stx_types::profile::Selection::None
-    );
-    // interim until re-seal copy: encrypted-to-encrypted is refused too, as is either side encrypted
-    if encrypted(src) || encrypted(dst) || compressed {
-        return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
+    ) {
+        return refused();
     }
-    Ok(())
+    match op {
+        // SEAM-05 INV-IO-09: an UploadPartCopy touching an encrypted bucket stays refused until the multipart-into-
+        // encrypted slice (storage refuses an UploadPart into an encrypted bucket, `cp011::sealer_for`)
+        CopyOp::Part if encrypted(src) || encrypted(dst) => refused(),
+        // SEAM-05 INV-IO-09: an encrypted source into an unencrypted destination stays refused (interim rule, nv-stx5's
+        // ruling Q3): a sealed object's plaintext is never written raw until a later slice decides that case
+        CopyOp::Object if encrypted(src) && !encrypted(dst) => refused(),
+        _ => Ok(()),
+    }
 }
 
 /// A copy response's `LastModified`: the upper bound of the head's qualified time, in Unix milliseconds. An instant
@@ -259,10 +290,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         let dst = self
             .copy_side(&c, S3OperationId::PutObject, dst_bucket, dst_key)
             .await?;
-        refuse_encrypted(&src, &dst)?;
+        refuse_encrypted(CopyOp::Object, &src, &dst)?;
         // the source version, pinned from metadata alone (a miss is NoSuchKey with no EXEC session, as a HEAD's)
         let (src, plan) = self.pinned_source(&c, src).await?;
-        refuse_encrypted(&src, &dst)?;
+        refuse_encrypted(CopyOp::Object, &src, &dst)?;
         // the pilot gathers the source whole: one over the limit is 501 (CopyObject's own 5 GiB, OD-S3-20, is above it)
         if plan.logical_length > COPY_LIMIT {
             return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
@@ -308,7 +339,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 let again =
                     Box::pin(self.copy_side(&c, S3OperationId::PutObject, dst_bucket, dst_key))
                         .await?;
-                refuse_encrypted(&src, &again)?;
+                refuse_encrypted(CopyOp::Object, &src, &again)?;
                 Box::pin(self.copy_write(
                     writer,
                     &c,
@@ -364,9 +395,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         let dst = self
             .copy_side(&c, S3OperationId::UploadPart, dst_bucket, dst_key)
             .await?;
-        refuse_encrypted(&src, &dst)?;
+        refuse_encrypted(CopyOp::Part, &src, &dst)?;
         let (src, plan) = self.pinned_source(&c, src).await?;
-        refuse_encrypted(&src, &dst)?;
+        refuse_encrypted(CopyOp::Part, &src, &dst)?;
         let total = plan.logical_length;
         // per SEAM-07 §3.11, the source condition is checked against the version pinned, before any transfer
         if pc.if_match.as_ref().is_some_and(|m| !m.matches(&plan.etag)) {

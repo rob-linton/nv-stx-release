@@ -16,9 +16,11 @@
 #
 # NEEDS, before it can run (it parses and loads now; the dry run on fsp01 needs a card register row first):
 # - CP-007 and CP-008 staged on the node (`/nv-dev-deploy plugin ...`): a binding is created Active only when its
-#   release is staged there (services/nv-stx-storage/src/scc_metadata/plugin_binding.rs module doc, step 2). Each bind
-#   step's precondition ends the run as HarnessFailure on any other state, before any S3 request: a missing fixture is
-#   never reported as a product failure (variant `missing-fixture`, variants.toml);
+#   release is staged there (services/nv-stx-storage/src/scc_metadata/plugin_binding.rs module doc, step 2); with no
+#   staged and no installed release the create is refused 503 EXT_PROVIDER_MISSING (same doc, step 2). Each bind step's
+#   precondition ends the run as HarnessFailure on either, before any S3 request (`missing` judges that refusal before
+#   `expect`, `json` any state but active after it): a missing fixture is never reported as a product failure (variant
+#   `missing-fixture`, variants.toml);
 # - a FRESH source bucket per run: a binding has no delete route, so a second run on the same bucket would find it
 #   bound; the Idempotency-Keys derive from {bucket_id}, so a new bucket never replays an old run's answers;
 # - the destination grant {destination_grant} (32 lower-case hex) for the CP-008 release on the destination bucket;
@@ -71,7 +73,7 @@ idempotency_key = "s311-cp007-bind-{bucket_id}"
 body            = { installation_id = "{cp007_installation}", release_digest = "{cp007_release}", subscriptions = [{ hook = "put.admit", mode = "sync", required = true, deadline_ms = 2000 }, { hook = "object.pre-publish", mode = "sync", required = true, deadline_ms = 2000 }] }
 expect          = { status = 201, json = { "/generation" = "1" } }
 save            = { cp007_binding = "/binding_id" }
-precondition    = { json = { "/effective_state" = "active" }, reason = "fixture missing: CP-007 binding not active (its release is not staged on the node)" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-007 binding not active or its release not installed on the node" }
 
 # 3. Install CP-008 for the tenant.
 [[step]]
@@ -97,7 +99,7 @@ idempotency_key = "s311-cp008-bind-{bucket_id}"
 body            = { installation_id = "{cp008_installation}", release_digest = "{cp008_release}", subscriptions = [{ hook = "object.committed", mode = "async" }], output = { destination_grant = "{destination_grant}" } }
 expect          = { status = 201, json = { "/generation" = "1" } }
 save            = { cp008_binding = "/binding_id" }
-precondition    = { json = { "/effective_state" = "active" }, reason = "fixture missing: CP-008 binding not active (its release is not staged on the node)" }
+precondition    = { json = { "/effective_state" = "active" }, missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }, reason = "fixture missing: CP-008 binding not active or its release not installed on the node" }
 
 # 5. ALLOW: schema-conforming user metadata (CP-007 README sections 2 and 4).
 [[step]]
