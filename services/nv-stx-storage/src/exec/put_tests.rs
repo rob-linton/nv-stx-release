@@ -6826,6 +6826,33 @@ mod bed_rerun {
                 }
             }
 
+            /// S6.21 gap 3f(i) A DENY (as 3e's review M1, a HIGH: "a cluster stays two-sync"). An all-miss dedup
+            /// PutObject eligible on a single-holder start whose start is demoted after its permit view and before its
+            /// decision (`BenchAck::demote_lifted`) is never answered one-sync: it is published two-sync before its
+            /// answer with its dedup rows, no carrier.
+            #[cfg(feature = "provider-cp-009")]
+            #[test]
+            fn s621_3f_deny_a_dedup_put_demoted_before_its_decision_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = dedup_ack(true, 1);
+                assert!(ack.dedup_miss_one_sync(), "harness: single holder at admit");
+                let demote = Arc::clone(&ack);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        demote.demote_lifted("a second storage member joined")
+                    }));
+                });
+                let put = s621_3f_put(&ack, &held, &rt, b"abc", RECORD_PATH.record_size, &[]);
+                assert!(
+                    crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| h.borrow().is_none()),
+                    "harness: the demotion ran between the view and the decision"
+                );
+                assert!(!ack.dedup_miss_one_sync(), "harness: demoted");
+                s621_3f_two_sync("demoted at the decision", &ack, &held, &put, &[]);
+            }
+
             /// S6.21 T1: 64 KiB of repetitive text (LZ4 shrinks it), as `cp010_e2e`'s bodies.
             #[cfg(feature = "provider-cp-010")]
             fn s621_text() -> Vec<u8> {

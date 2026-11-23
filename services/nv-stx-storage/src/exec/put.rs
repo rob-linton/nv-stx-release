@@ -4081,6 +4081,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         if self.decides_condition() && !self.still_single_holder() {
             return Early::Demoted;
         }
+        // SEAM-05 INV-IO-01: S6.21 gap 3f(i) A, likewise a dedup bucket's all-miss PUT (the only dedup PUT on this
+        // path): its dedup-miss gate is read again here, after the view and before the issue, so a start demoted since
+        // `early_eligible` answers it two-sync (a cluster stays two-sync), its held record written plainly
+        #[cfg(feature = "data-path")]
+        if self.dedup_bucket() && !self.dedup_miss_still_open() {
+            return Early::Demoted;
+        }
         // E3b-2 HIGH-2 fix: the commit time, from this view's TSO, under the BenchAck lock (the place was taken before
         // the view was read); no TSO, no time
         let committed_at_ns = order_ts.map(issue);
