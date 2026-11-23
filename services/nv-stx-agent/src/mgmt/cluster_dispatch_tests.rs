@@ -1958,6 +1958,51 @@ fn s418_b3a_repository_get_relays_only_the_open_verifys_own_target() {
     }
 }
 
+/// SEAM-16 INV-EXT-14 (S4.20 P4a, nv-stx6's SEAM-16 L2 on #4059) DENY: only the agent lends: inside the open verify a
+/// nested `repository.get` otherwise identical to the relayed one but carrying field 16 (`lent_ids`) is a protocol
+/// violation, nothing forwarded. ALLOW: the same read without it is relayed under `(0x0102, "cp-005")` with no route
+/// operation in the origin.
+#[test]
+fn s420p4a_repository_get_carrying_lent_ids_is_a_violation() {
+    let verify = verify_row();
+    let outer = outer_for(verify);
+    let good = repository_get_of(&outer, &get_body("ckpt/0000000000000001.mf"));
+    let mut carrying = good.clone();
+    carrying.lent_ids = vec![dispatch::LentIds {
+        kind: 0x0097,
+        ids: vec![vec![0x5C; 16]],
+    }];
+    let (_, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        carrying.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    let (r, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        good.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(_, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(bytes, &good.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0102);
+    assert!(origin.route_operation.is_empty());
+}
+
 /// S4.18 B3a (plan item 6 "a bad key (agent)", "an over-bound reply"). DENY, nothing sent, `ERR_MALFORMED_MESSAGE`:
 /// keys outside §3.10.1's shape (empty, absolute, `..`, `.`, `//`, a trailing `/`, a backslash, a space, over 512
 /// bytes), a `dest_id` that is not 32 lowercase hex, a repository that is not a `RepositoryId`, an unknown field.

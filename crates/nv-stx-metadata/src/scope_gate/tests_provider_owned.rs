@@ -38,6 +38,8 @@ fn body() -> Cursor {
 /// The purpose's whole table: any administrative family by put (narrowed by `ScopeGate::put`), and the namespace's
 /// 0x72 get and put and 0x71 get; (S4.20 P3) a route commit's audit rows: 0x71 put (its head moved by compare-and-set),
 /// 0x0B get and put (its actor's idempotency record) and 0x70 put (its T1 event). Nothing else in any domain.
+/// (S4.20 P4a) Any administrative family also by point get, narrowed by `ScopeGate::get` to a ROUTE scope's own rows
+/// (a tick's is refused: `tests_provider_owned_p4a.rs`).
 #[test]
 fn p1b1_the_table_is_written_out() {
     let domains = [
@@ -52,7 +54,7 @@ fn p1b1_the_table_is_written_out() {
         for f in 0..=255u8 {
             for op in [Get, Scan, Put, Delete] {
                 let want = match d {
-                    DomainClass::Administrative => op == Put,
+                    DomainClass::Administrative => matches!(op, Put | Get),
                     DomainClass::Namespace => {
                         matches!(
                             (f, op),
@@ -67,7 +69,7 @@ fn p1b1_the_table_is_written_out() {
             }
         }
     }
-    assert_eq!(allowed, 256 + 7);
+    assert_eq!(allowed, 2 * 256 + 7);
     assert!(restricts(ScopePurpose::ProviderOwnedRecords));
 }
 

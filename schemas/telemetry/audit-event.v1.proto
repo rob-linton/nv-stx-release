@@ -338,6 +338,8 @@ message AuditDetails {
     MgtRecoveryReconciled mgt_recovery_reconciled = 458789;  // 0x00070025, SEAM-19 (S2.12 N1)
     BilInvoiceDrafted bil_invoice_drafted = 458790;  // 0x00070026, SEAM-25 (S4.20 P3)
     BilInvoiceFinalized bil_invoice_finalized = 458791;  // 0x00070027, SEAM-25 (S4.20 P3)
+    BilCreditNoteIssued bil_credit_note_issued = 458792;  // 0x00070028, SEAM-25 (S4.20 P4a)
+    BilPaymentRecorded bil_payment_recorded = 458793;  // 0x00070029, SEAM-25 (S4.20 P4a)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -1824,6 +1826,36 @@ message BilInvoiceFinalized {
   bytes inputs_digest = 7;                      // 32 B
   bytes key_fingerprint = 8;                    // 8 B SEAM-20 key fingerprint
   bool development = 9;                         // the invoice is development-labelled
+}
+
+// bil.credit_note.issued (S4.20 P4a; SEAM-25 §3.17, INV-BIL-35): one credit note issued against a finalized invoice,
+// written by nv-stx-storage as the T1 audit.required event of the namespace in the transaction of the BillingDocument
+// 0x1E insert (doc_kind 2) and the BillingSystem 0x1F credit-note number counter write; a same-key replay writes none.
+// The credit note is the envelope's target (resource_kind "credit_note", its CreditNoteId). Ids, counters and the
+// number only: never an amount, a line, a reason text or a key.
+message BilCreditNoteIssued {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes credit_note_id = 3;                     // 16 B CreditNoteId (0x0097), never all zero
+  bytes invoice_id = 4;                         // 16 B InvoiceId (0x0095), never all zero
+  string number = 5;                            // 1..=64 bytes, `INV-CN-<yyyy>-<seq:06>`
+  uint64 seq = 6;                               // >= 1
+  bytes key_fingerprint = 7;                    // 8 B SEAM-20 key fingerprint
+}
+
+// bil.payment.recorded (S4.20 P4a; SEAM-25 §3.17, INV-BIL-35): one payment record against an invoice, written by
+// nv-stx-storage as the T1 audit.required event of the namespace in the transaction of the BillingDocument 0x1E insert
+// (doc_kind 3; no counter); a same-key replay writes none. The payment record is the envelope's target (resource_kind
+// "payment_record", its PaymentRecordId). Ids and codes only: never an amount, the external reference (never logged
+// or audited) or a key.
+message BilPaymentRecorded {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes payment_record_id = 3;                  // 16 B PaymentRecordId (0x0098), never all zero
+  bytes invoice_id = 4;                         // 16 B InvoiceId (0x0095), never all zero
+  uint32 payment_kind = 5;                      // 1 external_reference, 2 manual_entry, 3 refund, 4 reversal
+  bytes reverses = 6;                           // empty, or the reversed record's 16 B PaymentRecordId (iff kind 4)
+  bytes key_fingerprint = 7;                    // 8 B SEAM-20 key fingerprint
 }
 
 // --- AuditRef (0.15): the bytes of SEAM-08 AuditEvidence.persisted, at most 128 B. Not part of AuditEvent. ---
