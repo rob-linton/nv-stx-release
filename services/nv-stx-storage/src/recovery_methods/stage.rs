@@ -833,6 +833,28 @@ impl<P: StagePort> StageMethods<P> {
                 Stop::Fail(bak::BAK_REPOSITORY_INTEGRITY, FailStep::Complete),
             ));
         }
+        if record.state() == RestoreRecordState::Staging {
+            let mut held = lease.held.lock().map_err(|_| err::ERR_INTERNAL)?;
+            let plan = held.plan.clone().ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+            let at = self
+                .locate(&lease, &record, &plan, &mut held, cursor.batches)
+                .map_err(|s| self.stopped(&lease, &fence, s))?;
+            // SEAM-24 INV-BAK-12: Staged only once every batch of every listed part is staged (§3.14.2 "all metadata
+            // and records written"); a completion before that is refused and the lease kept, so staging can go on
+            if at as usize != plan.parts.len()
+                || held.bases.get(plan.parts.len()) != Some(&cursor.batches)
+            {
+                tracing::warn!(
+                    restore = %lease.restore.to_text(),
+                    stage_generation = fence.generation.get(),
+                    batches = cursor.batches,
+                    part = at,
+                    parts = plan.parts.len(),
+                    "recovery: a restore's staging was completed before every listed part was staged; refused"
+                );
+                return Err(bak::BAK_RESTORE_STATE_CONFLICT);
+            }
+        }
         let w = self
             .port
             .complete(&lease, &fence, &report)

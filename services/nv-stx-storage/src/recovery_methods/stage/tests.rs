@@ -834,6 +834,30 @@ fn ct_bak_28_t43d_deny_a_tampered_manifest_fails_the_staging_and_issues_no_handl
 
 /// CT-BAK-20: a completion whose report is not the record's cursor fails the staging (step 2) and never reaches Staged.
 #[test]
+fn ct_bak_20_t43d_deny_a_completion_before_every_part_is_staged() {
+    // 300 rows: batches 0-1 of part 0; 10 rows: batch 2 of part 1
+    let e = env(&[300, 10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    stage(&e, &t, 1, 0).unwrap();
+    // the report equals the cursor, but part 1 is not staged: refused, nothing written, the restore still staging
+    assert_eq!(
+        complete(&e, &t, cursor(&e)),
+        Err(bak::BAK_RESTORE_STATE_CONFLICT)
+    );
+    assert_eq!(
+        e.script.record.lock().unwrap().state(),
+        RestoreRecordState::Staging
+    );
+    assert!(e.script.fails.lock().unwrap().is_empty());
+    // the lease is kept: staging goes on and then completes
+    let a2 = stage(&e, &t, 2, 1).unwrap();
+    assert!(a2.done);
+    let c = complete(&e, &t, cursor(&e)).unwrap();
+    assert_eq!(c.state, RestoreRecordState::Staged as u32);
+}
+
+#[test]
 fn ct_bak_20_t43d_deny_a_report_other_than_the_cursor_fails_the_staging() {
     let e = env(&[10]);
     let t = begin(&e);
