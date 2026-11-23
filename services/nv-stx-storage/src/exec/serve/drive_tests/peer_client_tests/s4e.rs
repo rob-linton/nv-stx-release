@@ -34,10 +34,10 @@ use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
 use super::super::peer_stage_tests::Owners;
 use super::super::{CAP, publish_request_default, put_req, real_pool_on};
 use super::*;
-use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 use crate::exec::audit_sealer::run_tests::Mem;
 use crate::exec::ec::{cluster_pieces, cluster_plan};
 use crate::exec::peer_client::ec::{PeerEcStager, PieceMint, PiecePlan, PieceScope};
+use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 use crate::exec::serve::write_scopes;
 
 // S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the cluster coder after a switch to replica3, and a degraded GET of this stripe
