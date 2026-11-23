@@ -4930,6 +4930,25 @@ impl ScopeGate {
         })
     }
 
+    /// (S4.18 T4-3b) [`Self::staged_range`] from just after `after`, a key of the scope's own restore (the last key
+    /// of a previous page), so a verification pages through its own rows only.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for every other purpose, and for an `after` outside the scope's own restore header.
+    pub fn staged_range_from(&self, after: &[u8]) -> Result<KeyRange, MdError> {
+        let range = self.staged_range()?;
+        // SEAM-03 INV-MD-07: a resume key is the scope's own staged key, never a caller's way into another range
+        if after.len() <= range.start.len() || !after.starts_with(&range.start) {
+            return Err(violation());
+        }
+        let mut start = after.to_vec();
+        start.push(0);
+        Ok(KeyRange {
+            start,
+            end: range.end,
+        })
+    }
+
     /// A `RestoreStage` scope's `0x31` header; refused for every other purpose.
     fn stage_header(&self) -> Result<&[u8], MdError> {
         match self.stage.as_deref() {

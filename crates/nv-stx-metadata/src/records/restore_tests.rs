@@ -48,6 +48,7 @@ fn planned() -> RestoreRecord {
         stage_chain: Vec::new(),
         last_batch_digest: Vec::new(),
         discard_pending: false,
+        restored_levels: Vec::new(),
     }
 }
 
@@ -234,7 +235,7 @@ fn t41_restore_record_v1_rules_are_refused() {
             },
         ),
         (
-            "Verified (a later slice's)",
+            "Verified with nothing staged",
             RestoreRecord {
                 state: RestoreRecordState::Verified as i32,
                 stage_generation: 1,
@@ -372,13 +373,10 @@ fn t42_validated_and_staging_are_stored() {
     }
     assert!(RestoreRecordState::Validated.stored_in_v1());
     assert!(RestoreRecordState::Staging.stored_in_v1());
-    // (S4.18 T4-3a) Staged is stored; Verified, Promoting and Completed still arrive with their slices
+    // (S4.18 T4-3a) Staged is stored, (T4-3b) and Verified; Promoting and Completed still arrive with their slices
     assert!(RestoreRecordState::Staged.stored_in_v1());
-    for later in [
-        RestoreRecordState::Verified,
-        RestoreRecordState::Promoting,
-        RestoreRecordState::Completed,
-    ] {
+    assert!(RestoreRecordState::Verified.stored_in_v1());
+    for later in [RestoreRecordState::Promoting, RestoreRecordState::Completed] {
         assert!(!later.stored_in_v1(), "{later:?}");
         assert!(
             encode_body(&RestoreRecord {
@@ -512,6 +510,141 @@ fn t43a_cursor_rules_are_enforced() {
             RestoreRecord {
                 discard_pending: true,
                 ..planned()
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
+fn level(b: u8, bytes: u64, versions: u64) -> RestoredLevelBody {
+    RestoredLevelBody {
+        bucket_id: vec![b; 16],
+        logical_total_bytes: bytes,
+        versions,
+    }
+}
+
+fn verified_with(levels: Vec<RestoredLevelBody>) -> RestoreRecord {
+    RestoreRecord {
+        state: RestoreRecordState::Verified as i32,
+        restored_levels: levels,
+        ..staged_with(2)
+    }
+}
+
+/// S4.18 T4-3b ALLOW: Verified round-trips with no, one and 1,024 levels; the levels survive an abort or a failure.
+#[test]
+fn t43b_verified_and_levels_stored() {
+    round_trip(&verified_with(Vec::new()));
+    round_trip(&verified_with(vec![level(1, 123, 3), level(2, 0, 0)]));
+    let full: Vec<RestoredLevelBody> = (0..MAX_RESTORED_LEVELS)
+        .map(|i| {
+            let mut b = vec![0xB0; 16];
+            b[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+            RestoredLevelBody {
+                bucket_id: b,
+                logical_total_bytes: u64::MAX,
+                versions: u64::MAX,
+            }
+        })
+        .collect();
+    let big = verified_with(full);
+    round_trip(&big);
+    assert!(encode_body(&big).unwrap().len() < crate::value::MAX_VALUE_LEN - 4096);
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        discard_pending: true,
+        ..verified_with(vec![level(1, 5, 1)])
+    });
+    round_trip(&RestoreRecord {
+        state: RestoreRecordState::Failed as i32,
+        failure_code: "BAK_REPOSITORY_INTEGRITY".to_owned(),
+        discard_pending: true,
+        ..verified_with(vec![level(1, 5, 1)])
+    });
+}
+
+/// S4.18 T4-3b DENY: levels before Verified, unsorted, duplicate, zero or short bucket IDs, more than 1,024 levels,
+/// and a Verified record at generation 0, without a cursor or owing a discard are refused.
+#[test]
+fn t43b_levels_rules_refused() {
+    let over: Vec<RestoredLevelBody> = (0..=MAX_RESTORED_LEVELS)
+        .map(|i| {
+            let mut b = vec![0xB0; 16];
+            b[14..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+            RestoredLevelBody {
+                bucket_id: b,
+                ..RestoredLevelBody::default()
+            }
+        })
+        .collect();
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "levels while staged",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..staged_with(1)
+            },
+        ),
+        (
+            "levels while staging",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..staging_with(1)
+            },
+        ),
+        (
+            "levels while planned",
+            RestoreRecord {
+                restored_levels: vec![level(1, 1, 1)],
+                ..planned()
+            },
+        ),
+        (
+            "unsorted",
+            verified_with(vec![level(2, 0, 0), level(1, 0, 0)]),
+        ),
+        (
+            "duplicate",
+            verified_with(vec![level(1, 0, 0), level(1, 0, 0)]),
+        ),
+        ("zero bucket", verified_with(vec![level(0, 0, 0)])),
+        (
+            "short bucket",
+            verified_with(vec![RestoredLevelBody {
+                bucket_id: vec![1; 15],
+                ..RestoredLevelBody::default()
+            }]),
+        ),
+        ("over 1,024", verified_with(over)),
+        (
+            "verified at generation 0",
+            RestoreRecord {
+                stage_generation: 0,
+                ..verified_with(Vec::new())
+            },
+        ),
+        (
+            "verified with nothing staged",
+            RestoreRecord {
+                state: RestoreRecordState::Verified as i32,
+                ..staged_with(0)
+            },
+        ),
+        (
+            "verified owing a discard",
+            RestoreRecord {
+                discard_pending: true,
+                ..verified_with(Vec::new())
+            },
+        ),
+        (
+            "verified without its plan digest",
+            RestoreRecord {
+                plan_digest: Vec::new(),
+                ..verified_with(Vec::new())
             },
         ),
     ];

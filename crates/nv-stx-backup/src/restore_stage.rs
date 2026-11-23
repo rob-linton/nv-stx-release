@@ -64,8 +64,28 @@ impl StageCode {
     }
 }
 
+/// Whether a row of `family` (its tuple `tuple`) is one staging carries: §3.7.4's table, without the unparsed ACL
+/// families (ruling Q10). Shared with [`crate::restore_verify`], which holds every staged row to it again.
+pub(crate) fn check_carried(family: u8, tuple: &[u8]) -> Result<(), StageCode> {
+    // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
+    if UNPARSED_FAMILIES.contains(&family) {
+        return Err(StageCode::SchemaUnsupported);
+    }
+    // SEAM-24 INV-BAK-07: only what §3.7.4 backs up is restored (CT-BAK-46's table)
+    let carried = match families::coverage(family) {
+        Coverage::Included | Coverage::MetadataOnly => true,
+        Coverage::Kinds(kinds) => tuple.first().is_some_and(|k| kinds.contains(k)),
+        Coverage::Held | Coverage::Excluded => false,
+    };
+    if carried {
+        Ok(())
+    } else {
+        Err(StageCode::SchemaUnsupported)
+    }
+}
+
 /// Whether `value` is a §3.5 MD value of `family` that staging may carry for `tenant`/`namespace`.
-fn check_value(
+pub(crate) fn check_value(
     family: u8,
     value: &[u8],
     tenant: &TenantId,
@@ -112,19 +132,7 @@ pub fn check_batch(
     }
     let mut prev: Option<(u8, &[u8])> = None;
     for &(family, tuple, value) in rows {
-        // SEAM-24 INV-BAK-12: (ruling Q10) ACL rows stay unstaged until CP-018 parses them (T4-3f)
-        if UNPARSED_FAMILIES.contains(&family) {
-            return Err(StageCode::SchemaUnsupported);
-        }
-        // SEAM-24 INV-BAK-07: only what §3.7.4 backs up is restored (CT-BAK-46's table)
-        let carried = match families::coverage(family) {
-            Coverage::Included | Coverage::MetadataOnly => true,
-            Coverage::Kinds(kinds) => tuple.first().is_some_and(|k| kinds.contains(k)),
-            Coverage::Held | Coverage::Excluded => false,
-        };
-        if !carried {
-            return Err(StageCode::SchemaUnsupported);
-        }
+        check_carried(family, tuple)?;
         // the 0x31 key order is the (family, tuple) order: strictly ascending, so no row is staged twice
         if prev.is_some_and(|p| p >= (family, tuple)) {
             return Err(StageCode::Integrity);
@@ -135,7 +143,7 @@ pub fn check_batch(
     Ok(())
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut c = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for p in parts {
         c.update(p);
