@@ -30,6 +30,12 @@
 //!   commits after the output (read at the revoke's commit ts - 1), or commits first and the publication is refused
 //!   `AUZ_POLICY_CHANGED` with nothing written.
 //!
+//! - CT-AUZ-34 SECOND BUCKET (operator Q11; SEAM-16 owner nv-stx6's ruling): the same source's output under a binding
+//!   whose grant is the namespace's second bucket `derived`'s ([`second_bucket_halves`]): revoked between the sink's
+//!   first read and the publication transaction (refused, nothing in `derived`), an expiry at an unsynchronised grant
+//!   clock (deferred, nothing written), and a live grant (the output, its version and `0x17` row in `derived`, naming
+//!   the source bucket, key and version).
+//!
 //! A sibling `#[ignore]` measurement (`s35_stripe0_serialisation_measure_on_pinned_tikv_pd`, never a gate) publishes
 //! eight lineage-on outputs concurrently into one bucket, then eight with the key off, and logs the timings.
 //!
@@ -293,6 +299,176 @@ fn proposal(source: &[u8]) -> DerivedOutputProposal {
     proposal_job(source, (JOB, [0x1D; 32]))
 }
 
+// ---- CT-AUZ-34 (operator Q11): derived output into a SECOND bucket of the namespace -------------------------------
+
+/// The second bucket `derived` of the namespace (owned by `OWNER`, unversioned, no folder), where the grants below send
+/// the output.
+const SECOND: u8 = 0x45;
+/// The job's binding, which every second-bucket grant names.
+const SECOND_BINDING: [u8; 16] = [0x4B; 16];
+/// `derived`'s bucket policy generation as seeded.
+const SECOND_POLICY: u64 = 3;
+/// The second bucket's grants: revoked between the owner read and the publication; with an expiry (judged at an
+/// unsynchronised clock); live (ALLOW).
+const GRANT_REVOKED: [u8; 16] = [0xD9; 16];
+const GRANT_EXPIRING: [u8; 16] = [0xDA; 16];
+const GRANT_LIVE: [u8; 16] = [0xDB; 16];
+/// Each second-bucket case's own job (`JOB` with its last byte set).
+const SECOND_JOBS: [u8; 3] = [0x60, 0x61, 0x62];
+
+fn second() -> BucketId {
+    BucketId::from_bytes([SECOND; 16]).unwrap()
+}
+
+fn second_job(i: usize) -> ([u8; 16], [u8; 32]) {
+    let (mut job, mut idem) = (JOB, [0x1D; 32]);
+    job[15] = SECOND_JOBS[i];
+    idem[31] = SECOND_JOBS[i];
+    (job, idem)
+}
+
+/// `derived`'s context as its BucketRecord carries it.
+fn second_context() -> BucketContext {
+    BucketContext {
+        bucket: second(),
+        ..photos_context()
+    }
+}
+
+/// The rows of `derived`: its catalog entry, record (unversioned, owner `OWNER`), bucket stripe 0 and a policy document
+/// naming nobody (the owner-only base decides for its owner), as encoded logical rows.
+fn second_bucket_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+    use nv_stx_metadata::authority::{BucketNameKey, BucketPolicyDocumentKey};
+    use nv_stx_metadata::records::policy_state::{BucketNameEntry, PolicyDocument};
+    let s = scope();
+    let row = |k: Vec<u8>, v: Vec<u8>| (k, v);
+    let name = BucketNameKey {
+        name: b"derived".to_vec(),
+    }
+    .encode_in(&s)
+    .unwrap();
+    let record = BucketRecordKey { bucket: second() }.encode_in(&s).unwrap();
+    let stripe = PolicyStripeKey {
+        scope: StripeScope::Bucket(second()),
+        stripe: 0,
+    }
+    .encode_in(&s)
+    .unwrap();
+    let doc = BucketPolicyDocumentKey { bucket: second() }
+        .encode_in(&s)
+        .unwrap();
+    vec![
+        row(
+            name.clone(),
+            encode_owned(
+                &s,
+                &name,
+                &BucketNameEntry {
+                    bucket_id: vec![SECOND; 16],
+                    owner_principal: vec![fx::OWNER; 16],
+                    generation: 5,
+                    encryption_profile: vec![0x0E; 16],
+                },
+            )
+            .unwrap(),
+        ),
+        row(
+            record.clone(),
+            encode_owned(
+                &s,
+                &record,
+                &BucketRecord {
+                    bucket_id: vec![SECOND; 16],
+                    name: b"derived".to_vec(),
+                    owner_principal: vec![fx::OWNER; 16],
+                    created_at_ns: 1,
+                    versioning: Versioning::Unversioned as i32,
+                    encryption_profile: vec![0x0E; 16],
+                    pipeline_generation: 2,
+                    bucket_policy_generation: SECOND_POLICY,
+                    state: BucketState::Active as i32,
+                    context: second_context().to_cbe_vec(),
+                    provider_attachment: Vec::new(),
+                    folders_ever: false,
+                    require_whole_sha256: false,
+                },
+            )
+            .unwrap(),
+        ),
+        row(
+            stripe.clone(),
+            encode_owned(
+                &s,
+                &stripe,
+                &PolicyStripe {
+                    policy_generation: SECOND_POLICY,
+                },
+            )
+            .unwrap(),
+        ),
+        row(
+            doc.clone(),
+            encode_owned(
+                &s,
+                &doc,
+                &PolicyDocument {
+                    document: br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                },
+            )
+            .unwrap(),
+        ),
+    ]
+}
+
+/// A grant `grant` that `derived`'s owner issued for `derived` and the release, naming [`SECOND_BINDING`], in `state`
+/// at `generation`, expiring at `expires_at_ms` (0: never), as an encoded logical row.
+fn second_grant_row(
+    grant: [u8; 16],
+    state: GrantState,
+    generation: u64,
+    expires_at_ms: u64,
+) -> (Vec<u8>, Vec<u8>) {
+    let s = scope();
+    let k = DestinationGrantKey {
+        grant: DestinationGrantId::from_bytes(grant).unwrap(),
+    }
+    .encode_in(&s)
+    .unwrap();
+    let g = DestinationGrant {
+        grant_id: grant.to_vec(),
+        bucket: second().as_bytes().to_vec(),
+        release_digest: ext().release_digest.to_vec(),
+        binding_id: SECOND_BINDING.to_vec(),
+        binding_generation: 1,
+        actions: vec![ACTION_DERIVED_CREATE.into()],
+        granted_by: vec![fx::OWNER; 16],
+        created_ms: 1_000,
+        expires_at_ms,
+        generation,
+        state: u32::from(state.code()),
+        revoked_ms: if state == GrantState::Revoked {
+            2_000
+        } else {
+            0
+        },
+    };
+    let v = encode_owned(&s, &k, &g).unwrap();
+    (k, v)
+}
+
+/// The proposal of `ALLOWED_SOURCE`'s output (source in `photos`) by second-bucket case `i`'s job, under the binding
+/// [`SECOND_BINDING`] whose field 17 names `grant`.
+fn second_proposal(i: usize, grant: [u8; 16]) -> DerivedOutputProposal {
+    DerivedOutputProposal {
+        grant: nv_stx_extension_api::publication::OutputGrant::Binding {
+            grant: Some(DestinationGrantId::from_bytes(grant).unwrap()),
+            binding: SECOND_BINDING,
+            release_digest: ext().release_digest,
+        },
+        ..proposal_job(ALLOWED_SOURCE, second_job(i))
+    }
+}
+
 /// The race halves' and the measurement's own sources (`photos/...`, which `READER` may read), each with its own job.
 const RACE_ALLOW: u8 = 1;
 const RACE_REVOKE: u8 = 2;
@@ -447,7 +623,21 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         revoked_ms: 0,
     };
     put(k.clone(), encode_owned(&s, &k, &grant).unwrap());
-    for (job, idem) in core::iter::once((JOB, [0x1D; 32])).chain(extras.iter().map(|i| extra(*i).1))
+    // CT-AUZ-34: the second bucket and its three grants (each the binding's), all live when seeded
+    for (k, v) in second_bucket_rows() {
+        put(k, v);
+    }
+    for (grant, expires) in [
+        (GRANT_REVOKED, 0),
+        (GRANT_EXPIRING, 4_102_444_800_000),
+        (GRANT_LIVE, 0),
+    ] {
+        let (k, v) = second_grant_row(grant, GrantState::Active, 1, expires);
+        put(k, v);
+    }
+    for (job, idem) in core::iter::once((JOB, [0x1D; 32]))
+        .chain(extras.iter().map(|i| extra(*i).1))
+        .chain((0..SECOND_JOBS.len()).map(second_job))
     {
         let (k, v) = job_row(job, idem);
         put(k, v);
@@ -683,10 +873,15 @@ fn family_of(key: &[u8]) -> Option<u8> {
 
 /// The common prefix of the version keys of `key` (two generations' keys): what any version of `key` starts with.
 fn version_prefix(key: &[u8]) -> Vec<u8> {
+    version_prefix_in(photos(), key)
+}
+
+/// [`version_prefix`] of `key` in `bucket` (CT-AUZ-34: the second bucket).
+fn version_prefix_in(bucket: BucketId, key: &[u8]) -> Vec<u8> {
     let s = scope();
     let k = |g: u8| {
         ObjectVersionKey {
-            bucket: photos(),
+            bucket,
             key: ObjectKey::from_wire_bytes(key).unwrap(),
             generation: InternalGenerationId::from_bytes([g; 16]).unwrap(),
         }
@@ -1122,6 +1317,168 @@ async fn halves(
     // S3.5 key-on (c): the races inside the open publication transaction (CP-019's guard-held pause)
     report.push(race_allow(&bed, &source).await?);
     report.push(race_revoke(&bed, &source).await?);
+    // CT-AUZ-34: the same source's output into the second bucket of the namespace
+    report.extend(second_bucket_halves(&bed, &source).await?);
+    Ok(report)
+}
+
+/// The grant clock of a host whose clock is not synchronised (`derived::synced_now_ms`'s answer then).
+fn unknown_clock() -> u64 {
+    crate::exec::derived::CLOCK_UNKNOWN_MS
+}
+
+/// CT-AUZ-34 (operator Q11; SEAM-16 owner nv-stx6's ruling), over the real store: `ALLOWED_SOURCE` in `photos` (which
+/// the binding owner `READER` may read) published under the binding [`SECOND_BINDING`] whose grant is `derived`'s.
+/// - DENY (revoked between bind and publish): the grant is live at the sink's first read and revoked (its row,
+///   generation 2) by the `between` hook before the publication transaction: the transaction's locked re-read refuses
+///   `EXT_CAPABILITY_DENIED`; the raw scan is the store before plus the revoke only, with nothing in `derived`.
+/// - DEFER (unevaluable): a grant with an expiry at a grant clock that is not synchronised: `Retry(ERR_DEPENDENCY_
+///   UNAVAILABLE)`, the store unchanged, nothing in `derived`.
+/// - ALLOW: a live grant: the output's head, its version with field 24 and its `0x17` row are in `derived`, read back
+///   from the raw scan, the row naming the source bucket `photos`, key and version.
+async fn second_bucket_halves(
+    bed: &Bed,
+    source: &nv_stx_types::context::RequestContext,
+) -> Result<Vec<String>, Failure> {
+    let s = scope();
+    let meta = &bed.meta;
+    let out = out_key(ALLOWED_SOURCE);
+    let head = meta.authority().placement().store_key(
+        ObjectHeadKey {
+            bucket: second(),
+            key: ObjectKey::from_wire_bytes(&out).unwrap(),
+        }
+        .encode_in(&s)
+        .unwrap(),
+    );
+    let vp = version_prefix_in(second(), &out);
+    let in_second = |rows: &[(Vec<u8>, Vec<u8>)]| {
+        (
+            rows.iter().filter(|(k, _)| *k == head).count(),
+            rows.iter().filter(|(k, _)| k.starts_with(&vp)).count(),
+        )
+    };
+    let lineage_rows = |rows: &[(Vec<u8>, Vec<u8>)]| {
+        rows.iter()
+            .filter(|(k, _)| family_of(k) == Some(<DerivedArtifact as Record>::FAMILY))
+            .count()
+    };
+    let mut report = Vec::new();
+
+    // DENY: revoked between the sink's first read and the publication transaction
+    let (k, v) = second_grant_row(GRANT_REVOKED, GrantState::Revoked, 2, 0);
+    let placed = vec![(meta.authority().placement().store_key(k), v)];
+    let failed = Arc::new(Mutex::new(None));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let sink = bed.sink(
+        Some(bed.lineage),
+        Some(commit_between(
+            meta,
+            placed.clone(),
+            failed.clone(),
+            ran.clone(),
+        )),
+    );
+    let (before, files_before) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let got = sink
+        .publish_derived(source, &second_proposal(0, GRANT_REVOKED))
+        .await;
+    if let Some(e) = failed.lock().unwrap().take() {
+        return Err(Failure::NoData(format!(
+            "CT-AUZ-34 revoke: the hook's write: {e}"
+        )));
+    }
+    let (after, files_after) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let mut expect = before.clone();
+    for (k, v) in &placed {
+        match expect.iter_mut().find(|(ek, _)| ek == k) {
+            Some(row) => row.1 = v.clone(),
+            None => expect.push((k.clone(), v.clone())),
+        }
+    }
+    expect.sort_by(|a, b| a.0.cmp(&b.0));
+    let line = format!(
+        "CT-AUZ-34 E2E DENY (grant revoked between bind and publish): hook ran {}; publish -> {got:?}; store read \
+         (raw scan): after == before + the revoke only: {}; in derived (head, versions): {:?}; 0x17 rows before {} \
+         after {}; pool files before {} after {}",
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+        after == expect,
+        in_second(&after),
+        lineage_rows(&before),
+        lineage_rows(&after),
+        files_before.len(),
+        files_after.len(),
+    );
+    println!("{line}");
+    report.push(line);
+    check(ran.load(std::sync::atomic::Ordering::SeqCst) == 1, || {
+        "CT-AUZ-34 revoke: the hook did not run once".into()
+    })?;
+    check(
+        got == Err(PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)),
+        || {
+            format!(
+                "CT-AUZ-34 revoke: publish answered {got:?}, not Refused(EXT_CAPABILITY_DENIED)"
+            )
+        },
+    )?;
+    check(after == expect && in_second(&after) == (0, 0), || {
+        "CT-AUZ-34 revoke: the refused publish wrote into the store or the second bucket".into()
+    })?;
+    check(files_before == files_after, || {
+        "CT-AUZ-34 revoke: the refused publish wrote to the pool".into()
+    })?;
+
+    // DEFER: the expiring grant at a grant clock that is not synchronised
+    let mut sink = bed.sink(Some(bed.lineage), None);
+    sink.now_ms = unknown_clock;
+    let (before, files_before) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let got = sink
+        .publish_derived(source, &second_proposal(1, GRANT_EXPIRING))
+        .await;
+    let (after, files_after) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let line = format!(
+        "CT-AUZ-34 E2E DEFER (unevaluable recheck): publish -> {got:?}; store unchanged {}; in derived (head, \
+         versions): {:?}; pool files unchanged {}",
+        before == after,
+        in_second(&after),
+        files_before == files_after,
+    );
+    println!("{line}");
+    report.push(line);
+    check(
+        got == Err(PublishFailure::Retry(
+            nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
+        )),
+        || {
+            format!(
+                "CT-AUZ-34 defer: publish answered {got:?}, not Retry(ERR_DEPENDENCY_UNAVAILABLE)"
+            )
+        },
+    )?;
+    check(
+        before == after && in_second(&after) == (0, 0) && files_before == files_after,
+        || "CT-AUZ-34 defer: the deferred publish wrote something".into(),
+    )?;
+
+    // ALLOW: the live grant
+    let sink = bed.sink(Some(bed.lineage), None);
+    let count = lineage_rows(&scan_ns(meta).await?);
+    let got = sink
+        .publish_derived(source, &second_proposal(2, GRANT_LIVE))
+        .await;
+    let rows = scan_ns(meta).await?;
+    let line = check_published_in(
+        meta,
+        &rows,
+        second(),
+        ALLOWED_SOURCE,
+        &got,
+        &bed.lineage,
+        "CT-AUZ-34 ALLOW (second bucket)",
+        count + 1,
+    )?;
+    report.push(line);
     Ok(report)
 }
 
@@ -1131,6 +1488,34 @@ async fn halves(
 fn check_published(
     meta: &SharedAuthority,
     rows2: &[(Vec<u8>, Vec<u8>)],
+    source: &[u8],
+    got: &Result<PublishedVersion, PublishFailure>,
+    lineage: &LineageBinding,
+    half: &str,
+    lineage_count: usize,
+) -> Result<String, Failure> {
+    check_published_in(
+        meta,
+        rows2,
+        photos(),
+        source,
+        got,
+        lineage,
+        half,
+        lineage_count,
+    )
+}
+
+/// [`check_published`] of an output published into `out_bucket` (CT-AUZ-34: the second bucket), whose source is
+/// `source` in `photos`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "check_published's facts and the output's bucket"
+)]
+fn check_published_in(
+    meta: &SharedAuthority,
+    rows2: &[(Vec<u8>, Vec<u8>)],
+    out_bucket: BucketId,
     source: &[u8],
     got: &Result<PublishedVersion, PublishFailure>,
     lineage: &LineageBinding,
@@ -1159,7 +1544,7 @@ fn check_published(
     let okey = ObjectKey::from_wire_bytes(&out).unwrap();
     let head_key = meta.authority().placement().store_key(
         ObjectHeadKey {
-            bucket: photos(),
+            bucket: out_bucket,
             key: okey.clone(),
         }
         .encode_in(&s)
@@ -1178,7 +1563,7 @@ fn check_published(
     })?;
     let generation = InternalGenerationId::from_bytes(published).unwrap();
     let version_key = ObjectVersionKey {
-        bucket: photos(),
+        bucket: out_bucket,
         key: okey.clone(),
         generation,
     }
@@ -1195,7 +1580,7 @@ fn check_published(
         .lineage()
         .ok_or_else(|| Failure::Product(format!("{half}: the version carries no lineage_ref")))?;
     let row_key = DerivedArtifactKey {
-        bucket: photos(),
+        bucket: out_bucket,
         key: okey,
         generation,
         artifact,

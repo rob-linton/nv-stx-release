@@ -20,8 +20,11 @@
 //!   is written.
 //! - **Output grant** (S3.5 (b)). A request naming `output.destination_grant` has its DestinationGrant `0x44` read
 //!   with a lock under the scope's own namespace: absent, unreadable or another namespace's is
-//!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another bucket or release, without `nvstx:derived.create` or tied
-//!   to a binding is `MGT_FIELD_INVALID`. The binding stores it as field 17 (`md.binding-output` in its header).
+//!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another release, without `nvstx:derived.create` or (for the
+//!   binding's own bucket) tied to a binding is `MGT_FIELD_INVALID`. (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's
+//!   ruling) A grant for ANOTHER bucket of the same namespace, which that bucket's owner issued, is accepted when it is
+//!   live for this release and names exactly this binding; one naming no binding or another binding is
+//!   `MGT_FIELD_INVALID`. The binding stores it as field 17 (`md.binding-output` in its header).
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
 //!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
@@ -118,7 +121,8 @@ pub struct BindingCreate {
     /// binding never stores values checked against another schema than the one it pins.
     pub schema_digest: [u8; 32],
     /// (S3.5 (b)) The binding's output grant (field 17 `output.destination_grant`), or `None`: no derived output. It
-    /// must name a live DestinationGrant `0x44` of the scope's namespace covering this bucket and release.
+    /// must name a live DestinationGrant `0x44` of the scope's namespace covering this release and either this bucket
+    /// (naming no binding) or (CT-AUZ-34) another bucket of the namespace (naming exactly [`Self::binding`]).
     pub output: Option<DestinationGrantId>,
 }
 
@@ -188,13 +192,21 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
 }
 
 /// (S3.5 (b)) The output grant check: `grant`'s DestinationGrant `0x44` row, read with a lock under the scope's own
-/// namespace, must exist, decode and cover an output of `release` into `bucket` at `now_ms` (live, unexpired, this
-/// bucket and release, `nvstx:derived.create`; SEAM-14 §3.16), and name no binding (a grant tied to a binding is that
-/// binding's, and the created binding's ID is fresh). Absent, unreadable or another namespace's (whose key the scope
-/// cannot build, so the read finds nothing) is `ERR_CONCEALED_NOT_FOUND`; any other refusal is `MGT_FIELD_INVALID`.
+/// namespace, must exist and decode. Absent, unreadable or another namespace's (whose key the scope cannot build, so
+/// the read finds nothing: a cross-namespace grant is refused here) is `ERR_CONCEALED_NOT_FOUND`. Then:
+/// - **The binding's own bucket.** The grant must cover an output of `release` into `bucket` at `now_ms` (live,
+///   unexpired, this bucket and release, `nvstx:derived.create`; SEAM-14 §3.16) and name no binding (a grant tied to
+///   a binding is that binding's, and the created binding's ID is fresh).
+/// - **(CT-AUZ-34, operator Q11) another bucket of the namespace.** A grant its own bucket's authority issued (SEAM-07
+///   56 is that bucket owner's alone) for another bucket than `bucket`: it must cover an output of `release` into that
+///   bucket at `now_ms` and name exactly this `binding` (SEAM-16 owner nv-stx6's ruling: a second bucket's grant is
+///   bound to the one binding allowed to write there).
+///
+/// Any other refusal is `MGT_FIELD_INVALID`.
 async fn output_grant<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: nv_stx_types::id::BucketId,
+    binding: BindingId,
     grant: DestinationGrantId,
     release: &[u8; 32],
     now_unix_ms: i64,
@@ -209,12 +221,32 @@ async fn output_grant<T: GuardedTxn + Send>(
         return Err(concealed());
     };
     let now_ms = u64::try_from(now_unix_ms).unwrap_or(0);
-    if let Err(why) = row.record.covers(bucket.as_bytes(), release, now_ms) {
-        tracing::info!(why = ?why, "binding create refused: the output grant does not cover this binding");
+    let own = row.record.bucket.as_slice() == bucket.as_bytes();
+    // SEAM-14 INV-AUZ-36: the bucket the output goes to is the grant's own (its authority issued it for that bucket of
+    // this namespace); the binding's own bucket keeps S3.5 (b)'s rule unchanged
+    let target: [u8; 16] = if own {
+        *bucket.as_bytes()
+    } else {
+        // `check` refused every grant whose bucket is not a 16-byte ID before this read answered it
+        row.record
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| malformed("grant bucket is not a 16-byte id"))?
+    };
+    if let Err(why) = row.record.covers(&target, release, now_ms) {
+        tracing::info!(why = ?why, own_bucket = own, "binding create refused: the output grant does not cover this binding");
         return Err(prerequisite());
     }
-    if !row.record.binding_id.is_empty() {
+    if own && !row.record.binding_id.is_empty() {
         tracing::info!("binding create refused: the output grant is tied to another binding");
+        return Err(prerequisite());
+    }
+    // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant names this binding, or the binding may not write there
+    if !own && row.record.binding_id.as_slice() != binding.as_bytes() {
+        tracing::info!(
+            "binding create refused: another bucket's output grant does not name this binding"
+        );
         return Err(prerequisite());
     }
     Ok(())
@@ -350,6 +382,7 @@ where
             output_grant(
                 txn,
                 bucket,
+                req.binding,
                 grant,
                 &req.release_digest,
                 idem.committed_unix_ms,

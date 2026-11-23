@@ -200,3 +200,53 @@ fn s423s2_a_bound_job_stages_its_output_under_its_own_bindings_grant_only() {
     assert!(out.is_none());
     assert_eq!(lease.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// CT-AUZ-34 (operator Q11), the worker's output port. ALLOW: the binding's field 17 names grant G of a SECOND bucket
+/// of the namespace that names this binding: the worker opens and stages its output, the grant read at begin and
+/// finish (the sink then publishes it into that bucket, rechecking G locked). DENY: G names another binding, and G is
+/// revoked: nothing is staged or answered.
+#[test]
+fn ct_auz_34_a_second_buckets_grant_stages_only_for_the_binding_it_names() {
+    let root = scratch("rdeliver-second-bucket");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 2, Answer::Output);
+    let port = ResolverDeliver::new(Arc::new(r))
+        .unwrap()
+        .with_output(128 * 1024, grant_now);
+    // the event's source bucket is 0x33; the grant is the second bucket 0x44's
+    let second = [0x44; 16];
+    let with_output = Bound {
+        output: Some(nv_stx_types::id::DestinationGrantId::from_bytes(GRANT).unwrap()),
+        ..bound(1, 4, release, None)
+    };
+    let named = |binding: [u8; 16]| {
+        let mut lease = grant_row(second, release);
+        lease.row.binding_id = binding.to_vec();
+        lease.row.binding_generation = 1;
+        lease
+    };
+
+    // ALLOW: names this binding ([1; 16], `bound`'s)
+    let lease = named([1; 16]);
+    let (d, _, out) = port.deliver_job(&event(Some(with_output.clone()), &[]), &lease);
+    assert_eq!(d, Delivery::Delivered);
+    assert_eq!(out.map(|o| o.body), Some(b"hi".to_vec()), "ALLOW");
+    assert_eq!(
+        lease.reads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "read at begin and finish"
+    );
+
+    // DENY: names another binding
+    let lease = named([2; 16]);
+    let (_, _, out) = port.deliver_job(&event(Some(with_output.clone()), &[]), &lease);
+    assert!(out.is_none(), "another binding's grant stages nothing");
+
+    // DENY: revoked
+    let mut lease = named([1; 16]);
+    lease.row.state =
+        u32::from(nv_stx_metadata::records::destination_grant::GrantState::Revoked.code());
+    lease.row.revoked_ms = 2_000;
+    let (_, _, out) = port.deliver_job(&event(Some(with_output), &[]), &lease);
+    assert!(out.is_none(), "a revoked grant stages nothing");
+}

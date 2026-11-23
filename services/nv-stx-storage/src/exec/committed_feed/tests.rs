@@ -727,6 +727,108 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
     assert_eq!(acked(&mem, &c), 2);
 }
 
+/// CT-AUZ-34 (operator Q11), self-trigger across buckets (SEAM-16 INV-EXT-35): bucket B holds its own active
+/// `object.committed` observer. DENY: a derived output another bucket's job published into B (a payload-v2 event, the
+/// existing origin marker, whichever bucket's binding wrote it) never fires B's binding: no provider call, consumed.
+/// ALLOW: a client's own object in B at the same key shape is delivered to B's binding.
+#[test]
+fn ct_auz_34_a_derived_output_in_a_second_bucket_never_fires_its_bindings() {
+    use nv_stx_metadata::authority::{PluginBindingKey, Record, RecordKey};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    use nv_stx_types::id::BindingId;
+    static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000_000);
+    fn now() -> u64 {
+        NOW.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    const DEV: [u8; 32] = [0xD1; 32];
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let store = |k: Vec<u8>, body: Vec<u8>| {
+        mem.rows.lock().unwrap().insert(k, (1, body));
+    };
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 1,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    store(PluginBindingKey::head(bucket()).encode(&s).unwrap(), head);
+    // B's own binding: an active `object.committed` observer pinned to the feed's release
+    let b = PluginBinding {
+        binding_id: vec![2; 16],
+        generation: 1,
+        bucket_id: bucket().as_bytes().to_vec(),
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: DEV.to_vec(),
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 8,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        }],
+        order: 1,
+        output: None,
+        created_by: None,
+        settings: None,
+    };
+    let mut body = Vec::new();
+    b.encode_body(&mut body).unwrap();
+    let k =
+        PluginBindingKey::binding(bucket(), BindingId::from_bytes([2; 16]).unwrap(), 1).unwrap();
+    store(k.encode(&s).unwrap(), body);
+    // the derived output another bucket's job published into B, then a client's own object in B
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b".nvstx-derived/src.jpg.json", 0x51, 5)
+            .encode_derived()
+            .unwrap(),
+    );
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"photos/b.jpg", 0x52, 5).encode().unwrap(),
+    );
+    let port = Arc::new(Script {
+        package: Some(DEV),
+        ..Script::default()
+    });
+    let f = CommittedFeed::new(
+        Box::new(Port(port.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!(
+        run.delivered, 1,
+        "only the client's object fires B's binding"
+    );
+    assert_eq!(
+        keys(&port),
+        vec![b"photos/b.jpg".to_vec()],
+        "DENY: the derived output reached no worker"
+    );
+    assert_eq!(
+        acked(&mem, &c),
+        2,
+        "the derived event is consumed, never held"
+    );
+}
+
 /// S4.23 slice 1b, the product path: the feed's worker port (`WorkerDeliver` over the supervised gate) launches the
 /// worker of the bucket's own binding with the binding's stored settings in `HELLO_ACK`, here CP-001's
 /// `{"key_prefix":"in/"}`, and delivers `in/a` and `out/a` to that one worker (CP-001's own filter then builds the

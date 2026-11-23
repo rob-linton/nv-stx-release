@@ -550,6 +550,100 @@ fn s35b_a_foreign_or_non_covering_grant_is_refused_and_nothing_written() {
     assert_eq!(mem.snapshot(), before);
 }
 
+/// (CT-AUZ-34) Ties the stored grant `g` of namespace [`A`] to binding `binding` (generation 1), as a second bucket's
+/// grant bound to one binding is stored: the row rewritten in place under its own value header, the body re-checked by
+/// the codec on the next read.
+fn name_binding(mem: &Mem, g: u8, binding: u8) {
+    let cg = scope(A, OWNER, Some(OP_CREATE_DESTINATION_GRANT));
+    let key = DestinationGrantKey { grant: grant_id(g) }
+        .encode(&cg)
+        .unwrap();
+    let raw = mem.snapshot()[&key].clone();
+    let (kh, _) = validate_key(&key).unwrap();
+    let v = decode_value(&kh, &raw, crate::authority::KNOWN_CAPS).unwrap();
+    let mut grant =
+        <DestinationGrant as Record>::decode_body(&v.body, v.header.schema_version).unwrap();
+    grant.binding_id = vec![binding; 16];
+    grant.binding_generation = 1;
+    let mut body = Vec::new();
+    <DestinationGrant as Record>::encode_body(&grant, &mut body).unwrap();
+    mem.insert_value(key, encode_value(&kh, &v.header, &body).unwrap());
+}
+
+/// CT-AUZ-34 (operator Q11; SEAM-16 owner nv-stx6's ruling) ALLOW: an output grant that the owner of ANOTHER bucket of
+/// the binding's namespace issued for that bucket, live for the release and naming exactly this binding, is checked
+/// under the BindingAdmin gate, read with a lock, and stored as field 17.
+#[test]
+fn ct_auz_34_a_second_buckets_grant_naming_this_binding_is_stored() {
+    let mem = gated_store(0xE5, 0x31);
+    name_binding(&mem, 0xE5, 0xB1);
+    let s = bscope([1; 16], OWNER);
+    let r = BindingCreate {
+        output: Some(grant_id(0xE5)),
+        ..req(0xB1, &[1, 8])
+    };
+    let c = run(&mem, &s, &r, &idem(OWNER, 1, 0xD1), true).unwrap();
+    assert!(!c.replayed);
+    let key = PluginBindingKey::binding(bucket(BK), c.binding, 1).unwrap();
+    let b = mem.get::<PluginBinding>(&s, &key).unwrap().record;
+    assert_eq!(b.output.unwrap().grant().unwrap(), grant_id(0xE5));
+    // the grant was read with a lock (a concurrent revoke conflicts with this commit)
+    let gk = DestinationGrantKey {
+        grant: grant_id(0xE5),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(mem.read_log().contains(&(gk, true)));
+}
+
+/// CT-AUZ-34 DENY, each `MGT_FIELD_INVALID` with nothing written: another bucket's grant naming another binding, naming
+/// no binding (the S3.5 (b) case above, kept), or revoked. A grant of another namespace's bucket
+/// stays the concealed 404 (the S3.5 (b) case above: the scope cannot name its key).
+#[test]
+fn ct_auz_34_a_second_buckets_grant_for_another_binding_or_revoked_is_refused() {
+    let s = bscope([1; 16], OWNER);
+    let with = |g: u8| BindingCreate {
+        output: Some(grant_id(g)),
+        ..req(0xB1, &[1])
+    };
+    // another binding
+    let mem = gated_store(0xE6, 0x31);
+    name_binding(&mem, 0xE6, 0xB9);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(run(&mem, &s, &with(0xE6), &idem(OWNER, 1, 0xD1), true)),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        "a second bucket's grant for another binding"
+    );
+    assert_eq!(mem.snapshot(), before);
+    // no binding named
+    let mem = gated_store(0xE7, 0x31);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(run(&mem, &s, &with(0xE7), &idem(OWNER, 1, 0xD1), true)),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        "a second bucket's grant naming no binding"
+    );
+    assert_eq!(mem.snapshot(), before);
+    // revoked by its bucket's owner after it was tied to this binding
+    let mem = gated_store(0xE8, 0x31);
+    name_binding(&mem, 0xE8, 0xB1);
+    let rv = scope(A, OWNER, Some(OP_REVOKE_DESTINATION_GRANT));
+    block_on(revoke_destination_grant(
+        &mem,
+        &revoke(&rv, 0x31, 0xE8, 0x62),
+    ))
+    .unwrap()
+    .unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        code(run(&mem, &s, &with(0xE8), &idem(OWNER, 1, 0xD1), true)),
+        nv_stx_errors::mgt::MGT_FIELD_INVALID,
+        "a revoked second bucket's grant"
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
 // S2.7 task 3 slice 3: the owner's enable and disable (`change_binding`).
 
 use crate::plugin_binding::{

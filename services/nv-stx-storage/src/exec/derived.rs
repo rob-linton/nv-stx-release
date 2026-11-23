@@ -4,9 +4,23 @@
 //! (`[dev_gate]`, `[dev_worker]`) stays in bed builds. A shipped build still constructs no sink: no product worker port
 //! delivers a job yet (S4.23 task 5).
 //!
-//! An `object.committed` job whose provider answered one inline output publishes it here, as a new object in the source
-//! object's bucket under `.nvstx-derived/`, through the ordinary SEAM-05 publication: the same final gates as a PUT. A
-//! derived write skips nv-stx-lb, so storage holds the gates itself (XO ruling, 9 November 2026):
+//! An `object.committed` job whose provider answered one inline output publishes it here, as a new object under
+//! `.nvstx-derived/` in the source object's bucket or (CT-AUZ-34) a second bucket of its namespace, through the
+//! ordinary SEAM-05 publication: the same final gates as a PUT. A derived write skips nv-stx-lb, so storage holds the
+//! gates itself (XO ruling, 9 November 2026):
+//! - **Second bucket (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's ruling).** The grant's record names the bucket
+//!   ([`DerivedSink::destination`], one unlocked read under the source context's namespace scope, so a cross-namespace
+//!   grant is never found): the source's own bucket as before, or another bucket of the namespace when that bucket's
+//!   grant names exactly the job's binding ([`output_bucket`]); another bucket's grant not bound to it refuses
+//!   `EXT_CAPABILITY_DENIED` before any work, and a failed read defers (`ERR_DEPENDENCY_UNAVAILABLE`). Every gate below
+//!   is then the output bucket's (rights, folders, quota, writer lock, retention, and its versioning: unversioned
+//!   only). Inside the publication transaction, on the LOCKED grant row, [`StorageJob`] rechecks that the grant still
+//!   covers that bucket and release and still names the binding; revoked, expired or not covering publishes nothing,
+//!   and an expiry that cannot be judged (no synchronised grant clock, [`CLOCK_UNKNOWN_MS`]) defers
+//!   (`ERR_DEPENDENCY_UNAVAILABLE`, the delivery stays undelivered), never publishing. With lineage on, the source's
+//!   bucket is read fresh as the namespace's own before the record names it, and the output carries the source bucket,
+//!   key and version (nv-stx-lb's `LineageGuard` decides each source in its own bucket). The output's committed event
+//!   is written derived whichever bucket it is in, so no binding of either bucket fires on it (INV-EXT-35).
 //! - **Authority (WP-D2-05 slice D; S3.5 part (c)).** The job's authority is the DestinationGrant `0x44` record
 //!   (SEAM-14 §3.16) a pointer names ([`DerivedOutputProposal::grant`]): for a job under a PluginBinding, that
 //!   binding's field 17 `output.destination_grant` as the feed read it with the event; for a job under no binding
@@ -162,6 +176,38 @@ enum JobSeen {
     Published([u8; 16]),
     /// The destination grant does not cover the output (absent, revoked, expired, another bucket or release).
     Denied(GrantRefusal),
+    /// (CT-AUZ-34) A second bucket's grant that does not name the job's binding.
+    NotThisBinding,
+    /// (CT-AUZ-34) A second bucket's grant recheck that cannot be evaluated now (the grant has an expiry and the grant
+    /// clock is not synchronised): deferred, never published.
+    Unevaluable,
+}
+
+/// (S3.5 part (c)) What a grant clock answers while it is not synchronised ([`synced_now_ms`]): no grant with an expiry
+/// is ever judged live at it.
+pub(crate) const CLOCK_UNKNOWN_MS: u64 = u64::MAX;
+
+/// (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's ruling) The bucket a derived output under `grant` goes to, for an
+/// output of a source in `source` by a job under `binding` (`None`: no binding record): `source` when the grant is that
+/// bucket's (S3.5 (b)'s rule, unchanged); the grant's own bucket when it is another bucket's and names exactly that
+/// non-zero binding. The grant was read under the job's own namespace scope, so its bucket is of that namespace (a
+/// cross-namespace grant is never read). `None` for anything else (another bucket's grant naming no binding or another
+/// binding, or a job under no binding record): nothing may be written there.
+pub(crate) fn output_bucket(
+    grant: &DestinationGrant,
+    source: BucketId,
+    binding: Option<[u8; 16]>,
+) -> Option<BucketId> {
+    if grant.bucket.as_slice() == source.as_bytes() {
+        return Some(source);
+    }
+    // SEAM-14 INV-AUZ-36: writing another bucket needs that bucket's grant, bound to this one binding
+    let binding = binding.filter(|b| *b != [0u8; 16])?;
+    if grant.binding_id.as_slice() != binding {
+        return None;
+    }
+    let bytes: [u8; 16] = grant.bucket.as_slice().try_into().ok()?;
+    BucketId::from_bytes(bytes).ok()
 }
 
 /// The publication's job check (SEAM-05 `PublishJob`): run on the locked job row and the locked DestinationGrant row in
@@ -185,12 +231,22 @@ pub(crate) struct StorageJob {
     /// (S3.5 key-on item 7) The owner-read guards the lineage decision was made on ([`owner_guards`]), re-checked in
     /// the publication transaction; `None` with the key off.
     guards: Option<(PolicyGuardSet, [u8; 16])>,
+    /// (CT-AUZ-34) `Some(binding)` when `bucket` is a second bucket of the namespace (not the source's): the locked grant
+    /// row must also name this binding, and a recheck that cannot be evaluated defers. `None`: the source's own bucket,
+    /// checked exactly as before.
+    second_bucket: Option<[u8; 16]>,
 }
 
 impl StorageJob {
     /// (S3.5 key-on item 7) With the owner-read guards the publication re-checks.
     fn with_guards(mut self, guards: Option<(PolicyGuardSet, [u8; 16])>) -> Self {
         self.guards = guards;
+        self
+    }
+
+    /// (CT-AUZ-34) Publishing into a second bucket of the namespace under `binding`'s grant (`None`: the source's own).
+    pub(super) fn with_second_bucket(mut self, binding: Option<[u8; 16]>) -> Self {
+        self.second_bucket = binding;
         self
     }
 
@@ -213,6 +269,7 @@ impl StorageJob {
             seen: Mutex::new(None),
             lineage,
             guards: None,
+            second_bucket: None,
         }
     }
 
@@ -221,7 +278,9 @@ impl StorageJob {
             *s = Some(why);
         }
         let code = match why {
-            JobSeen::Denied(_) => ext::EXT_CAPABILITY_DENIED,
+            JobSeen::Denied(_) | JobSeen::NotThisBinding => ext::EXT_CAPABILITY_DENIED,
+            // CT-AUZ-34: deferred, nothing published; the delivery stays undelivered
+            JobSeen::Unevaluable => err::ERR_DEPENDENCY_UNAVAILABLE,
             // S3.4 slice 2 (EXT_* interim cleanup): a publication under a lease the job no longer holds is SEAM-16 §6.1's
             // EXT_LEASE_FENCED (registered in slice 1), no longer the interim ERR_INTERNAL; nothing is published
             JobSeen::Fenced => ext::EXT_LEASE_FENCED,
@@ -259,9 +318,31 @@ impl PublishJob for StorageJob {
                 JobRowRefusal::Published(g) => JobSeen::Published(g),
             })
         })?;
+        let now_ms = (self.now_ms)();
+        // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant, on the row this attempt read locked: it must still
+        // name this binding, and a liveness that cannot be judged (an expiry, no synchronised clock) defers, never
+        // publishes. A revoked grant is revoked whatever the clock says, so `covers` below refuses it
+        if let (Some(binding), Some(g)) = (self.second_bucket, grant) {
+            let active = g.grant_state()
+                == Some(nv_stx_metadata::records::destination_grant::GrantState::Active);
+            if active && g.expires_at_ms != 0 && now_ms == CLOCK_UNKNOWN_MS {
+                tracing::warn!(
+                    "exec: a derived output into a second bucket is deferred: its grant's expiry cannot be judged \
+                     without a synchronised clock (ERR_DEPENDENCY_UNAVAILABLE)"
+                );
+                return Err(self.refuse(JobSeen::Unevaluable));
+            }
+            if g.binding_id.as_slice() != binding {
+                tracing::warn!(
+                    "exec: a derived output into a second bucket is refused: its grant does not name the job's binding \
+                     (EXT_CAPABILITY_DENIED)"
+                );
+                return Err(self.refuse(JobSeen::NotThisBinding));
+            }
+        }
         // SEAM-14 INV-AUZ-36: the revocation point. The grant row this attempt read locked, under the output's own
         // namespace scope, must cover the output now (object-io's shared rule over `DestinationGrant::covers`)
-        if let Err(r) = admit_grant_row(grant, self.bucket, &self.release_digest, (self.now_ms)()) {
+        if let Err(r) = admit_grant_row(grant, self.bucket, &self.release_digest, now_ms) {
             tracing::warn!(
                 reason = ?r,
                 "exec: a derived output is refused: its destination grant does not cover it (EXT_CAPABILITY_DENIED)"
@@ -933,11 +1014,28 @@ pub(super) async fn fresh_read<S: PolicyStateStore, G: GuardStandIns>(
     p: &DerivedOutputProposal,
     time: &(dyn Fn() -> Option<TimeWindow> + Sync),
 ) -> Result<(JobAuthorityRead, FolderDecisionGate), PublishFailure> {
+    fresh_read_in(reads, authz, scope, p, p.bucket, time).await
+}
+
+/// [`fresh_read`] of the output in `bucket` (CT-AUZ-34: the grant's second bucket of the namespace, or the source's
+/// own): that bucket's fresh read, its policy and folders, and the invoking principal's rights to create the output
+/// there.
+///
+/// # Errors
+/// As [`fresh_read`].
+pub(super) async fn fresh_read_in<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    authz: Option<&AuthzProviders>,
+    scope: &NamespaceScope,
+    p: &DerivedOutputProposal,
+    bucket: BucketId,
+    time: &(dyn Fn() -> Option<TimeWindow> + Sync),
+) -> Result<(JobAuthorityRead, FolderDecisionGate), PublishFailure> {
     let (facts, folders, product) = reads
-        .job_facts(authz, scope, p.bucket, Some((&p.output.key, p.invoker)))
+        .job_facts(authz, scope, bucket, Some((&p.output.key, p.invoker)))
         .await
         .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
-    let fresh = authority_read(scope, p.bucket, facts)?;
+    let fresh = authority_read(scope, bucket, facts)?;
     // per SEAM-14 §3.16: rights = destination grant ∩ object ACL ∩ the invoker's own product rights; the product layer first,
     // in every bucket, before anything is written
     let (policy, bucket_policy) = product_decision(&product)?;
@@ -980,7 +1078,7 @@ pub(crate) fn bed_now_ms() -> u64 {
 pub(crate) fn synced_now_ms() -> u64 {
     crate::stamp::StampClock::PRODUCT
         .unix_ms()
-        .unwrap_or(u64::MAX)
+        .unwrap_or(CLOCK_UNKNOWN_MS)
 }
 
 /// The grant check's clock of a host stamping with `stamp`: the bed's system clock on a bed, the synchronised kernel
@@ -1299,7 +1397,11 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
     match seen {
         Some(JobSeen::Fenced) => Err(PublishFailure::Fenced),
         Some(JobSeen::Published(g)) => Ok(Some(g)),
-        Some(JobSeen::Denied(_)) => Err(refused(ext::EXT_CAPABILITY_DENIED)),
+        Some(JobSeen::Denied(_) | JobSeen::NotThisBinding) => {
+            Err(refused(ext::EXT_CAPABILITY_DENIED))
+        }
+        // CT-AUZ-34: an unevaluable recheck defers, the delivery stays undelivered
+        Some(JobSeen::Unevaluable) => Err(PublishFailure::Retry(err::ERR_DEPENDENCY_UNAVAILABLE)),
         None => {
             let code = e.code();
             // an undecided or retryable outcome is retried: the job row carries the output if the commit happened. (S3.5
@@ -1317,7 +1419,80 @@ fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>,
     }
 }
 
+/// (CT-AUZ-34) `grant`'s DestinationGrant `0x44` record, read once unlocked under the source context's own namespace
+/// scope (`None` when absent, or another tenant's or namespace's, which the scoped read conceals). A pointer read only:
+/// it names the bucket the output goes to, and the publication transaction re-reads the row locked and decides on it.
+async fn read_grant<M: nv_stx_metadata::authority::MetadataAuthority>(
+    md: &M,
+    source: &RequestContext,
+    grant: DestinationGrantId,
+) -> Result<Option<DestinationGrant>, NvStxError> {
+    use nv_stx_metadata::authority::{GuardedTxn as _, MetadataScope, ScopePurpose, TxnMode};
+    let scope = MetadataScope::from_verified(source, ScopePurpose::ObjectIo)?;
+    // SEAM-03 INV-MD-02: one read-only transaction, no lock, no mutation budget, rolled back
+    let options = nv_stx_metadata::authority::TxnOptions {
+        mode: TxnMode::Optimistic,
+        max_mutations: 0,
+        max_write_bytes: 0,
+        deadline: scope.deadline(),
+    };
+    let mut t = md.begin(&scope, options).await?;
+    let got = t
+        .get::<DestinationGrant>(&DestinationGrantKey { grant })
+        .await;
+    let _ = t.rollback().await;
+    Ok(got?.map(|v| v.record))
+}
+
 impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
+    /// (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's ruling) The bucket `p`'s output under `grant` goes to and, for
+    /// a second bucket of the namespace, the binding its grant must name (`None`: the source's own bucket, published
+    /// exactly as before). The grant's record is read once ([`read_grant`]): absent leaves the source's bucket, where
+    /// the publication's locked read refuses it as before; the source's own bucket's grant keeps it; another bucket's
+    /// grant names that bucket only through [`output_bucket`] (bound to the job's binding).
+    ///
+    /// # Errors
+    /// `EXT_CAPABILITY_DENIED` (refused for good, nothing written) for another bucket's grant not bound to the job's
+    /// binding, or under no binding record; a read that fails defers (`ERR_DEPENDENCY_UNAVAILABLE`), never publishes.
+    async fn destination(
+        &self,
+        source: &RequestContext,
+        p: &DerivedOutputProposal,
+        grant: DestinationGrantId,
+    ) -> Result<(BucketId, Option<[u8; 16]>), PublishFailure> {
+        let row = read_grant(self.meta.authority(), source, grant)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    code = %e.code(),
+                    "exec: a derived output's grant could not be read; deferred (ERR_DEPENDENCY_UNAVAILABLE)"
+                );
+                PublishFailure::Retry(err::ERR_DEPENDENCY_UNAVAILABLE)
+            })?;
+        let Some(row) = row else {
+            return Ok((p.bucket, None));
+        };
+        if row.bucket.as_slice() == p.bucket.as_bytes() {
+            return Ok((p.bucket, None));
+        }
+        let binding = match p.grant {
+            OutputGrant::Binding { binding, .. } => Some(binding),
+            OutputGrant::Host => None,
+        };
+        // SEAM-14 INV-AUZ-36: another bucket of the namespace only under that bucket's grant bound to this binding
+        match (output_bucket(&row, p.bucket, binding), binding) {
+            (Some(dest), Some(binding)) => Ok((dest, Some(binding))),
+            _ => {
+                tracing::warn!(
+                    bound = binding.is_some(),
+                    "exec: a derived output is refused: its grant is another bucket's and not bound to the job's binding \
+                     (EXT_CAPABILITY_DENIED)"
+                );
+                Err(refused(ext::EXT_CAPABILITY_DENIED))
+            }
+        }
+    }
+
     /// (S3.5 slice 4) CP-019's one-snapshot read of `sources` in `scope` for `owner`. A source that names no object key
     /// or version, or stored state that fails its checks, refuses `EXT_LINEAGE_DENIED`; an outage is retried. Nothing
     /// is written either way.
@@ -1364,10 +1539,21 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         let grant = precheck(self.grant, &self.limits, p)?;
         // S4.23 t5 slice 2: the job's own extension (its binding's, or the sink's for a job under none)
         let ext = job_extension(&self.ext, p)?;
+        // (CT-AUZ-34) the bucket the output goes to: the source's own, or a second bucket of the namespace whose grant
+        // names this binding; every gate below (rights, folders, quota, writer lock, retention, versioning) is that
+        // bucket's
+        let (dest, second_bucket) = self.destination(source, p, grant).await?;
         // (S4.7, SEAM-14 §3.16) the invoking principal's product decision and, in a bucket with folders, its
         // FILE_ADD_FILE decision, in the same snapshot
-        let (fresh, folder_gate) =
-            fresh_read(&*self.reads, self.authz.as_ref(), &scope, p, &*self.time).await?;
+        let (fresh, folder_gate) = fresh_read_in(
+            &*self.reads,
+            self.authz.as_ref(),
+            &scope,
+            p,
+            dest,
+            &*self.time,
+        )
+        .await?;
         let mut entropy = OsEntropy::new();
         let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
         let request_id = ids::mint::<Storage, RequestKind>(&mut entropy).map_err(mint)?;
@@ -1376,12 +1562,23 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         // it against the destination bucket and refuses it over the limit (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a
         // limits read that fails fails closed (XO ruling, 11 November 2026)
         let quota = quota_decision(
-            nv_stx_object_io::pipeline::quota::derived(self.meta.authority(), &ctx, p.bucket).await,
+            nv_stx_object_io::pipeline::quota::derived(self.meta.authority(), &ctx, dest).await,
         )?;
         // S3.5 slice 3b-ii: the lineage record (only with `[dev_gate] lineage`), decided before any write: the source is
         // the committed version the job was enqueued for, and the one bucket read as this namespace's own is the
         // output's, which the kernel minted into the job context
-        let owned: Vec<BucketId> = ctx.bucket().map(|b| b.bucket).into_iter().collect();
+        let mut owned: Vec<BucketId> = ctx.bucket().map(|b| b.bucket).into_iter().collect();
+        // SEAM-16 INV-EXT-28: (CT-AUZ-34) an output in a second bucket names its source in the source's bucket, which is
+        // read fresh here as this namespace's own Active bucket before it may be named (lineage on only)
+        if second_bucket.is_some() && self.lineage.is_some() {
+            let (facts, _, _) = self
+                .reads
+                .job_facts(None, &scope, p.bucket, None)
+                .await
+                .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
+            authority_read(&scope, p.bucket, facts)?;
+            owned.push(p.bucket);
+        }
         let sources = [(p.bucket, p.source_key.as_slice(), p.source_generation)];
         // S3.5 slice 4 (XO pre-key item 5): with the key on, the bounds first (nothing read over them), then CP-019's one
         // snapshot of the sources for the binding's owner, decided in `lineage_of` before any write
@@ -1430,7 +1627,8 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             .map_err(|_| refused(ext::EXT_PROVIDER_UNAVAILABLE))?;
         let len = u64::try_from(p.output.body.len()).map_err(|_| refused(err::ERR_UNSUPPORTED))?;
         let put = PutRequest {
-            bucket: p.bucket,
+            // (CT-AUZ-34) the source's own bucket, or the grant's second bucket of the namespace
+            bucket: dest,
             key,
             len,
             // nv-stx6's review (slice 1): a derived output is written only where no current version exists, so a broken
@@ -1467,13 +1665,14 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         let job = StorageJob::new(
             job_id,
             p.job.fence,
-            p.bucket,
+            dest,
             grant,
             ext.release_digest,
             self.now_ms,
             lineage,
         )
-        .with_guards(guards);
+        .with_guards(guards)
+        .with_second_bucket(second_bucket);
         let ids4 = (
             ids::mint::<Storage, AuditEventKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),
