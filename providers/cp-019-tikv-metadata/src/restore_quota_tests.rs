@@ -321,6 +321,36 @@ fn t43e_allow_no_max_grant_writes_nothing() {
     assert_eq!(mem.count_rows(DomainClass::Namespace, 0x61), 0);
 }
 
+/// (S4.18 T4-3f-2b; nv-stx's conditions C3 and C6, CT-BAK-21) PRESERVE: a Verified restore, whose copies the reclaimer
+/// holds by its state, keeps its quota reservation (the pin stays accounted) for as long as it is Verified. ALLOW drain:
+/// its abort releases the reservation in the abort's own transaction, the same commit that writes Aborted with the
+/// discard owed (which ends the reclaimer's hold: storage's
+/// `ct_bak_21_t43f2b_verified_restore_keeps_copies_past_ttl_and_grace_with_no_driver`).
+#[test]
+fn ct_bak_21_t43f2b_abort_of_a_verified_restore_releases_its_reservation_in_the_abort_commit() {
+    let (mem, s) = granted_staged(100, 0, 60);
+    let w = verify_quota(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    // PRESERVE: Verified holds the reservation (trued up to the restored 8 bytes)
+    assert_eq!(reservations(&mem), 1);
+    assert_eq!(counter(&mem, &s), (0, 8));
+    assert_eq!(record_of(&mem, &s, R).unwrap().reservation_id, RES.to_vec());
+    // SEAM-21 INV-ADM-09: the abort is one transaction: Aborted, the discard owed and the release together
+    let begins = mem.begins();
+    let w = aborted(&mem, &s, R, 7, &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one commit");
+    assert_eq!(w.state, RestoreRecordState::Aborted);
+    let r = record_of(&mem, &s, R).unwrap();
+    assert!(r.discard_pending, "the staged rows' discard is owed");
+    assert!(r.reservation_id.is_empty());
+    assert_eq!(reservations(&mem), 0, "the reservation row is gone");
+    assert_eq!(
+        counter(&mem, &s),
+        (0, 0),
+        "the shard's reserved is given back"
+    );
+}
+
 #[test]
 fn t43e_release_on_abort_and_a_second_answers_gone() {
     let (mem, s) = granted_staging(100, 0, 60);

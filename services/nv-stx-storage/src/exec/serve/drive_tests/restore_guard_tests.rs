@@ -190,6 +190,20 @@ async fn rowless(
     ctx: &Arc<RequestContext>,
     id: u8,
 ) -> Vec<RecordId> {
+    rowless_receipts(set, pools, ctx, id)
+        .await
+        .iter()
+        .map(|r| r.record_id)
+        .collect()
+}
+
+/// [`rowless`]'s durability receipts.
+async fn rowless_receipts(
+    set: &Set,
+    pools: &[PoolData],
+    ctx: &Arc<RequestContext>,
+    id: u8,
+) -> Vec<DurabilityReceipt> {
     let scopes = write_scopes(pools, ctx, CAP).unwrap();
     let home = scopes[0].1.clone();
     let body = vec![0x5Au8; 3 << 20];
@@ -210,15 +224,20 @@ async fn rowless(
     let mut rids = Ids(id, 0);
     s.write(&body, &mut rids).await.unwrap();
     let ready = s.finish().unwrap();
-    let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
-    assert_eq!(records.len(), 3, "harness: three records");
-    records
+    let receipts = ready.receipts().to_vec();
+    assert_eq!(receipts.len(), 3, "harness: three records");
+    receipts
 }
 
 /// Four passes of the product reclaimer over `pools`; the segments it unlinked.
 async fn sweep(reclaim: &Reclaimer, md: &Mem, set: &Set, pools: &[PoolData]) -> usize {
+    passes(reclaim, md, set, pools, 4).await
+}
+
+/// `n` passes of the product reclaimer over `pools`; the segments it unlinked.
+async fn passes(reclaim: &Reclaimer, md: &Mem, set: &Set, pools: &[PoolData], n: usize) -> usize {
     let mut unlinked = 0;
-    for _ in 0..4 {
+    for _ in 0..n {
         let run = Box::pin(reclaim.run_once(md, set, |ctx, cap| {
             pools
                 .iter()
@@ -248,8 +267,11 @@ async fn on_pool(set: &Set, pool: &PoolData, ctx: &RequestContext) -> Vec<Record
 
 /// DENY: an open restore (Staging, Staged, Verified) whose driver renews its lease keeps every row-less copy.
 /// ALLOW: once the discard drained (the head cleared, or the head still naming the restore but terminal with its
-/// discard owed) or with no restore at all, the same copies are reclaimed. (a): a restore whose driver never renewed,
-/// or last renewed longer than the TTL ago, never pins: its copies go after the grace like an abandoned PUT's.
+/// discard owed) or with no restore at all, the same copies are reclaimed. (a): a restore still staging whose driver
+/// never renewed, or last renewed longer than the TTL ago, with no live stage lease, never pins: its copies go after the
+/// grace like an abandoned PUT's. (T4-3f-2b, the XO's durability ruling) DENY: a completed restore (Verified) is held by
+/// its state, with no driver at all; Failed and Aborted are never held, even just renewed. (Promoting is not stored
+/// before T4-4: the codec refuses it, so its hold is [`ct_bak_21_t43f2b_held_by_state_is_verified_and_promoting_only`].)
 #[cfg(feature = "data-path")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ct_bak_21_t43f2_open_restore_lease_keeps_rowless_copies_until_it_lapses_or_drains() {
@@ -263,7 +285,9 @@ async fn ct_bak_21_t43f2_open_restore_lease_keeps_rowless_copies_until_it_lapses
         ("aborted", Head::Open(Aborted), Renew::Now, false),
         ("failed", Head::Open(Failed), Renew::Now, false),
         ("never", Head::Open(Staging), Renew::Never, false),
-        ("lapsed", Head::Open(Verified), Renew::Lapsed, false),
+        ("lapsed", Head::Open(Staged), Renew::Lapsed, false),
+        ("verified-lapsed", Head::Open(Verified), Renew::Lapsed, true),
+        ("verified-never", Head::Open(Verified), Renew::Never, true),
     ];
     for (i, (tag, head, renew, kept)) in cases.into_iter().enumerate() {
         let ids = Arc::new(SegIds(AtomicU64::new(0)));
@@ -378,4 +402,271 @@ async fn ct_bak_21_t43f2_unreadable_restore_head_holds_that_namespace_only() {
         records_b.iter().any(|r| !on_b.contains(r)),
         "ALLOW: namespace B's row-less copies are unlinked in the same passes"
     );
+}
+
+/// The SHA-256 of each copy's SEAM-04 record image, read back whole under `pool`'s READ scope (as `restore_write`).
+async fn images(
+    set: &Set,
+    pool: &PoolData,
+    ctx: &RequestContext,
+    receipts: &[DurabilityReceipt],
+) -> Vec<[u8; 32]> {
+    let read = store_scope_only(pool, ctx);
+    let mut out = Vec::new();
+    for r in receipts {
+        let mut buf = vec![0u8; usize::try_from(r.stored_length).unwrap()];
+        let got = set
+            .read_record(
+                &read,
+                ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .await
+            .unwrap();
+        let image = nv_stx_format::record::record_image_v1(&got.header, got.payload).unwrap();
+        out.push(crate::recovery_methods::sha256(&image));
+    }
+    out
+}
+
+/// One namespace on one real pool holding three row-less copies under [`LEASE`], its restore rows seeded as `head`.
+async fn one_pool(
+    tag: &str,
+    id: u8,
+    head: Head,
+) -> (
+    Root,
+    Arc<Set>,
+    Vec<PoolData>,
+    Arc<RequestContext>,
+    Mem,
+    Vec<DurabilityReceipt>,
+) {
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let ctx = ctx();
+    let (p0, a0) = ([0xB8; 16], [0xC8; 16]);
+    let (root, s0, a) = ns_pool(tag, p0, a0, &ids, &ctx);
+    let pools = vec![PoolData {
+        id: p0,
+        allocations: vec![a],
+        placement: None,
+    }];
+    let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+    set.bind_allocation(a0, p0).unwrap();
+    let receipts = rowless_receipts(&set, &pools, &ctx, id).await;
+    let md = Mem::default();
+    seed(&md, &ctx, head);
+    (root, set, pools, ctx, md, receipts)
+}
+
+fn lapse(reclaim: &Reclaimer, lease: StagingLeaseId) {
+    reclaim.live().renew_restore_at(
+        lease,
+        std::time::Instant::now()
+            .checked_sub(RESTORE_LEASE_TTL + Duration::from_secs(1))
+            .expect("harness: the monotonic clock is past the TTL"),
+    );
+}
+
+/// (S4.18 T4-3f-2b; the XO's durability ruling, nv-stx's conditions C2 and C6) DENY: a Verified restore whose driver
+/// last renewed its record lease longer than one TTL ago, with no stage lease and no driver at all, keeps every copy past
+/// TTL + grace: none is unlinked and each reads back with its image's SHA-256 unchanged. ALLOW drain: once its abort
+/// commits (Aborted, discard owed; the reservation's release in that same commit is CP-019's
+/// `ct_bak_21_t43f2b_abort_of_a_verified_restore_releases_its_reservation_in_the_abort_commit`), the copies are
+/// reclaimed one grace after the first pass that sees it.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ct_bak_21_t43f2b_verified_restore_keeps_copies_past_ttl_and_grace_with_no_driver() {
+    let grace = Duration::from_millis(300);
+    let (_root, set, pools, ctx, md, receipts) = one_pool(
+        "verified-held",
+        0xF1,
+        Head::Open(RestoreRecordState::Verified),
+    )
+    .await;
+    let records: Vec<RecordId> = receipts.iter().map(|r| r.record_id).collect();
+    let before = images(&set, &pools[0], &ctx, &receipts).await;
+    let reclaim = Reclaimer::new(grace, crate::stamp::tests::ANY);
+    reclaim.note(&ctx, CAP);
+    let lease = StagingLeaseId::from_bytes(LEASE).unwrap();
+    // the driver's last renewal is older than one TTL: it went away
+    lapse(&reclaim, lease);
+    let mut unlinked = sweep(&reclaim, &md, &set, &pools).await;
+    std::thread::sleep(grace + Duration::from_millis(200));
+    unlinked += sweep(&reclaim, &md, &set, &pools).await;
+    assert_eq!(unlinked, 0, "DENY: nothing unlinked past TTL + grace");
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| on.contains(r)),
+        "DENY: every copy of the Verified restore survives"
+    );
+    assert_eq!(
+        images(&set, &pools[0], &ctx, &receipts).await,
+        before,
+        "DENY: each copy reads back SHA-equal"
+    );
+    assert!(
+        reclaim.live().restore_alive(lease),
+        "the pass renewed the lease by state"
+    );
+    // ALLOW drain: the abort committed
+    seed(&md, &ctx, Head::Open(RestoreRecordState::Aborted));
+    let mut freed = passes(&reclaim, &md, &set, &pools, 1).await;
+    std::thread::sleep(grace + Duration::from_millis(200));
+    freed += sweep(&reclaim, &md, &set, &pools).await;
+    assert!(
+        freed > 0,
+        "ALLOW: the aborted restore's copies are reclaimed"
+    );
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| !on.contains(r)),
+        "ALLOW: every copy of the aborted restore is unlinked"
+    );
+}
+
+/// (S4.18 T4-3f-2b; nv-stx's conditions C5 and C6) A Staged restore with no live stage lease (its driver is gone):
+/// - DENY: while its driver's last renewal is within the TTL it is held, longer than the grace, and accumulates no
+///   sighting meanwhile;
+/// - PRESERVE: at the first pass that sees its lease lapsed its copies stay (the grace starts there, not at the first
+///   sighting while held);
+/// - ALLOW: one grace after that pass they are reclaimed.
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ct_bak_21_t43f2b_staged_restore_without_a_stage_lease_goes_only_after_lapse_and_grace() {
+    let grace = Duration::from_millis(1500);
+    let (_root, set, pools, ctx, md, receipts) =
+        one_pool("staged-lapse", 0xF2, Head::Open(RestoreRecordState::Staged)).await;
+    let records: Vec<RecordId> = receipts.iter().map(|r| r.record_id).collect();
+    let reclaim = Reclaimer::new(grace, crate::stamp::tests::ANY).with_stages(Arc::new(
+        crate::recovery_methods::stage::OpenStages::default(),
+    ));
+    reclaim.note(&ctx, CAP);
+    let lease = StagingLeaseId::from_bytes(LEASE).unwrap();
+    reclaim.live().renew_restore(lease);
+    let mut unlinked = passes(&reclaim, &md, &set, &pools, 1).await;
+    std::thread::sleep(grace + Duration::from_millis(200));
+    unlinked += passes(&reclaim, &md, &set, &pools, 1).await;
+    assert_eq!(unlinked, 0, "DENY: held for longer than the grace");
+    // the lease lapses (no stage lease renews it)
+    lapse(&reclaim, lease);
+    assert_eq!(
+        passes(&reclaim, &md, &set, &pools, 1).await,
+        0,
+        "PRESERVE: the first pass after the lapse takes nothing"
+    );
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| on.contains(r)),
+        "PRESERVE: every copy survives the lapse's first pass"
+    );
+    std::thread::sleep(grace + Duration::from_millis(200));
+    assert!(
+        passes(&reclaim, &md, &set, &pools, 1).await > 0,
+        "ALLOW: one grace after the lapse the copies are reclaimed"
+    );
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| !on.contains(r)),
+        "ALLOW: every copy is unlinked"
+    );
+}
+
+/// (S4.18 T4-3f-2b) A Staging restore whose `StageRestore` dispatch runs here (its stage lease live) is renewed by the
+/// pass itself, so its copies are kept even when the driver's own last renewal is older than the TTL (DENY). Once the
+/// dispatch ended (the stage lease is no longer live) nothing renews it, and its copies go (ALLOW, zero grace).
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ct_bak_21_t43f2b_a_live_stage_lease_renews_a_staging_restore() {
+    use crate::recovery_methods::stage::{OpenStages, StageRequester};
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::id::{ClusterId, CredentialId, PrincipalId, RestoreId};
+    use nv_stx_types::principal::{
+        AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+    };
+    let (_root, set, pools, ctx, md, receipts) =
+        one_pool("stage-live", 0xF3, Head::Open(RestoreRecordState::Staging)).await;
+    let records: Vec<RecordId> = receipts.iter().map(|r| r.record_id).collect();
+    let stages = Arc::new(OpenStages::default());
+    let (restore, generation) = (
+        RestoreId::from_bytes(RD).unwrap(),
+        core::num::NonZeroU64::new(1).unwrap(),
+    );
+    let requester = StageRequester {
+        principal: PrincipalContext {
+            principal: PrincipalId::from_bytes([0x5A; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(ctx.scope().tenant),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([0x6C; 16]).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([0xC1; 16]).unwrap()),
+        },
+        state_generation: 1,
+    };
+    assert!(stages.kernel_started(*ctx.scope(), restore, generation, requester));
+    stages.set_live(&restore, generation, true);
+    let reclaim =
+        Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY).with_stages(Arc::clone(&stages));
+    reclaim.note(&ctx, CAP);
+    let lease = StagingLeaseId::from_bytes(LEASE).unwrap();
+    lapse(&reclaim, lease);
+    assert_eq!(
+        sweep(&reclaim, &md, &set, &pools).await,
+        0,
+        "DENY: nothing unlinked"
+    );
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| on.contains(r)),
+        "DENY: the driven restore keeps every copy"
+    );
+    assert!(reclaim.live().restore_alive(lease), "the pass renewed it");
+    // the dispatch ended: nothing renews it any more
+    stages.set_live(&restore, generation, false);
+    lapse(&reclaim, lease);
+    assert!(
+        sweep(&reclaim, &md, &set, &pools).await > 0,
+        "ALLOW: the copies go"
+    );
+    let on = on_pool(&set, &pools[0], &ctx).await;
+    assert!(
+        records.iter().all(|r| !on.contains(r)),
+        "ALLOW: every copy is unlinked"
+    );
+}
+
+/// (S4.18 T4-3f-2b) The states held without a driver: Verified and Promoting (T4-4 stores Promoting; v1's codec refuses
+/// it today, so the store-backed tests cannot seed it) and no other.
+#[test]
+fn ct_bak_21_t43f2b_held_by_state_is_verified_and_promoting_only() {
+    use crate::exec::reclaim::OpenRestore;
+    use RestoreRecordState::{
+        Aborted, Failed, Planned, Planning, Promoting, Staged, Staging, Validated, Verified,
+    };
+    for (state, held) in [
+        (Verified, true),
+        (Promoting, true),
+        (Staging, false),
+        (Staged, false),
+        (Failed, false),
+        (Aborted, false),
+        (Planning, false),
+        (Planned, false),
+        (Validated, false),
+    ] {
+        let open = OpenRestore {
+            restore: nv_stx_types::id::RestoreId::from_bytes(RD).unwrap(),
+            state,
+            generation: 1,
+            lease: StagingLeaseId::from_bytes(LEASE).unwrap(),
+        };
+        assert_eq!(open.held_by_state(), held, "{state:?}");
+    }
 }

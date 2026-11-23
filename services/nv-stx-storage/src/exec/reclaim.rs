@@ -212,7 +212,7 @@ impl Inner {
                 Space {
                     ctx: ctx.clone(),
                     capability,
-                    clock: Arc::new(OrphanClock::default()),
+                    clock: Arc::new(OrphanClock::monotonic()),
                 },
             );
         }
@@ -241,11 +241,32 @@ async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
     }
 }
 
+/// (S4.18 T4-3f-2b) A namespace's open restore as the reclaimer reads it ([`open_restore_lease`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenRestore {
+    pub(crate) restore: nv_stx_types::id::RestoreId,
+    pub(crate) state: nv_stx_metadata::records::restore::RestoreRecordState,
+    /// Its stage generation (field 17; 0 for none yet).
+    pub(crate) generation: u64,
+    /// Its record lease (field 32).
+    pub(crate) lease: nv_stx_types::id::StagingLeaseId,
+}
+
+impl OpenRestore {
+    /// A completed restore awaiting promotion (Verified, or Promoting): held by its state alone, until a committed
+    /// promotion or abort ends it (nv-stx's condition C2), never on age.
+    pub(crate) fn held_by_state(&self) -> bool {
+        use nv_stx_metadata::records::restore::RestoreRecordState::{Promoting, Verified};
+        matches!(self.state, Verified | Promoting)
+    }
+}
+
 /// (S4.18 T4-3f-2a; nv-stx's Q-S05-1 ruling) The record lease (RestoreRecord field 32) of the namespace's open restore,
 /// read once per pass per namespace (condition (c)) in one read-only transaction: `Some` only while the namespace's
 /// RestoreHead names a restore that is not terminal (Staging, Staged, Verified or Promoting) and carries a lease;
 /// `None` for no open restore, a terminal one (Failed or Aborted, even with its discard pending) or one with no lease
-/// yet. The caller honours it only while the restore's driver renews it (condition (a)).
+/// yet. The caller holds it by state (Verified, Promoting) or while the restore's driver renews it (Staging, Staged;
+/// condition (a)).
 ///
 /// # Errors
 /// The store's error, `MD_VALUE_MALFORMED` for a head naming a missing restore or a lease that is not an ID: the caller
@@ -253,7 +274,7 @@ async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
 pub(crate) async fn open_restore_lease<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
-) -> Result<Option<nv_stx_types::id::StagingLeaseId>, nv_stx_metadata::authority::MdError> {
+) -> Result<Option<OpenRestore>, nv_stx_metadata::authority::MdError> {
     use nv_stx_metadata::authority::{RestoreHeadKey, RestoreRecordKey};
     use nv_stx_metadata::records::restore::{RestoreHead, RestoreRecord, RestoreRecordState};
     let malformed = |why: &'static str| {
@@ -284,21 +305,28 @@ pub(crate) async fn open_restore_lease<M: MetadataAuthority>(
             .await?
             .ok_or_else(|| malformed("the restore head names a restore that is not there"))?
             .record;
-        let open_state = matches!(
-            RestoreRecordState::try_from(held.state),
-            Ok(RestoreRecordState::Staging
+        let state = match RestoreRecordState::try_from(held.state) {
+            Ok(
+                s @ (RestoreRecordState::Staging
                 | RestoreRecordState::Staged
                 | RestoreRecordState::Verified
-                | RestoreRecordState::Promoting)
-        );
-        if !open_state || held.record_lease.is_empty() {
+                | RestoreRecordState::Promoting),
+            ) => s,
+            _ => return Ok(None),
+        };
+        if held.record_lease.is_empty() {
             return Ok(None);
         }
-        <[u8; 16]>::try_from(held.record_lease.as_slice())
+        let lease = <[u8; 16]>::try_from(held.record_lease.as_slice())
             .ok()
             .and_then(|b| nv_stx_types::id::StagingLeaseId::from_bytes(b).ok())
-            .map(Some)
-            .ok_or_else(|| malformed("restore record_lease is not a StagingLeaseId"))
+            .ok_or_else(|| malformed("restore record_lease is not a StagingLeaseId"))?;
+        Ok(Some(OpenRestore {
+            restore,
+            state,
+            generation: held.stage_generation,
+            lease,
+        }))
     }
     .await;
     let _ = txn.rollback().await;
@@ -410,6 +438,12 @@ pub(crate) struct Reclaimer {
     /// S4.12b part (b) (nv-stx7's R2): each namespace whose scrub opens a busy KMS answer stopped, with the pass and the
     /// monotonic time of the stop: not opened again until a later full pass at least [`Reclaimer::open_hold`] on.
     open_holds: Mutex<HashMap<NamespaceKey, (u64, Instant)>>,
+    /// (S4.18 T4-3f-2b) Each namespace whose last pass held a completed restore by its state, with that restore and
+    /// when a pass first held it ([`Reclaimer::note_held_by_state`]).
+    held_by_state: Mutex<HashMap<NamespaceKey, ([u8; 16], Instant)>>,
+    /// (S4.18 T4-3f-2b) The restores this process started and stages (the process's `open_stages()`; a test's own):
+    /// a staging restore's record lease is renewed only while its stage lease here is live.
+    stages: Arc<crate::recovery_methods::stage::OpenStages>,
     /// S4.12b part (b): [`SCRUB_OPEN_HOLD`] (tests shorten it).
     open_hold: Mutex<Duration>,
     /// (S3.9 slice 5b) Whether this process runs the `job.requested` feed ([`Reclaimer::hold_requested`]): only then is
@@ -601,6 +635,8 @@ impl Reclaimer {
             opener: std::sync::OnceLock::new(),
             passes: core::sync::atomic::AtomicU64::new(0),
             open_holds: Mutex::new(HashMap::new()),
+            held_by_state: Mutex::new(HashMap::new()),
+            stages: crate::recovery_methods::stage::open_stages(),
             open_hold: Mutex::new(SCRUB_OPEN_HOLD),
             requested_held: core::sync::atomic::AtomicBool::new(false),
         }
@@ -1237,6 +1273,82 @@ impl Reclaimer {
         }
     }
 
+    /// (S4.18 T4-3f-2b; the XO's durability ruling, nv-stx's conditions C1-C5) This namespace pass's hold of `open`'s
+    /// record lease, from the pass's single RestoreHead read:
+    /// - Verified or Promoting: renewed and held by its state alone, so a completed restore awaiting promotion keeps its
+    ///   copies with no driver running until a committed promotion or abort ends it (C2), never on age;
+    /// - Staging or Staged: renewed only while its stage lease is live in this process (its `StageRestore` dispatch
+    ///   runs: `OpenStages::live`), and held while renewed within [`RESTORE_LEASE_TTL`] (by this pass or the driver's
+    ///   own steps). A stall with no driver lapses one TTL after its last renewal, and its copies go one grace after the
+    ///   first pass that sees the lapse (object-io keeps no sighting while held).
+    ///
+    /// [`RESTORE_LEASE_TTL`]: nv_stx_object_io::pipeline::reclaim::RESTORE_LEASE_TTL
+    fn hold_restore(
+        &self,
+        ns: &NamespaceKey,
+        ctx: &RequestContext,
+        open: OpenRestore,
+    ) -> Option<nv_stx_object_io::pipeline::reclaim::LeaseHold<'_>> {
+        let by_state = open.held_by_state();
+        // SEAM-05 INV-IO-23: (nv-stx's Q-S05-1 (a)) a stalled restore is not pinned forever: only a live stage lease
+        // (a running driver on this node) renews one still staging
+        let driven = !by_state
+            && core::num::NonZeroU64::new(open.generation)
+                .is_some_and(|g| self.stages.live(&open.restore, g));
+        if by_state || driven {
+            self.live.renew_restore(open.lease);
+        }
+        self.note_held_by_state(ns, ctx, by_state.then_some(open.restore));
+        // SEAM-24 INV-BAK-12: a completed restore's copies are held by its state (C2), so a Verified restore never loses
+        // a record before T4-4's promotion or its abort
+        (by_state || self.live.restore_alive(open.lease)).then(|| self.live.hold(open.lease))
+    }
+
+    /// (S4.18 T4-3f-2b; nv-stx's condition C4) Notes whether this namespace's pass held a completed restore by its state
+    /// (`Some`: the restore) and, if so, warns once for the pass with the count and the age of the oldest such hold on
+    /// this process's monotonic clock (one per namespace: at most one restore is open there, SEAM-24 INV-BAK-12). No
+    /// metric; the hold never ends by age.
+    fn note_held_by_state(
+        &self,
+        ns: &NamespaceKey,
+        ctx: &RequestContext,
+        held: Option<nv_stx_types::id::RestoreId>,
+    ) {
+        let Ok(mut m) = self.held_by_state.lock() else {
+            return;
+        };
+        let Some(restore) = held else {
+            m.remove(ns);
+            return;
+        };
+        let now = Instant::now();
+        let since = match m.get(ns) {
+            Some((r, at)) if r == restore.as_bytes() => *at,
+            _ => {
+                m.insert(*ns, (*restore.as_bytes(), now));
+                now
+            }
+        };
+        tracing::warn!(
+            tenant = %ctx.scope().tenant,
+            namespace = %ctx.scope().namespace,
+            restore = %restore.to_text(),
+            held_by_state = 1u32,
+            oldest_held_s = now.saturating_duration_since(since).as_secs(),
+            "exec: a completed restore awaiting promotion holds its copies (only its promotion or abort ends the hold)"
+        );
+    }
+
+    /// (S4.18 T4-3f-2b) This reclaimer reading `stages` instead of the process's (tests).
+    #[cfg(test)]
+    pub(crate) fn with_stages(
+        mut self,
+        stages: Arc<crate::recovery_methods::stage::OpenStages>,
+    ) -> Self {
+        self.stages = stages;
+        self
+    }
+
     /// The reclamation delay in milliseconds (tests).
     #[cfg(test)]
     pub(crate) fn delay_ms(&self) -> u64 {
@@ -1506,7 +1618,7 @@ impl Reclaimer {
                     seeded.push(Space {
                         ctx: (*ctx).clone(),
                         capability,
-                        clock: Arc::new(OrphanClock::default()),
+                        clock: Arc::new(OrphanClock::monotonic()),
                     });
                 }
             }
@@ -1538,14 +1650,17 @@ impl Reclaimer {
             let pairs = scopes_of(&ctx, cap);
             // SEAM-05 INV-IO-23: (S4.18 T4-3f-2a, nv-stx's Q-S05-1) an open restore is a live request: its record lease
             // is held for this namespace's whole pass (plan and unlink recheck alike) while its driver renews it; a
-            // restore whose driver stopped renewing lapses and its records go after the grace like an abandoned PUT's
+            // restore whose driver stopped renewing lapses and its records go after the grace like an abandoned PUT's.
+            // (T4-3f-2b) The same single read renews it: by state for a completed restore, while its stage lease is
+            // live for one still staging ([`Reclaimer::hold_restore`])
             let _restore_hold = if orphans.is_some() {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 match open_restore_lease(md, &scope).await {
-                    Ok(Some(lease)) if self.live.restore_alive(lease) => {
-                        Some(self.live.hold(lease))
+                    Ok(Some(open)) => self.hold_restore(&ns, &ctx, open),
+                    Ok(None) => {
+                        self.note_held_by_state(&ns, &ctx, None);
+                        None
                     }
-                    Ok(_) => None,
                     Err(e) => {
                         // condition (b): this namespace only takes no orphan this pass; the others proceed
                         orphans = None;

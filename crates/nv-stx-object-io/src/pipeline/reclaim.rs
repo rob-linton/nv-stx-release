@@ -337,12 +337,33 @@ pub struct OrphanClock {
     /// compaction switched it), so the bytes in this segment are a stale copy. Keyed by the segment too, so a copy left
     /// by a failed switch and the source of a later successful one never share a sighting.
     first_moved: Mutex<HashMap<MovedAt, Sighting>>,
+    /// (S4.18 T4-3f-2b) The monotonic origin of a [`Self::monotonic`] clock: its sightings and grace are milliseconds
+    /// since it, never the pass's wall `now_ms`. `None` (the default): the pass's `now_ms`.
+    mono: Option<std::time::Instant>,
 }
 
 /// A first sighting: when, and the allocation whose pass made it.
 type Sighting = (u64, [u8; 16]);
 
 impl OrphanClock {
+    /// (S4.18 T4-3f-2b; nv-stx's condition C5) A clock whose sightings and grace run on the monotonic clock from now,
+    /// never on the pass's wall time: a wall-clock step can neither bring an orphan due early nor hold it forever.
+    // SEAM-05 INV-IO-23: an orphan's grace is timed by the reclaimer's monotonic clock (storage's clocks)
+    #[must_use]
+    pub fn monotonic() -> Self {
+        Self {
+            mono: Some(std::time::Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// The clock's reading for a pass at `now_ms`: milliseconds since its monotonic origin, or `now_ms` without one.
+    fn at(&self, now_ms: u64) -> u64 {
+        self.mono.map_or(now_ms, |o| {
+            u64::try_from(o.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
     /// The time `record`'s copy in `segment` was first seen moved, recording `now_ms` on its first sighting. `None` on
     /// a poisoned clock.
     fn observe_moved(
@@ -352,10 +373,11 @@ impl OrphanClock {
         now_ms: u64,
         allocation: [u8; 16],
     ) -> Option<u64> {
+        let at = self.at(now_ms);
         let mut m = self.first_moved.lock().ok()?;
         Some(
             m.entry((*record.as_bytes(), segment))
-                .or_insert((now_ms, allocation))
+                .or_insert((at, allocation))
                 .0,
         )
     }
@@ -381,12 +403,9 @@ impl OrphanClock {
 
     /// The time `record` was first seen absent, recording `now_ms` on its first sighting. `None` on a poisoned clock.
     fn observe(&self, record: RecordId, now_ms: u64, allocation: [u8; 16]) -> Option<u64> {
+        let at = self.at(now_ms);
         let mut m = self.first_absent.lock().ok()?;
-        Some(
-            m.entry(*record.as_bytes())
-                .or_insert((now_ms, allocation))
-                .0,
-        )
+        Some(m.entry(*record.as_bytes()).or_insert((at, allocation)).0)
     }
 
     /// The recorded first sighting of `record`, without recording one.
@@ -425,12 +444,10 @@ impl Orphans<'_> {
         !self.live.is_live(lease) && self.due(since, now_ms)
     }
 
-    /// A sighting at least `grace_ms` old at `now_ms`.
+    /// A sighting at least `grace_ms` old at `now_ms` (on the clock's own reading: [`OrphanClock::monotonic`]).
     fn due(&self, since: Option<u64>, now_ms: u64) -> bool {
-        since.is_some_and(|s| {
-            s.checked_add(self.grace_ms)
-                .is_some_and(|due| due <= now_ms)
-        })
+        let now = self.clock.at(now_ms);
+        since.is_some_and(|s| s.checked_add(self.grace_ms).is_some_and(|due| due <= now))
     }
 }
 
@@ -2740,6 +2757,10 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                             }
                         })
                 }
+                // SEAM-05 INV-IO-23: (S4.18 T4-3f-2b, nv-stx's condition C5) a row-less record on a held lease (a live
+                // request's, or an open restore's) accumulates no sighting: it is left out of `absent`, so its earlier
+                // sighting is dropped below, and its grace starts at the first pass that sees the lease lapsed
+                (None, Some(o)) if o.live.is_live(r.staging_lease) => false,
                 (None, Some(o)) => {
                     absent.insert(*r.record_id.as_bytes());
                     let since = o.clock.observe(r.record_id, now_ms, allocation);

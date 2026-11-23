@@ -965,7 +965,8 @@ fn a_crashed_puts_orphan_on_a_second_pool_is_reclaimed_after_its_grace() {
 
 /// DENY (the XO's safety condition 1): a row-less record on a live upload's lease, far older than the grace, is never
 /// reclaimed: not proposed while the lease is held, and refused at the unlink when the lease is taken between the plan
-/// and the apply. Once the request ends (the hold drops), the same record goes.
+/// and the apply. (S4.18 T4-3f-2b, nv-stx's condition C5) PRESERVE: while held it accumulates no sighting, so once the
+/// request ends (the hold drops) its grace starts then: not taken at the first pass after, taken one grace later.
 #[test]
 fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
     let ctx = context();
@@ -995,8 +996,17 @@ fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
             "a live lease keeps it at any age"
         );
     }
-    let p = plan(2 + 100 * GRACE);
-    assert_eq!(p.len(), 1, "the request ended: the orphan is taken");
+    assert!(
+        clock.first_absent.lock().unwrap().is_empty(),
+        "a held record keeps no sighting"
+    );
+    assert!(
+        plan(2 + 100 * GRACE).is_empty(),
+        "the request ended: its grace starts now, not at the first sighting while held"
+    );
+    assert!(plan(1 + 101 * GRACE).is_empty(), "not before one grace");
+    let p = plan(2 + 101 * GRACE);
+    assert_eq!(p.len(), 1, "one grace after the lapse: the orphan is taken");
     {
         let _again = live.hold(lease(0x52));
         assert!(
@@ -1006,7 +1016,7 @@ fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
                 &scope,
                 &rc,
                 &p[0],
-                2 + 100 * GRACE,
+                2 + 101 * GRACE,
                 DELAY,
                 Some(o)
             ))
@@ -1022,7 +1032,7 @@ fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
             &scope,
             &rc,
             &p[0],
-            2 + 100 * GRACE,
+            2 + 101 * GRACE,
             DELAY,
             Some(o)
         ))
@@ -1041,6 +1051,39 @@ fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
         ))
         .unwrap()
         .is_empty()
+    );
+}
+
+/// (S4.18 T4-3f-2b, nv-stx's condition C5) DENY: an [`OrphanClock::monotonic`] clock times the grace on the monotonic
+/// clock, never the pass's wall time: a wall clock that jumps far past the grace brings no orphan due. ALLOW: once the
+/// grace has passed on the monotonic clock, the same orphan is taken, whatever the wall time says.
+#[test]
+fn t43f2b_orphan_grace_runs_on_the_monotonic_clock() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let store = FakeStore {
+        segments: vec![with_leases(6, &[(orphan(0x0A), lease(0x53))])],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::monotonic());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: 300,
+    };
+    let (scope, read) = (maintenance(&ctx), store_scope(StoreOps::READ));
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    assert!(plan(1).is_empty(), "first sighting");
+    assert!(
+        plan(1 + 1_000_000 * GRACE).is_empty(),
+        "a wall-clock jump brings nothing due"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(
+        plan(2).len(),
+        1,
+        "one monotonic grace later it is taken, even with the wall clock stepped back"
     );
 }
 
