@@ -12,8 +12,10 @@
 //! and the staging cursor, fields 25-29, still `schema_version` 1 (the SEAM-24 owner's ruling Q3): batches, rows, the
 //! stage chain and the last batch digest are zero or empty before `Staging`, the two digests are 32 bytes exactly when a
 //! batch was staged, `Staged` needs one, and `discard_pending` is set only on a `Failed` or `Aborted` restore whose
-//! `0x31` rows are not yet deleted. Only a sealed (`allow_unsealed` false),
-//! namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! `0x31` rows are not yet deleted. S4.18 T4-3b adds `Verified` (held to `Staged`'s rules) and field 24
+//! `restored_levels`, still `schema_version` 1 (ruling Q3: 24 and its name were T4-1 placeholders that never carried
+//! data): empty unless `Verified`, `Failed` or `Aborted`, non-zero bucket IDs strictly ascending, at most
+//! [`MAX_RESTORED_LEVELS`]. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
 //! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
 //! transactions write either row (`ScopePurpose::RestoreAdmin`), and (S4.18 T4-3a) its staging transactions
 //! (`ScopePurpose::RestoreStage`).
@@ -45,9 +47,12 @@ pub const MAX_ANCHOR_LEN: usize = 2048;
 pub const MAX_DEPENDENCIES: usize = 64;
 /// The longest dependency entry.
 pub const MAX_DEPENDENCY_LEN: usize = 128;
+/// (S4.18 T4-3b) The most `restored_levels` entries a record stores (SEAM-24 ruling Q-C; the record stays under the
+/// 64 KiB value bound).
+pub const MAX_RESTORED_LEVELS: usize = 1_024;
 
 /// A restore's state (SEAM-24 §3.14.2, in the diagram's order). 0 is invalid. v1 stores `Planned`, `Validated`,
-/// `Staging`, `Failed` and `Aborted` only ([`RestoreRecordState::stored_in_v1`]).
+/// `Staging`, `Staged`, `Verified`, `Failed` and `Aborted` only ([`RestoreRecordState::stored_in_v1`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum RestoreRecordState {
@@ -74,6 +79,7 @@ impl RestoreRecordState {
                 | Self::Validated
                 | Self::Staging
                 | Self::Staged
+                | Self::Verified
                 | Self::Failed
                 | Self::Aborted
         )
@@ -107,6 +113,21 @@ pub struct RestoreDependenciesBody {
     pub missing_keys: Vec<String>,
     #[prost(string, repeated, tag = "3")]
     pub unsupported_schemas: Vec<String>,
+}
+
+/// (S4.18 T4-3b) SEAM-24 §3.14.2 `restored_levels` entry: one bucket's restored levels.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RestoredLevelBody {
+    /// The `BucketId`, 16 B, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket_id: Vec<u8>,
+    /// Σ `logical_length` of the bucket's restored Object versions, current and noncurrent (SEAM-21 dimension
+    /// `0x0004` `logical_total_bytes`).
+    #[prost(uint64, tag = "2")]
+    pub logical_total_bytes: u64,
+    /// The bucket's restored ObjectVersion rows, delete markers included.
+    #[prost(uint64, tag = "3")]
+    pub versions: u64,
 }
 
 /// RestoreRecord v1 (`0x034F`), family `0xB0` kind `0x06`, keyed `(kind 0x06, restore_id)`.
@@ -175,6 +196,10 @@ pub struct RestoreRecord {
     /// The caller's `PrincipalId`, 16 B.
     #[prost(bytes = "vec", tag = "21")]
     pub requested_by: Vec<u8>,
+    /// (S4.18 T4-3b) The per-bucket restored levels, computed at `Staged → Verified`: empty unless `Verified`, `Failed`
+    /// or `Aborted`; strictly ascending by bucket, at most [`MAX_RESTORED_LEVELS`].
+    #[prost(message, repeated, tag = "24")]
+    pub restored_levels: Vec<RestoredLevelBody>,
     /// (S4.18 T4-3a) Batches staged into domain `0x31` (0 before `Staging`; ≥ 1 when `Staged`).
     #[prost(uint32, tag = "25")]
     pub staged_batches: u32,
@@ -272,8 +297,8 @@ impl RestoreRecord {
         let ok = match state {
             // nothing is staged before Staging
             RestoreRecordState::Planned | RestoreRecordState::Validated => !staged,
-            // SEAM-24 INV-BAK-12: a Staged restore counted at least one batch
-            RestoreRecordState::Staged => staged,
+            // SEAM-24 INV-BAK-12: a Staged (and, T4-3b, a Verified) restore counted at least one batch
+            RestoreRecordState::Staged | RestoreRecordState::Verified => staged,
             _ => true,
         };
         // SEAM-24 INV-BAK-12: (ruling Q5) a discard is owed only by a restore that is over
@@ -289,6 +314,37 @@ impl RestoreRecord {
                 "restore staging cursor is set before Staging, empty when Staged, or a discard is pending while live",
             ))
         }
+    }
+
+    /// (S4.18 T4-3b) The `restored_levels` rules for a record in `state` (module docs).
+    fn check_levels(&self, state: RestoreRecordState) -> Result<(), MdCodecError> {
+        if self.restored_levels.is_empty() {
+            return Ok(());
+        }
+        // SEAM-24 INV-BAK-12: levels exist only once verification computed them (and survive a later fail or abort)
+        if !matches!(
+            state,
+            RestoreRecordState::Verified | RestoreRecordState::Failed | RestoreRecordState::Aborted
+        ) {
+            return Err(bad("restore restored_levels set before Verified"));
+        }
+        if self.restored_levels.len() > MAX_RESTORED_LEVELS {
+            return Err(bad("restore restored_levels above 1,024 entries"));
+        }
+        let mut prev: Option<&[u8]> = None;
+        for l in &self.restored_levels {
+            id(
+                &l.bucket_id,
+                "restore restored_levels bucket_id is not a 16-byte non-zero id",
+            )?;
+            if prev.is_some_and(|p| p >= l.bucket_id.as_slice()) {
+                return Err(bad(
+                    "restore restored_levels are not strictly ascending by bucket_id",
+                ));
+            }
+            prev = Some(&l.bucket_id);
+        }
+        Ok(())
     }
 }
 
@@ -348,16 +404,18 @@ impl Body for RestoreRecord {
             .filter(|s| s.stored_in_v1())
             .ok_or_else(|| {
                 bad(
-                    "restore state is not Planned, Validated, Staging, Staged, Failed or Aborted (v1)",
+                    "restore state is not Planned, Validated, Staging, Staged, Verified, Failed or Aborted (v1)",
                 )
             })?;
-        // SEAM-24 INV-BAK-12: (T4-2, ruling R-a) only a Staging (and, T4-3a, a Staged) restore has a live stage
-        // generation, and it is never 0
+        // SEAM-24 INV-BAK-12: (T4-2, ruling R-a) only a Staging (and, T4-3a, a Staged; T4-3b, a Verified) restore has
+        // a live stage generation, and it is never 0
         let generation_ok = match state {
             RestoreRecordState::Planned | RestoreRecordState::Validated => {
                 self.stage_generation == 0
             }
-            RestoreRecordState::Staging | RestoreRecordState::Staged => self.stage_generation >= 1,
+            RestoreRecordState::Staging
+            | RestoreRecordState::Staged
+            | RestoreRecordState::Verified => self.stage_generation >= 1,
             _ => true,
         };
         if !generation_ok {
@@ -387,16 +445,18 @@ impl Body for RestoreRecord {
                 | RestoreRecordState::Validated
                 | RestoreRecordState::Staging
                 | RestoreRecordState::Staged
+                | RestoreRecordState::Verified
         ) && (self.checkpoint_id.is_empty()
             || self.manifest_digest.is_empty()
             || self.plan_digest.is_empty()
             || self.base_seq != self.resolved_seq)
         {
             return Err(bad(
-                "a Planned, Validated, Staging or Staged restore lacks its checkpoint, manifest digest, plan digest or Full base",
+                "a Planned, Validated, Staging, Staged or Verified restore lacks its checkpoint, manifest digest, plan digest or Full base",
             ));
         }
         self.check_cursor(state)?;
+        self.check_levels(state)?;
         let failed = state == RestoreRecordState::Failed;
         if failed != !self.failure_code.is_empty() || (failed && !code_shape(&self.failure_code)) {
             return Err(bad(

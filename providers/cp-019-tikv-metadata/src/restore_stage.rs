@@ -88,6 +88,19 @@ pub trait StagingTxn: GuardedTxn + Send + sealed::Sealed {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<Vec<u8>>, MdError>> + Send;
 
+    /// (S4.18 T4-3b) Up to `limit` staged `(key, value)` rows of the scope's restore, in key order from the start of
+    /// its range or just after `after` (a key of the same range), read at the transaction's start timestamp, never
+    /// locked.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for any other scope or an `after` outside the scope's restore; `MD_KEY_MALFORMED` for a
+    /// `limit` outside 1..=256; the store's class.
+    fn staged_scan(
+        &mut self,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(Vec<u8>, Vec<u8>)>, MdError>> + Send;
+
     /// Deletes each staged key.
     ///
     /// # Errors
@@ -101,16 +114,21 @@ pub trait StagingTxn: GuardedTxn + Send + sealed::Sealed {
 /// The SEAM-03 checks a staged value passes under its `0x31` key before it is written (nv-stx2's conditions (1), (2)):
 /// the whole §3.5 decode, so only the header's domain test is relaxed (to Namespace exactly), and explicit none.
 ///
+/// It answers the decoded value (S4.18 T4-3b: verification reads its body).
+///
 /// # Errors
 /// `MD_KEY_MALFORMED`, `MD_VALUE_MALFORMED`, `MD_OWNERSHIP_MISMATCH`, `MD_UNKNOWN_REQUIRED_CAPABILITY`.
-pub(crate) fn check_staged_value(key: &[u8], value: &[u8]) -> Result<(), MdError> {
+pub(crate) fn check_staged_value(
+    key: &[u8],
+    value: &[u8],
+) -> Result<nv_stx_metadata::value::Value, MdError> {
     let (kh, _) = nv_stx_metadata::families::validate_key(key)?;
     let v = nv_stx_metadata::value::decode_value(&kh, value, crate::authority::KNOWN_CAPS)?;
     // SEAM-24 INV-BAK-08: T4-3a stages explicit-none values only
     if v.header.protection != nv_stx_metadata::value::ValueProtection::None {
         return Err(malformed("a staged value is not explicit none"));
     }
-    Ok(())
+    Ok(v)
 }
 
 /// What one staging transaction left: the record's state and cursor (for a replay or a no-op, as stored now).
@@ -189,7 +207,7 @@ fn stage_error(code: StageCode) -> MdError {
 
 /// The scope's tenant, namespace and restore: a self-marked `RestoreStage` scope of one restore (and, with `fence`,
 /// the fence's restore).
-fn stage_scope(
+pub(crate) fn stage_scope(
     scope: &MetadataScope,
     fence: Option<&StageFence>,
 ) -> Result<(TenantId, NamespaceId, RestoreId), MdError> {
@@ -231,7 +249,7 @@ fn set_cursor(r: &mut RestoreRecord, c: &StageCursor) {
     r.last_batch_digest = c.last_digest.to_vec();
 }
 
-fn written(
+pub(crate) fn written(
     restore: RestoreId,
     r: &RestoreRecord,
     audit: Option<OutboxPosition>,

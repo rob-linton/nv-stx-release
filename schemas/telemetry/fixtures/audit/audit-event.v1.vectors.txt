@@ -5297,6 +5297,60 @@ details.bak_restore_staged.staged_rows=600
 details.bak_restore_staged.stage_chain=c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf
 details.bak_restore_staged.plan_digest=a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf
 
+== kind-bak-restore-verified
+hex: 08011210a0c600000000000000000000000000c618908024222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000028db9b89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802420b22090a0773746f
+hex: 726167654a430a2608041a10746e000000000000000000000000000222106e7300000000000000000000000000031207726573746f72651a1072640000000000
+hex: 00000000000000008150a1015a020a006a1072710000000000000000000000000005aa01020a00ba01588281a002530a10726400000000000000000000000000
+hex: 8112106270000000000000000000000000008118022220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf28d804300238294080
+hex: 8040
+kind=bak.restore.verified
+reencode=identical
+schema_version=1
+event_id=a0c600000000000000000000000000c6
+kind_code=589840
+stream={}
+stream.scope={}
+stream.scope.kind=4
+stream.scope.tenant_id=746e0000000000000000000000000002
+stream.scope.namespace_id=6e730000000000000000000000000003
+stream.stream_kind=1
+stream.partition=0000
+occurred_unix_ns=1793000000123456987
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=storage
+source.live.boot_epoch=2
+actor={}
+actor.system={}
+actor.system.service=storage
+target={}
+target.scope={}
+target.scope.kind=4
+target.scope.tenant_id=746e0000000000000000000000000002
+target.scope.namespace_id=6e730000000000000000000000000003
+target.resource_kind=restore
+target.resource_id=72640000000000000000000000000081
+action=161
+outcome={}
+outcome.succeeded={}
+trace_id=72710000000000000000000000000005
+mode={}
+mode.production={}
+details={}
+details.bak_restore_verified={}
+details.bak_restore_verified.restore_id=72640000000000000000000000000081
+details.bak_restore_verified.policy_id=62700000000000000000000000000081
+details.bak_restore_verified.stage_generation=2
+details.bak_restore_verified.plan_digest=a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+details.bak_restore_verified.rows=600
+details.bak_restore_verified.buckets=2
+details.bak_restore_verified.versions=41
+details.bak_restore_verified.logical_total_bytes=1048576
+
 == kind-bak-export-started
 hex: 08011210a0630000000000000000000000000063188a8024222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
 hex: 000310011a02000028f89a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f72616765180242140a120a10707200

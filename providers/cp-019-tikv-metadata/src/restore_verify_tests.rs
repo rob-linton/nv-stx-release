@@ -1,0 +1,642 @@
+//! S4.18 T4-3b: `Staged → Verified` over the in-memory double, every read and write through the real `ScopeGate`
+//! (`Mem::gated`, as `TikvTxn`), under the RestoreStage scope of one restore (CT-BAK-20, CT-BAK-21, CT-BAK-28).
+//!
+//! - ALLOW: a staged namespace (a bucket and its name, inline versions, a delete marker, their heads and order rows,
+//!   policy rows) verifies in one transaction: the levels, `Verified` and the `bak.restore.verified` row commit together,
+//!   the staged rows byte-identical and no live object row written; a replay writes nothing.
+//! - DENY, nothing written: a restore that is not `Staged` at the fence (Validated, Staging, Aborted, another generation
+//!   or plan) and a scope of another purpose or restore.
+//! - Refusals: a foreign owner, a `0x41` row, an orphan version and a row count that is not the record's each fail the
+//!   restore with its code, `discard_pending` and the head kept, with the failure's row.
+//! - Condition (5): no live read serves a staged row; the `0x31` range is refused to every other scope.
+//! - The T4-3e hook runs once inside the transaction; its refusal, like a failed commit, writes nothing.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use super::*;
+use crate::restore_verify::{NoTrueUp, VerifiedFacts, VerifyTrueUp, VerifyWritten, verify_stage};
+use nv_stx_backup::restore_stage::StageCode;
+use nv_stx_backup::restore_verify::RestoredLevel;
+use nv_stx_errors::NvStxError;
+use nv_stx_metadata::authority::{GuardedTxn, ObjectHeadKey};
+use nv_stx_metadata::records::policy_state::{
+    BucketNameEntry, BucketRecord, BucketState, Versioning,
+};
+use nv_stx_metadata::records::publication::{
+    Body as _, EntryKind as Kind, HeadSummary, ObjectHead, ObjectVersion, ObjectVersionOrder,
+    Representation,
+};
+use nv_stx_metadata::records::restore::RestoredLevelBody;
+use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+use nv_stx_types::id::{BucketEncryptionProfileId, BucketId, SecurityDomainId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::Selection;
+use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
+use prost::Message as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BKT: [u8; 16] = [0x42; 16];
+const PROFILE: [u8; 16] = [0x0E; 16];
+const G1: [u8; 16] = [0x61; 16];
+const G2: [u8; 16] = [0x62; 16];
+const G3: [u8; 16] = [0x63; 16];
+
+type SourceRow = (u8, Vec<u8>, Vec<u8>);
+
+/// A source row of `family` in namespace [`A`] (tenant 1): the key tuple after the family byte and its §3.5 value,
+/// stamped for namespace `owner` (encoded as the owner's own key stores it), body `body` of `schema_id`.
+fn row_of(
+    owner: u8,
+    family: u8,
+    tuple: impl Fn(&mut KeyBuf),
+    schema_id: u16,
+    body: &[u8],
+) -> SourceRow {
+    let build = |ns: u8| {
+        let mut k = KeyBuf::namespace(&[1; 16], &[ns; 16], family).unwrap();
+        tuple(&mut k);
+        k.finish().unwrap()
+    };
+    let key = build(A);
+    let header = nv_stx_metadata::value::ValueHeader {
+        domain: DomainClass::Namespace,
+        family,
+        protection: nv_stx_metadata::value::ValueProtection::None,
+        schema_id,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [owner; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = nv_stx_metadata::families::validate_key(&build(owner)).unwrap();
+    let value = nv_stx_metadata::value::encode_value(&kh, &header, body).unwrap();
+    (family, key[35..].to_vec(), value)
+}
+
+fn ctx() -> BucketContext {
+    BucketContext {
+        bucket: BucketId::from_bytes(BKT).unwrap(),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(2).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: BucketEncryptionProfileId::from_bytes(PROFILE).unwrap(),
+            mode: EncryptionSummary::None,
+            security_domain: SecurityDomainId::from_bytes([0x0C; 16]).unwrap(),
+        },
+    }
+}
+
+fn name_row() -> SourceRow {
+    let body = BucketNameEntry {
+        bucket_id: BKT.to_vec(),
+        owner_principal: vec![6; 16],
+        generation: 1,
+        encryption_profile: PROFILE.to_vec(),
+    };
+    row_of(
+        A,
+        0x02,
+        |k| {
+            k.esc(b"photos");
+        },
+        BucketNameEntry::SCHEMA_ID,
+        &body.encode_to_vec(),
+    )
+}
+
+fn bucket_row() -> SourceRow {
+    let body = BucketRecord {
+        bucket_id: BKT.to_vec(),
+        name: b"photos".to_vec(),
+        owner_principal: vec![6; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Enabled as i32,
+        encryption_profile: PROFILE.to_vec(),
+        pipeline_generation: 2,
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: ctx().to_cbe_vec(),
+        ..BucketRecord::default()
+    };
+    row_of(
+        A,
+        0x03,
+        |k| {
+            k.id(&BKT).unwrap();
+        },
+        BucketRecord::SCHEMA_ID,
+        &body.encode_to_vec(),
+    )
+}
+
+fn version_body(g: [u8; 16], seq: u64, kind: Kind, len: u64) -> ObjectVersion {
+    let object = kind == Kind::Object;
+    ObjectVersion {
+        generation: g.to_vec(),
+        version_seq: seq,
+        public_version: 2,
+        kind: kind as i32,
+        commit_id: vec![0x33; 16],
+        committed_at_ns: 1,
+        logical_length: len,
+        representation: Some(Representation {
+            encryption_profile: PROFILE.to_vec(),
+            pipeline_digest_alg: 1,
+            pipeline_digest: vec![0x37; 32],
+            record_format_version: 1,
+        }),
+        policy_generation: 4,
+        owner_principal: vec![6; 16],
+        payload_sha256: if object { vec![0x5A; 32] } else { Vec::new() },
+        inline_payload: if object {
+            vec![b'x'; usize::try_from(len).unwrap()]
+        } else {
+            Vec::new()
+        },
+        ..ObjectVersion::default()
+    }
+}
+
+/// An ObjectVersion row of `key` in bucket `b`, stamped for namespace `owner`.
+fn version_row(
+    owner: u8,
+    b: [u8; 16],
+    key: &'static [u8],
+    g: [u8; 16],
+    seq: u64,
+    kind: Kind,
+) -> SourceRow {
+    let len = match (kind, key) {
+        (Kind::DeleteMarker, _) => 0,
+        (_, b"k") if g == G1 => 5,
+        _ => 3,
+    };
+    row_of(
+        owner,
+        0x11,
+        |k| {
+            k.id(&b).unwrap().esc(key).id(&g).unwrap();
+        },
+        ObjectVersion::SCHEMA_ID,
+        &version_body(g, seq, kind, len).encode_to_vec(),
+    )
+}
+
+fn head_row(key: &'static [u8], g: [u8; 16], kind: Kind, last: u64) -> SourceRow {
+    let body = ObjectHead {
+        current: g.to_vec(),
+        current_kind: kind as i32,
+        last_version_seq: last,
+        summary: Some(HeadSummary {
+            logical_length: if kind == Kind::Object { 3 } else { 0 },
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+            tso_ordered: false,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![0x33; 16],
+        payload_inline: kind == Kind::Object,
+        ..ObjectHead::default()
+    };
+    row_of(
+        A,
+        0x10,
+        |k| {
+            k.id(&BKT).unwrap().esc(key);
+        },
+        ObjectHead::SCHEMA_ID,
+        &body.encode_to_vec(),
+    )
+}
+
+fn order_row(key: &'static [u8], seq: u64, g: [u8; 16], kind: Kind) -> SourceRow {
+    let body = ObjectVersionOrder {
+        generation: g.to_vec(),
+        kind: kind as i32,
+    };
+    row_of(
+        A,
+        0x19,
+        |k| {
+            k.id(&BKT).unwrap().esc(key).inv_u64(seq);
+        },
+        ObjectVersionOrder::SCHEMA_ID,
+        &body.encode_to_vec(),
+    )
+}
+
+/// The staged namespace: bucket "photos" (its name and record), key "k" with two inline versions (5 and 3 bytes), key
+/// "d" whose only version is a delete marker, their heads and order rows; sorted in `0x31` key order.
+fn namespace_rows() -> Vec<SourceRow> {
+    let mut rows = vec![
+        name_row(),
+        bucket_row(),
+        head_row(b"k", G2, Kind::Object, 2),
+        head_row(b"d", G3, Kind::DeleteMarker, 1),
+        version_row(A, BKT, b"k", G1, 1, Kind::Object),
+        version_row(A, BKT, b"k", G2, 2, Kind::Object),
+        version_row(A, BKT, b"d", G3, 1, Kind::DeleteMarker),
+        order_row(b"k", 1, G1, Kind::Object),
+        order_row(b"k", 2, G2, Kind::Object),
+        order_row(b"d", 1, G3, Kind::DeleteMarker),
+    ];
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows
+}
+
+fn frames_of(rows: &[SourceRow]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (f, t, v) in rows {
+        push_row(&mut out, *f, t, v).unwrap();
+    }
+    out
+}
+
+/// The `0x31` key restore `R` of namespace `A` stages `(family, tuple)` at.
+fn staged_at(family: u8, tuple: &[u8]) -> Vec<u8> {
+    let mut k = KeyBuf::staging(&[1; 16], &[A; 16], &[R; 16], family)
+        .unwrap()
+        .finish()
+        .unwrap();
+    k.extend_from_slice(tuple);
+    k
+}
+
+/// Restore `R` staged with the namespace rows (batch 0) and three policy rows (batch 1), completed: `Staged` at
+/// generation 1 with 13 rows.
+fn staged_restore() -> (Mem, MetadataScope) {
+    let (mem, s) = staging_restore();
+    let batches = [frames_of(&namespace_rows()), frames(A, 0, 3)];
+    let mut chain = CHAIN_ZERO;
+    for (i, b) in batches.iter().enumerate() {
+        chain = next_chain(&chain, &batch_digest(b));
+        staged(&mem, A, R, 1, u32::try_from(i).unwrap(), b).unwrap();
+    }
+    let report = CompleteReport {
+        batches: 2,
+        rows: 13,
+        chain,
+    };
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    (mem, s)
+}
+
+/// Every `0x31` row stored now.
+fn staged_snapshot(mem: &Mem) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    mem.snapshot()
+        .into_iter()
+        .filter(|(k, _)| k.get(1) == Some(&0x31))
+        .collect()
+}
+
+#[derive(Default)]
+struct Seen {
+    verified: Mutex<Vec<VerifiedFacts>>,
+    failed: Mutex<Vec<StagingFailedFacts>>,
+}
+
+fn verify_with<H: VerifyTrueUp>(
+    mem: &Mem,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    hook: &H,
+    seen: &Seen,
+) -> Result<VerifyWritten, MdError> {
+    block_on(verify_stage(
+        mem,
+        scope,
+        fence,
+        hook,
+        |f: &VerifiedFacts| {
+            seen.verified.lock().unwrap().push(f.clone());
+            Ok(draft(0x95))
+        },
+        |f: &StagingFailedFacts| {
+            seen.failed.lock().unwrap().push(f.clone());
+            Ok(draft(0x96))
+        },
+    ))
+}
+
+fn verify(mem: &Mem, seen: &Seen) -> Result<VerifyWritten, MdError> {
+    verify_with(mem, &sscope(A, R), &fence(R, 1), &NoTrueUp, seen)
+}
+
+fn expected_level() -> RestoredLevelBody {
+    RestoredLevelBody {
+        bucket_id: BKT.to_vec(),
+        logical_total_bytes: 8,
+        versions: 3,
+    }
+}
+
+#[test]
+fn ct_bak_20_t43b_allow_staged_verifies_one_cas_and_audit() {
+    let (mem, s) = staged_restore();
+    let staged_before = staged_snapshot(&mem);
+    assert_eq!(staged_before.len(), 13);
+    let begins = mem.begins();
+    let seen = Seen::default();
+    let w = verify(&mem, &seen).unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    assert_eq!(
+        (w.written.state, w.written.replayed, w.refused),
+        (RestoreRecordState::Verified, false, None)
+    );
+    assert!(w.written.audit.is_some());
+    assert_eq!(w.levels, vec![expected_level()]);
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(r.state(), RestoreRecordState::Verified);
+    assert_eq!(r.restored_levels, vec![expected_level()]);
+    assert_eq!(
+        (r.staged_batches, r.staged_rows, r.stage_generation),
+        (2, 13, 1)
+    );
+    assert!(!r.discard_pending);
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
+    assert_eq!(
+        *seen.verified.lock().unwrap(),
+        vec![VerifiedFacts {
+            restore: rd(R),
+            policy: BackupPolicyId::from_bytes([POLICY; 16]).unwrap(),
+            stage_generation: NonZeroU64::new(1).unwrap(),
+            plan_digest: [0x9D; 32],
+            rows: 13,
+            levels: vec![RestoredLevel {
+                bucket_id: BKT,
+                logical_total_bytes: 8,
+                versions: 3,
+            }],
+        }]
+    );
+    assert!(seen.failed.lock().unwrap().is_empty());
+    // SEAM-24 INV-BAK-12: verification reads the staged rows only; it changes none and publishes no live object
+    assert_eq!(staged_snapshot(&mem), staged_before);
+    assert!(
+        !mem.snapshot().keys().any(|k| k.get(1) == Some(&0x30)
+            && matches!(k.get(34), Some(0x02 | 0x03 | 0x10 | 0x11 | 0x19))),
+        "no live bucket or object row exists"
+    );
+    // a replay answers and writes nothing
+    let before = mem.snapshot();
+    let again = verify(&mem, &seen).unwrap();
+    assert!(again.written.replayed);
+    assert_eq!(again.written.state, RestoreRecordState::Verified);
+    assert_eq!(again.levels, vec![expected_level()]);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(seen.verified.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ct_bak_20_t43b_allow_a_policy_only_namespace_verifies_with_no_levels() {
+    let (mem, s) = staging_restore();
+    let report = stage_600(&mem);
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    let w = verify(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    assert!(w.levels.is_empty());
+    assert_eq!(record_of(&mem, &s, R).unwrap().staged_rows, 600);
+}
+
+#[test]
+fn ct_bak_20_t43b_deny_not_staged_or_stale_fence_writes_nothing() {
+    let seen = Seen::default();
+    // Validated, and Staging (not yet complete)
+    let (mem, _) = validated_restore(R);
+    let before = mem.snapshot();
+    assert_eq!(
+        verify(&mem, &seen).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    let (mem, _) = staging_restore();
+    staged(&mem, A, R, 1, 0, &frames(A, 0, 3)).unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        verify(&mem, &seen).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    // Staged, but another generation or plan, another purpose's or another restore's scope
+    let (mem, s) = staged_restore();
+    let before = mem.snapshot();
+    let other_plan = StageFence {
+        plan_digest: [0x11; 32],
+        ..fence(R, 1)
+    };
+    for f in [fence(R, 2), other_plan] {
+        let e = verify_with(&mem, &sscope(A, R), &f, &NoTrueUp, &seen).unwrap_err();
+        assert_eq!(e.code(), bak::BAK_RESTORE_STATE_CONFLICT);
+    }
+    for sc in [s.clone(), sscope(A, 0xD9)] {
+        let e = verify_with(&mem, &sc, &fence(R, 1), &NoTrueUp, &seen).unwrap_err();
+        assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+    }
+    assert_eq!(mem.snapshot(), before);
+    // Aborted
+    aborted(&mem, &s, R, 7, &Mutex::new(Vec::new())).unwrap();
+    let before = mem.snapshot();
+    assert_eq!(
+        verify(&mem, &seen).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert!(seen.verified.lock().unwrap().is_empty());
+    assert!(seen.failed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
+    let foreign = version_row(B, BKT, b"a", G1, 1, Kind::Object);
+    let orphan = version_row(A, [0x77; 16], b"k", G1, 1, Kind::Object);
+    let acl = (0x41u8, [0x41u8; 16].to_vec(), bucket_row().2);
+    let gone = name_row();
+    let cases: Vec<(&str, Box<dyn Fn(&Mem)>, StageCode)> = vec![
+        (
+            "a value of another namespace",
+            Box::new(move |m: &Mem| {
+                m.insert_value(staged_at(foreign.0, &foreign.1), foreign.2.clone());
+            }),
+            StageCode::ScopeMismatch,
+        ),
+        (
+            "an ACL row (ruling Q10)",
+            Box::new(move |m: &Mem| m.insert_value(staged_at(acl.0, &acl.1), acl.2.clone())),
+            StageCode::SchemaUnsupported,
+        ),
+        (
+            "an orphan version",
+            Box::new(move |m: &Mem| {
+                m.insert_value(staged_at(orphan.0, &orphan.1), orphan.2.clone());
+            }),
+            StageCode::Integrity,
+        ),
+        (
+            "a staged row gone",
+            Box::new(move |m: &Mem| m.remove_value(&staged_at(gone.0, &gone.1))),
+            StageCode::Integrity,
+        ),
+    ];
+    for (what, inject, code) in cases {
+        let (mem, s) = staged_restore();
+        inject(&mem);
+        let staged_before = staged_snapshot(&mem);
+        let seen = Seen::default();
+        let w = verify(&mem, &seen).unwrap();
+        assert_eq!(
+            (w.written.state, w.refused, w.written.discard_pending),
+            (RestoreRecordState::Failed, Some(code), true),
+            "{what}"
+        );
+        assert!(w.levels.is_empty(), "{what}");
+        let r = record_of(&mem, &s, R).unwrap();
+        assert_eq!(r.failure_code, code.as_str(), "{what}");
+        assert!(r.restored_levels.is_empty(), "{what}");
+        // SEAM-24 INV-BAK-12: (ruling Q5) the staged rows are owed a discard: the head stays held, the rows unchanged
+        assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]), "{what}");
+        assert_eq!(staged_snapshot(&mem), staged_before, "{what}");
+        let failed = seen.failed.lock().unwrap().clone();
+        assert_eq!(failed.len(), 1, "{what}");
+        assert_eq!(
+            (failed[0].code.as_str(), failed[0].discard_pending),
+            (code.as_str(), true),
+            "{what}"
+        );
+        assert!(seen.verified.lock().unwrap().is_empty(), "{what}");
+        // the failed restore drains like any other, and its head is freed with the last step
+        let mut steps = 0;
+        while !discarded(&mem, R).unwrap().done {
+            steps += 1;
+            assert!(steps < 4, "{what}: the discard does not end");
+        }
+        assert_eq!(staged_rows(&mem, A, R), 0, "{what}");
+        assert_eq!(head_of(&mem, &s).unwrap().open, None, "{what}");
+    }
+}
+
+#[test]
+fn ct_bak_20_t43b_condition5_no_live_reader_serves_staged() {
+    let (mem, s) = staged_restore();
+    verify(&mem, &Seen::default()).unwrap();
+    // SEAM-03 condition (5): the namespace's own live read of a staged object finds nothing
+    let live = crate::bucket_admin::tests::scope(A, 6, None);
+    for key in [&b"k"[..], b"d"] {
+        let head = mem.get::<ObjectHead>(
+            &live,
+            &ObjectHeadKey {
+                bucket: BucketId::from_bytes(BKT).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
+            },
+        );
+        assert!(head.is_none());
+    }
+    // SEAM-03 INV-MD-07: the 0x31 range is refused to every other scope, and from a key of another restore
+    for sc in [s.clone(), live] {
+        let e = block_on(async {
+            let mut txn = mem
+                .begin(&sc, TxnOptions::publication(sc.deadline()))
+                .await?;
+            let r = txn.staged_scan(None, 16).await.map(|_| ());
+            let _ = txn.rollback().await;
+            r
+        })
+        .unwrap_err();
+        assert_eq!(e.code(), md::MD_SCOPE_VIOLATION, "{:?}", sc.purpose());
+    }
+    let ss = sscope(A, R);
+    let foreign = KeyBuf::staging(&[1; 16], &[A; 16], &[0xD9; 16], 0x11)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let e = block_on(async {
+        let mut txn = mem
+            .begin(&ss, TxnOptions::publication(ss.deadline()))
+            .await?;
+        let r = txn.staged_scan(Some(foreign), 16).await.map(|_| ());
+        let _ = txn.rollback().await;
+        r
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+}
+
+#[test]
+fn ct_bak_21_t43b_abort_from_verified_discards_and_frees_head() {
+    let (mem, s) = staged_restore();
+    verify(&mem, &Seen::default()).unwrap();
+    let w = aborted(&mem, &s, R, 7, &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(w.state, RestoreRecordState::Aborted);
+    let r = record_of(&mem, &s, R).unwrap();
+    assert!(r.discard_pending);
+    assert_eq!(r.restored_levels, vec![expected_level()]);
+    assert_eq!(head_of(&mem, &s).unwrap().open, Some(vec![R; 16]));
+    assert!(discarded(&mem, R).unwrap().done);
+    assert_eq!(staged_rows(&mem, A, R), 0);
+    assert_eq!(head_of(&mem, &s).unwrap().open, None);
+    // and a verification of the aborted restore is refused
+    assert_eq!(
+        verify(&mem, &Seen::default()).unwrap_err().code(),
+        bak::BAK_RESTORE_STATE_CONFLICT
+    );
+}
+
+/// A true-up that counts its calls and, when `fail`, refuses.
+struct Hook {
+    calls: AtomicUsize,
+    fail: bool,
+}
+
+impl VerifyTrueUp for Hook {
+    async fn true_up<T: GuardedTxn + Send>(
+        &self,
+        _: &mut T,
+        facts: &VerifiedFacts,
+    ) -> Result<(), MdError> {
+        assert_eq!(facts.levels.len(), 1);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            Err(NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn t43b_true_up_hook_runs_once_and_its_refusal_writes_nothing() {
+    let (mem, s) = staged_restore();
+    let seen = Seen::default();
+    let refusing = Hook {
+        calls: AtomicUsize::new(0),
+        fail: true,
+    };
+    let before = mem.snapshot();
+    let e = verify_with(&mem, &sscope(A, R), &fence(R, 1), &refusing, &seen).unwrap_err();
+    assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(refusing.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mem.snapshot(), before);
+    // a failed commit writes nothing either; the next verification resumes from Staged
+    mem.fail_next_commit(md::MD_QUORUM_UNAVAILABLE);
+    let e = verify(&mem, &seen).unwrap_err();
+    assert_eq!(e.code(), md::MD_QUORUM_UNAVAILABLE);
+    assert_eq!(mem.snapshot(), before);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().state(),
+        RestoreRecordState::Staged
+    );
+    let passing = Hook {
+        calls: AtomicUsize::new(0),
+        fail: false,
+    };
+    let w = verify_with(&mem, &sscope(A, R), &fence(R, 1), &passing, &seen).unwrap();
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    assert_eq!(passing.calls.load(Ordering::SeqCst), 1);
+    // a replay does not run the hook again
+    verify_with(&mem, &sscope(A, R), &fence(R, 1), &passing, &seen).unwrap();
+    assert_eq!(passing.calls.load(Ordering::SeqCst), 1);
+}
