@@ -22,6 +22,10 @@ impl<S: ExecSource> ExecHost<S> {
     /// `backup-loopback` build) `authz` are the host's admitted authorization providers the restore read path decides
     /// with, through this server's repository read. (S4.18 T4-3f-2b) `starter` sends the automatic re-drive's
     /// `StageRestore` (`POST N/backups`'s session runs; `None`: a stalled staging restore is not dispatched again).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the start's recovery inputs, each its own seam (S4.18 T4-3f-2b adds the re-drive's starter)"
+    )]
     pub(crate) fn recovery_methods(
         &self,
         development: crate::scc_metadata::backup_policy::BackupDevelopment,

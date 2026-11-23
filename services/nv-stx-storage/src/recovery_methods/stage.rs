@@ -1799,9 +1799,9 @@ impl<P: StagePort> StageMethods<P> {
 
     /// Whether `restore` may be driven at `now` (no backoff, or it has passed).
     fn due(&self, restore: &RestoreId, now: Instant) -> bool {
-        self.redrive.lock().map_or(false, |m| {
-            m.get(restore.as_bytes()).is_none_or(|(_, at)| *at <= now)
-        })
+        self.redrive
+            .lock()
+            .is_ok_and(|m| m.get(restore.as_bytes()).is_none_or(|(_, at)| *at <= now))
     }
 
     /// Backs `lease`'s restore off after a transient refusal: twice the last wait, from the interval up to the cap.
