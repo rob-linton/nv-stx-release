@@ -69,10 +69,11 @@ fn doc_rows() -> Vec<Row> {
             }
         })
         .collect();
+    // 20 since q134's R8 rows (XO 22 November 2026)
     assert_eq!(
         rows.len(),
-        16,
-        "the table has 16 rows; never a vacuous pass"
+        20,
+        "the table has 20 rows; never a vacuous pass"
     );
     rows
 }
@@ -120,6 +121,7 @@ fn event(name: &str) -> E {
         "RecheckOrDrainFailed" => E::RecheckOrDrainFailed,
         "Cancel" => E::Cancel,
         "OperatorRevert" => E::OperatorRevert,
+        "LoadedSupersedes" => E::LoadedSupersedes,
         other => panic!("unknown event {other}"),
     }
 }
@@ -139,6 +141,7 @@ fn expected(rows: &[Row], i: &ReconcileInputs) -> (String, Reconciliation) {
     let rec = match row.events.as_slice() {
         [d] if d == "defer" => Reconciliation::Defer,
         [n] if n == "noop" => Reconciliation::NoOp,
+        [r] if r == "revert" => Reconciliation::Revert,
         evs => Reconciliation::Resolve {
             events: evs.iter().map(|e| event(e)).collect(),
             state: S::parse(&row.state).unwrap_or_else(|| panic!("state {}", row.state)),
@@ -168,7 +171,7 @@ fn expected(rows: &[Row], i: &ReconcileInputs) -> (String, Reconciliation) {
     (row.id.clone(), rec)
 }
 
-/// Every input combination: 12 states x 4 loaded classes x updater active x reached installed x 3 gates = 576.
+/// Every input combination: 13 states x 4 loaded classes x updater active x reached installed x 3 gates = 624.
 fn all_inputs() -> Vec<ReconcileInputs> {
     let mut out = Vec::new();
     for state in ALL_STATES {
@@ -189,13 +192,16 @@ fn all_inputs() -> Vec<ReconcileInputs> {
                             updater_active,
                             reached_installed,
                             gate,
+                            // the document's table has no fingerprint column: it describes the flag clear
+                            // (the flag's own test is ct_mgt_74_a_bootstrap_from_fingerprint_settles_only_r8_unknown)
+                            from_fingerprint_matches: false,
                         });
                     }
                 }
             }
         }
     }
-    assert_eq!(out.len(), 576);
+    assert_eq!(out.len(), 624);
     out
 }
 
@@ -253,13 +259,35 @@ fn ct_mgt_74_deny() {
             Reconciliation::Resolve { state, .. } => Some(*state),
             _ => None,
         };
-        // never a revert, from any input
-        assert_ne!(state_of(&r), Some(S::RevertedUncommitted), "{i:?}");
-        // completed only from committing with L == to and a ready gate
+        // reverted_uncommitted only from the two R8 states, and only when the card already runs from (q134)
+        if state_of(&r) == Some(S::RevertedUncommitted) {
+            assert!(
+                matches!(i.state, S::ActivationUncertain | S::FailedAfterBoundary)
+                    && i.loaded == Loaded::Known(FROM),
+                "{i:?}"
+            );
+        }
+        // completed only with L == to and a ready gate, from committing or (q134) the two R8 states
         if state_of(&r) == Some(S::Completed) {
+            assert!(
+                matches!(
+                    i.state,
+                    S::Committing | S::ActivationUncertain | S::FailedAfterBoundary
+                ),
+                "{i:?}"
+            );
             assert_eq!(
-                (i.state, i.loaded, i.gate),
-                (S::Committing, Loaded::Known(TO), Gate::Ready),
+                (i.loaded, i.gate),
+                (Loaded::Known(TO), Gate::Ready),
+                "{i:?}"
+            );
+        }
+        // reconcile itself never supersedes (only `supersede`, when from's artifact is gone) and never reverts a
+        // settled or in-flight record
+        assert_ne!(state_of(&r), Some(S::SupersededByLoaded), "{i:?}");
+        if r == Reconciliation::Revert {
+            assert!(
+                matches!(i.state, S::ActivationUncertain | S::FailedAfterBoundary),
                 "{i:?}"
             );
         }
@@ -269,8 +297,21 @@ fn ct_mgt_74_deny() {
             | S::Cancelled
             | S::FailedBeforeBoundary
             | S::RevertedUncommitted
-            | S::ActivationUncertain
-            | S::FailedAfterBoundary => assert_eq!(r, Reconciliation::NoOp, "{i:?}"),
+            | S::SupersededByLoaded => assert_eq!(r, Reconciliation::NoOp, "{i:?}"),
+            // R8 (q134): never left alone, never a guess. L == to with a pending gate waits; with an expired gate it is
+            // a revert, never a completion
+            S::ActivationUncertain | S::FailedAfterBoundary => {
+                assert_ne!(r, Reconciliation::NoOp, "{i:?}");
+                if i.loaded == Loaded::Known(TO) && i.gate == Gate::Pending {
+                    assert_eq!(r, Reconciliation::Defer, "{i:?}");
+                }
+                if i.loaded == Loaded::Known(TO) && i.gate == Gate::Expired {
+                    assert_eq!(r, Reconciliation::Revert, "{i:?}");
+                }
+                if matches!(i.loaded, Loaded::Unknown | Loaded::Known(OTHER)) {
+                    assert_eq!(r, Reconciliation::Revert, "{i:?}");
+                }
+            }
             // R1: never resumed, never left waiting, never a success
             S::Planned | S::Started | S::Draining => {
                 assert_eq!(state_of(&r), Some(S::FailedBeforeBoundary), "{i:?}")
@@ -318,6 +359,7 @@ fn ct_mgt_74_preserve_the_ready_path() {
         updater_active: false,
         reached_installed: true,
         gate: Gate::Pending,
+        from_fingerprint_matches: false,
     };
     let Reconciliation::Resolve {
         events,
@@ -351,4 +393,81 @@ fn ct_mgt_74_preserve_the_ready_path() {
             loaded: Some(TO)
         }
     );
+}
+
+/// R8's fallback (q134, XO 22 November 2026), `supersede`, when from's artifact is gone. ALLOW: a known loaded core that
+/// verifies settles either R8 state `superseded_by_loaded` with key 11 = L, through `next`. DENY: an unknown L, a known
+/// L that does not verify, and any other state change nothing (`NoOp`), so the record stays unsettled.
+#[test]
+fn ct_mgt_74_supersede_only_on_a_verified_loaded_core() {
+    use nv_stx_mgmt_api::upgrade::supersede;
+    for i in all_inputs() {
+        let r8 = matches!(i.state, S::ActivationUncertain | S::FailedAfterBoundary);
+        for accepted in [false, true] {
+            let got = supersede(&i, accepted);
+            match (r8, i.loaded, accepted) {
+                (true, Loaded::Known(l), true) => {
+                    assert_eq!(
+                        got,
+                        Reconciliation::Resolve {
+                            events: vec![E::LoadedSupersedes],
+                            state: S::SupersededByLoaded,
+                            dep_code: None,
+                            loaded: Some(l)
+                        },
+                        "{i:?}"
+                    );
+                    assert_eq!(
+                        next(i.state, E::LoadedSupersedes),
+                        Ok(S::SupersededByLoaded)
+                    );
+                    assert!(S::SupersededByLoaded.is_terminal());
+                }
+                _ => assert_eq!(got, Reconciliation::NoOp, "{i:?} accepted={accepted}"),
+            }
+        }
+    }
+}
+
+/// R8 (c) for a bootstrap `from` (XO ruling on #3905's MAJOR, the 0x0044 from fingerprint). Over every input combination,
+/// each with `from` = FROM and with `from` all zero: setting `from_fingerprint_matches` changes the answer in exactly one
+/// case. ALLOW: an R8 state with L unknown and `from` all zero settles `reverted_uncommitted` through `next`, with no
+/// loaded digest and no DEP code. DENY: everywhere else (a real `from`, a known L, any other state) the answer equals the
+/// flag-clear answer, which for L unknown in an R8 state stays a revert (the record stays unsettled when it cannot run).
+#[test]
+fn ct_mgt_74_a_bootstrap_from_fingerprint_settles_only_r8_unknown() {
+    let mut allowed = 0;
+    for base in all_inputs() {
+        for from in [FROM, [0; 32]] {
+            let clear = ReconcileInputs { from, ..base };
+            let set = ReconcileInputs {
+                from_fingerprint_matches: true,
+                ..clear
+            };
+            let r8 = matches!(clear.state, S::ActivationUncertain | S::FailedAfterBoundary);
+            if r8 && clear.loaded == Loaded::Unknown && from == [0; 32] {
+                assert_eq!(reconcile(&clear), Reconciliation::Revert, "{clear:?}");
+                let got = reconcile(&set);
+                assert_eq!(
+                    got,
+                    Reconciliation::Resolve {
+                        events: vec![E::OperatorRevert],
+                        state: S::RevertedUncommitted,
+                        dep_code: None,
+                        loaded: None,
+                    },
+                    "{set:?}"
+                );
+                assert_eq!(
+                    next(set.state, E::OperatorRevert),
+                    Ok(S::RevertedUncommitted)
+                );
+                allowed += 1;
+            } else {
+                assert_eq!(reconcile(&set), reconcile(&clear), "{set:?}");
+            }
+        }
+    }
+    // 2 R8 states x 1 loaded class x 2 x 2 x 3 = 24: never a vacuous pass
+    assert_eq!(allowed, 24);
 }

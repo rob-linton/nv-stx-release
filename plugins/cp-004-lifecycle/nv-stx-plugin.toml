@@ -11,9 +11,44 @@ entry     = "bin/nv-stx-cp-004-lifecycle"
 # S4.25 slice 1: the rule's verdict is proposed at object.pre-publish (a hook the product route runs). Optional: a
 # lifecycle rule never blocks a write, and a PUT its worker could not judge carries no verdict, so it is never made an
 # expiry candidate by a fault.
+#
+# S4.25 slice 3 part 1: an authorised jobs request (job.requested) writes the bucket's candidate report under the
+# binding's current rule, from one catalog snapshot, as the job's one derived output. It deletes nothing.
 [hooks]
 "object.pre-publish" = { bundle = "rules", required = false }
+"job.requested"      = { bundle = "report", required = false }
 
-# The hook reads only the context it is given, so it requests no capability.
+# The pre-publish hook reads only the context it is given; the report job calls the two host methods below.
 [capabilities]
 request = []
+
+# Slice 3: the bucket's current objects (key, Last-Modified), read from one snapshot of the job's own bucket through
+# 0x0010; the host chooses the bucket.
+[capabilities."catalog.snapshot"]
+version = "1"
+reason  = "count the objects the binding's rule matches, and their earliest due time, from one snapshot"
+
+# Slice 3: the report is the job's one derived output, written through 0x0003-0x0005 under the grant the host names.
+[capabilities."derived.create"]
+version = "1"
+reason  = "write the candidate report as one small JSON object under the binding's destination grant"
+
+# Setup for the report (slice 3), in this order:
+#
+# 1. The bucket owner creates a DestinationGrant for this bucket and this release, naming nvstx:derived.create:
+#    `nv-stxctl grant create --bucket <name> --release <release digest> ...` (S3 `POST /{bucket}?x-nv-stx-destination-grants`).
+# 2. The binding is created with that grant as its output, and both subscriptions:
+#    `POST /v1/namespaces/{ns}/buckets/{bk}/plugin-bindings` with
+#    `"subscriptions": [{"hook":"object.pre-publish","mode":"sync"},{"hook":"job.requested","mode":"async"}]`,
+#    `"output": {"destination_grant": "<32 hex digits of the grant ID>"}` and `"settings": {"expire_after_days": N,
+#    "prefix": "...", "rule_id": "..."}`. Without an output grant no report can be written (the jobs route answers 403
+#    when no job.requested binding with a covering grant would run the job).
+# 3. A request object: any object in the bucket, whose version names the report. Its owner principal (the principal
+#    whose PUT published that version) must hold s3:PutObject on the report key
+#    `.nvstx-derived/cp-004/<request key>/v<seq>.lifecycle-report.json` (seq: the version's place in its key's version
+#    order, from 1), or the output is refused and the job dead-letters. The report
+#    is bounded by 8 x the request object's length (max_output_ratio): a request object of 1 KiB or more covers every
+#    report whose earliest-due key and prefix are plain text.
+# 4. The user requests the job on that version: `nv-stxctl job reprocess --namespace <ns> --bucket-id <bk>
+#    --object-key <request key> --version-id <version>` (POST /v1/namespaces/{ns}/jobs), then reads the report with
+#    an S3 GET of the report key (s3:GetObject on it). A failed job (an expired snapshot included) writes no report.

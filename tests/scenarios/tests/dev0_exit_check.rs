@@ -204,8 +204,15 @@ fn the_committed_map_reads_open_and_no_row_passes_before_its_clause_review() {
     assert_eq!(row(&rep, "EX-D0-02")["result"], "Pass");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][0]["result"], "Partial");
     assert_eq!(row(&rep, "EX-D0-02")["halves"][1]["result"], "Pass");
-    // the counted task 6 fit stays Partial until its own clause review (`missing` names it)
+    // s120-owed-r1 booking 1's fit (s120-fit-x86-2-20261122, #3903, a ProductFailure from a kit defect) is superseded
+    // by the re-measure of row s120-owed-r1-bigobj (s120-fit-x86-2-20261122b, booking #259, Pass, XO re-grade of
+    // 23 Nov 2026): the generic half reads Partial, its per-unit clause still owed, and the failure stays shown
     assert_eq!(row(&rep, "EX-D0-12")["result"], "Partial");
+    assert_eq!(row(&rep, "EX-D0-12")["halves"][0]["result"], "Partial");
+    assert_eq!(
+        row(&rep, "EX-D0-12")["superseded"][0]["path"],
+        "evidence/runs/s120-fit-x86-2-20261122/run-record.json"
+    );
     // the EX-D0-02 r1 enable failure is shown as superseded, never dropped
     assert_eq!(
         row(&rep, "EX-D0-02")["superseded"][0]["path"],
@@ -413,27 +420,49 @@ fn the_committed_ex_d0_10_card_half_counts_only_ct_pf_11_and_stays_partial() {
 }
 
 #[test]
-fn the_committed_ex_d0_10_generic_half_counts_the_three_s1_19_kills_and_stays_partial() {
+fn the_committed_ex_d0_10_generic_half_fails_on_b5_09_and_lists_the_s1_19_session_3_no_data() {
     let (rc, rep, err) = check(&[]);
     assert_eq!(rc, 0, "stderr: {err}");
-    let h = &row(&rep, "EX-D0-10")["halves"][0];
-    assert_eq!(h["result"], "Partial");
-    let counted: Vec<&str> = h["counted"]
-        .as_array()
-        .unwrap()
+    let r = row(&rep, "EX-D0-10");
+    let h = &r["halves"][0];
+    let paths = |k: &str| -> Vec<String> {
+        h[k].as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let rec = |c: &str| format!("evidence/runs/d0b-b5-{c}-generic-x86_64-1/run-record.json");
+    // S1.19 session s119-x86-20261122-3 (amendment s119-mb1b-r1): B5-09 is a ProductFailure (the PRODUCT probe's
+    // detail_code AUZ_DEPENDENCY_UNAVAILABLE where SEAM-14 §6 wants MD_QUORUM_UNAVAILABLE), and a ProductFailure makes
+    // its half Fail, so the row reads Fail; nothing is superseded
+    assert_eq!(h["result"], "Fail");
+    assert_eq!(r["result"], "Fail");
+    assert_eq!(paths("failed"), [rec("09")]);
+    // its 8 NoData records are listed apart and never counted
+    let no_data: Vec<String> = ["03", "06", "11b", "12", "15", "16", "19", "24"]
         .iter()
-        .map(|c| c["path"].as_str().unwrap())
+        .map(|c| rec(c))
         .collect();
-    assert_eq!(
-        counted,
-        [
-            "evidence/runs/d0b-b5-10-generic-x86_64-1/run-record.json",
-            "evidence/runs/d0b-b5-18-generic-x86_64-1/run-record.json",
-            "evidence/runs/d0b-b5-23-generic-x86_64-1/run-record.json"
-        ]
+    assert_eq!(paths("no_data"), no_data);
+    // the session's 14 publishable Passes plus session 5's B5-10, B5-18 and B5-23 (session 3's copies of those three
+    // share their run_id and are not published: a published run is never rewritten)
+    let counted: Vec<String> = [
+        "01", "02", "04", "05", "07", "08", "10", "11", "11a", "13", "14", "17", "18", "20", "21",
+        "22", "23",
+    ]
+    .iter()
+    .map(|c| rec(c))
+    .collect();
+    assert_eq!(paths("counted"), counted);
+    // the clause review of 22 Nov 2026 cites none of the session-3 records: no clause is covered
+    assert!(
+        h["clauses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["covered"] == false)
     );
-    // the clause review of 22 Nov 2026 is done; the owed clauses are named
-    assert!(h["why"].as_str().unwrap().starts_with("clauses owed: "));
 }
 
 #[test]

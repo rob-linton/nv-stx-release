@@ -559,6 +559,15 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         publication::gate_facts(self.0, ctx, bucket).await
     }
 
+    #[cfg(feature = "provider-cp-011")]
+    async fn registration_revision(
+        &self,
+        ctx: &RequestContext,
+        security_domain: nv_stx_types::id::SecurityDomainId,
+    ) -> Result<Option<u64>, NvStxError> {
+        crate::cp011::registration_revision(self.0, ctx, security_domain).await
+    }
+
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.publish_within(req, None).await
     }
@@ -783,6 +792,17 @@ impl<A: BackgroundAuthority> MdBackground<A> {
 impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
+    }
+
+    #[cfg(feature = "provider-cp-011")]
+    async fn registration_revision(
+        &self,
+        ctx: &RequestContext,
+        security_domain: nv_stx_types::id::SecurityDomainId,
+    ) -> Result<Option<u64>, NvStxError> {
+        self.port()
+            .registration_revision(ctx, security_domain)
+            .await
     }
 
     async fn quota_reserve(
@@ -1054,6 +1074,11 @@ where
     // S4.12b C3: whether this PUT seals its records (an encrypted bucket's, with CP-011 linked)
     #[cfg(feature = "provider-cp-011")]
     let sealed = sealer.is_some();
+    // (S4.10b2-2) where the sealer leaves a refused IssueDekBatch, and the context its registration is read under
+    #[cfg(feature = "provider-cp-011")]
+    let refusal = sealer
+        .as_ref()
+        .map(|s| (s.refusal_note(), Arc::clone(&a.admitted.ctx)));
     #[cfg(not(feature = "provider-cp-011"))]
     let sealed = false;
     let write_scope = a.scope.clone();
@@ -1272,6 +1297,18 @@ where
         a.rt,
     );
     release_copy_streams(&put, out.is_ok(), a.store, &copy_pools, a.rt);
+    // SEAM-15 INV-KEY-03: (S4.10b2-2; nv-stx7's Q2 (c)) a PUT the KMS refused keys for, in a domain this namespace
+    // registered, is logged as an error: the answer is unchanged (failed closed above)
+    #[cfg(feature = "provider-cp-011")]
+    if let (Err(f), Some((note, ctx))) = (&out, refusal) {
+        let refused = note.lock().ok().and_then(|n| *n);
+        if let Some(r) = refused {
+            let revision =
+                a.rt.block_on(a.publisher.registration_revision(&ctx, r.security_domain))
+                    .map_err(|e| e.code());
+            crate::cp011::report_issue_refusal(&r, ctx.scope(), revision, f.status);
+        }
+    }
     out
 }
 

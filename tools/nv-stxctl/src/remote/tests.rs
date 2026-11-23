@@ -1364,6 +1364,10 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("config apply", client.config_apply_head(0, key, 2).unwrap()),
         ("config validate", client.config_validate_head(2).unwrap()),
+        (
+            "config webhook-file put",
+            client.webhook_file_put_head("hooks", key, 2).unwrap(),
+        ),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -2468,22 +2472,40 @@ const INSTALL_DIGEST: &str =
     "sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
 /// `plugins install` (S1.7 PR-2). ALLOW: the verb parses with `--expected-generation` absent (0, the SEAM-17 owner
-/// ruling) and given, with and without a key. DENY: a malformed digest, an instance outside `HOSTABLE_PROVIDERS`, no
-/// `--instance`, a non-canonical generation, an invalid key, `--if-match` or `--file` on it, and `--instance` on
-/// another verb are usage errors.
+/// ruling) and given, with and without a key; without `--instance` it is the plugin form (S4.23 T2 P4), with no
+/// instance at all. DENY: a malformed digest, an instance outside `HOSTABLE_PROVIDERS`, a non-canonical generation, an
+/// invalid key, `--if-match` or `--file` on it, and `--instance` on another verb are usage errors.
 #[test]
 fn plugins_install_parses_and_refuses_bad_arguments() {
     let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
     let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
     let install = |generation: u64, key: Option<&str>| Command::Install {
         artifact: INSTALL_DIGEST.to_owned(),
-        instance: "cp-023".to_owned(),
+        instance: Some("cp-023".to_owned()),
         expected_generation: generation,
         key: key.map(str::to_owned),
     };
     assert_eq!(
         parse(&["plugins", "install", INSTALL_DIGEST, "--instance", "cp-023"]),
         Ok(install(0, None))
+    );
+    // the plugin form: no --instance, the rest unchanged
+    assert_eq!(
+        parse(&[
+            "plugins",
+            "install",
+            INSTALL_DIGEST,
+            "--expected-generation",
+            "2",
+            "--idempotency-key",
+            "ik_install_key_000003",
+        ]),
+        Ok(Command::Install {
+            artifact: INSTALL_DIGEST.to_owned(),
+            instance: None,
+            expected_generation: 2,
+            key: Some("ik_install_key_000003".to_owned()),
+        })
     );
     assert_eq!(
         parse(&[
@@ -2509,7 +2531,8 @@ fn plugins_install_parses_and_refuses_bad_arguments() {
             "--instance",
             "../cp-023",
         ],
-        &["plugins", "install", INSTALL_DIGEST],
+        &["plugins", "install", INSTALL_DIGEST, "--instance", ""],
+        &["plugins", "install", INSTALL_DIGEST, "extra"],
         &[
             "plugins",
             "install",
@@ -2603,7 +2626,7 @@ fn plugins_install_sends_the_v1_body_under_its_key() {
         r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
         r.command = Command::Install {
             artifact: INSTALL_DIGEST.to_owned(),
-            instance: "cp-020".to_owned(),
+            instance: Some("cp-020".to_owned()),
             expected_generation: 3,
             key: key.map(str::to_owned),
         };
@@ -2647,10 +2670,81 @@ fn plugins_install_sends_the_v1_body_under_its_key() {
             assert_ne!(code, 0);
             assert_eq!(
                 key_lines(&err),
-                [install_replay_line(&sent, INSTALL_DIGEST, "cp-020", 3).as_str()]
+                [install_replay_line(&sent, INSTALL_DIGEST, Some("cp-020"), 3).as_str()]
             );
         }
     }
+}
+
+/// The plugin form of `plugins install` (S4.23 T2 P4): without `--instance` the same route, key and Content-Type carry
+/// a v1 body with no `target_instance` member at all (never an empty or `null` one), which the server's own
+/// `InstallationCreate` reads with `target_instance: None` and passes; the agent's kind check decides. A refusal's key
+/// line names the replay without `--instance`. PRESERVE: the provider form's body still names its instance.
+#[test]
+fn plugins_install_without_an_instance_sends_the_plugin_form() {
+    use nv_stx_mgmt_api::installation::InstallationCreate;
+    let accepted = r#"{"installation_id":"in_x"}"#;
+    let refused =
+        r#"{"type":"about:blank","title":"t","status":400,"detail_code":"ERR_VALIDATION_FAILED"}"#;
+    for (answer, tag) in [
+        ((202, accepted.to_owned()), "inst-plugin"),
+        ((400, refused.to_owned()), "inst-plugin-400"),
+    ] {
+        let d = tmp(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        let (cfg, ca) = card(&d);
+        let (port, rx) = serve_trust(cfg, vec![Some(answer.clone())]);
+        let mut r = remote(port, ca);
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::Install {
+            artifact: INSTALL_DIGEST.to_owned(),
+            instance: None,
+            expected_generation: 0,
+            key: Some("ik_install_key_000004".to_owned()),
+        };
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("POST /v1/system/plugin-installations HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert_eq!(operation_of(&text), "system.plugin_installations.create");
+        assert_eq!(
+            idempotency_key_of(&req).as_deref(),
+            Some("ik_install_key_000004")
+        );
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "release": {"artifact_digest": INSTALL_DIGEST},
+                "expected_generation": "0",
+                "desired_state": "active",
+            })
+        );
+        assert!(v.get("target_instance").is_none(), "{v}");
+        let parsed: InstallationCreate = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.target_instance, None);
+        assert_eq!(parsed.check(), Ok(()));
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_slice()), (0, accepted.as_bytes()), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            let line = install_replay_line("ik_install_key_000004", INSTALL_DIGEST, None, 0);
+            assert!(!line.contains("--instance"), "{line}");
+            assert_eq!(key_lines(&err), [line.as_str()]);
+        }
+    }
+    // PRESERVE: with an instance the body is the provider form, unchanged
+    let v: serde_json::Value =
+        serde_json::from_slice(&install_body(INSTALL_DIGEST, Some("cp-023"), 0).unwrap()).unwrap();
+    assert_eq!(v["target_instance"], "cp-023");
 }
 
 /// Runs `command` once against a double answering `answer`: (exit code, stdout, stderr, the request bytes).
@@ -6159,6 +6253,20 @@ fn op_line() -> String {
     format!("GET /v1/operations/{OP} HTTP/1.1")
 }
 
+/// The most polls `wait_operation` can make within `limit` at `pace` (remote.rs `wait_operation`: a poll, then a pause
+/// of `pace.first`, doubling up to `pace.cap`, each pause clamped to the deadline; the poll after the clamped pause is
+/// the last). `std::thread::sleep` never returns early and every exchange takes time, so a slow builder only lowers
+/// the real count: the bound holds under any load.
+fn most_polls(limit: Duration, pace: Pace) -> usize {
+    let (mut slept, mut pause, mut polls) = (Duration::ZERO, pace.first, 1);
+    while slept < limit {
+        slept += pause.min(limit - slept);
+        pause = pause.saturating_mul(2).min(pace.cap);
+        polls += 1;
+    }
+    polls
+}
+
 /// How many stderr lines are exactly `line`.
 fn count_lines(err: &str, line: &str) -> usize {
     err.lines().filter(|l| *l == line).count()
@@ -6334,9 +6442,9 @@ fn wait_exits_13_on_cancelled() {
 }
 
 /// Never terminal within the limit (SEAM-20 INV-ERR-26): exit 17 (`EXIT_ACCEPTED`), never 0. With a real 1 s limit the
-/// run polls more than once, ends after at least 1 s and within the backoff cap of it, prints the LAST body it read
-/// (each body differs by an extra member, which the read tolerates) and says how to read the outcome. A zero limit
-/// stops after the first poll, also for `awaiting_reconciliation` and `queued`.
+/// run polls more than once and at most as often as the pacing allows in 1 s, ends after at least 1 s, prints the LAST
+/// body it read (each body differs by an extra member, which the read tolerates) and says how to read the outcome. A
+/// zero limit stops after the first poll, also for `awaiting_reconciliation` and `queued`.
 #[test]
 fn wait_times_out_with_17_and_the_last_body() {
     let pace = Pace {
@@ -6373,7 +6481,13 @@ fn wait_times_out_with_17_and_the_last_body() {
         "{err}"
     );
     assert!(ran >= Duration::from_secs(1), "{ran:?}");
-    assert!(ran < Duration::from_secs(3), "{ran:?}");
+    // the pacing (first pause, doubling, cap, the last pause clamped to the deadline) is checked by the poll count,
+    // which load can only lower, not by a wall-clock upper bound a loaded builder breaks (u2445: 3.38 s); then only a
+    // hang guard
+    let most = most_polls(Duration::from_secs(1), pace);
+    assert_eq!(most, 24, "5+10+20+40 ms, then 50 ms pauses to 1 s");
+    assert!(lines.len() <= most, "{} polls > {most}", lines.len());
+    assert!(ran < Duration::from_secs(30), "{ran:?}");
 
     for state in ["awaiting_reconciliation", "queued"] {
         let body = op_body(state, "");

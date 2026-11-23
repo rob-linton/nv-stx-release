@@ -5,11 +5,18 @@
 //! The self-verify runs SEAM-19 steps 2-14 in development mode, with SEAM-16 V8-V12 at step 8 under node authority and
 //! the interim node ceilings (the capability registry and SEAM-16 §3.30's sandbox maxima, `Ceilings::interim_node`;
 //! `main::write_package`). A package any check refuses is never written.
+//!
+//! `--release --dist <dir> --trust-policy <f>` (S4.23 T2 P4; [`run_release`]) packs a prebuilt dist output of the
+//! project (the aarch64 builder's, so the card never compiles) as the unsigned release `.nvx` and its
+//! `signing-request.json`. This is `pack`'s form rather than a `cargo xtask package-plugin`: the plugin's `extension`
+//! is derived here from the author manifest ([`assemble_plugin`], `check.rs`), and xtask may link only nv-stx-testkit,
+//! nv-stx-build and nv-stx-package (`check-layers`, SEAM-01 INV-WS-56), so the request writer moved to
+//! `nv_stx_package::signing_request` instead and both packagers share it.
 
 use crate::build::{BuildArgs, parse_build, run_build};
 use crate::check::DeclaredCallback;
 use crate::failure::Failure;
-use nv_stx_package::ArtifactManifest;
+use nv_stx_errors::ErrorKind;
 use nv_stx_package::assemble::{
     AssembleError, CONFIGLESS_SCHEMA, DevPackOptions, DevPackage, DistInputs,
     configless_release_descriptor, dev_package_from_dist,
@@ -17,6 +24,11 @@ use nv_stx_package::assemble::{
 use nv_stx_package::digest::hex;
 use nv_stx_package::extension::manifest::{CallbackBudget, CallbackDecl, CallbackKind, SchemaRef};
 use nv_stx_package::manifest::FileMode;
+use nv_stx_package::signing_request::{UnsignedRelease, identities, unsigned_release};
+use nv_stx_package::{
+    AbiBasis, AdmissionMode, ArtifactManifest, Ceilings, DepCode, InstallAuthority, TrustPolicy,
+    VerificationPolicy, verify_slice,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -48,19 +60,37 @@ pub(crate) struct PackOpts {
     pub(crate) license: String,
     pub(crate) out: Option<PathBuf>,
     pub(crate) force: bool,
+    /// `--release` (S4.23 T2 P4): the release form, [`run_release`]; `None` is the development package.
+    pub(crate) release: Option<ReleaseOpts>,
 }
+
+/// The `--release` flags: the trust policy whose identities the release names, and the prebuilt dist output it packs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseOpts {
+    pub(crate) trust_policy: PathBuf,
+    pub(crate) dist: PathBuf,
+}
+
+/// The build flags that only steer a build: the release form packs a prebuilt dist output, so it refuses them.
+const BUILD_ONLY_FLAGS: [&str; 4] = [
+    "--builder-kind",
+    "--builder-image",
+    "-j",
+    "--allow-cargo-offline",
+];
 
 /// Parses `pack --dir …`: the build flags (build.rs) plus, without `--build-only`, the package flags.
 pub(crate) fn parse_pack(args: &[String]) -> Result<(BuildArgs, Option<PackOpts>), String> {
     let mut rest = Vec::new();
     let mut m = std::collections::BTreeMap::new();
-    let mut force = false;
+    let (mut force, mut release) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--force" => force = true,
+            "--release" => release = true,
             flag @ ("--kernel-min" | "--memory-bytes" | "--cpu-milli" | "--security-version"
-            | "--license" | "--out") => {
+            | "--license" | "--out" | "--trust-policy" | "--dist") => {
                 let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
                 if m.insert(flag, v.clone()).is_some() {
                     return Err(format!("{flag} given twice"));
@@ -69,15 +99,44 @@ pub(crate) fn parse_pack(args: &[String]) -> Result<(BuildArgs, Option<PackOpts>
             _ => rest.push(a.clone()),
         }
     }
+    if release && let Some(f) = rest.iter().find(|a| BUILD_ONLY_FLAGS.contains(&a.as_str())) {
+        return Err(format!(
+            "--release packs the prebuilt --dist output and runs no build: {f} has no effect there"
+        ));
+    }
     let build = parse_build(&rest)?;
     if build.build_only {
-        if force || !m.is_empty() {
+        if force || release || !m.is_empty() {
             return Err("--build-only writes no package: --kernel-min, --memory-bytes, --cpu-milli, \
-                        --security-version, --license, --out and --force belong to the full pack form"
+                        --security-version, --license, --out, --force, --release, --trust-policy and --dist \
+                        belong to the full pack form"
                 .to_owned());
         }
         return Ok((build, None));
     }
+    let release = if release {
+        // a release-signed artifact takes these explicitly; there is no default (as `cargo xtask package-provider --nvx`)
+        let need = |k: &str| {
+            m.get(k)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("--release needs {k}"))
+        };
+        for k in ["--out", "--security-version", "--license"] {
+            need(k)?;
+        }
+        Some(ReleaseOpts {
+            trust_policy: need("--trust-policy")?,
+            dist: need("--dist")?,
+        })
+    } else {
+        if let Some(k) = ["--trust-policy", "--dist"]
+            .into_iter()
+            .find(|k| m.contains_key(k))
+        {
+            return Err(format!("{k} belongs to the --release form"));
+        }
+        None
+    };
     let req = |k: &str| m.get(k).cloned().ok_or_else(|| format!("{k} is required"));
     let num = |k: &str| -> Result<u64, String> {
         req(k)?
@@ -105,6 +164,7 @@ pub(crate) fn parse_pack(args: &[String]) -> Result<(BuildArgs, Option<PackOpts>
             .unwrap_or_else(|| "LicenseRef-nv-stx-development".into()),
         out: m.get("--out").map(PathBuf::from),
         force,
+        release,
     };
     Ok((build, Some(opts)))
 }
@@ -442,6 +502,9 @@ fn sdk_abi(text: &str) -> Result<String, Failure> {
 
 /// Runs the full `pack --dir` form: check, build, assemble, self-verify, write.
 pub(crate) fn run_pack(b: &BuildArgs, o: &PackOpts) -> Result<Value, Failure> {
+    if let Some(r) = &o.release {
+        return run_release(b, o, r);
+    }
     crate::build::check_target(&b.target, b.deployment_profile.as_deref())?; // Q6, before anything is read or built
     let dir = std::fs::canonicalize(&b.dir).map_err(|e| Failure::io(&b.dir, &e))?;
     let (name, _) = crate::build::identity(&dir)?; // Q4
@@ -487,6 +550,308 @@ pub(crate) fn run_pack(b: &BuildArgs, o: &PackOpts) -> Result<Value, Failure> {
     Ok(summary)
 }
 
+// ------------------------------------------------------------------------------------------------ --release
+
+/// What the release form packs: the project's identity (`nv-stx-plugin.toml`, Q4) and the build `pack --dir` would
+/// have run (Q6), which the prebuilt dist output's record must describe.
+pub(crate) struct ReleaseWant<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) version: &'a str,
+    pub(crate) target: &'a str,
+    /// `None` is `bluefield` (the record's absent form).
+    pub(crate) deployment_profile: Option<&'a str>,
+}
+
+/// The release form's output: the `.nvx` file name `<name>_<version>_<debian arch>.nvx` (as `cargo xtask
+/// package-provider`), the unsigned release with its signing request, and the manifest.
+pub(crate) struct Release {
+    pub(crate) file_name: String,
+    pub(crate) unsigned: UnsignedRelease,
+    pub(crate) manifest: ArtifactManifest,
+}
+
+/// SEAM-19 INV-DEP-11 and INV-DEP-51: a release-signed plugin is a clean, non-development `card` release build of
+/// exactly this project, and its record binds the binary, the SBOM and the unsafe/FFI inventory (the rules `cargo
+/// xtask package-provider` applies to a provider's dist output). Every reason, in one refusal.
+fn check_release_record(d: &DistInputs<'_>, want: &ReleaseWant<'_>) -> Result<(), Failure> {
+    let rec = nv_stx_package::json::parse_strict(d.build_record, true)
+        .map_err(|e| Failure::invalid(format!("build record: not I-JSON: {e}")))?;
+    let s = |path: &[&str]| {
+        path.iter()
+            .try_fold(&rec, |acc, k| acc.get(*k))
+            .and_then(Value::as_str)
+    };
+    let mut why = Vec::new();
+    if s(&["package"]) != Some(want.name) || s(&["version"]) != Some(want.version) {
+        why.push(format!(
+            "the record describes {:?} {:?}, the project is {} {}",
+            s(&["package"]),
+            s(&["version"]),
+            want.name,
+            want.version
+        ));
+    }
+    let profile = s(&["profile"]).unwrap_or_default();
+    let dirty = rec
+        .get("source")
+        .and_then(|x| x.get("dirty"))
+        .and_then(Value::as_bool);
+    if profile != "release" || dirty != Some(false) {
+        why.push(format!(
+            "a release takes clean release builds only (profile {profile:?}, dirty {dirty:?})"
+        ));
+    }
+    let features: Vec<String> = rec
+        .get("features")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if nv_stx_package::assemble::is_development_only(profile, &features, false) {
+        why.push(
+            "a failpoint or development build is development_only and is never release-signed"
+                .to_owned(),
+        );
+    }
+    if s(&["artifact_class"]) != Some("card") {
+        why.push(format!(
+            "artifact_class {:?} is not card",
+            s(&["artifact_class"])
+        ));
+    }
+    if s(&["target"]) != Some(want.target) {
+        why.push(format!(
+            "the record's target {:?} is not --target {}",
+            s(&["target"]),
+            want.target
+        ));
+    }
+    let rec_profile = s(&["deployment_profile"]).unwrap_or("bluefield");
+    let want_profile = want.deployment_profile.unwrap_or("bluefield");
+    if rec_profile != want_profile {
+        why.push(format!(
+            "the record's deployment profile {rec_profile} is not --deployment-profile {want_profile}"
+        ));
+    }
+    for (path, bytes, file) in [
+        (["sbom", "sha256"], d.sbom, "sbom.cdx.json"),
+        (
+            ["unsafe_inventory", "sha256"],
+            d.unsafe_inventory,
+            "unsafe-inventory.json",
+        ),
+    ] {
+        if s(&path) != Some(hex(&nv_stx_package::sha256(bytes)).as_str()) {
+            why.push(format!("{} does not match {file}", path.join(".")));
+        }
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::invalid(format!(
+            "{} cannot be release-signed: {}",
+            d.artifact,
+            why.join("; ")
+        )))
+    }
+}
+
+/// The release form (pure; no I/O): the plugin package `pack --dir` builds from `d` ([`assemble_plugin`], the one
+/// place its manifest, `extension`, `privileges`, descriptor and callbacks are derived), released: the publisher is
+/// `policy`'s one publisher, `development_only` is false and `release_id` drops the `-dev-` infix. The `.nvx` and its
+/// `signing-request.json` come from the one request writer (`nv_stx_package::signing_request`, as `cargo xtask
+/// package-provider --nvx`), so `tools/signing/nvx-sign.py` signs it unchanged. Nothing here signs.
+///
+/// Self-check before anything is returned: the unsigned release verifies in production under `policy`, node
+/// authority and the interim node ceilings, through steps 2-9 (V8-V12 at step 8), and stops at step 10 with
+/// `DEP_SIGNATURE_REQUIRED` and nothing else; any other refusal means the signed release would be refused too.
+pub(crate) fn release_package(
+    d: &DistInputs<'_>,
+    checked: &Value,
+    sdk_abi: &str,
+    o: &PackOpts,
+    policy: &TrustPolicy,
+    want: &ReleaseWant<'_>,
+) -> Result<Release, Failure> {
+    check_release_record(d, want)?;
+    let ids = identities(policy).map_err(|e| Failure::invalid(format!("trust policy: {e}")))?;
+    let pkg = assemble_plugin(d, checked, sdk_abi, o)?;
+    if pkg.development_only {
+        return Err(Failure::invalid(
+            "the package is development_only and is never release-signed (SEAM-19 INV-DEP-11)",
+        ));
+    }
+    let mut m = serde_json::to_value(&pkg.manifest)
+        .map_err(|e| Failure::internal(format!("manifest: {e}")))?;
+    let rev = m["build"]["source_revision"]
+        .as_str()
+        .and_then(|r| r.get(..12))
+        .ok_or_else(|| Failure::invalid("build record: source.revision shorter than 12"))?
+        .to_owned();
+    m["publisher"] = json!({"id": ids.publisher_id, "display": "nv-stx pre-release"});
+    m["release_id"] = json!(format!("{}-{}-{rev}", want.name, want.version));
+    // SEAM-19 INV-DEP-11: a clean release build (check_release_record) under a production policy
+    m["development_only"] = json!(false);
+    let manifest: ArtifactManifest = serde_json::from_value(m)
+        .map_err(|e| Failure::internal(format!("release manifest: {e}")))?;
+    let arch =
+        nv_stx_build::deb::debian_arch(manifest.target.triple.as_str()).ok_or_else(|| {
+            Failure::invalid(format!(
+                "target {} is not a server triple",
+                manifest.target.triple.as_str()
+            ))
+        })?;
+    let file_name = format!("{}_{}_{arch}.nvx", manifest.name, manifest.version);
+    let unsigned = unsigned_release(
+        &file_name,
+        manifest.clone(),
+        &pkg.files,
+        &ids,
+        nv_stx_package::BUILD_TYPE_XTASK_DIST,
+        None,
+    )
+    .map_err(Failure::invalid)?;
+    release_self_check(&unsigned.nvx, &manifest, policy)?;
+    Ok(Release {
+        file_name,
+        unsigned,
+        manifest,
+    })
+}
+
+/// The self-check of [`release_package`]: production under `policy` refuses the unsigned release at step 10 with
+/// `DEP_SIGNATURE_REQUIRED`, so steps 2-9 passed.
+fn release_self_check(
+    nvx: &[u8],
+    m: &ArtifactManifest,
+    policy: &TrustPolicy,
+) -> Result<(), Failure> {
+    let pf = crate::declared_platform(m);
+    let ceilings = Ceilings::interim_node()
+        .map_err(|e| Failure::internal(format!("capability registry: {e}")))?;
+    let vp = VerificationPolicy {
+        mode: AdmissionMode::Production,
+        trust: Some(policy),
+        platform: &pf,
+        abi_basis: AbiBasis::InstalledHost,
+        staging_budget_bytes: u64::MAX,
+        expected_digest: None,
+        now_unix_s: None,
+        install_authority: InstallAuthority::Node,
+        ceilings: Some(&ceilings),
+    };
+    match verify_slice(nvx, &vp) {
+        Err(e)
+            if e.rejection()
+                .is_some_and(|j| j.code == DepCode::SignatureRequired) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Failure::self_verify(&e)),
+        Ok(_) => Err(Failure::internal(
+            "the unsigned release was admitted in production: the verifier skipped step 10",
+        )),
+    }
+}
+
+/// Runs `pack --dir … --release`: check (slice 1), the prebuilt dist output, [`release_package`], then the `.nvx`
+/// and `signing-request.json` into the `--out` directory, each by atomic rename. Builds nothing.
+pub(crate) fn run_release(b: &BuildArgs, o: &PackOpts, r: &ReleaseOpts) -> Result<Value, Failure> {
+    crate::build::check_target(&b.target, b.deployment_profile.as_deref())?; // Q6
+    let dir = std::fs::canonicalize(&b.dir).map_err(|e| Failure::io(&b.dir, &e))?;
+    let (name, version) = crate::build::identity(&dir)?; // Q4
+    // Q3: the author manifest read here is the revision the dist output was built from
+    let head = crate::build::check_git(&dir)?;
+    let text = String::from_utf8(read(&dir, "nv-stx-plugin.toml")?)
+        .map_err(|_| Failure::invalid("nv-stx-plugin.toml is not UTF-8"))?;
+    let main_rs = String::from_utf8(read(&dir, "src/main.rs")?)
+        .map_err(|_| Failure::invalid("src/main.rs is not UTF-8"))?;
+    let checked = crate::check::check_text(&text, crate::check::root_forbids_unsafe(&main_rs))?;
+    let abi = sdk_abi(&text)?;
+    let policy_bytes =
+        std::fs::read(&r.trust_policy).map_err(|e| Failure::io(&r.trust_policy, &e))?;
+    let policy = TrustPolicy::from_json(&policy_bytes).map_err(|e| {
+        Failure::invalid(format!("trust policy {}: {e:?}", r.trust_policy.display()))
+    })?;
+    let (binary, record, sbom, inventory) = (
+        read(&r.dist, &name)?,
+        read(&r.dist, "build-record.v1.json")?,
+        read(&r.dist, "sbom.cdx.json")?,
+        read(&r.dist, "unsafe-inventory.json")?,
+    );
+    let rev = nv_stx_package::json::parse_strict(&record, true)
+        .ok()
+        .and_then(|v| v["source"]["revision"].as_str().map(str::to_owned));
+    if rev.as_deref() != Some(head.as_str()) {
+        return Err(Failure::invalid(format!(
+            "the dist output was built from revision {rev:?}, the project at {} is at {head}: the release's \
+             extension must come from the author manifest of the revision built",
+            dir.display()
+        )));
+    }
+    let inputs = DistInputs {
+        artifact: &name,
+        binary: &binary,
+        build_record: &record,
+        sbom: &sbom,
+        unsafe_inventory: &inventory,
+    };
+    let want = ReleaseWant {
+        name: &name,
+        version: &version,
+        target: &b.target,
+        deployment_profile: b.deployment_profile.as_deref(),
+    };
+    let rel = release_package(&inputs, &checked, &abi, o, &policy, &want)?;
+    let out = o
+        .out
+        .clone()
+        .ok_or_else(|| Failure::usage("--release needs --out <dir>"))?;
+    let nvx_path = out.join(&rel.file_name);
+    if nvx_path.exists() && !o.force {
+        return Err(Failure::new(
+            ErrorKind::AlreadyExists,
+            format!("{} exists (pass --force to replace it)", nvx_path.display()),
+        ));
+    }
+    let req_path = out.join("signing-request.json");
+    for (p, bytes) in [
+        (&nvx_path, &rel.unsigned.nvx),
+        (&req_path, &rel.unsigned.request),
+    ] {
+        let tmp = PathBuf::from(format!("{}.tmp", p.display()));
+        // a missing `--out` directory surfaces here as NotFound
+        std::fs::write(&tmp, bytes).map_err(|e| Failure::io(&tmp, &e))?;
+        std::fs::rename(&tmp, p).map_err(|e| Failure::io(p, &e))?;
+    }
+    let m = &rel.manifest;
+    let mut prov: Vec<Value> = checked["provisional"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    prov.extend(PROVISIONAL.iter().map(|p| json!(p)));
+    Ok(json!({
+        "nvx": nvx_path.display().to_string(),
+        "signing_request": req_path.display().to_string(),
+        "artifact_digest": rel.unsigned.artifact_digest,
+        "name": m.name, "version": m.version, "release_id": m.release_id,
+        "publisher": m.publisher.id,
+        "development_only": false,
+        "signature_status": "unsigned",
+        "self_check": "production steps 2-9 pass under the trust policy; step 10 DEP_SIGNATURE_REQUIRED (unsigned)",
+        "size_bytes": rel.unsigned.nvx.len(),
+        "next": "sign on the signing host: tools/signing/nvx-sign.py sign --request <signing-request.json> --nvx \
+                 <the .nvx> --policy <the trust policy> --out <signed.nvx>",
+        "provisional": prov,
+    }))
+}
+
+#[cfg(test)]
+mod release_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,7 +862,7 @@ mod tests {
         verify_slice,
     };
 
-    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+    pub(super) const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// The `abi.worker_rpc` pack writes for the one `sdk-abi` check admits is the platform release's `nvwk` version
     /// (`nv-stx-extension-api::nvwk`, the value the node's agent stages against; ruling R2).
@@ -511,7 +876,7 @@ mod tests {
         assert_eq!(nvwk::MANIFEST_ABI_KEY, "worker_rpc");
     }
 
-    fn elf() -> Vec<u8> {
+    pub(super) fn elf() -> Vec<u8> {
         // a minimal AArch64 ELF header (as tests/exit_codes.rs and crates/nv-stx-package/tests/dev_pack.rs)
         let mut h = vec![0u8; 64];
         h[..4].copy_from_slice(b"\x7fELF");
@@ -524,7 +889,7 @@ mod tests {
         h
     }
 
-    fn record(name: &str, bin: &[u8]) -> Vec<u8> {
+    pub(super) fn record(name: &str, bin: &[u8]) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "schema": "nv-stx.workspace.build-record.v1", "artifact": name, "package": name,
             "version": "0.1.0", "artifact_class": "card", "profile": "release",
@@ -546,7 +911,7 @@ mod tests {
 
     const EMPTY_INV: &[u8] = br#"{"artifact":"demo","first_party_unsafe":[],"third_party_native":[],"third_party_vendored":[]}"#;
 
-    fn opts() -> PackOpts {
+    pub(super) fn opts() -> PackOpts {
         PackOpts {
             kernel_min: "6.8".into(),
             memory_bytes: 67_108_864,
@@ -555,6 +920,7 @@ mod tests {
             license: "LicenseRef-nv-stx-development".into(),
             out: None,
             force: false,
+            release: None,
         }
     }
 
