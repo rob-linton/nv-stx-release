@@ -2226,11 +2226,25 @@ pub(crate) fn release_apply(
     for ((scope, k, _), w) in windows.iter().zip(rows) {
         if let Some((w, wrev)) = w {
             pending_buckets = pending_buckets.saturating_add(w.buckets.len());
+            let before = lost.len();
             lost.extend(
                 w.buckets
                     .iter()
                     .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
             );
+            // S6.23 S2c (seam owners' LOW (b)): a bucket id that is not 16 bytes is left out of the listing, never
+            // silently (the count above stays whole)
+            let dropped = w
+                .buckets
+                .len()
+                .saturating_sub(lost.len().saturating_sub(before));
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped,
+                    "S6.23 S2c: a released member's window row listed bucket ids that are not 16 bytes; the release \
+                     record leaves them out of its listing (its count stays whole)"
+                );
+            }
             let settled = w.settled_by_release(s);
             writes.push((
                 k.clone(),

@@ -233,6 +233,9 @@ struct Cache {
     /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
     /// a node rolled back to a build that cannot decode its own row).
     barrier_gap: bool,
+    /// S6.23 S2c: the NodeIds of the rows [`Self::barrier_rows`] counts (the windowed ack's coverage is matched by
+    /// node, [`NodeWindows::members_advertise`]).
+    advertising: HashSet<[u8; 16]>,
     /// S6.23 M1: the last refresh's snapshot held no other non-departed row (this node is alone in the namespace):
     /// drained buckets linger ([`ALONE_LINGER`]) and the refresh publishes no `seen`.
     alone: bool,
@@ -830,6 +833,12 @@ impl NodeWindows {
         };
         let barrier_rows = read.iter().filter(|w| advertises(w)).count();
         let barrier_gap = barrier_rows < read.len();
+        // S6.23 S2c: the same rows by node, for the windowed ack's per-member coverage
+        let advertising: HashSet<[u8; 16]> = read
+            .iter()
+            .filter(|w| advertises(w))
+            .filter_map(|w| <[u8; 16]>::try_from(w.node.as_slice()).ok())
+            .collect();
         let others: HashSet<[u8; 16]> = read
             .iter()
             .filter(|w| w.node.as_slice() != own)
@@ -850,6 +859,7 @@ impl NodeWindows {
             e.unpublished_peer = unpublished_peer;
             e.barrier_rows = barrier_rows;
             e.barrier_gap = barrier_gap;
+            e.advertising = advertising;
             e.alone = alone;
         }
         // S6.23 M1, a lone node: no `seen` is published while its own non-departed row is in the snapshot (nobody's
@@ -967,6 +977,23 @@ impl NodeWindows {
         self.cache().get(ns).is_some_and(|c| {
             c.lease_until.is_some_and(|u| now < u) && !c.barrier_gap && c.barrier_rows >= holders
         })
+    }
+
+    /// SEAM-05 INV-IO-01: (S6.23 S2c, the review's MED-1 and MED-2) whether a windowed one-sync ack in `ns` is covered:
+    /// under a live cache lease, EVERY node of `members` (the membership record's ack-capable members,
+    /// [`super::writer_lease::WriterLease::ack_member_ids`]) had a row at the last refresh's snapshot that advertises
+    /// CP-017's cross-node barrier and was written within [`LEASE`] of it (this node's own row counts while it is in the
+    /// snapshot, S6.23 M3). Matched by NodeId, never by count: a fresh row of a node that is not a member (released,
+    /// fenced, or never joined) cannot stand in for a member's missing one (MED-1), and a stale row of a departed
+    /// non-member un-covers nothing (MED-2). Fail closed: no refresh yet, a lapsed lease or an empty set answer `false`.
+    /// No metadata call.
+    pub(crate) fn members_advertise(&self, ns: &NamespaceScope, members: &[[u8; 16]]) -> bool {
+        let now = self.clock.now();
+        !members.is_empty()
+            && self.cache().get(ns).is_some_and(|c| {
+                c.lease_until.is_some_and(|u| now < u)
+                    && members.iter().all(|m| c.advertising.contains(m))
+            })
     }
 
     /// q90 Q4: `true` when a read of `bucket` in `ns` may pass with no metadata call: the cache's lease is live, every

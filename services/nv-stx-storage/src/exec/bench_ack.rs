@@ -387,6 +387,9 @@ pub(crate) struct BenchAck {
     unlisted_two_sync: AtomicU64,
     /// S6.23 S2b: windowed writes that took two-sync because a member had no fresh row ([`Self::windowed_covered`]).
     uncovered_two_sync: AtomicU64,
+    /// S6.23 S2c: writes answered through the windowed route ([`Self::windowed_acked`]), so a run tells 0-of-N from
+    /// N-of-N.
+    windowed_acks: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -1811,24 +1814,26 @@ impl BenchAck {
             && self.windowed_route()
     }
 
-    /// SEAM-05 S6.23 S2b (M1, the review's stale read): whether a windowed ack in `scope` may be sent: at this node's
-    /// last window refresh, under its live cache lease, every row of `scope` advertised the cross-node barrier and was
-    /// fresh, and at least the membership record's ack-capable members have one
-    /// (`super::node_window::NodeWindows::holders_advertise`, the Complete's q79 C10 test, here in every build). So a
-    /// member that keeps no rows (an older binary started before the setting, a start with no node identity) or whose
-    /// rows went stale makes every windowed ack two-sync instead of acking past its reads. `false` with no window, no
-    /// lease or no record read (fail closed).
+    /// SEAM-05 S6.23 S2b (M1, the review's stale read), S2c (MED-1, MED-2): whether a windowed ack in `scope` may be
+    /// sent: at this node's last window refresh, under its live cache lease, EACH ack-capable member of the membership
+    /// record (by NodeId, `super::writer_lease::WriterLease::ack_member_ids`) had a row of `scope` that advertised the
+    /// cross-node barrier and was fresh (`super::node_window::NodeWindows::members_advertise`). So a member that keeps
+    /// no rows (an older binary started before the setting, a start with no node identity) or whose rows went stale
+    /// makes every windowed ack two-sync instead of acking past its reads, and a non-member's row neither stands in
+    /// for it nor (a departed node's stale row) blocks the namespace for good. `false` with no window, no lease or no
+    /// record read (fail closed).
     pub(crate) fn windowed_covered(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
-        let Some(members) = self.lease.get().and_then(|l| l.ack_members()) else {
+        let Some(members) = self.lease.get().and_then(|l| l.ack_member_ids()) else {
             return false;
         };
         self.window
             .get()
-            .is_some_and(|w| w.holders_advertise(scope, members))
+            .is_some_and(|w| w.members_advertise(scope, &members))
     }
 
     /// S6.23 S2b: a windowed write took two-sync because a member of the cluster had no fresh row in its namespace
-    /// ([`Self::windowed_covered`]; counted, one DEBUG line).
+    /// ([`Self::windowed_covered`]; counted, one DEBUG line). S2c: on the counts line as `windowed_uncovered_two_sync`
+    /// ([`Self::log_counts`], at the first and every 100th, as the other two-sync fallbacks).
     pub(crate) fn uncovered_two_sync(&self) {
         let n = self
             .uncovered_two_sync
@@ -1838,12 +1843,28 @@ impl BenchAck {
             n,
             "S6.23 S2b: a cluster member keeps no fresh window row in this namespace; this windowed write takes two-sync"
         );
+        if n % 100 == 1 {
+            self.log_counts();
+        }
     }
 
     /// The count of [`Self::uncovered_two_sync`] (tests).
     #[cfg(test)]
     pub(crate) fn uncovered_count(&self) -> u64 {
         self.uncovered_two_sync.load(Ordering::Relaxed)
+    }
+
+    /// S6.23 S2c: a PUT or Complete taken through the windowed route handed its job to its publication thread, which
+    /// happens only on its one-sync answer path (and on the rare lease-lapse answer, outcome unknown, which still
+    /// publishes); on the counts line as `windowed_acks` ([`Self::log_counts`]).
+    pub(crate) fn windowed_acked(&self) {
+        self.windowed_acks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The count of [`Self::windowed_acked`] (tests).
+    #[cfg(test)]
+    pub(crate) fn windowed_ack_count(&self) -> u64 {
+        self.windowed_acks.load(Ordering::Relaxed)
     }
 
     /// SEAM-05 S6.29-P4d: from now on this process's cross-node read barrier refuses while it keeps no window (fail
@@ -2388,6 +2409,9 @@ impl BenchAck {
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             unlisted_two_sync = self.unlisted_two_sync.load(Ordering::Relaxed),
+            // S6.23 S2c: always on the line (zeros included), so a windowed run reads N-of-N from 0-of-N
+            windowed_acks = self.windowed_acks.load(Ordering::Relaxed),
+            windowed_uncovered_two_sync = self.uncovered_two_sync.load(Ordering::Relaxed),
             ack_mode_two_sync = self.ack_mode_two_sync_count(),
             too_few_holders_two_sync = self.too_few_holders_two_sync_count(),
             versioned_holders_two_sync = self.versioned_holders_two_sync_count(),
@@ -4870,6 +4894,10 @@ impl BenchPut {
                 let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
+                // S6.23 S2c: the job arrives only with an answer sent before its publication
+                if pending.ticket.is_windowed() {
+                    pending.ack.windowed_acked();
+                }
                 // E5b tail run (bed builds only): an answered PUT, its publication held while the hold file exists
                 pending.ack.hold();
                 pending.ack.wait_turn(&pending.ticket);

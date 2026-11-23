@@ -199,6 +199,9 @@ pub(crate) struct WriterLease {
     /// S6.23 M3: the ack-capable member count of the ClusterMembership record at the `writer-lease` thread's last read
     /// ([`Self::ack_members`]); 0: no snapshot, or the last read failed or found no record.
     ack_members: AtomicU64,
+    /// S6.23 S2c: the NodeIds of those members, from the same read ([`Self::ack_member_ids`]); `None`: no snapshot, no
+    /// ack-capable member, or a member whose node is not 16 bytes (unknown: fail closed).
+    ack_member_ids: Mutex<Option<Arc<[[u8; 16]]>>>,
     /// S6.23 M4: this process's own entry is Active at its generation (always `true` when no join is required).
     active: AtomicBool,
     /// S6.23 M4: the last Active check's serving verdict while not Active ([`Self::cross_node_gated`]).
@@ -309,6 +312,7 @@ impl WriterLease {
             holder: Mutex::new(Holder::default()),
             joined: AtomicBool::new(true),
             ack_members: AtomicU64::new(0),
+            ack_member_ids: Mutex::new(None),
             active: AtomicBool::new(true),
             serving: Mutex::new(super::membership::Serving::Clear),
             watch: super::membership::LeaseWatch::default(),
@@ -334,14 +338,28 @@ impl WriterLease {
 
     /// S6.23 M3 (design rev 2 §3 M3, M8 condition 3): the number of members of the ClusterMembership record that can hold
     /// a one-sync ack (Joining, Active, Draining, Declared-seeded: a seeded entry may be a process from before the
-    /// protocol), at the `writer-lease` thread's last read. ADVISORY ONLY (`holders_advertise`): a snapshot, never a
-    /// safety decision's input. `None` before the first read, or when the last read failed or found no record (fail
-    /// closed: the caller advertises nothing).
+    /// protocol), at the `writer-lease` thread's last read: a snapshot. `None` before the first read, or when the last
+    /// read failed or found no record (fail closed: the caller advertises nothing). The count stays the Complete's
+    /// holder floor (`holders_advertise`); the windowed ack's coverage reads the member set ([`Self::ack_member_ids`]).
     pub(crate) fn ack_members(&self) -> Option<usize> {
         match self.ack_members.load(Ordering::Acquire) {
             0 => None,
             n => usize::try_from(n).ok(),
         }
+    }
+
+    /// SEAM-05 INV-IO-01: (S6.23 S2c) the NodeIds of the members [`Self::ack_members`] counts, from the same read. A
+    /// SAFETY INPUT of the windowed ack's coverage (`NodeWindows::members_advertise`): every listed member must keep a
+    /// fresh barrier-advertising row, and rows of nodes not listed neither cover nor un-cover. A stale set errs toward
+    /// uncovered: a member that has left but is still listed needs a row it no longer writes (two-sync, safe), and a
+    /// new member not yet listed is covered by the S2b rule that every start under the setting keeps and requires its
+    /// window (`ExecHost::start_product_window`), so its reads wait on the windowed acks' listings. `None` as for
+    /// [`Self::ack_members`], and also when a member's node is not 16 bytes (fail closed: not covered).
+    pub(crate) fn ack_member_ids(&self) -> Option<Arc<[[u8; 16]]>> {
+        self.ack_member_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// S6.23 (the md.cleared_at gate): notes the ClusterMembership record revision this pass read (0: none).
@@ -368,9 +386,10 @@ impl WriterLease {
         }
     }
 
-    /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot).
+    /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot);
+    /// S6.23 S2c: and their NodeIds ([`Self::ack_member_ids`]).
     pub(crate) fn note_members(&self, record: Option<&ClusterMembership>) {
-        let n = record.map_or(0, |r| {
+        let members: Vec<&[u8]> = record.map_or_else(Vec::new, |r| {
             r.members
                 .iter()
                 .filter(|m| {
@@ -382,10 +401,21 @@ impl WriterLease {
                             | MemberState::DeclaredSeeded
                     )
                 })
-                .count()
+                .map(|m| m.node.as_slice())
+                .collect()
         });
-        self.ack_members
-            .store(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Release);
+        let ids: Option<Vec<[u8; 16]>> = members
+            .iter()
+            .map(|n| <[u8; 16]>::try_from(*n).ok())
+            .collect();
+        *self
+            .ack_member_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ids.filter(|v| !v.is_empty()).map(Arc::from);
+        self.ack_members.store(
+            u64::try_from(members.len()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 
     /// S6.23 M2: the lease is held for an ack only once this process's own membership entry is Joining
@@ -953,8 +983,9 @@ pub(crate) fn renew_and_join(
             ),
         }
     }
-    // S6.23 M3: the membership snapshot for the advisory count (holders_advertise); a failed read clears it (fail
-    // closed: a multi-node Complete takes two-sync until the next pass reads it)
+    // S6.23 M3: the membership snapshot for the count (holders_advertise) and, S2c, the member set (the windowed ack's
+    // coverage); a failed read clears both (fail closed: a multi-node Complete and a windowed PUT take two-sync until
+    // the next pass reads it)
     // S6.23 M4: the same read feeds the Active check (and, M7, the protocol refusal) until this process is Active
     if let Some(j) = join {
         match j.port.read() {

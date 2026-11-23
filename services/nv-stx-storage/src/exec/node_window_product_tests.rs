@@ -2054,3 +2054,184 @@ fn s623_m2_the_flag_clears_under_windowed_load_and_the_newcomer_reads() {
     assert_eq!(a.ack.pending_all(), 1, "a windowed place still pending");
     a.ack.finish(&held);
 }
+
+/// S6.23 S2c: a node that is no ack-capable member of the record (released, fenced or removed, its process still alive).
+const D: u8 = 0xD4;
+
+/// S6.23 S2c: the member set the windowed coverage reads is the record's ack-capable members by NodeId (the same
+/// members `ack_members` counts): Joining, Active, Draining and Declared-seeded, never Declared-api, Drained, Fenced or
+/// Removed; no read, or a read with no ack-capable member, is no set (fail closed).
+#[test]
+fn s623_s2c_the_member_set_is_the_ack_capable_members_by_node() {
+    let lease = WriterLease::new(true, id(A), [7; 16], 20_000, 5_000);
+    assert!(lease.ack_member_ids().is_none(), "no read yet");
+    lease.note_members(Some(&record(vec![
+        (A, MemberState::Active),
+        (B, MemberState::Joining),
+        (C, MemberState::DeclaredApi),
+        (D, MemberState::Fenced),
+        (0xE5, MemberState::Removed),
+        (0xE6, MemberState::Draining),
+        (0xE7, MemberState::Drained),
+        (0xE8, MemberState::DeclaredSeeded),
+    ])));
+    let ids = lease.ack_member_ids().expect("a set");
+    assert_eq!(&*ids, &[[A; 16], [B; 16], [0xE6; 16], [0xE8; 16]]);
+    assert_eq!(lease.ack_members(), Some(ids.len()), "the same members");
+    lease.note_members(Some(&record(vec![(D, MemberState::Fenced)])));
+    assert!(lease.ack_member_ids().is_none(), "no ack-capable member");
+    lease.note_members(None);
+    assert!(lease.ack_member_ids().is_none(), "a failed read clears it");
+}
+
+/// S6.23 S2c DENY (review MED-1, ruled MAJOR): members {A windowed, B windowless (no window rows)} and a fresh,
+/// barrier-advertising row of D, a node that is no member (released or fenced, still alive and rewriting its row).
+/// Counted rows (A's and D's: 2 >= 2 members, no gap) said covered, so A acked windowed past B's reads. Matched by
+/// NodeId, D's row stands in for nobody: A's windowed PUT takes two-sync, counted, its place released.
+#[test]
+fn s623_s2c_deny_a_non_member_row_never_stands_in_for_a_member_without_one() {
+    let map = s623_map(&[A, B]);
+    let port = Arc::new(Rows::default());
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    let b = S623Node::new(&map, B, AckMode::OneSyncWindowed, true, None, &[A, B]);
+    s623_start(&[&a, &b], 2);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_start(&[&a, &b], 1);
+    assert!(
+        a.lease.active() && a.lease.windowed(),
+        "harness: A windowed"
+    );
+    assert!(!b.ack.window_kept(), "harness: B keeps no rows");
+    assert_eq!(
+        a.lease.ack_member_ids().as_deref(),
+        Some(&[[A; 16], [B; 16]][..]),
+        "harness: D is no member"
+    );
+    let mut d = empty_row(D, 1000);
+    d.features = NODE_WINDOW_UPLOAD_BARRIER;
+    port.put(&ns(), d);
+    s623_refresh(&[&a]);
+    let w = a.window.as_ref().unwrap();
+    assert!(
+        w.holders_advertise(&ns(), 2),
+        "the defect's oracle: the row count alone says covered"
+    );
+    assert!(
+        !w.members_advertise(&ns(), &[[A; 16], [B; 16]]),
+        "B has no row"
+    );
+    let before = a.ack.uncovered_count();
+    assert!(
+        a.put(BucketId::from_bytes([0xA7; 16]).unwrap(), b"ka")
+            .is_none(),
+        "DENY: A acked windowed past B on D's row"
+    );
+    assert_eq!(a.ack.uncovered_count(), before + 1, "counted two-sync");
+    assert_eq!(a.ack.pending_all(), 0, "the place released");
+}
+
+/// S6.23 S2c ALLOW (review MED-2, ruled MAJOR): members {A, B}, both windowed with fresh rows, and a stale departed row
+/// of D, a node that left the record (its row never rewritten again, never deleted). Counted rows saw a gap and made
+/// the namespace uncovered for good (every windowed PUT silently two-sync). Rows of non-members neither cover nor
+/// un-cover: A's PUT is answered windowed and nothing is counted uncovered.
+#[test]
+fn s623_s2c_allow_a_departed_non_member_stale_row_does_not_uncover_the_members() {
+    let map = s623_map(&[A, B]);
+    let port = Arc::new(Rows::default());
+    // the TSO past LEASE of TSO time (as `node_window_q4_tests`' C10 test advances it), so a row written at TSO 1 is
+    // stale at every snapshot
+    let lease_tso = u64::try_from(super::node_window::LEASE.as_millis()).unwrap() << 18;
+    port.tso.store(2 * lease_tso, Ordering::Relaxed);
+    let a = S623Node::new(
+        &map,
+        A,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    let b = S623Node::new(
+        &map,
+        B,
+        AckMode::OneSyncWindowed,
+        true,
+        Some(&port),
+        &[A, B],
+    );
+    s623_start(&[&a, &b], 2);
+    s623_activate(&map, A);
+    s623_activate(&map, B);
+    s623_start(&[&a, &b], 1);
+    let mut d = empty_row(D, 1);
+    d.features =
+        NODE_WINDOW_UPLOAD_BARRIER | nv_stx_metadata::records::node_window::NODE_WINDOW_DEPARTED;
+    port.put(&ns(), d);
+    s623_refresh(&[&a, &b]);
+    let w = a.window.as_ref().unwrap();
+    assert!(
+        !w.holders_advertise(&ns(), 2),
+        "the defect's oracle: the stale row is a gap to the row count"
+    );
+    assert!(w.members_advertise(&ns(), &[[A; 16], [B; 16]]));
+    let before = a.ack.uncovered_count();
+    let t = a
+        .put(BucketId::from_bytes([0xA8; 16]).unwrap(), b"ka")
+        .expect("ALLOW: both members keep fresh rows");
+    assert!(t.is_windowed());
+    assert_eq!(a.ack.uncovered_count(), before, "nothing counted uncovered");
+    a.ack.finish(&t);
+}
+
+/// S6.23 S2c: the counts INFO line (`BENCH CEILING counts`) carries `windowed_acks` and `windowed_uncovered_two_sync`
+/// always, zeros included, and the first uncovered write writes the line with its count; a windowed ack is counted
+/// where its publication thread receives the job (the answer path, `BenchPut::start`).
+#[test]
+fn s623_s2c_the_counts_line_carries_both_windowed_fields() {
+    let ack = object_meta_gate(None, true).expect("on");
+    let ((), text) = super::tests::captured(|| ack.log_counts());
+    let line = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("INFO ") && l.contains("BENCH CEILING counts"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no counts line: {text}"))
+    };
+    let l = line(&text);
+    assert!(
+        l.contains("windowed_acks=0") && l.contains("windowed_uncovered_two_sync=0"),
+        "{l}"
+    );
+    ack.windowed_acked();
+    ack.windowed_acked();
+    let ((), text) = super::tests::captured(|| ack.uncovered_two_sync());
+    let l = line(&text);
+    assert!(
+        l.contains("windowed_acks=2") && l.contains("windowed_uncovered_two_sync=1"),
+        "{l}"
+    );
+    assert_eq!(ack.windowed_ack_count(), 2);
+    // the thread counts each windowed job it receives (pinned: the hosted PUT path needs a live CP-019 authority)
+    let src: String = include_str!("bench_ack.rs")
+        .lines()
+        .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let recv = once(
+        &src,
+        "letOk((answered,job,pending))=rx.recv()else{return;};",
+    );
+    let counted = once(
+        &src,
+        "ifpending.ticket.is_windowed(){pending.ack.windowed_acked();}",
+    );
+    assert!(recv < counted && counted - recv < 80, "counted on receipt");
+}

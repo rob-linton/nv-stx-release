@@ -271,10 +271,15 @@ pub fn release_event(f: &ReleaseFacts<'_>, ids: &ReleaseAuditIds) -> Result<Vec<
 /// S6.23 S2b (q135; nv-stx5's size rules): `buckets` (any order, repeats allowed) as a release record names them:
 /// sorted by `BucketId` and deduplicated (so a replay or the FINAL repeats the same bytes), the first
 /// [`MAX_RELEASE_LISTED_BUCKETS`] concatenated, and whether more were left out. Never silent: the flag says so and the
-/// count (`pending_buckets`) stays whole.
+/// count (`pending_buckets`) stays whole. S6.23 S2c (seam owners' LOW): an all-zero id (never a valid `BucketId`) is
+/// left out, since the SEAM-18 codec refuses a zero id and a refused encode would block the release.
 #[must_use]
 pub fn released_listing(buckets: &[[u8; 16]]) -> (Vec<u8>, bool) {
-    let set: std::collections::BTreeSet<[u8; 16]> = buckets.iter().copied().collect();
+    let set: std::collections::BTreeSet<[u8; 16]> = buckets
+        .iter()
+        .copied()
+        .filter(|b| *b != [0u8; 16])
+        .collect();
     let truncated = set.len() > MAX_RELEASE_LISTED_BUCKETS;
     (
         set.iter()

@@ -153,6 +153,17 @@ fn s623_s2b_the_release_names_its_buckets_sorted_and_the_final_repeats_them() {
     );
 }
 
+/// S6.23 S2c (seam owners' LOW (a)): an all-zero bucket id in the rows is left out of the listing, so the codec (which
+/// refuses a zero id) still encodes and the release commits; the count stays whole.
+#[test]
+fn s623_s2c_a_zero_bucket_id_is_dropped_from_the_listing_and_the_release_encodes() {
+    let given = [bucket(2), [0u8; 16], bucket(1)];
+    let bytes = release_event_listing(&facts(&X, &Y, 4, 3), &given, &ids()).unwrap();
+    let m = membership(&bytes);
+    assert_eq!(m.released_buckets, [bucket(1), bucket(2)].concat());
+    assert_eq!(m.pending_buckets, 3, "the count stays whole");
+}
+
 /// S6.23 S2b (nv-stx5's rules 1 and 4): at the cap, with every other field at its maximum (the count, epoch and TSO at
 /// `u64::MAX`, the latest time), the encoded record stays within the SEAM-18 event bound and at or below HALF the
 /// AuditEvent row's body bound, and appends: a future field's growth turns this red, never a release.
