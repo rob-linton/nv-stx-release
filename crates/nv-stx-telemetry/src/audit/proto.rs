@@ -660,6 +660,9 @@ pub mod audit_details {
         /// 0x000A000D `dep.upgrade.settled` (SEAM-19).
         #[prost(message, tag = "655373")]
         DepUpgradeSettled(super::DepUpgradeSettled),
+        /// 0x000A000E `dep.storage.webhook_file_installed` (SEAM-19; CP-001 / S4.23 T2 (b) P1).
+        #[prost(message, tag = "655374")]
+        DepStorageWebhookFileInstalled(super::DepStorageWebhookFileInstalled),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -741,6 +744,12 @@ pub mod audit_details {
         /// 0x0009000E `bak.restore.started` (SEAM-24; S4.18 T4-2).
         #[prost(message, tag = "589838")]
         BakRestoreStarted(super::BakRestoreStarted),
+        /// 0x0009000F `bak.restore.staged` (SEAM-24; S4.18 T4-3a).
+        #[prost(message, tag = "589839")]
+        BakRestoreStaged(super::BakRestoreStaged),
+        /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
+        #[prost(message, tag = "589840")]
+        BakRestoreVerified(super::BakRestoreVerified),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1018,6 +1027,27 @@ pub struct DepUpgradeSettled {
     /// `from_digest`: settled by the `0x0044` from fingerprint, key 11 absent.
     #[prost(bytes = "vec", tag = "6")]
     pub loaded_digest: Vec<u8>,
+}
+
+/// `DepStorageWebhookFileInstalled` (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered, in
+/// the batch of its host-journal type `0x0045` record. The name, kind, SHA-256 and length only, never the content.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageWebhookFileInstalled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1-64 bytes, `[a-z0-9][a-z0-9._-]{0,63}`: the destination name.
+    #[prost(string, tag = "2")]
+    pub name: String,
+    /// 1 key, 2 trust_anchor.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
+    /// 32 bytes: the content's SHA-256.
+    #[prost(bytes = "vec", tag = "4")]
+    pub sha256: Vec<u8>,
+    /// 1-65,536: the content's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub content_len: u64,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is
@@ -1507,6 +1537,65 @@ pub struct BakRestoreStarted {
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "7")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreStaged` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3a): CP-019 moved a restore Staging to Staged under its
+/// RestoreStage scope, in the completion's own transaction (T1), once the staging writer's report equalled the record's
+/// stage cursor. A system action, no management actor. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStaged {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation staging completed at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches staged, ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub staged_batches: u32,
+    /// Rows staged into `0x31`.
+    #[prost(uint64, tag = "5")]
+    pub staged_rows: u64,
+    /// 32 B: the cursor's chain digest over every batch digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub stage_chain: Vec<u8>,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "7")]
+    pub plan_digest: Vec<u8>,
+}
+
+/// `BakRestoreVerified` (SEAM-24 §3.14.2, §3.14.3, §3.19; S4.18 T4-3b): CP-019 moved a restore Staged to Verified under
+/// its RestoreStage scope, in the verification's own transaction (T1), after a bounded snapshot scan of its `0x31` rows.
+/// A system action, no management actor. Identifiers and numbers only (the per-bucket levels stay in the record).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreVerified {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation the restore was staged at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "4")]
+    pub plan_digest: Vec<u8>,
+    /// Staged rows verified, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub rows: u64,
+    /// Restored buckets, ≤ 1,024.
+    #[prost(uint32, tag = "6")]
+    pub buckets: u32,
+    /// Restored ObjectVersion rows, delete markers included.
+    #[prost(uint64, tag = "7")]
+    pub versions: u64,
+    /// Σ `logical_length` of the restored Object versions.
+    #[prost(uint64, tag = "8")]
+    pub logical_total_bytes: u64,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,

@@ -684,6 +684,17 @@ pub enum ScopePurpose {
     /// record's T1 audit row. Every scan, delete, overwrite, marker, other family, partition or namespace is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
     SecurityDomainRegistrationAdmin = 59,
+    /// (S4.18 T4-3a; the SEAM-24/SEAM-03 owner nv-stx5's ruling Q2 of 22 November 2026, with nv-stx2's SEAM-03
+    /// conditions: 60, the next free number on main and every open branch on 23 November 2026, 56 being held by an open
+    /// branch) CP-019's staging transactions for ONE restore of one namespace ([`MetadataScope::for_restore_stage`] from a
+    /// kernel-minted [`BackupPolicyGrant`]; the test constructor [`MetadataScope::for_test_restore_stage`]): that
+    /// restore's own RestoreRecord `0xB0` kind `0x06` and its namespace's RestoreHead kind `0x0D` (point get and
+    /// compare-and-set at the revision read), outbox partition 0 as `emit` writes it, and the NamespaceStaging `0x31`
+    /// rows under that restore's own header `0x31 ‖ tenant ‖ namespace ‖ restore_id` only, through the gate's raw staged
+    /// path ([`crate::scope_gate::ScopeGate::staged_write`], [`crate::scope_gate::ScopeGate::staged_range`]): insert,
+    /// range read and delete. Every other family, kind, restore, domain, plain overwrite and marker is
+    /// `MD_SCOPE_VIOLATION`. Self-marked. `Restore` (7) is untouched. An in-process tag, not a wire value.
+    RestoreStage = 60,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -915,6 +926,9 @@ enum PurposeFacts {
     /// (S4.19 T3) A `BucketOwnershipAdmin` scope's one bucket ([`MetadataScope::ownership_bucket`]): the only
     /// BucketRecord `0x03`, BucketNameCatalog `0x02` entry and bucket policy stripes it may reach.
     BucketOwnership(BucketId),
+    /// (S4.18 T4-3a) A `RestoreStage` scope's one restore ([`MetadataScope::stage_restore`]): the only RestoreRecord
+    /// `0x06` and `0x31` header it reaches.
+    RestoreStage(nv_stx_types::id::RestoreId),
 }
 
 /// (S3.9 slice 5b B2; nv-stx5's SEAM-03 ruling, purpose 45) What one `job.requested` mint may read, every key taken
@@ -2242,6 +2256,39 @@ impl MetadataScope {
         s
     }
 
+    /// (S4.18 T4-3a; ruling Q2) The `RestoreStage` scope (purpose 60) of ONE restore, from a kernel-minted
+    /// [`BackupPolicyGrant`] (consumed), built as [`MetadataScope::for_restore_admin`] builds its own: the grant's tenant,
+    /// namespace, epoch and deadline, no principal and no actor (so no `0x0B` row), `commit` its reconcile identity
+    /// (self-marked), and `restore` the only restore whose record and `0x31` rows it reaches ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant) and the restore the kernel stages
+    pub fn for_restore_stage(
+        grant: BackupPolicyGrant,
+        restore: nv_stx_types::id::RestoreId,
+        commit: CommitId,
+    ) -> Self {
+        let mut scope = Self::for_backup_ticket(grant, commit, None);
+        scope.purpose = ScopePurpose::RestoreStage;
+        scope.facts = PurposeFacts::RestoreStage(restore);
+        scope
+    }
+
+    /// (S4.18 T4-3a) A test `RestoreStage` scope that no kernel minted, as [`MetadataScope::for_restore_stage`] builds
+    /// one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_restore_stage(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        restore: nv_stx_types::id::RestoreId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut s = Self::for_test_backup_ticket(tenant, namespace, commit, deadline, None);
+        s.purpose = ScopePurpose::RestoreStage;
+        s.facts = PurposeFacts::RestoreStage(restore);
+        s
+    }
+
     /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
     /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
@@ -3397,6 +3444,13 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (S4.18 T4-3a) A `RestoreStage` scope's one restore; `None` for every other scope.
+    pub fn stage_restore(&self) -> Option<&nv_stx_types::id::RestoreId> {
+        match &self.facts {
+            PurposeFacts::RestoreStage(r) if self.purpose == ScopePurpose::RestoreStage => Some(r),
+            _ => None,
+        }
     }
     /// (S4.19 T3) A `BucketOwnershipAdmin` scope's one bucket; `None` for every other scope.
     pub fn ownership_bucket(&self) -> Option<&BucketId> {

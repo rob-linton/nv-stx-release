@@ -410,6 +410,16 @@ pub(crate) trait JournalSource {
             "this journal source does not read the development mode",
         ))
     }
+    /// The host-journal type `0x0045` record at `seq` (`install_webhook_file`, CP-001 / S4.23 T2 (b) P1), `None` when
+    /// the frame there is another type or absent. The default fails closed: no source binds a delivery by omission.
+    fn webhook_delivery_at(
+        &mut self,
+        _seq: u64,
+    ) -> Result<Option<nv_stx_config::webhook_file::WebhookFileDelivery>, Refusal> {
+        Err(Refusal::refused(
+            "this journal source does not read webhook file deliveries",
+        ))
+    }
 }
 
 /// The real systemctl.
@@ -468,6 +478,13 @@ impl JournalSource for JournalReader<'_> {
 
     fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
         self.journal()?.mode()
+    }
+
+    fn webhook_delivery_at(
+        &mut self,
+        seq: u64,
+    ) -> Result<Option<nv_stx_config::webhook_file::WebhookFileDelivery>, Refusal> {
+        self.journal()?.webhook_delivery_at(seq)
     }
 }
 
@@ -547,6 +564,31 @@ impl HostJournal {
             .map_err(|e| {
                 Refusal::refused(format!(
                     "{}: the 0x8041 record at seq {seq}: {e} (newer than this reader supports, or damage)",
+                    self.dir_shown
+                ))
+            })
+    }
+
+    /// The host-journal type `0x0045` `WebhookFileDelivery` record committed at `seq` (CP-001 / S4.23 T2 (b) P1; not
+    /// SEAM-02 ID kind `0x0045`), if that frame is one: the record an `install_webhook_file` request's `journal_seq`
+    /// names. A frame at `seq` of another type is `None`; a `0x0045` frame that does not decode is refused, never
+    /// skipped.
+    pub(crate) fn webhook_delivery_at(
+        &self,
+        seq: u64,
+    ) -> Result<Option<nv_stx_config::webhook_file::WebhookFileDelivery>, Refusal> {
+        use nv_stx_config::webhook_file as wf;
+        let Some(f) = self.frames.iter().find(|f| f.seq == seq) else {
+            return Ok(None);
+        };
+        if f.record_type != wf::RECORD_TYPE {
+            return Ok(None);
+        }
+        wf::decode(&f.payload, f.payload_version)
+            .map(Some)
+            .map_err(|e| {
+                Refusal::refused(format!(
+                    "{}: the 0x0045 record at seq {seq}: {e} (newer than this reader supports, or damage)",
                     self.dir_shown
                 ))
             })
@@ -2287,6 +2329,9 @@ fn act(
             journal,
             &mut crate::dev_dump::SystemDumpPorts,
         ),
+        // CP-001 / S4.23 T2 (b) P1: bound to the host-journal type 0x0045 record the helper reads itself
+        HelperAction::InstallWebhookFile { .. } => epoch_current(req, journal)
+            .and_then(|()| crate::webhook_install::install_webhook_file(h, agent, req, journal)),
     }
 }
 

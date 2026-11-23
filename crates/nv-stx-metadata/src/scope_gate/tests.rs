@@ -67,8 +67,9 @@ const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
 /// NamespaceProfileAdmin (KMS 2e, nv-stx5 condition 5): NamespaceSecurityProfile 0xC0 get, range read and put (the put
 /// narrowed to insert-if-absent by `ScopeGate::put`); (ii-a2, XO ruling of 13 November 2026) Idempotency 0x0B get and
 /// put (own actor, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and OutboxPartitionHead 0x71 get and put
-/// (compare-and-set), both partition 0 only; (S4.7) NamespaceRoleBinding 0x43 get and range read, never a write. No
-/// delete, no other range read, nothing else.
+/// (compare-and-set), both partition 0 only; (S4.7) NamespaceRoleBinding 0x43 get and range read, never a write;
+/// (S4.10b2-2) SecurityDomainRegistration 0xC3 get only (an exact key, pinned by `ScopeGate`). No delete, no other range
+/// read, nothing else.
 const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x0B, Get),
     (0x0B, Put),
@@ -80,6 +81,7 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0xC0, Get),
     (0xC0, Scan),
     (0xC0, Put),
+    (0xC3, Get),
 ];
 /// LbAdapter (S4.20 slice 1, nv-stx5's ruling Q2): PolicyStripe 0x05 get (stripe 0 only, pinned by `ScopeGate`),
 /// Idempotency 0x0B get and put (own producer, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and
@@ -1797,6 +1799,7 @@ every_purpose! {
     ProviderOwnedRecords,
     Restore,
     RestoreAdmin,
+    RestoreStage,
     RetireCensus,
     RoleBindingAdmin,
     RoleBindingRead,
@@ -2289,6 +2292,10 @@ mod backup_ticket;
 // (S4.18 T4-1b) the RestoreAdmin scope (purpose 55)
 #[path = "tests_restore_admin.rs"]
 mod restore_admin;
+
+// (S4.18 T4-3a) the RestoreStage scope (purpose 60)
+#[path = "tests_restore_stage.rs"]
+mod restore_stage;
 
 // (S4.18 T5-2) the ImportAdmit scope (purpose 56)
 #[path = "tests_import_admit.rs"]

@@ -766,6 +766,15 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return config_validate_route(s, head, &session, host).await;
     }
+    // CP-001 / S4.23 T2 (b) P1: the webhook-file put checks node.admin, Idempotency-Key and the name before it reads a
+    // body that may exceed 16 KiB
+    if head.method == "PUT"
+        && head
+            .target
+            .starts_with(nv_stx_mgmt_api::webhook_files::PATH_PREFIX)
+    {
+        return webhook_files_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -865,6 +874,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.apply" => concealed(),
         // served above, before the body is read (S1.6 task 5)
         "system.config.validate" => concealed(),
+        // served above, before the body is read (CP-001 / S4.23 T2 (b) P1)
+        "system.config.webhook_files.put" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -2975,6 +2986,57 @@ async fn config_apply_route<S: AsyncRead + Unpin>(
         ),
         // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `PUT /v1/system/config/webhook-files/{webhook_file_name}` (`system.config.webhook_files.put`, CP-001 / S4.23 T2 (b)
+/// P1), in this order: node.admin (the session is verified by the caller: 401 before this), Idempotency-Key, no query,
+/// the name (`nv_stx_config::webhook_file::name_ok`, never percent-decoded: 422 `MGT_FIELD_INVALID` on `name`), the
+/// body within [`nv_stx_mgmt_api::webhook_files::MAX_BODY_BYTES`] (413), then
+/// [`super::webhook_files::WebhookFiles::put`] off the runtime (it waits for the helper). Every refusal before the
+/// journal batch writes nothing.
+async fn webhook_files_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: the storage service's files are node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    // the name is the rest of the target, as sent (no percent-decoding: `%2F` is not in the grammar, so it is refused)
+    let name = head
+        .target
+        .strip_prefix(nv_stx_mgmt_api::webhook_files::PATH_PREFIX)
+        .unwrap_or_default()
+        .to_owned();
+    if !nv_stx_config::webhook_file::name_ok(&name) {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::webhook_files::FIELD_NAME));
+    }
+    let body = match read_body(s, &head, nv_stx_mgmt_api::webhook_files::MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    let Some(files) = host.webhook_files.clone() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let principal = session.principal_id;
+    let request = *request;
+    // the helper's answer is waited for on a blocking thread, never on the runtime
+    match tokio::task::spawn_blocking(move || files.put(principal, &key, &name, &body, &request))
+        .await
+    {
+        Ok(a) => a,
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
     }
 }
 

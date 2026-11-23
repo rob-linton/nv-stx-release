@@ -320,6 +320,10 @@ fn every_shipped_scenario_sits_under_a_registered_seam_code() {
         "the isolation scenario was not discovered: {found:?}"
     );
     assert!(
+        found.contains(&"s3/two-namespace-upload-id-replay".to_owned()),
+        "the S5.11 upload-ID replay scenario was not discovered: {found:?}"
+    );
+    assert!(
         found.contains(&"lk/single-member-race".to_owned()),
         "the writer-lock race scenario was not discovered: {found:?}"
     );

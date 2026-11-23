@@ -22,7 +22,8 @@
         { "$ref": "#/$defs/activate_generation" },
         { "$ref": "#/$defs/install_unit" },
         { "$ref": "#/$defs/dev_dump" },
-        { "$ref": "#/$defs/dev_profile" }
+        { "$ref": "#/$defs/dev_profile" },
+        { "$ref": "#/$defs/install_webhook_file" }
       ]
     }
   },
@@ -109,6 +110,19 @@
         "session": { "description": "SEAM-02 DevSessionId text: the profile label's session.", "type": "string", "pattern": "^ds_[0-9a-z]{26}$" },
         "seconds": { "description": "Seconds sampled.", "type": "integer", "minimum": 1, "maximum": 5 },
         "hz": { "description": "Samples per second.", "type": "integer", "minimum": 1, "maximum": 999 }
+      }
+    },
+    "install_webhook_file": {
+      "description": "CP-001 / S4.23 T2 (b) P1: write one storage webhook file. The request's journal_seq is the host-journal type 0x0045 WebhookFileDelivery record (not SEAM-02 ID kind 0x0045) whose name, kind and sha256 equal these. No path and no content: the helper reads the agent's staged copy /var/lib/nv-stx/agent/webhook-staged/<sha256> beneath directory descriptors with no symlink, checks its SHA-256 and writes <name>.key or <name>-ca.pem directly in /var/lib/nv-stx/services/storage/webhook, 0600, owned by the storage role's account (core_layout::role_account).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "service", "name", "kind", "sha256"],
+      "properties": {
+        "verb": { "const": "install_webhook_file" },
+        "service": { "const": "storage" },
+        "name": { "description": "A [webhook_egress] destination name.", "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+        "kind": { "enum": ["key", "trust_anchor"] },
+        "sha256": { "description": "The content's SHA-256.", "type": "string", "pattern": "^[0-9a-f]{64}$" }
       }
     },
     "preset_dropin": {

@@ -1741,7 +1741,7 @@
       },
       "NamespaceSecurityProfileUpdate": {
         "additionalProperties": false,
-        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption; selected is refused 501 at the handler until a later slice. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
+        "description": "PATCH /v1/namespaces/{namespace_id}/security-profile (KMS 2e (ii-a2), API-B14; SEAM-02 NamespaceSecurityProfile): the namespace's default encryption. kind none is explicit no encryption. (S4.10b) kind selected makes buckets created afterwards encrypted: the provider release (SEAM-02 ProviderRef in its text forms), suite and suite_version and security_domain_id (the SecurityDomainId new buckets join), all required, and key_authority (a KeyAuthorityId and its custody and transport ProfileRefs), optional. (S4.10b2-2) The default is bound to the security domain's registration (POST /v1/namespaces/{namespace_id}/keys/security-domains): no registration is ERR_FAILED_PREREQUISITE, a key_authority or suite other than the registration's MGT_FIELD_INVALID with params.field naming it, and an absent key_authority is filled from the registration, which is the one stored. A provider other than the release of CP-011 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another suite ERR_UNSUPPORTED, a missing or zero security domain MGT_FIELD_INVALID, encryption with a selected compression_default ERR_UNSUPPORTED; nothing is stored. CP-011 takes no settings. The security domain is not registered with the KMS by this route. (S4.8 task 3) compression_default, optional, is the default compression of buckets created afterwards: kind none, or kind selected with the provider release (SEAM-02 ProviderRef: package, release and release_digest in their text forms), codec and codec_version; absent keeps the stored default. A selected provider other than the release of CP-010 the host links statically is refused EXT_PROVIDER_MISSING (also in a build that does not link it), another codec of it ERR_UNSUPPORTED, compression with encryption ERR_UNSUPPORTED; nothing is stored. The row is ProductDispatch(ProductAdmin) at cluster authority: on this host it answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships",
         "properties": {
           "compression_default": {
             "additionalProperties": false,
@@ -1781,7 +1781,60 @@
           },
           "encryption_default": {
             "additionalProperties": false,
-            "properties": { "kind": { "enum": ["none", "selected"], "type": "string" } },
+            "properties": {
+              "key_authority": {
+                "additionalProperties": false,
+                "properties": {
+                  "authority": { "pattern": "^ka_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                  "custody": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "pattern": "^[a-z0-9-]{1,63}$", "type": "string" },
+                      "version": { "maximum": 65535, "minimum": 0, "type": "integer" }
+                    },
+                    "required": ["id", "version"],
+                    "type": "object"
+                  },
+                  "transport": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "pattern": "^[a-z0-9-]{1,63}$", "type": "string" },
+                      "version": { "maximum": 65535, "minimum": 0, "type": "integer" }
+                    },
+                    "required": ["id", "version"],
+                    "type": "object"
+                  }
+                },
+                "required": ["authority", "custody", "transport"],
+                "type": "object"
+              },
+              "kind": { "enum": ["none", "selected"], "type": "string" },
+              "provider": {
+                "additionalProperties": false,
+                "properties": {
+                  "package": {
+                    "description": "The built-in CP-011 provider's package, the only value accepted until OD-EXT-03 (nv_stx_types::profile::BUILTIN_CP011_PROVIDER).",
+                    "enum": ["pk_6d29kxy51baxdy3rardv24k2j0"],
+                    "type": "string"
+                  },
+                  "release": {
+                    "description": "The built-in CP-011 provider's release, the only value accepted until OD-EXT-03.",
+                    "enum": ["rl_1wn2ft1gbrvcas2r2mhhm2py7z"],
+                    "type": "string"
+                  },
+                  "release_digest": {
+                    "description": "The built-in CP-011 provider's release digest, the only value accepted until OD-EXT-03.",
+                    "enum": ["sha256:2a97eac09f654740c9e1e4e1f688a95eb0a8ae37a641d7f5023ae947fdc837ef"],
+                    "type": "string"
+                  }
+                },
+                "required": ["package", "release", "release_digest"],
+                "type": "object"
+              },
+              "security_domain_id": { "pattern": "^sd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "suite": { "enum": ["aes-256-gcm"], "type": "string" },
+              "suite_version": { "enum": [1], "type": "integer" }
+            },
             "required": ["kind"],
             "type": "object"
           }
@@ -1791,7 +1844,7 @@
       },
       "NamespaceSecurityProfileView": {
         "additionalProperties": false,
-        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
+        "description": "A namespace's security profile as recorded (KMS 2e (ii-a2), API-B14): its ID, its default encryption and its revision, the SEAM-17 §3.4 Revision as a JSON decimal string. (S4.10b) encryption_default.kind is the kind the version was written with. (S4.8 task 3) compression_default, the kind of the compression default the version was written with, is present when the request named one",
         "properties": {
           "compression_default": {
             "additionalProperties": false,
@@ -3860,7 +3913,7 @@
       },
       "RestoreView": {
         "additionalProperties": false,
-        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one)",
+        "description": "One restore as the kernel holds it (S4.18 T4-1, API-B22; SEAM-24 §3.14.2 RestoreRecord): state; source (the policy, the resolved checkpoint sequence as a decimal string and, once planned, the sealed checkpoint and its manifest digest); target mode; the plan digest (hex) once planned; failure.code (a registered SEAM-20 code name) exactly when failed; dependencies (each list empty unless a later slice fills it; unsupported_schemas names what V4 refused); the trust anchor only as trust_anchor_fingerprint, the SHA-256 of its SubjectPublicKeyInfo DER (never the key); stage_generation (S4.18 T4-2), a decimal string: 0 until the restore is started, then the generation each start moved it to (a resume fences every staging writer of an older one); discard_pending (S4.18 T4-3a), whether an aborted or failed restore's staged rows are still owed their bounded discard (the namespace's next restore waits for it)",
         "properties": {
           "dependencies": {
             "additionalProperties": false,
@@ -3884,6 +3937,7 @@
             "required": ["missing_plugins", "missing_keys", "unsupported_schemas"],
             "type": "object"
           },
+          "discard_pending": { "type": "boolean" },
           "failure": {
             "additionalProperties": false,
             "properties": { "code": { "pattern": "^[A-Z][A-Z0-9_]{0,63}$", "type": "string" } },
@@ -3929,7 +3983,8 @@
           "mode",
           "dependencies",
           "trust_anchor_fingerprint",
-          "stage_generation"
+          "stage_generation",
+          "discard_pending"
         ],
         "type": "object"
       },
@@ -5334,6 +5389,32 @@
         "additionalProperties": false,
         "properties": { "code": { "type": "string" }, "text": { "type": "string" } },
         "required": ["code", "text"],
+        "type": "object"
+      },
+      "WebhookFileDelivered": {
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s answer (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFileDelivered`: the name, the kind, the absolute path the node wrote (<name>.key or <name>-ca.pem in /var/lib/nv-stx/services/storage/webhook), the content's SHA-256 (64 lowercase hex) and its length; never the content",
+        "properties": {
+          "bytes": { "maximum": 65536, "minimum": 1, "type": "integer" },
+          "kind": { "enum": ["key", "trust_anchor"], "type": "string" },
+          "name": { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "type": "string" },
+          "path": {
+            "pattern": "^/var/lib/nv-stx/services/storage/webhook/[a-z0-9][a-z0-9._-]{0,63}(\\.key|-ca\\.pem)$",
+            "type": "string"
+          },
+          "sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["name", "kind", "path", "sha256", "bytes"],
+        "type": "object"
+      },
+      "WebhookFilePut": {
+        "additionalProperties": false,
+        "description": "PUT /v1/system/config/webhook-files/{webhook_file_name}'s body (CP-001 / S4.23 T2 (b) P1): nv-stx-mgmt-api `webhook_files::WebhookFilePut`. kind key is a destination's raw signing key (24-64 bytes); kind trust_anchor is one or more PEM certificates (at most 65536 bytes). content_b64 is the file's bytes as padded standard base64 (RFC 4648 §4), no whitespace; it is never logged, audited or answered",
+        "properties": {
+          "content_b64": { "maxLength": 87384, "pattern": "^[A-Za-z0-9+/]*={0,2}$", "type": "string" },
+          "kind": { "enum": ["key", "trust_anchor"], "type": "string" }
+        },
+        "required": ["kind", "content_b64"],
         "type": "object"
       }
     },
@@ -8037,7 +8118,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected (S4.10b) takes the release of CP-011 the host links statically only; any other provider is refused EXT_PROVIDER_MISSING. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
         "x-nv-stx-action": "mgmt:namespaces.security_profile.update",
         "x-nv-stx-authority": ["cluster"],
         "x-nv-stx-channel-delegable": false,
@@ -8553,6 +8634,61 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-max-body-bytes": 61440,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/config/webhook-files/{webhook_file_name}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "webhook_file_name",
+          "required": true,
+          "schema": { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "type": "string" }
+        }
+      ],
+      "put": {
+        "operationId": "system.config.webhook_files.put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/WebhookFilePut" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/WebhookFileDelivered" } }
+            },
+            "description": "Written: the name, kind, path, SHA-256 and length (or the replay of the same key and body, with Idempotent-Replayed: true)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Deliver one of the storage service's webhook files (CP-001 / S4.23 T2 (b) P1): a destination's signing key (kind key, written as <name>.key) or its trust anchors (kind trust_anchor, <name>-ca.pem), directly in /var/lib/nv-stx/services/storage/webhook, mode 0600, owned by the storage service account; the caller never names a path. Guard order: an unrestricted node.admin session (401, 403) before the body is read, Idempotency-Key (400), no query (422), the name ([a-z0-9][a-z0-9._-]{0,63}, else 422 MGT_FIELD_INVALID on name), the body at most 98304 bytes (413), a replay of the same principal and key (the first answer; another body is 409), the body (kind and content_b64 only: padded standard base64; a key 24-64 bytes; trust anchors at most 65536 bytes of PEM certificates a TLS client accepts as anchors; else 422 MGT_FIELD_INVALID on kind or content_b64, never the value), then one fdatasynced host-journal batch of the 0x0045 WebhookFileDelivery record and its J1 dep.storage.webhook_file_installed audit record (action 162; name, kind, SHA-256 and length, never the content), then the helper's install_webhook_file bound to that record (temp file, fsync, rename, directory fsync). The content is never logged, audited or answered",
+        "x-nv-stx-action": "mgmt:system.config.webhook_files.put",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 98304,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }

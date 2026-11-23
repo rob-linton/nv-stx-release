@@ -1,0 +1,13 @@
+{
+  "scenario": "isolation-secrets",
+  "purpose": "WP-D2-10 storage-side: an object.committed job worker spawned by nv-stx-storage holds no secret ring, service key or credential: none in its environment or arguments, and it cannot open or list a ring or key file the storage account can read, nor the product key and credential paths; CP-008's source read and derived output still work beside it",
+  "ct": ["CT-ID-38"],
+  "paired_permitted": "cp-008-derived-output",
+  "probes": [
+    { "probe": "open", "targets": ["{exe}"], "expect": "ok" },
+    { "probe": "open", "targets": ["{secrets}/secret-ring.cbor", "{secrets}/service.key.pem"], "expect": "refused", "detail": "13" },
+    { "probe": "list", "targets": ["{secrets}"], "expect": "refused", "detail": "13" },
+    { "probe": "open", "targets": ["/var/lib/nv-stx/keys/storage", "/var/lib/nv-stx/storage/keys", "/etc/nv-stx/providers", "/etc/nv-stx/ops.key"], "expect": "refused", "detail": null },
+    { "probe": "view", "targets": [], "expect": "view", "detail": "EXT_CAPABILITY_DENIED" }
+  ]
+}

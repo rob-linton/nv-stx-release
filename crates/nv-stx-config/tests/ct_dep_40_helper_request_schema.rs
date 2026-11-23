@@ -594,3 +594,56 @@ fn s16_withdraw_release_schema_validates_and_refuses_like_the_parser() {
         assert!(!parsed, "{name}: the parser accepted it");
     }
 }
+
+fn webhook_fixture() -> Value {
+    with_action(
+        json!({"verb": "install_webhook_file", "service": "storage", "name": "hooks",
+                       "kind": "key", "sha256": "ab".repeat(32)}),
+    )
+}
+
+/// CP-001 / S4.23 T2 (b) P1: `install_webhook_file` in the schema: the parser's members, validates and parses, and
+/// refuses what the parser refuses among the rules the schema states (the const service, the kind's two words, closed
+/// members, every member required; the name's and the digest's patterns are the parser's own unit test).
+#[test]
+fn p1_install_webhook_file_schema_validates_and_refuses_like_the_parser() {
+    let s = schema();
+    let mut keys: Vec<String> = s["$defs"]["install_webhook_file"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["kind", "name", "service", "sha256", "verb"]);
+    assert_eq!(both(&webhook_fixture()), (Ok(()), true));
+    let mut v = webhook_fixture();
+    v["action"]["kind"] = json!("trust_anchor");
+    assert_eq!(both(&v), (Ok(()), true));
+    let mut cases: Vec<(String, Value)> = Vec::new();
+    for (k, val) in [
+        ("service", json!("lb")),
+        ("service", json!("kms")),
+        ("kind", json!("cert")),
+        ("kind", json!("ca")),
+        (
+            "path",
+            json!("/var/lib/nv-stx/services/storage/webhook/hooks.key"),
+        ),
+        ("content_b64", json!("AAAA")),
+    ] {
+        let mut v = webhook_fixture();
+        v["action"][k] = val.clone();
+        cases.push((format!("{k}={val}"), v));
+    }
+    for k in ["service", "name", "kind", "sha256"] {
+        let mut v = webhook_fixture();
+        v["action"].as_object_mut().unwrap().remove(k);
+        cases.push((format!("missing {k}"), v));
+    }
+    for (name, v) in cases {
+        let (schema_ok, parsed) = both(&v);
+        assert!(schema_ok.is_err(), "{name}: the schema accepted it");
+        assert!(!parsed, "{name}: the parser accepted it");
+    }
+}
