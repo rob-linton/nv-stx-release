@@ -307,8 +307,9 @@ pub(crate) struct FetchMint<'a> {
 
 /// The host's issuer of one member's token: its kernel's `issue_peer_fetch`; `None` refuses (nothing is sent).
 pub(crate) type FetchMinter = dyn Fn(&FetchMint<'_>) -> Option<Vec<u8>> + Send + Sync;
-/// The PEER envelope scope of a GET's fetches, from the GET's verified context and its namespace authority view.
-pub(crate) type FetchScopeOf = dyn Fn(&RequestContext) -> PeerScope + Send + Sync;
+/// The PEER envelope scope of a GET's fetches, from the GET's verified context and its namespace authority view (the
+/// context's type is never aliased: SEAM-01 INV-WS-40 checks its kernel-only constructors by name).
+pub(crate) struct FetchScopeOf(pub(crate) Box<dyn Fn(&RequestContext) -> PeerScope + Send + Sync>);
 
 /// The GET engine's [`MemberFetcher`] over a [`FetchConnector`]: one member per fetch, one fetch at a time.
 pub(crate) struct PeerMemberFetcher<C> {
@@ -316,7 +317,7 @@ pub(crate) struct PeerMemberFetcher<C> {
     conn: Mutex<C>,
     /// The placement generation every holder is resolved under (S4e's `PieceScope` reading; per holder in S5e).
     read_generation: u64,
-    scope_of: Box<FetchScopeOf>,
+    scope_of: FetchScopeOf,
     mint: Box<FetchMinter>,
 }
 
@@ -326,7 +327,7 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         me: NodeId,
         conn: C,
         read_generation: u64,
-        scope_of: Box<FetchScopeOf>,
+        scope_of: FetchScopeOf,
         mint: Box<FetchMinter>,
     ) -> Self {
         Self {
@@ -364,7 +365,7 @@ impl<C: FetchConnector + Send> PeerMemberFetcher<C> {
         .ok_or(FetchError::BadAnswer("no PeerFetch token could be minted"))?;
         let locator = encode_locator(&m.locator)
             .map_err(|_| FetchError::BadAnswer("the placement's locator"))?;
-        let mut scope = (self.scope_of)(ctx);
+        let mut scope = (self.scope_of.0)(ctx);
         // SEAM-14 INV-AUZ-31: the envelope names the GET context's namespace, the one the token binds
         let own = ctx.scope();
         scope.tenant = *own.tenant.as_bytes();

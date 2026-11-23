@@ -197,8 +197,8 @@ fn minter() -> Box<FetchMinter> {
 
 /// The envelope scope of a GET's fetches: the test's authority view (the namespace is overwritten from the context by
 /// the fetcher itself).
-fn scope_of() -> Box<FetchScopeOf> {
-    Box::new(|_ctx| scope())
+fn scope_of() -> FetchScopeOf {
+    FetchScopeOf(Box::new(|_ctx| scope()))
 }
 
 /// A published cross-server stripe on a shared cluster, with the holders' runtime and the run's fault switches.
