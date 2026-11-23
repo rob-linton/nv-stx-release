@@ -1386,6 +1386,34 @@ pub(crate) fn admit_compression(
         .map_err(|e| e.code())
 }
 
+/// (S4.9 slice 1; mirrors [`admit_compression`]) Whether this build may write `body`'s dedup default: none named, or
+/// `none`, always; a selected pipeline only when this build links CP-009 (`linked`, feature `provider-cp-009`, an rlib
+/// until OD-EXT-03) and the selection is the built-in one (CP-019's `admit_dedup`, which its writer runs again). A
+/// refusal comes before the grant, so nothing is read or written.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for a selected pipeline in a build without CP-009 or of another provider release;
+/// `ERR_UNSUPPORTED` for another chunking of the built-in release; `ERR_MALFORMED_MESSAGE` for a default its rules
+/// refuse.
+pub(crate) fn admit_dedup(
+    body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+    linked: bool,
+) -> Result<(), ErrorCode> {
+    let Some(d) = &body.dedup else {
+        return Ok(());
+    };
+    let selection = d.selection().map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
+    if matches!(selection, nv_stx_types::profile::Selection::None) {
+        return Ok(());
+    }
+    // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
+    if !linked {
+        tracing::info!("profile update refused: this build does not link the dedup provider");
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    }
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_dedup(&selection).map_err(|e| e.code())
+}
+
 /// (S4.10b) Whether this build may write `body`'s encryption default: `none` always; a selected profile only when this
 /// build links CP-011 (`linked`, feature `provider-cp-011`, an rlib until OD-EXT-03) and the selection is the built-in
 /// one (CP-019's `admit_encryption`, which its writer runs again). A refusal comes before the grant, so nothing is read
@@ -1421,7 +1449,7 @@ pub(crate) fn admit_encryption(
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
 /// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
-/// without `If-Match`; [`admit_compression`]'s and [`admit_encryption`]'s refusals.
+/// without `If-Match`; [`admit_compression`]'s, [`admit_encryption`]'s and [`admit_dedup`]'s refusals.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
@@ -1434,6 +1462,7 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
         nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(&request.body)
             .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     admit_compression(&body, cfg!(feature = "provider-cp-010"))?;
+    admit_dedup(&body, cfg!(feature = "provider-cp-009"))?;
     admit_encryption(&body, cfg!(feature = "provider-cp-011"))?;
     Ok(UpdateInput {
         scope,

@@ -27,6 +27,7 @@ pub mod batch;
 pub(crate) mod capture;
 pub mod codec;
 pub mod committed_event;
+pub mod dedup;
 pub mod delete;
 pub mod digest;
 // S6.27: the write path's per-drive submission (storage's `drives::DriveSet` implements it)
@@ -34,6 +35,9 @@ pub mod drive_io;
 pub mod durable;
 // S4.12 slice 1: one-stripe erasure coding (the injected ParityCoder, the EC plan, the stripe rows)
 pub mod ec;
+// S4.32 S4f: a cross-server stripe's peer members, fetched by the GET (SEAM-08 C4 FetchSource)
+#[cfg(feature = "ec-provisional")]
+pub mod ec_fetch;
 pub mod engine;
 pub mod export;
 pub mod failstop;

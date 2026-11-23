@@ -2643,6 +2643,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: false,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -2707,6 +2708,7 @@ mod bed_rerun {
                     prior: Vec::new(),
                     hook_audit: None,
                     put_zero_copy: zero_copy,
+                    dedup: Default::default(),
                 },
                 script,
                 Seq(0xC1),
@@ -3531,6 +3533,71 @@ mod bed_rerun {
             assert_eq!(publisher.count(), 0);
         }
 
+        /// S5.10 task 2, local IPC half (SEAM-09 CT-TR-14 and the local half of CT-TR-21): the completion of a relayed
+        /// PUT on the local IPC payload path is the lb's `FinalValidationPermit`, posted on the `Dispatch` stream after
+        /// the inline windows and `StreamEnd`. DENY: through the stream arm itself (`route_put`), a permit naming another
+        /// namespace is refused with 5 + `DM_OWNERSHIP`, and one bound to the worker's earlier instance generation (a
+        /// stale completion from before a restart) with 15; the window was received and released, and nothing is
+        /// published. ALLOW: the same stream with the current, same-namespace permit publishes once.
+        #[test]
+        fn deny_route_put_refuses_a_foreign_or_stale_permit_and_the_current_one_publishes() {
+            type Edit = fn(&mut px::FinalValidationPermit);
+            let deny: [(&str, Edit, RpcStatus, ErrorCode); 2] = [
+                // SEAM-09 INV-TR-28: the stream's namespace is the admitted one; a completion naming another is refused
+                (
+                    "another namespace",
+                    |p| p.namespace = raw(B).to_vec(),
+                    RpcStatus::NamespaceMismatch,
+                    dm::DM_OWNERSHIP,
+                ),
+                // SEAM-09 INV-TR-14: the binding carries the worker and its generations; an earlier incarnation's
+                // completion is stale
+                (
+                    "a stale instance generation",
+                    |p| {
+                        let e = p.exec.as_mut().unwrap();
+                        e.instance_generation = e.instance_generation.checked_sub(1).unwrap();
+                        assert_ne!(e.instance_generation, 0, "still a well-formed generation");
+                    },
+                    RpcStatus::PermitMismatch,
+                    PERMIT_MISMATCH_INTERIM,
+                ),
+            ];
+            for (what, edit, status, code) in deny {
+                let mut p = permit_abc();
+                edit(&mut p);
+                let mut s = Script::default();
+                s.inbox.extend([
+                    window(b"abc", crc32c(b"abc")),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                    ev(Event::FinalValidationPermit(p)),
+                ]);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                let f = r.expect_err(what);
+                assert_eq!((f.status, f.error.code()), (status, code), "{what}");
+                assert!(
+                    s.inbox.is_empty(),
+                    "{what}: the permit was read from the stream"
+                );
+                assert!(
+                    s.sent
+                        .iter()
+                        .any(|e| matches!(e.event, Some(Event::WindowReleased(_)))),
+                    "{what}: the window was received before the permit: {:?}",
+                    s.sent
+                );
+                assert_eq!(publisher.count(), 0, "{what}: published");
+            }
+            // ALLOW: the same stream shape with the current permit of the admitted namespace
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
+        }
+
         /// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): the PUT arm under an active bench start.
         #[cfg(feature = "data-path")]
         mod bench {
@@ -3863,6 +3930,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        dedup: Default::default(),
                     },
                     script,
                     // S6.24: the session's ID entropy (its first draw is the PUT's CommitId)
@@ -4341,6 +4409,7 @@ mod bed_rerun {
                         prior: Vec::new(),
                         hook_audit: None,
                         put_zero_copy: false,
+                        dedup: Default::default(),
                     },
                     script,
                     Seq(0xC1),
@@ -8375,6 +8444,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),
@@ -9604,6 +9674,7 @@ mod bed_rerun {
                             prior: Vec::new(),
                             hook_audit: None,
                             put_zero_copy: false,
+                            dedup: Default::default(),
                         },
                         &mut s,
                         Seq(0xC1),

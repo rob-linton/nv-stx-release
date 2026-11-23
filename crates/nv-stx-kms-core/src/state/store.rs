@@ -81,8 +81,13 @@ use crate::state::records::{
     RevocationRecord, StoreMetaRecord, VersionSealLog,
 };
 
+mod fingerprint;
 mod roots;
 mod security_domain;
+pub use fingerprint::{
+    FirstFingerprintKeys, FirstFingerprintMaterial, FirstUseFingerprint, WithFirstUseFingerprint,
+    first_use_fingerprint_policy,
+};
 pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
 pub use security_domain::{
     FirstKeyMaterial, FirstUseBep, NO_FIRST_KEY, Registered, STRICT_NAMESPACE_REFUSAL,
@@ -3359,6 +3364,19 @@ impl StoreView<'_> {
     }
 }
 
+/// The projection of a key policy that `decide_lease` reads.
+fn policy_view(p: KeyPolicyRecord) -> PolicyView {
+    PolicyView {
+        policy_generation: p.policy_generation,
+        allowed_roles: p.allowed_roles,
+        modes: p.modes,
+        export_permitted: p.export_permitted,
+        max_ttl_ms: p.max_ttl_ms,
+        required_transport: p.required_transport,
+        pool_max_batch: p.pool.max_batch,
+    }
+}
+
 fn version_view(r: &KeyVersionRecord) -> VersionView {
     VersionView {
         key: r.key,
@@ -3412,15 +3430,7 @@ impl StateView for StoreView<'_> {
 
     fn policy(&self, domain: &KeyDomain) -> Option<PolicyView> {
         let p = self.note(self.get::<KeyPolicyRecord>(&policy_key(domain)), None)?;
-        Some(PolicyView {
-            policy_generation: p.policy_generation,
-            allowed_roles: p.allowed_roles,
-            modes: p.modes,
-            export_permitted: p.export_permitted,
-            max_ttl_ms: p.max_ttl_ms,
-            required_transport: p.required_transport,
-            pool_max_batch: p.pool.max_batch,
-        })
+        Some(policy_view(p))
     }
 
     fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {

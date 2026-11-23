@@ -41,7 +41,9 @@
 //! `Staging` at stage generation 1, whose head must name it (else `MD_VALUE_MALFORMED`), or `Staging(g)` →
 //! `Staging(g + 1)` by compare-and-set at the revision read (a resume, fencing every writer of `g`); any other state is
 //! `BAK_RESTORE_STATE_CONFLICT`. The caller's `bak.restore.started` row and the `0x0B` record (status 202) commit with
-//! it.
+//! it. (S4.18 T4-3e, V7) Every start first releases the namespace's leaked restore reservations (the backstop), and
+//! `Validated → Staging` takes the restore's quota reservation of the caller's estimate (`ADM_QUOTA_EXCEEDED`: nothing
+//! written); abort releases it ([`crate::restore_quota`]).
 //!
 //! **Stage fence** ([`check_stage`], for T4-3's staging writers, [`crate::restore_stage`]): inside the writer's own
 //! transaction, the record read for update must be `Staging` at the fence's generation and plan digest; anything else is
@@ -65,6 +67,7 @@ use nv_stx_types::id::{BackupPolicyId, CheckpointId, NamespaceId, RestoreId};
 use crate::authority::TikvAuthority;
 use crate::count_versions::within;
 use crate::namespace_profile::ProfileIdempotency;
+use crate::restore_quota::RestoreReserve;
 
 /// The code a `Planned` record that fails the same-cluster cross-check is written with (SEAM-24 §6.1 row 17).
 pub const CODE_REPOSITORY_INTEGRITY: &str = "BAK_REPOSITORY_INTEGRITY";
@@ -266,20 +269,24 @@ impl TikvAuthority {
         validate(self, scope, ask, idem, audit).await
     }
 
-    /// Moves a validated or staging restore to its next stage generation (module docs "Start", S4.18 T4-2).
+    /// Moves a validated or staging restore to its next stage generation (module docs "Start", S4.18 T4-2), taking its
+    /// quota reservation at `Validated → Staging` (S4.18 T4-3e, [`crate::restore_quota`]): the record's own
+    /// `reserve_estimate` (field 31, S4.18 T4-3f) under `reserve`'s fresh ID.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED`; `ERR_CONCEALED_NOT_FOUND`; `ERR_IDEMPOTENCY_KEY_REUSED`;
-    /// `BAK_RESTORE_STATE_CONFLICT`; `DM_GENERATION_OVERFLOW`; the audit closure's refusal; `MD_DEADLINE`; the store's
-    /// class. Nothing is written on any of them.
+    /// `BAK_RESTORE_STATE_CONFLICT`; `BAK_SCHEMA_UNSUPPORTED` for a validated record without field 31 (written before
+    /// it); `DM_GENERATION_OVERFLOW`; `ADM_QUOTA_EXCEEDED`; the audit closure's refusal;
+    /// `MD_DEADLINE`; the store's class. Nothing is written on any of them.
     pub async fn start_restore<F: StartAudit>(
         &self,
         scope: &MetadataScope,
         restore: RestoreId,
+        reserve: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: F,
     ) -> Result<RestoreWritten, MdError> {
-        start(self, scope, restore, idem, audit).await
+        start(self, scope, restore, reserve, idem, audit).await
     }
 
     /// The idempotent replay of `idem`'s key alone, read before a validate reads anything else (S4.18 T4-2; the T4-1
@@ -632,6 +639,13 @@ async fn stage_abort<T: GuardedTxn, F: AbortAudit>(
     // SEAM-24 INV-BAK-12: (S4.18 T4-3a, ruling Q5) a restore that staged rows owes their discard and keeps the head
     // until `restore_stage::discard_step` has deleted them; one that staged nothing frees the head now
     record.discard_pending = record.staged_batches > 0;
+    // (S4.18 T4-3e) a restore that reached Staging releases its quota reservation with the abort (none is taken before)
+    if matches!(
+        from,
+        RestoreRecordState::Staging | RestoreRecordState::Staged | RestoreRecordState::Verified
+    ) {
+        crate::restore_quota::release(txn, n, restore, &mut record).await?;
+    }
     // SEAM-03 INV-MD-12: the record and the head by compare-and-set at the revisions read
     txn.put_if_revision(&key, &record, Some(row.revision))?;
     if !record.discard_pending {
@@ -820,6 +834,7 @@ pub(crate) async fn start<A, F>(
     store: &A,
     scope: &MetadataScope,
     restore: RestoreId,
+    reserve: &RestoreReserve,
     idem: &ProfileIdempotency,
     audit: F,
 ) -> Result<RestoreWritten, MdError>
@@ -832,7 +847,7 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let staged = stage_start(&mut txn, scope, n, restore, idem, audit).await;
+    let staged = stage_start(&mut txn, scope, n, restore, reserve, idem, audit).await;
     finish(txn, staged, "start").await
 }
 
@@ -841,6 +856,7 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
     scope: &MetadataScope,
     n: NamespaceId,
     restore: RestoreId,
+    reserve: &RestoreReserve,
     idem: &ProfileIdempotency,
     audit: F,
 ) -> Result<RestoreWritten, MdError> {
@@ -880,6 +896,25 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
     // SEAM-24 INV-BAK-12: (ruling R-a) every start moves to a fresh generation, fencing every writer of the old one
     let generation = nv_stx_backup::restore::next_stage_generation(record.stage_generation)
         .map_err(MdError::from)?;
+    // (S4.18 T4-3e) the backstop releases a kind-12 reservation of a restore that is over (or gone); the reservation is
+    // taken once, at Validated -> Staging (a resume keeps the one it holds)
+    let take = if from == RestoreRecordState::Validated {
+        // SEAM-21 INV-ADM-01: (S4.18 T4-3f; nv-stx2's Q-2 condition) the estimate is the recorded plan's, read from the
+        // record locked here, never the caller's; a record written before field 31 is refused, never reserved at 0
+        let Some(estimate) = record.reserve_estimate else {
+            tracing::warn!(
+                restore = %restore.to_text(),
+                "cp-019: a restore start refused: its record carries no reserve estimate (written before field 31)"
+            );
+            return Err(NvStxError::builder(bak::BAK_SCHEMA_UNSUPPORTED).build());
+        };
+        Some((estimate, reserve.reservation))
+    } else {
+        None
+    };
+    if let Some(r) = crate::restore_quota::on_start(txn, n, restore, take).await? {
+        record.reservation_id = r.as_bytes().to_vec();
+    }
     record.state = RestoreRecordState::Staging as i32;
     record.stage_generation = generation.get();
     // SEAM-03 INV-MD-12: by compare-and-set at the revision read: two concurrent starts never both commit
