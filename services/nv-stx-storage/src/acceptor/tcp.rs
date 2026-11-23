@@ -113,6 +113,55 @@ impl Identity {
     }
 }
 
+impl Identity {
+    /// (S4.32 S5 part 3) The C4 coordinator's `tls.service` CLIENT configuration (SEAM-12 E-08, storage to a peer's
+    /// `storage.rpc`): storage's own svc leaf and key-store key, as [`Self::rpc_tls_config`] presents it, the server
+    /// judged by nv-stx-identity's `ServicePeerServerVerifier` under the same anchors, trust domain, cluster and admission
+    /// members, role `storage` only.
+    ///
+    /// # Errors
+    /// [`IdentityRefused`] for a key the store cannot serve or a policy or configuration the builders refuse.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn rpc_client_config(&self) -> Result<Arc<rustls::ClientConfig>, IdentityRefused> {
+        let key = KeyStoreTlsKey::new(Arc::clone(&self.keystore), KEY_NAME)
+            .map_err(|e| refused("storage.rpc client key", e))?;
+        let certs = self
+            .chain
+            .iter()
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect();
+        let leaf = Arc::new(CertifiedKey::new(certs, Arc::new(key)));
+        let cluster = ClusterId::from_bytes(self.peers.cluster_id)
+            .map_err(|_| refused("storage.rpc client", "the cluster id is not a ClusterId"))?;
+        let anchors = self
+            .service_anchors
+            .0
+            .iter()
+            .map(|a| CertificateDer::from(a.clone()))
+            .collect();
+        let members = self.peers.member_keys();
+        let policy = ServicePeerPolicy::new(
+            &self.peers.trust_domain,
+            cluster,
+            cluster,
+            anchors,
+            &members,
+            vec![(ServiceRole::Storage, None)],
+            DEFAULT_MAX_STALENESS_MS,
+        )
+        .map_err(|e| refused("storage.rpc client peer policy", e))?;
+        let cfg = nv_stx_identity::service_peer::service_peer_client_config(
+            leaf,
+            Arc::new(
+                nv_stx_identity::service_peer::ServicePeerServerVerifier::new(Arc::new(policy)),
+            ),
+            NVRPC_ALPN,
+        )
+        .map_err(|e| refused("storage.rpc client tls.service", e))?;
+        Ok(Arc::new(cfg))
+    }
+}
+
 /// What an mTLS session's handshake reads from its TLS session, never from a HELLO field.
 pub(crate) struct TlsFacts {
     /// The client's chain, leaf first, as the TLS handshake proved it.

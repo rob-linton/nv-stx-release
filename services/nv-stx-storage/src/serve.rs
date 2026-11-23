@@ -1586,6 +1586,8 @@ type RecoveryInputs<S> = (
     Option<crate::recovery_methods::seal::BackupSealer>,
     Arc<crate::exec::repository_write::OpenAttempts>,
     crate::scc_metadata::backup_policy::BackupDevelopment,
+    // S4.18 T4-3d: the restore-handle clock (SEAM-06 OD-LK-25 widened to restore-handle issuance and expiry only)
+    Option<Arc<dyn crate::recovery_methods::stage::StageClock>>,
 );
 
 /// S4.18 T2-1c-2: the recovery host methods with `[recovery_provider]` and an exec server (`exec`, with storage's seal
@@ -1599,8 +1601,8 @@ fn recovery_methods<S: crate::exec::source::ExecSource>(
     exec: Option<RecoveryInputs<S>>,
 ) -> Option<Arc<dyn crate::recovery_host::RecoveryMethods>> {
     let rp = cfg.recovery_provider.as_ref()?;
-    let (host, sealer, attempts, development) = exec?;
-    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts))
+    let (host, sealer, attempts, development, clock) = exec?;
+    Some(host.recovery_methods(development, rp.release_digest, sealer, attempts, clock))
 }
 
 /// See the exec-server form: a start that builds no exec server serves no recovery host method.
@@ -1781,6 +1783,10 @@ async fn start_and_serve(
         b.host.set_bench(Arc::clone(ack));
         // S6.19: where one-sync cannot serve safely yet its PUTs take two-sync (automatic, never a refused start)
         b.one_sync_fallback.apply(ack);
+        // S6.23 slice G (H5): the bed config may open the S6.26 cross-server gate for this process, before the ack mode
+        if cfg.one_sync_cross_server_gate_open {
+            ack.open_cross_server_gate_on_bed();
+        }
         // S4.32 S9: the cluster's protection.ack_mode, from the bed source next to its holders[]
         ack.set_ack_mode(b.source.source().catalog().ack_mode());
     }
@@ -2360,6 +2366,8 @@ async fn start_and_serve(
                 ident.backup_seal_key(),
                 Arc::new(crate::exec::repository_write::OpenAttempts::default()),
                 crate::scc_metadata::backup_policy::backup_development(cfg, &ident),
+                // SEAM-06 OD-LK-25: a bed has no synced kernel clock wired; every restore stage method is refused
+                None,
             )
         }),
         #[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
@@ -2370,9 +2378,31 @@ async fn start_and_serve(
                     p.start.identity.backup_seal_key(),
                     e.backups.attempts(),
                     crate::scc_metadata::backup_policy::backup_development(cfg, &p.start.identity),
+                    // SEAM-06 OD-LK-25: restore-handle issuance and expiry only, on the start's own synced kernel clock
+                    nv_stx_types::id::NodeId::from_bytes(p.start.identity.node_id())
+                        .ok()
+                        .map(|node| {
+                            Arc::new(crate::product_start::RestoreHandleClock::with_source(
+                                node,
+                                nv_stx_kernel_clock::read,
+                            ))
+                                as Arc<dyn crate::recovery_methods::stage::StageClock>
+                        }),
                 )
             })
         }),
+    );
+    // S4.32 S5: `[[storage_peers]]` (bed builds only) opens this node's inbound C4 target to the configured peers,
+    // each admitted only while the 0x22 record the writer lease reads shows it Active (instance generation >= 1);
+    // empty or absent, nothing opens and the start is main's
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    let c4_peers = c4_storage_peers(
+        cfg,
+        bed.as_ref().map(|b| b.own_node),
+        bed_instance,
+        &ident,
+        exec_host.as_ref(),
     );
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
@@ -2396,13 +2426,30 @@ async fn start_and_serve(
             Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
             None => ctx,
         };
+        #[cfg(feature = "bed-config-source")]
+        let ctx = match &c4_peers {
+            Some((p, _)) => ctx.with_storage_peers(Arc::clone(p)),
+            None => ctx,
+        };
         // WP-D3-17 L2: the decision refresh polls the agent
         ctx.with_agent(agent.clone())
     })
     .and_then(|ctx| {
+        let ctx = Arc::new(ctx);
+        // S4.32 S5 part 3: a bed whose config binds servers writes its bound copies through the copier, which dials its
+        // peers as this acceptor's identity
+        #[cfg(feature = "bed-config-source")]
+        wire_copier(
+            cfg,
+            bed.as_ref().map(|b| b.own_node),
+            bed_instance,
+            &ctx,
+            exec_host.as_ref(),
+            c4_peers.as_ref().map(|(_, set)| set),
+        )?;
         spawn_acceptors(
             rpc_listener,
-            Arc::new(ctx),
+            ctx,
             cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
         )
     });
@@ -2537,6 +2584,17 @@ async fn start_and_serve(
         let rows = product_rows;
         #[cfg(not(feature = "provider-cp-019"))]
         let rows = crate::pools::CatalogPoolRows::NONE;
+        // q192 G5 PR3: with an exec server (the only opening that hosts a pool), the infrastructure Pool 0x08 records
+        // are read once, here, over the shared authority, and registered beside the catalog's rows (a disagreement
+        // refuses that pool; an unreadable record set refuses every pool). Without one the pools stay unhosted, and the
+        // catalog's rows alone are checked
+        #[cfg(feature = "data-path")]
+        let rows = match &product_sink {
+            Some((meta, _)) => {
+                rows.with_records(crate::pools::read_pool_records(meta.authority()).await)
+            }
+            None => rows,
+        };
         // P3b-2 S5: with an exec server, the GET engine on the read runtime over the shared authority, handed to the
         // exec server (`DataSink::hosted`: its crash replay, then the data path); without one the pools stay unhosted
         #[cfg(feature = "data-path")]
@@ -2777,6 +2835,201 @@ pub(crate) async fn serve_until_stop<S: StopSource, O: OpenDriver>(
     open.abort();
     drop(bridge);
     hosted
+}
+
+/// (S4.32 S5) The C4 storage peers of `cfg`'s `[[storage_peers]]`: `None` (nothing opens) when the list is empty or
+/// the start has no exec host, node, instance or exec identity; otherwise this node's inbound C4 target over its exec
+/// host's data path, admitting a configured peer only while the admitted set fed from the writer lease's `0x22` reads
+/// shows it Active (empty until the first read: fail closed).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+fn c4_storage_peers(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ident: &crate::acceptor::Identity,
+    exec_host: Option<
+        &Arc<
+            crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>,
+        >,
+    >,
+) -> Option<(
+    Arc<crate::acceptor::storage_peer::StoragePeers>,
+    Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>,
+)> {
+    if cfg.storage_peers.is_empty() {
+        return None;
+    }
+    let opened = (|| {
+        let host = exec_host?;
+        let own = nv_stx_types::id::NodeId::from_bytes(own_node?).ok()?;
+        let (service, digest) = ident.exec_service()?;
+        Some((host, own, instance?, service, digest))
+    })();
+    let Some((host, own, instance, service, digest)) = opened else {
+        tracing::error!(
+            key = crate::config::STORAGE_PEERS_KEY,
+            "S4.32 S5: storage_peers is set but this start has no exec host, node, instance or exec identity; no C4 \
+             peer is served"
+        );
+        return None;
+    };
+    let configured: Vec<nv_stx_types::id::NodeId> =
+        cfg.storage_peers.iter().map(|p| p.node).collect();
+    let set = Arc::new(crate::acceptor::peer_admitted::PeerAdmittedSet::default());
+    {
+        let (set, configured) = (Arc::clone(&set), configured.clone());
+        host.set_peer_feed(Box::new(move |rec| {
+            set.refresh_configured(rec, &own, &configured);
+        }));
+    }
+    let target = crate::exec::peer_stage::PeerTarget::new(
+        own,
+        instance,
+        digest,
+        service.admission,
+        host.c4_stage_host(),
+    )
+    // S4.32 S6r M1: each stage pins its records against this node's reclaimer until abandoned or its time ends
+    .with_pins(host.stage_pins());
+    tracing::warn!(
+        peers = configured.len(),
+        "S4.32 S5 (INTERIM, bed): storage_peers opens this node's C4 target to its configured peers, each admitted only \
+         while 0x22 shows it Active"
+    );
+    let peers = Arc::new(crate::acceptor::storage_peer::StoragePeers::new(
+        configured,
+        Arc::clone(&set),
+        Arc::new(crate::acceptor::storage_peer::BlockingTarget {
+            target,
+            rt: tokio::runtime::Handle::current(),
+        }),
+    ));
+    Some((peers, set))
+}
+
+/// (S4.32 S5 part 3) Each copied PUT's C4 budget (every stage, re-place and abandon of it), and one dial's bound.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+const COPIER_PUT_BUDGET_MS: u64 = 30_000;
+#[cfg(feature = "bed-config-source")]
+const COPIER_CONNECT_MS: u64 = 5_000;
+
+/// (S4.32 S5 part 3) Wires the bed's cross-server copies: with `[[storage_peers]]` (C4 opened, `admitted` its 0x22-fed
+/// set) AND `server` labels on this node and every peer, the exec host's W1 pin reads [`BedServers`] (the labelled
+/// binding), and bound copies placements (C3, D2) are written through a [`Copier`] whose lanes dial each peer under its
+/// E-08 grant (the egress funnel, `ProductionPolicy`) as this acceptor's identity (`ctx`), with the target-chosen
+/// allocation marker. Without labels nothing is wired (every PUT keeps case U).
+///
+/// MED-C (XO, S5 part 3 review): with labels, a start that cannot wire the copier (no exec host, node, instance or C4
+/// target, no dial identity, no peer) REFUSES with a config error naming the cause, never running case U under a
+/// config that binds servers (an S6.26 OUTCOME must never count single-copy writes as copies).
+///
+/// [`BedServers`]: crate::exec::bed_servers::BedServers
+/// [`Copier`]: crate::exec::copier::Copier
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn wire_copier(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ctx: &Arc<crate::acceptor::ProcessCtx>,
+    exec_host: Option<
+        &Arc<
+            crate::exec::serve::ExecHost<nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource>,
+        >,
+    >,
+    admitted: Option<&Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>>,
+) -> Result<(), StartError> {
+    let Some(bed) = copier_binding(
+        cfg,
+        own_node,
+        instance,
+        ctx,
+        admitted,
+        Arc::new(nv_stx_net::egress::ProductionPolicy),
+    )?
+    else {
+        return Ok(());
+    };
+    let host = exec_host.ok_or_else(|| copier_refused("this start serves no exec data path"))?;
+    host.set_cross_server(bed);
+    tracing::warn!(
+        peers = cfg.storage_peers.len(),
+        "S4.32 S5 (INTERIM, bed): server labels bind this node and its storage_peers; bound copies (C3, D2) are written \
+         through the cross-server copier and acknowledged two-sync"
+    );
+    Ok(())
+}
+
+/// MED-C: the start refusal of a config that binds servers when the copier cannot be wired, naming `cause`.
+#[cfg(feature = "bed-config-source")]
+fn copier_refused(cause: &str) -> StartError {
+    StartError::Config(format!(
+        "S4.32 S5: server labels bind this node's copies, but {cause}; refusing to start (a labelled bed never runs \
+         single-copy case U)"
+    ))
+}
+
+/// [`wire_copier`]'s binding, under the egress `policy` its lanes dial through (the start's is `ProductionPolicy`):
+/// `Ok(None)` without labels (case U); with them the [`BedServers`] whose copier is set, or the refusal naming why it
+/// cannot be built.
+///
+/// [`BedServers`]: crate::exec::bed_servers::BedServers
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn copier_binding(
+    cfg: &StorageConfig,
+    own_node: Option<[u8; 16]>,
+    instance: Option<nv_stx_types::topology::InstanceRef>,
+    ctx: &Arc<crate::acceptor::ProcessCtx>,
+    admitted: Option<&Arc<crate::acceptor::peer_admitted::PeerAdmittedSet>>,
+    policy: Arc<dyn nv_stx_net::egress::EgressPolicy + Send + Sync>,
+) -> Result<Option<Arc<crate::exec::bed_servers::BedServers>>, StartError> {
+    use crate::acceptor::peer_dial::{DialConnector, PeerDirectory};
+    use crate::exec::copier::{Copier, TargetChosenAllocations, default_tuning};
+    // the config refuses a half-labelled peer list at load, so the node's own label decides
+    if cfg.server.is_none() {
+        tracing::info!("S4.32 S5: no server labels; no server binding, every PUT takes case U");
+        return Ok(None);
+    }
+    if cfg.storage_peers.is_empty() {
+        return Err(copier_refused(
+            "no storage_peers entry names a peer to copy to",
+        ));
+    }
+    let own = own_node
+        .and_then(|n| nv_stx_types::id::NodeId::from_bytes(n).ok())
+        .ok_or_else(|| copier_refused("this start has no own node"))?;
+    let instance = instance.ok_or_else(|| copier_refused("this start has no bed instance"))?;
+    let admitted = admitted
+        .ok_or_else(|| copier_refused("this node's C4 target (storage_peers) did not open"))?;
+    let bed = crate::exec::bed_servers::BedServers::from_config(own, cfg, Arc::clone(admitted))
+        .ok_or_else(|| copier_refused("the server binding did not build"))?;
+    let me = ctx
+        .dial_identity(Arc::clone(admitted))
+        .map_err(|e| copier_refused(&e))?;
+    let directory = PeerDirectory::new(
+        cfg.storage_peers.iter().map(|p| (p.node, p.addr)).collect(),
+        nv_stx_types::generation::ConfigGeneration::FIRST,
+    );
+    let copier = Copier::new(
+        own,
+        instance,
+        Box::new(move |_peer| {
+            Box::new(DialConnector::new(
+                me.clone(),
+                directory.clone(),
+                Arc::clone(&policy),
+                COPIER_CONNECT_MS,
+            )) as Box<dyn crate::exec::peer_client::PeerConnector + Send>
+        }),
+        default_tuning(),
+        Arc::new(TargetChosenAllocations),
+        COPIER_PUT_BUDGET_MS,
+    );
+    bed.set_copier(Arc::new(copier));
+    Ok(Some(Arc::new(bed)))
 }
 
 #[cfg(test)]

@@ -1,0 +1,1171 @@
+//! S4.20 P3: CP-023's invoice routes (SEAM-25 §3.17, §3.25; the XO's scope and tenancy rulings of 23 November 2026):
+//! `POST /v1/tenants/{tenant_id}/billing/invoices` (a draft), `GET …/invoices/{invoice_id}` and `POST
+//! …/invoices/{invoice_id}/finalize`. CP-023 keeps no store of its own (INV-BIL-26): every row it reads or writes is
+//! storage's, through the agent's host method `0x0101` inside the open dispatch, on the dispatch's own chain, and every
+//! write is storage's to audit (`records.commit`, ROUTE origin: storage writes the T1 `bil.invoice.*` event and the
+//! actor's idempotency record in the invoice's own transaction, and answers its `AuditRef`).
+//!
+//! - **Who.** The agent sends these rows only for a system principal storage's System evaluate allowed (the
+//!   `system.super-admin` actions `mgmt:tenants.billing.invoices.*`). CP-023 checks again that the principal has no
+//!   home tenant: a tenant-home principal is `AUZ_DENIED` on its own tenant and the concealed not-found on another's.
+//! - **Target.** The chain is exactly `[tenant, namespace]`. Every nested call carries the dispatch's request ID,
+//!   principal (4), idempotency binding (9), deadline and principal state generation (14), and no field 3 or 16.
+//! - **Draft** (`POST`, 201). The body is exactly `{namespace_id, period_start_ms, period_end_ms}` (the chain's
+//!   namespace; canonical decimals, aligned to the ledger interval, at most [`MAX_INTERVALS`] intervals). The invoice
+//!   ID is the one the agent lent this dispatch (field 16, kind 0x0095). The inputs are the namespace's IntervalStatus
+//!   0x17 rows of the period (by key; an absent row is an open interval), its GapRecords 0x1A overlapping the period
+//!   (none is covered yet: an overlapping gap is `BIL_UNRESOLVED_GAP`), and the IntervalUsage 0x16 rows of each closed
+//!   interval for each meter the built-in rate version prices ([`builtin_rate_version`], pinned to `rating-v1`). The
+//!   model rates them ([`model::invoice::draft`]); the draft is inserted if absent. A same-key replay (storage found
+//!   the actor's record) answers the invoice that commit wrote, read back.
+//! - **Get** (200). The invoice by key; one of another tenant or namespace, or none, is the concealed not-found.
+//! - **Finalize** (200, synchronous: SEAM-25's 202 with an operation is a MINOR of this slice). The body is `{}`;
+//!   `If-Match` is the invoice revision. The invoice, the tenant's number counter (BillingSystem 0x1F kind 1, key
+//!   `tenant ‖ "INV"`), and the draft's inputs again (precondition 7) are read; storage's trusted time of the first
+//!   read is the finalization time. The model finalizes ([`model::invoice::finalize`]) and ONE commit writes the
+//!   invoice's compare-and-set and the counter's insert or compare-and-set: a lost race on either is `MD_CONFLICT`,
+//!   nothing applied, and the whole read is retried, at most [`MAX_FINALIZE_ATTEMPTS`] times, so a refused finalize
+//!   consumes no number. A finalized invoice refuses a finalize under another key (`BIL_INVOICE_FINALIZED`, pointing
+//!   to a credit note); under its own key it is a replay: a commit of no writes asks storage for the stored outcome,
+//!   and the stored invoice is answered with the original `AuditRef` (none stored for this actor and key: refused as
+//!   finalized).
+//! - **Answer.** `BillingInvoiceView` (components.v1.json) built from the stored record, so the create, the finalize
+//!   and the get answer the same bytes for the same revision; the ETag is the invoice revision.
+
+use nv_stx_billing::family::LEDGER_INTERVAL_MS;
+use nv_stx_billing::meter::{self, MeterOrdinal};
+use nv_stx_billing::records::{
+    self, BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem,
+    INVOICE_SCHEMA_ID, IntervalStatus,
+};
+use nv_stx_billing::{Currency, Quantity, RatingEngineVersion, RoundingMode, UnitPrice};
+use nv_stx_errors::{ErrorCode, auz, err, mgt};
+use nv_stx_locks::time::{ReadTime, TimeQuality};
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
+use nv_stx_mgmt_api::provider_records::{
+    CommitAnswer, ConsumerReadTime, OPERATION_RECORDS_COMMIT, OPERATION_RECORDS_READ, RecordWrite,
+    RecordsCommit, RecordsRead, RecordsReadAnswer, WriteKind, hex, unhex,
+};
+use nv_stx_types::id::{
+    BillingAccountId, BillingPlanId, GapRecordId, IdKind, InvoiceId, InvoiceKind, NamespaceId,
+    OperationId, RatePlanId, RatePlanVersionId, TenantId,
+};
+use serde::{Deserialize, Serialize};
+
+use super::closer::overlaps;
+use super::invoice_record::{from_record, interval_state, to_record};
+use super::model;
+use super::model::invoice::{
+    DraftInputs, FinalizeRequest, GapRef, IntervalRef, Invoice, InvoiceError, InvoicePrefix,
+    InvoiceState, Mode, NumberCounter,
+};
+use super::model::pricing::{PriceComponent, Pricing, RatePlanVersion, RateVersionState};
+use super::model::rating::interface::{
+    BillingPeriod, IntervalState, LineKind, PlanSegment, RatingInputs, UsageRollup,
+};
+use crate::limits;
+use crate::security_profile::{Forwarded, MetadataForward};
+
+/// `POST /v1/tenants/{tenant_id}/billing/invoices` (the agent's `OP_TENANT_BILLING_INVOICES_CREATE`).
+pub const CREATE_OPERATION: &str = "tenants.billing.invoices.create";
+/// `GET /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}`.
+pub const GET_OPERATION: &str = "tenants.billing.invoices.get";
+/// `POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize`.
+pub const FINALIZE_OPERATION: &str = "tenants.billing.invoices.finalize";
+/// The get's and finalize's path parameter (the agent's `PARAM_INVOICE_ID`).
+pub const PARAM_INVOICE_ID: &str = "invoice_id";
+/// The tenant's invoice number prefix: numbers are `INV-<yyyy>-<seq:06>`, gap-free per tenant.
+pub const NUMBER_PREFIX: &str = "INV";
+/// Most ledger intervals one invoice period spans.
+pub const MAX_INTERVALS: i64 = 24;
+/// Most finalize attempts on `MD_CONFLICT` (a concurrent finalize moved the counter or the invoice).
+pub const MAX_FINALIZE_ATTEMPTS: usize = 3;
+/// Most IntervalUsage reads one draft or finalize makes.
+const MAX_USAGE_READS: usize = 64;
+/// Most GapRecord reads.
+const MAX_GAP_READS: usize = 4;
+/// Most rows one read asks for.
+const READ_LIMIT: u32 = 256;
+const FAMILY_USAGE: u8 = 0x16;
+const FAMILY_STATUS: u8 = 0x17;
+const FAMILY_GAP: u8 = 0x1A;
+const FAMILY_INVOICE: u8 = 0x1C;
+const FAMILY_SYSTEM: u8 = 0x1F;
+
+/// Whether `operation` is one of the invoice routes.
+#[must_use]
+pub fn serves(operation: &str) -> bool {
+    matches!(
+        operation,
+        CREATE_OPERATION | GET_OPERATION | FINALIZE_OPERATION
+    )
+}
+
+// ---- the built-in rate plan (XO scope ruling: no pricing routes or records yet) ----------------------------------
+
+/// The built-in rate plan's IDs (constants until the pricing routes exist; a MINOR of this slice).
+const BUILTIN_RATE_PLAN: [u8; 16] = *b"nvstx-bil-plan01";
+const BUILTIN_RATE_VERSION: [u8; 16] = *b"nvstx-bil-rv-v01";
+const BUILTIN_BILLING_PLAN: [u8; 16] = *b"nvstx-bil-bplan1";
+const BUILTIN_ACCOUNT: [u8; 16] = *b"nvstx-bil-acct01";
+/// The built-in version's one price: `requests.read` at 0.0004 USD per pricing unit.
+const BUILTIN_METER: &str = "requests.read";
+const BUILTIN_PRICE: &str = "0.0004";
+
+/// The built-in rate version, Active, pinned to `rating-v1` (XO scope ruling of 23 November 2026), with its digest
+/// the SHA-256 of its name (its canonical encoding arrives with the pricing routes).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the catalogue or the currency table lacks what it names (a build defect).
+fn builtin_rate_version() -> Result<RatePlanVersion, ErrorCode> {
+    let internal = |_| err::ERR_INTERNAL;
+    let usd = Currency::lookup("USD").map_err(internal)?;
+    let row = meter::by_id(BUILTIN_METER).ok_or(err::ERR_INTERNAL)?;
+    Ok(RatePlanVersion {
+        id: RatePlanVersionId::from_bytes(BUILTIN_RATE_VERSION).map_err(|_| err::ERR_INTERNAL)?,
+        rate_plan: RatePlanId::from_bytes(BUILTIN_RATE_PLAN).map_err(|_| err::ERR_INTERNAL)?,
+        version: 1,
+        state: RateVersionState::Active,
+        currency: usd,
+        effective_from_ms: 0,
+        effective_until_ms: None,
+        engine: RatingEngineVersion::V1,
+        line_rounding: RoundingMode::from_code(1).ok_or(err::ERR_INTERNAL)?,
+        components: vec![PriceComponent {
+            meter: (row.id.clone(), row.version),
+            pricing: Pricing::PerUnit(
+                UnitPrice::parse_amount(usd, BUILTIN_PRICE).map_err(internal)?,
+            ),
+        }],
+        recurring: Vec::new(),
+        digest: sha256(b"nvstx-bil-builtin-rate-version-v1"),
+    })
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+// ---- answers ------------------------------------------------------------------------------------------------------
+
+/// Why the route stopped with nothing answered.
+enum Stop {
+    /// This problem.
+    Code(ErrorCode),
+    /// This problem with this detail.
+    Detailed(ErrorCode, &'static str),
+    /// Storage's own answer, passed through.
+    Answer(DispatchResponse),
+}
+
+fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+    dispatch::problem_response(code, id).unwrap_or_else(|| {
+        tracing::error!(code = %code, "cp-023: an invoice refusal rendered no problem document");
+        DispatchResponse {
+            status: 500,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        }
+    })
+}
+
+/// A stored row CP-023 cannot read fails the call (INV-BIL-04), with one ERROR naming why.
+fn broken(reason: &'static str) -> Stop {
+    tracing::error!(
+        reason,
+        "cp-023: invoice route: a stored row does not decode; refused"
+    );
+    Stop::Code(err::ERR_INTERNAL)
+}
+
+/// The model's refusal as its registry code (and, for a finalized invoice, the credit-note hint).
+fn model_stop(e: InvoiceError) -> Stop {
+    let code = nv_stx_errors::registry::lookup_name(e.code())
+        .map_or(err::ERR_INTERNAL, nv_stx_errors::registry::CodeEntry::code);
+    tracing::info!(code = e.code(), "cp-023: invoice route: the model refused");
+    match e.hint() {
+        Some(h) => Stop::Detailed(code, h),
+        None => Stop::Code(code),
+    }
+}
+
+/// `BillingInvoiceView` (components.v1.json).
+#[derive(Debug, Serialize)]
+struct View {
+    invoice_id: String,
+    tenant_id: String,
+    namespace_id: String,
+    state: &'static str,
+    revision: String,
+    period_start_ms: String,
+    period_end_ms: String,
+    currency: String,
+    engine: String,
+    rate_versions: Vec<RateVersionView>,
+    lines: Vec<LineView>,
+    subtotal: String,
+    adjustments_total: String,
+    total: String,
+    draft_inputs_digest: String,
+    labels: LabelsView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finalization: Option<FinalizationView>,
+}
+
+#[derive(Debug, Serialize)]
+struct RateVersionView {
+    rate_plan_version_id: String,
+    state: &'static str,
+    digest: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LineView {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meter_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment_start_ms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment_end_ms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier_index: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quantity_base_units: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit_price: Option<String>,
+    amount: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LabelsView {
+    development_clock: bool,
+    development_interval: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct FinalizationView {
+    number: String,
+    seq: String,
+    finalized_at_ms: String,
+    time_quality: &'static str,
+    inputs_digest: String,
+}
+
+/// The view of `inv`, stored in `namespace`.
+fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
+    let text = |r: Result<String, nv_stx_types::DomainError>| {
+        r.map_err(|_| broken("an ID of the invoice"))
+    };
+    Ok(View {
+        invoice_id: inv.id.to_text(),
+        tenant_id: inv.tenant.to_text(),
+        namespace_id: text(NamespaceId::from_bytes(*namespace).map(|n| n.to_text()))?,
+        state: match inv.state {
+            InvoiceState::Draft => "draft",
+            InvoiceState::Finalized => "finalized",
+            InvoiceState::Discarded => "discarded",
+            InvoiceState::Finalizing => return Err(broken("a finalizing invoice")),
+        },
+        revision: inv.revision.to_string(),
+        period_start_ms: inv.period.start_ms.to_string(),
+        period_end_ms: inv.period.end_ms.to_string(),
+        currency: inv.currency.code().to_owned(),
+        engine: inv.engine.as_str().to_owned(),
+        rate_versions: inv
+            .rate_versions
+            .iter()
+            .map(|p| RateVersionView {
+                rate_plan_version_id: p.id.to_text(),
+                state: match p.state {
+                    RateVersionState::Draft => "draft",
+                    RateVersionState::Active => "active",
+                    RateVersionState::Retired => "retired",
+                },
+                digest: hex(&p.digest),
+            })
+            .collect(),
+        lines: inv
+            .lines
+            .iter()
+            .map(|l| LineView {
+                kind: match l.kind {
+                    LineKind::Usage => "usage",
+                    LineKind::Recurring => "recurring",
+                    LineKind::Correction => "correction",
+                    LineKind::Adjustment => "adjustment",
+                    LineKind::Estimate => "estimate",
+                    LineKind::TrueUp => "true_up",
+                },
+                meter: l.meter.as_ref().map(|(m, _)| m.as_str().to_owned()),
+                meter_version: l.meter.as_ref().map(|(_, v)| *v),
+                segment_start_ms: l.segment.map(|s| s.0.to_string()),
+                segment_end_ms: l.segment.map(|s| s.1.to_string()),
+                tier_index: l.tier_index,
+                quantity_base_units: l.quantity_base_units.map(|q| q.to_string()),
+                unit_price: l.unit_price.map(|p| p.amount()),
+                amount: l.amount.amount(),
+            })
+            .collect(),
+        subtotal: inv.subtotal.amount(),
+        adjustments_total: inv.adjustments_total.amount(),
+        total: inv.total.amount(),
+        draft_inputs_digest: hex(&inv.draft_inputs_digest),
+        labels: LabelsView {
+            development_clock: inv.labels.development_clock,
+            development_interval: inv.labels.development_interval,
+        },
+        finalization: inv.finalization.as_ref().map(|f| FinalizationView {
+            number: f.number.clone(),
+            seq: f.seq.to_string(),
+            finalized_at_ms: f.finalized_at_ms.to_string(),
+            time_quality: match f.time_quality {
+                TimeQuality::Qualified => "qualified",
+                TimeQuality::Unqualified => "unqualified",
+                TimeQuality::TestClock => "test_clock",
+            },
+            inputs_digest: hex(&f.inputs_digest),
+        }),
+    })
+}
+
+/// The answer of `stored` (the record's own bytes, so every route answers the same view) with `status` and the
+/// commit's `audit_ref` (empty for a read).
+fn answered(
+    stored: &Stored,
+    namespace: &[u8; 16],
+    status: u32,
+    audit_ref: Vec<u8>,
+) -> Result<DispatchResponse, Stop> {
+    let body = serde_json::to_vec(&view(&stored.invoice, namespace)?)
+        .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+    Ok(DispatchResponse {
+        status,
+        body,
+        etag_revision: Some(stored.invoice.revision),
+        audit_ref,
+    })
+}
+
+// ---- one dispatch's nested calls ----------------------------------------------------------------------------------
+
+/// An IntervalStatus row as read and the SHA-256 of its stored body.
+type StatusRow = (IntervalStatus, [u8; 32]);
+
+/// A stored invoice: its model and its row revision.
+struct Stored {
+    invoice: Invoice,
+    revision: u64,
+}
+
+/// One route dispatch (module docs).
+struct Run<'a> {
+    request: &'a DispatchRequest,
+    forward: &'a dyn MetadataForward,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+}
+
+impl Run<'_> {
+    /// The nested request of `op` with `body` on the dispatch's own chain: its request ID, principal (4), idempotency
+    /// binding (9), deadline and principal state generation (14); no field 3, no field 16.
+    fn nested(&self, op: &str, body: Vec<u8>) -> DispatchRequest {
+        DispatchRequest {
+            request_id: self.request.request_id.clone(),
+            operation: op.to_owned(),
+            target_chain: self.request.target_chain.clone(),
+            principal: self.request.principal.clone(),
+            idempotency: self.request.idempotency.clone(),
+            body,
+            deadline_unix_ms: self.request.deadline_unix_ms,
+            principal_state_generation: self.request.principal_state_generation,
+            ..DispatchRequest::default()
+        }
+    }
+
+    /// One nested call's 200, or the stop it gives.
+    fn call(&self, op: &str, body: Vec<u8>) -> Result<DispatchResponse, Stop> {
+        match self.forward.forward(&self.nested(op, body)) {
+            Forwarded::Answered(r) if r.status == 200 => Ok(r),
+            Forwarded::Answered(r) => Err(Stop::Answer(r)),
+            Forwarded::NotSent => Err(Stop::Code(err::ERR_DEPENDENCY_UNAVAILABLE)),
+            // a commit may have applied: the caller reconciles by its key; a read wrote nothing
+            Forwarded::Unknown => Err(Stop::Code(err::ERR_OUTCOME_UNKNOWN)),
+        }
+    }
+
+    fn read(&self, r: &RecordsRead) -> Result<RecordsReadAnswer, Stop> {
+        let body = serde_json::to_vec(r).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let a = self.call(OPERATION_RECORDS_READ, body)?;
+        serde_json::from_slice(&a.body).map_err(|_| broken("a records.read answer"))
+    }
+
+    /// A point read of `family`'s key `suffixes` (after `header ‖ family`).
+    fn read_keys(&self, family: u8, suffixes: Vec<String>) -> Result<RecordsReadAnswer, Stop> {
+        let limit = u32::try_from(suffixes.len()).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let a = self.read(&RecordsRead {
+            family,
+            namespace_id: hex(&self.namespace),
+            keys: Some(suffixes),
+            prefix: None,
+            after: None,
+            limit,
+        })?;
+        if a.next.is_some() {
+            return Err(broken("a point read cut short"));
+        }
+        Ok(a)
+    }
+
+    fn read_prefix(
+        &self,
+        family: u8,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<RecordsReadAnswer, Stop> {
+        self.read(&RecordsRead {
+            family,
+            namespace_id: hex(&self.namespace),
+            keys: None,
+            prefix: Some(hex(prefix)),
+            after: after.map(hex),
+            limit: READ_LIMIT,
+        })
+    }
+
+    fn commit(&self, writes: Vec<RecordWrite>) -> Result<CommitAnswer, Stop> {
+        let body = serde_json::to_vec(&RecordsCommit { writes, ack: None })
+            .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let a = self.call(OPERATION_RECORDS_COMMIT, body)?;
+        serde_json::from_slice(&a.body).map_err(|_| broken("a records.commit answer"))
+    }
+
+    /// `header ‖ family` under the tenant (or, for a system family, the system) and the whole key of `build`'s suffix.
+    fn key(
+        &self,
+        scope: AdminScope,
+        family: u8,
+        build: impl FnOnce(&mut KeyBuf) -> Result<(), Stop>,
+    ) -> Result<(usize, Vec<u8>), Stop> {
+        let mut k =
+            KeyBuf::administrative(scope, family).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let header = k.as_bytes().len();
+        build(&mut k)?;
+        Ok((header, k.as_bytes().to_vec()))
+    }
+
+    fn invoice_key(&self, id: &[u8; 16]) -> Result<(usize, Vec<u8>), Stop> {
+        self.key(AdminScope::Tenant(self.tenant), FAMILY_INVOICE, |k| {
+            k.id(id).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+            Ok(())
+        })
+    }
+
+    /// The tenant's number counter key: kind 1, prefix `tenant ‖ "INV"` (the XO tenancy ruling of 23 November 2026).
+    fn counter_key(&self) -> Result<(usize, Vec<u8>), Stop> {
+        let prefix = self.counter_prefix();
+        self.key(AdminScope::System, FAMILY_SYSTEM, |k| {
+            k.u8(1).esc(&prefix);
+            Ok(())
+        })
+    }
+
+    fn counter_prefix(&self) -> Vec<u8> {
+        [&self.tenant[..], NUMBER_PREFIX.as_bytes()].concat()
+    }
+
+    /// The invoice `id`, its row revision and the read's trusted time; `None` when there is none in this tenant and
+    /// namespace (another tenant's or namespace's is never told apart from none).
+    fn invoice(&self, id: &[u8; 16]) -> Result<(Option<Stored>, Option<ConsumerReadTime>), Stop> {
+        let (header, whole) = self.invoice_key(id)?;
+        let a = self.read_keys(
+            FAMILY_INVOICE,
+            vec![hex(whole.get(header..).unwrap_or_default())],
+        )?;
+        let Some(row) = a.rows.into_iter().find(|r| !r.absent) else {
+            return Ok((None, a.read_time));
+        };
+        let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+        let r = records::decode_invoice(&body).map_err(|_| broken("an Invoice body"))?;
+        // SEAM-03 INV-MD-05: ownership in key and value: the key's invoice, this namespace; another is concealed
+        let here = r.invoice_id.as_slice() == id.as_slice()
+            && r.namespace().ok().flatten() == Some(self.namespace);
+        if !here {
+            return Ok((None, a.read_time));
+        }
+        let invoice = from_record(&r).map_err(broken)?;
+        let tenant = TenantId::from_bytes(self.tenant)
+            .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+        // SEAM-25 INV-BIL-17: another tenant's invoice behaves as not found, before its state is looked at
+        if model::invoice::get(&tenant, &invoice).is_err() {
+            return Ok((None, a.read_time));
+        }
+        Ok((
+            Some(Stored {
+                invoice,
+                revision: row.revision,
+            }),
+            a.read_time,
+        ))
+    }
+
+    /// The tenant's number counter and its row revision (`None`: before the first number).
+    fn counter(&self) -> Result<(NumberCounter, Option<u64>), Stop> {
+        let prefix = InvoicePrefix::new(NUMBER_PREFIX).ok_or(Stop::Code(err::ERR_INTERNAL))?;
+        let (header, whole) = self.counter_key()?;
+        let a = self.read_keys(
+            FAMILY_SYSTEM,
+            vec![hex(whole.get(header..).unwrap_or_default())],
+        )?;
+        let Some(row) = a.rows.into_iter().find(|r| !r.absent) else {
+            return Ok((NumberCounter::new(prefix), None));
+        };
+        let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+        let c =
+            records::decode_billing_system(&body).map_err(|_| broken("a BillingSystem body"))?;
+        if c.kind != BILLING_SYSTEM_KIND_INVOICE_NUMBER
+            || c.key != self.counter_prefix()
+            || c.tenant_id.as_slice() != self.tenant.as_slice()
+        {
+            return Err(broken("a number counter of another key"));
+        }
+        Ok((
+            NumberCounter::from_parts(prefix, c.last_number),
+            Some(row.revision),
+        ))
+    }
+
+    /// The period's IntervalStatus rows with each stored body's SHA-256, by interval start (`None`: no row).
+    fn statuses(&self, starts: &[i64]) -> Result<Vec<(i64, Option<StatusRow>)>, Stop> {
+        let ns = self.namespace;
+        let mut suffixes = Vec::with_capacity(starts.len());
+        for s in starts {
+            let start = u64::try_from(*s).map_err(|_| Stop::Code(mgt::MGT_FIELD_INVALID))?;
+            let (header, whole) =
+                self.key(AdminScope::Tenant(self.tenant), FAMILY_STATUS, |k| {
+                    k.id(&ns)
+                        .map_err(|_| Stop::Code(err::ERR_INTERNAL))?
+                        .u64(start);
+                    Ok(())
+                })?;
+            suffixes.push(hex(whole.get(header..).unwrap_or_default()));
+        }
+        let a = self.read_keys(FAMILY_STATUS, suffixes.clone())?;
+        let mut out = Vec::with_capacity(starts.len());
+        for (s, suffix) in starts.iter().zip(&suffixes) {
+            let row = a.rows.iter().find(|r| &r.key == suffix && !r.absent);
+            let found = match row {
+                None => None,
+                Some(row) => {
+                    let body =
+                        unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+                    let st = records::decode_interval_status(&body)
+                        .map_err(|_| broken("an IntervalStatus body"))?;
+                    // SEAM-03 INV-MD-05: the value names its key's namespace
+                    if st.namespace_id != ns {
+                        return Err(broken("an IntervalStatus of another namespace"));
+                    }
+                    Some((st, sha256(&body)))
+                }
+            };
+            out.push((*s, found));
+        }
+        Ok(out)
+    }
+
+    /// The namespace's GapRecords overlapping `period` (none is covered by an adjustment yet).
+    fn gaps(&self, period: BillingPeriod) -> Result<Vec<GapRef>, Stop> {
+        let namespace = NamespaceId::from_bytes(self.namespace)
+            .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        for _ in 0..MAX_GAP_READS {
+            let a = self.read_prefix(FAMILY_GAP, &self.namespace, after.as_deref())?;
+            for row in &a.rows {
+                let (_, mut whole) =
+                    self.key(AdminScope::Tenant(self.tenant), FAMILY_GAP, |_| Ok(()))?;
+                whole.extend_from_slice(
+                    &unhex(&row.key).ok_or_else(|| broken("a key that is not hex"))?,
+                );
+                let (_, mut r) = read_header(&whole).map_err(|_| broken("a GapRecord key"))?;
+                let bad = |_| broken("a GapRecord key");
+                if r.id().map_err(bad)? != self.namespace {
+                    return Err(broken("a GapRecord of another namespace"));
+                }
+                let id = r.id().map_err(bad)?;
+                r.finish().map_err(bad)?;
+                let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+                let g =
+                    records::decode_gap_record(&body).map_err(|_| broken("a GapRecord body"))?;
+                if overlaps(&g, period.start_ms, period.end_ms) {
+                    out.push(GapRef {
+                        id: GapRecordId::from_bytes(id).map_err(|_| broken("a gap ID"))?,
+                        namespace,
+                        covered_by: None,
+                    });
+                }
+            }
+            match a.next {
+                Some(n) => {
+                    after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?)
+                }
+                None => return Ok(out),
+            }
+        }
+        // more GapRecords than the reads reach: never rate on a partial gap list
+        Err(Stop::Code(err::ERR_LIMIT_EXCEEDED))
+    }
+
+    /// The IntervalUsage rows of `meter` in the interval `start` (state `state`), each a roll-up.
+    fn usage(
+        &self,
+        start: i64,
+        meter: MeterOrdinal,
+        state: IntervalState,
+        budget: &mut usize,
+        out: &mut Vec<UsageRollup>,
+    ) -> Result<(), Stop> {
+        let ns = self.namespace;
+        let s = u64::try_from(start).map_err(|_| Stop::Code(mgt::MGT_FIELD_INVALID))?;
+        let (header, whole) = self.key(AdminScope::Tenant(self.tenant), FAMILY_USAGE, |k| {
+            k.u64(s)
+                .u16(meter.0)
+                .id(&ns)
+                .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+            Ok(())
+        })?;
+        let prefix = whole.get(header..).unwrap_or_default().to_vec();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            if *budget == 0 {
+                return Err(Stop::Code(err::ERR_LIMIT_EXCEEDED));
+            }
+            *budget -= 1;
+            let a = self.read_prefix(FAMILY_USAGE, &prefix, after.as_deref())?;
+            for row in &a.rows {
+                if !unhex(&row.key).is_some_and(|k| k.starts_with(&prefix)) {
+                    return Err(broken("an IntervalUsage row outside its prefix"));
+                }
+                let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+                let u = records::decode_interval_usage(&body)
+                    .map_err(|_| broken("an IntervalUsage body"))?;
+                let q: i128 = u
+                    .quantity
+                    .parse()
+                    .map_err(|_| broken("an IntervalUsage quantity"))?;
+                out.push(UsageRollup {
+                    meter,
+                    interval_start_ms: start,
+                    quantity: Quantity(q),
+                    state,
+                });
+            }
+            match a.next {
+                Some(n) => {
+                    after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?)
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Everything a draft of `invoice` over `period` reads (module docs, "Draft"); the finalize reads it again.
+    fn draft_inputs(&self, invoice: InvoiceId, period: BillingPeriod) -> Result<DraftInputs, Stop> {
+        let tenant = TenantId::from_bytes(self.tenant)
+            .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+        let namespace = NamespaceId::from_bytes(self.namespace)
+            .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+        let version = builtin_rate_version().map_err(Stop::Code)?;
+        let starts = starts_of(period)?;
+        let mut intervals = Vec::with_capacity(starts.len());
+        let mut usage = Vec::new();
+        let mut budget = MAX_USAGE_READS;
+        let priced: Vec<MeterOrdinal> = version
+            .components
+            .iter()
+            .filter_map(|c| meter::by_id(c.meter.0.as_str()).map(|r| r.ordinal))
+            .collect();
+        for (start, status) in self.statuses(&starts)? {
+            let end = start.saturating_add(LEDGER_INTERVAL_MS);
+            let iv = match status {
+                // an interval with no IntervalStatus row never closed
+                None => IntervalRef {
+                    namespace,
+                    start_ms: start,
+                    end_ms: end,
+                    state: IntervalState::Open,
+                    time_quality: None,
+                    development_clock: false,
+                    development_interval: false,
+                    status_digest: [0; 32],
+                },
+                Some((st, digest)) => IntervalRef {
+                    namespace,
+                    start_ms: start,
+                    end_ms: end,
+                    state: interval_state(st.state)
+                        .ok_or_else(|| broken("an IntervalStatus state"))?,
+                    time_quality: match st.time_quality {
+                        0 => None,
+                        c => Some(
+                            u8::try_from(c)
+                                .ok()
+                                .and_then(TimeQuality::from_code)
+                                .ok_or_else(|| broken("an IntervalStatus time quality"))?,
+                        ),
+                    },
+                    development_clock: st.development_clock,
+                    development_interval: st.development_interval,
+                    status_digest: digest,
+                },
+            };
+            // only a closed interval's usage is rated; the model refuses the draft over any other
+            if matches!(
+                iv.state,
+                IntervalState::Closed | IntervalState::ClosedWithGaps
+            ) {
+                for m in &priced {
+                    self.usage(start, *m, iv.state, &mut budget, &mut usage)?;
+                }
+            }
+            intervals.push(iv);
+        }
+        let gaps = self.gaps(period)?;
+        Ok(DraftInputs {
+            invoice,
+            tenant,
+            rating: RatingInputs {
+                engine: RatingEngineVersion::V1,
+                account: BillingAccountId::from_bytes(BUILTIN_ACCOUNT)
+                    .map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
+                currency: version.currency,
+                period,
+                segments: vec![PlanSegment {
+                    start_ms: period.start_ms,
+                    end_ms: period.end_ms,
+                    rate_version: version,
+                    plan: BillingPlanId::from_bytes(BUILTIN_BILLING_PLAN)
+                        .map_err(|_| Stop::Code(err::ERR_INTERNAL))?,
+                }],
+                usage,
+                corrections: Vec::new(),
+                entitlements: Vec::new(),
+                adjustments: Vec::new(),
+            },
+            intervals,
+            gaps,
+        })
+    }
+
+    /// The `0x1C` write of `invoice` as `kind` at `expected`.
+    fn invoice_write(
+        &self,
+        invoice: &Invoice,
+        kind: WriteKind,
+        expected: Option<u64>,
+    ) -> Result<RecordWrite, Stop> {
+        let body = records::encode_invoice(&to_record(invoice, &self.namespace))
+            .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let (_, key) = self.invoice_key(invoice.id.as_bytes())?;
+        write(&key, INVOICE_SCHEMA_ID, &body, kind, expected)
+    }
+
+    /// The counter's write after `counter`: an insert before the first number, else a compare-and-set at `revision`.
+    fn counter_write(
+        &self,
+        counter: &NumberCounter,
+        revision: Option<u64>,
+    ) -> Result<RecordWrite, Stop> {
+        let body = records::encode_billing_system(&BillingSystem {
+            kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+            key: self.counter_prefix(),
+            last_number: counter.last(),
+            tenant_id: self.tenant.to_vec(),
+        })
+        .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        let (_, key) = self.counter_key()?;
+        let kind = if revision.is_some() {
+            WriteKind::Replace
+        } else {
+            WriteKind::Insert
+        };
+        write(&key, BILLING_SYSTEM_SCHEMA_ID, &body, kind, revision)
+    }
+}
+
+/// The whole SEAM-03 value of `body` under `key`, owned as the key's (a tenant key: the tenant; a system key: nobody).
+fn write(
+    key: &[u8],
+    schema_id: u16,
+    body: &[u8],
+    kind: WriteKind,
+    expected: Option<u64>,
+) -> Result<RecordWrite, Stop> {
+    let (h, _) = validate_key(key).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+    let value = encode_value(
+        &h,
+        &ValueHeader {
+            domain: h.domain,
+            family: h.record_family,
+            protection: ValueProtection::None,
+            schema_id,
+            schema_version: 1,
+            flags: 0,
+            owner_tenant: h.tenant.unwrap_or([0; 16]),
+            owner_namespace: [0; 16],
+            record_revision: 1,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        },
+        body,
+    )
+    .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+    Ok(RecordWrite {
+        family: h.family,
+        key: hex(key),
+        value: hex(&value),
+        kind,
+        expected_revision: expected,
+    })
+}
+
+/// The interval starts of `period`.
+fn starts_of(period: BillingPeriod) -> Result<Vec<i64>, Stop> {
+    let n = (period.end_ms - period.start_ms) / LEDGER_INTERVAL_MS;
+    (0..n)
+        .map(|k| {
+            k.checked_mul(LEDGER_INTERVAL_MS)
+                .and_then(|o| period.start_ms.checked_add(o))
+                .ok_or(Stop::Code(mgt::MGT_FIELD_INVALID))
+        })
+        .collect()
+}
+
+/// Whether a commit's refusal is `MD_CONFLICT` (a lost race: retry).
+fn conflict(r: &DispatchResponse) -> bool {
+    serde_json::from_slice::<serde_json::Value>(&r.body)
+        .ok()
+        .and_then(|v| v.get("detail_code")?.as_str().map(|s| s == "MD_CONFLICT"))
+        .unwrap_or(false)
+}
+
+/// The commit answer's `AuditRef` bytes.
+fn audit_bytes(a: &CommitAnswer) -> Result<Vec<u8>, Stop> {
+    a.audit_ref
+        .as_deref()
+        .and_then(unhex)
+        .ok_or_else(|| broken("a commit answer with no audit reference"))
+}
+
+/// The replayed invoice's ID a commit answer names.
+fn replayed_id(a: &CommitAnswer) -> Result<Option<[u8; 16]>, Stop> {
+    a.replayed_resource
+        .as_deref()
+        .map(|r| {
+            unhex(r)
+                .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+                .ok_or_else(|| broken("a replayed resource that is not an ID"))
+        })
+        .transpose()
+}
+
+// ---- the three routes ---------------------------------------------------------------------------------------------
+
+/// The route's answer for `request` over `forward` (module docs).
+#[must_use]
+pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> DispatchResponse {
+    let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap_or([0; 16]);
+    match answer(request, forward) {
+        Ok(r) | Err(Stop::Answer(r)) => r,
+        Err(Stop::Code(code)) => refuse(code, &id),
+        Err(Stop::Detailed(code, detail)) => dispatch::problem_response_detailed(code, &id, detail)
+            .unwrap_or_else(|| refuse(code, &id)),
+    }
+}
+
+/// The draft body (components.v1.json `BillingInvoiceDraft`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftBody {
+    namespace_id: String,
+    period_start_ms: String,
+    period_end_ms: String,
+}
+
+/// The finalize body: exactly `{}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinalizeBody {}
+
+/// A canonical decimal of epoch milliseconds (the registry's pattern).
+fn decimal_ms(s: &str) -> Option<i64> {
+    let canonical = !s.is_empty()
+        && s.len() <= 16
+        && s.bytes().all(|c| c.is_ascii_digit())
+        && (s == "0" || !s.starts_with('0'));
+    if canonical { s.parse().ok() } else { None }
+}
+
+fn answer(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+) -> Result<DispatchResponse, Stop> {
+    // the chain is exactly [tenant, namespace] (records.read's and records.commit's ROUTE origin)
+    let Some((tenant, Some(namespace))) = limits::target_of(&request.target_chain, true) else {
+        return Err(Stop::Code(err::ERR_MALFORMED_MESSAGE));
+    };
+    // SEAM-14 INV-AUZ-17: (the XO's tenancy ruling) a super administrator's rows: the agent sends them for a system
+    // principal storage allowed only; a tenant-home principal is refused here too, concealed on another's tenant
+    let home = request
+        .principal
+        .as_ref()
+        .map_or(&[][..], |p| p.home_tenant_id.as_slice());
+    if request.principal.is_none() {
+        return Err(Stop::Code(err::ERR_MALFORMED_MESSAGE));
+    }
+    if !home.is_empty() {
+        return Err(Stop::Code(if home == tenant.as_slice() {
+            auz::AUZ_DENIED
+        } else {
+            err::ERR_CONCEALED_NOT_FOUND
+        }));
+    }
+    let run = Run {
+        request,
+        forward,
+        tenant,
+        namespace,
+    };
+    match request.operation.as_str() {
+        CREATE_OPERATION => create(&run),
+        GET_OPERATION => get(&run),
+        FINALIZE_OPERATION => finalize(&run),
+        _ => Err(Stop::Code(err::ERR_FEATURE_PLANNED)),
+    }
+}
+
+/// The path's `{invoice_id}` (field 6): an ID that does not parse is the concealed not-found.
+fn invoice_param(request: &DispatchRequest) -> Result<[u8; 16], Stop> {
+    match request.path_params.as_slice() {
+        [p] if p.name == PARAM_INVOICE_ID => InvoiceId::parse_text(&p.value)
+            .map(|i| *i.as_bytes())
+            .map_err(|_| Stop::Code(err::ERR_CONCEALED_NOT_FOUND)),
+        _ => Err(Stop::Code(err::ERR_MALFORMED_MESSAGE)),
+    }
+}
+
+fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    let request = run.request;
+    let body: DraftBody = serde_json::from_slice(&request.body)
+        .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    // SEAM-03 INV-MD-02: the agent built the chain from this body's namespace; any other is a host defect
+    let ns = NamespaceId::parse_text(&body.namespace_id)
+        .map_err(|_| Stop::Code(mgt::MGT_FIELD_INVALID))?;
+    if *ns.as_bytes() != run.namespace {
+        return Err(Stop::Code(err::ERR_MALFORMED_MESSAGE));
+    }
+    let invalid = || Stop::Code(mgt::MGT_FIELD_INVALID);
+    let (p0, p1) = (
+        decimal_ms(&body.period_start_ms).ok_or_else(invalid)?,
+        decimal_ms(&body.period_end_ms).ok_or_else(invalid)?,
+    );
+    let aligned = |t: i64| t.rem_euclid(LEDGER_INTERVAL_MS) == 0;
+    if !(p0 < p1 && aligned(p0) && aligned(p1) && (p1 - p0) / LEDGER_INTERVAL_MS <= MAX_INTERVALS) {
+        return Err(invalid());
+    }
+    // SEAM-02 INV-DM-32: the one InvoiceId the agent's kernel lent this dispatch; CP-023 never mints
+    let lent = request
+        .lent_one(u32::from(<InvoiceKind as IdKind>::KIND_CODE))
+        .and_then(|b| InvoiceId::from_bytes(b).ok())
+        .ok_or_else(|| {
+            tracing::error!("cp-023: invoice draft: the dispatch lent no InvoiceId; refused");
+            Stop::Code(err::ERR_INTERNAL)
+        })?;
+    let tenant =
+        TenantId::from_bytes(run.tenant).map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let period = BillingPeriod {
+        start_ms: p0,
+        end_ms: p1,
+    };
+    let inputs = run.draft_inputs(lent, period)?;
+    let invoice = model::invoice::draft(&tenant, &inputs).map_err(model_stop)?;
+    let a = run.commit(vec![run.invoice_write(
+        &invoice,
+        WriteKind::Insert,
+        None,
+    )?])?;
+    let audit_ref = audit_bytes(&a)?;
+    // SEAM-20 INV-ERR-24: a same-key replay answers the invoice the first commit wrote, read back
+    let stored = match replayed_id(&a)? {
+        Some(first) => run
+            .invoice(&first)?
+            .0
+            .ok_or_else(|| broken("a replayed invoice not found"))?,
+        None => Stored {
+            invoice,
+            revision: 1,
+        },
+    };
+    tracing::info!(
+        provider = "cp-023",
+        replayed = a.replayed_resource.is_some(),
+        revision = stored.invoice.revision,
+        "invoice route: drafted"
+    );
+    answered(&stored, &run.namespace, 201, audit_ref)
+}
+
+fn get(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    let id = invoice_param(run.request)?;
+    let (stored, _) = run.invoice(&id)?;
+    let stored = stored.ok_or(Stop::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+    answered(&stored, &run.namespace, 200, Vec::new())
+}
+
+fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    let request = run.request;
+    let _: FinalizeBody = serde_json::from_slice(&request.body)
+        .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let id = invoice_param(request)?;
+    let if_match = request
+        .if_match
+        .ok_or(Stop::Code(err::ERR_PRECONDITION_REQUIRED))?;
+    let fingerprint = request
+        .idempotency
+        .as_ref()
+        .and_then(dispatch::IdempotencyBinding::fingerprint)
+        .ok_or(Stop::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED))?;
+    // the FinalizationRecord's key: the SEAM-20 key fingerprint's hex (CP-023 never sees the Idempotency-Key)
+    let key = hex(&fingerprint);
+    let actor = request
+        .principal
+        .as_ref()
+        .and_then(dispatch::PrincipalContext::to_domain)
+        .map(|p| p.principal)
+        .ok_or(Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let operation = <[u8; 16]>::try_from(request.request_id.as_slice())
+        .ok()
+        .and_then(|b| OperationId::from_bytes(b).ok())
+        .ok_or(Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let tenant =
+        TenantId::from_bytes(run.tenant).map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
+    let mut last = None;
+    for attempt in 1..=MAX_FINALIZE_ATTEMPTS {
+        let (stored, read_time) = run.invoice(&id)?;
+        let stored = stored.ok_or(Stop::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        if stored.invoice.state == InvoiceState::Finalized {
+            return finalized_again(run, &stored, &key);
+        }
+        let (counter, counter_revision) = run.counter()?;
+        let inputs = run.draft_inputs(stored.invoice.id, stored.invoice.period)?;
+        let digest = model::invoice::inputs_digest(&inputs);
+        let (now_ms, time_quality, development) = time_of(read_time.as_ref());
+        let req = FinalizeRequest {
+            idempotency_key: key.clone(),
+            if_match,
+            actor,
+            operation,
+            now_ms,
+            time_quality,
+            mode: if development && request.development_epoch != 0 {
+                Mode::Development
+            } else {
+                Mode::Production
+            },
+        };
+        let fin = model::invoice::finalize(&tenant, &stored.invoice, &counter, &req, &digest)
+            .map_err(model_stop)?;
+        // SEAM-25 OD-BIL-10: the counter the number was taken from is the one compare-and-set below
+        let next = fin.commit(&counter).map_err(model_stop)?;
+        let writes = vec![
+            run.invoice_write(&fin.invoice, WriteKind::Replace, Some(stored.revision))?,
+            run.counter_write(&next, counter_revision)?,
+        ];
+        match run.commit(writes) {
+            Ok(a) => {
+                let audit_ref = audit_bytes(&a)?;
+                let out = match replayed_id(&a)? {
+                    Some(first) => run
+                        .invoice(&first)?
+                        .0
+                        .ok_or_else(|| broken("a replayed invoice not found"))?,
+                    None => Stored {
+                        revision: stored.revision.saturating_add(1),
+                        invoice: fin.invoice,
+                    },
+                };
+                tracing::info!(
+                    provider = "cp-023",
+                    attempt,
+                    number = out.invoice.number().unwrap_or(""),
+                    "invoice route: finalized"
+                );
+                return answered(&out, &run.namespace, 200, audit_ref);
+            }
+            // SEAM-25 OD-BIL-10: a lost race wrote nothing and consumed no number: read again and retry
+            Err(Stop::Answer(r)) if conflict(&r) => {
+                tracing::info!(
+                    provider = "cp-023",
+                    attempt,
+                    "invoice route: the finalize lost a race (MD_CONFLICT); retrying"
+                );
+                last = Some(r);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.map_or(Stop::Code(md_conflict()), Stop::Answer))
+}
+
+fn md_conflict() -> ErrorCode {
+    nv_stx_errors::md::MD_CONFLICT
+}
+
+/// A finalize of an invoice already finalized (module docs, "Finalize"): under another key `BIL_INVOICE_FINALIZED`;
+/// under its own, storage's stored outcome for this actor and key, or the same refusal when it holds none.
+fn finalized_again(run: &Run<'_>, stored: &Stored, key: &str) -> Result<DispatchResponse, Stop> {
+    let refused = || model_stop(InvoiceError::Finalized);
+    let own = stored
+        .invoice
+        .finalization
+        .as_ref()
+        .is_some_and(|f| f.idempotency_key == key);
+    if !own {
+        return Err(refused());
+    }
+    // the replay probe: a commit of no writes reads the actor's record under the key (ERR_IDEMPOTENCY_KEY_REUSED for
+    // another binding), and writes nothing
+    let a = run.commit(Vec::new())?;
+    match replayed_id(&a)? {
+        Some(first) if first == *stored.invoice.id.as_bytes() => {
+            answered(stored, &run.namespace, 200, audit_bytes(&a)?)
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Storage's trusted time of a read, `(unix ms, quality, development)`; none, or one that does not decode, is
+/// unqualified (the model refuses it: precondition 5).
+fn time_of(t: Option<&ConsumerReadTime>) -> (i64, TimeQuality, bool) {
+    let decoded = t.and_then(|t| {
+        let bytes = unhex(&t.qualified_now)?;
+        // SEAM-06 INV-LK-51: decoded only through ReadTime::from_wire, every rule re-checked
+        ReadTime::from_wire(&bytes, t.quality, t.development).ok()
+    });
+    match decoded {
+        Some(rt) => (rt.now().lower().as_millis(), rt.quality(), rt.development()),
+        None => (0, TimeQuality::Unqualified, false),
+    }
+}
+
+#[cfg(test)]
+mod tests;

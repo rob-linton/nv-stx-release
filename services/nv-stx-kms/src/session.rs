@@ -38,7 +38,11 @@
 //!
 //! **Material.** An `AcquireLease` grant carries none, except in mode 1 (`leased-working-key`, S4.12b C2b-1; S4.15
 //! `metadata-value` too): the version's working key, unwrapped through CP-022 under its domain's KEK before the lease
-//! record commits. Pool DEKs
+//! record commits. The first `fingerprint` lease of a namespace (S4.9 slice 1; q134: no operator step) creates that
+//! key: `StoreView::first_use_fingerprint` offers it, the decision sees it through `WithFirstUseFingerprint`, and its
+//! KEK and working key are generated through CP-022 inside the transaction that records the lease
+//! (`Store::record_first_use_fingerprint_lease`); a concurrent first use that lost is decided again as an ordinary
+//! lease. Pool DEKs
 //! leave only as above; every DEK the server holds sits in a locked slot until it is copied into a wiped frame buffer.
 //! Nothing is committed through consensus and no K1 audit record is written: `audit_ref` names the entry's audit
 //! index.
@@ -69,8 +73,10 @@ use nv_stx_kms_core::policy::{
     UnwrapItem, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
-use nv_stx_kms_core::state::records::{KeyClass, KeyMaterialRef};
-use nv_stx_kms_core::state::store::{NamespaceRoots, StoreView, WithFirstUseBep};
+use nv_stx_kms_core::state::records::{KeyClass, KeyMaterialRef, NamespaceKeyDomainRecord};
+use nv_stx_kms_core::state::store::{
+    NO_FIRST_KEY, NamespaceRoots, StoreView, WithFirstUseBep, WithFirstUseFingerprint,
+};
 use nv_stx_kms_core::state::{EntryContext, Store, StoreError, ViewContext};
 use nv_stx_kms_proto::envelope::WrappedDek;
 use nv_stx_kms_proto::frame::{
@@ -658,6 +664,19 @@ impl Session<'_> {
         acq: &wire::AcquireLease,
         body: &[u8],
     ) -> Result<wire::Response, String> {
+        self.decide_acquire(a, req, acq, body, true)
+    }
+
+    /// One `AcquireLease`; with `first_use`, the lease may create its namespace's `fingerprint` key (module docs
+    /// "Material"). A first use that lost a race is decided once more with `first_use` false, as an ordinary lease.
+    fn decide_acquire(
+        &self,
+        a: &Admitted,
+        req: &wire::Request,
+        acq: &wire::AcquireLease,
+        body: &[u8],
+        first_use: bool,
+    ) -> Result<wire::Response, String> {
         let domain = acq.domain().map_err(|e| format!("domain: {e}"))?;
         let selector = acq.selector().map_err(|e| format!("selector: {e}"))?;
         let ops = u16::try_from(acq.ops)
@@ -699,7 +718,20 @@ impl Session<'_> {
         let index = applied.checked_add(1).ok_or("entry index overflow")?;
         let ctx = self.auth.view_ctx(index, at);
         let store = self.auth.store()?;
-        let view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
+        let store_view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
+        // S4.9 slice 1 (SEAM-22 FirstUse-Fingerprint, nv-stx7 ruling (ii)): the namespace's fingerprint key is created
+        // at its first CurrentForWrite lease, only for the session's own namespace; the decision sees it pending, and
+        // it is written only with the lease record the grant commits, after every rule is checked again there
+        let session_scope = a
+            .scope
+            .as_ref()
+            .and_then(|s| s.namespace_scope().ok().flatten());
+        let first = if first_use {
+            session_scope.and_then(|s| store_view.first_use_fingerprint(&s, &domain, selector, ops))
+        } else {
+            None
+        };
+        let view = WithFirstUseFingerprint::new(&store_view, first.as_ref());
         // SEAM-22 INV-KMS-05: the answer is the pure decision over the persisted state at this entry (a revocation
         // committed at an earlier entry is read here, INV-KMS-06), and a grant exists only once its record commits
         match decide_lease(&view, &proposal) {
@@ -711,12 +743,13 @@ impl Session<'_> {
                     .version(&scope, *record.key.key_id(), record.key.version())
                     .map(|v| v.state);
                 // per SEAM-15 mode 1: the working key is unwrapped before the lease record commits, so a grant never
-                // exists without its material and no material leaves without a committed grant
-                let material = if record.mode == ReleaseMode::LeasedWorkingKey {
-                    match self.working_key(&view, &record.key) {
+                // exists without its material and no material leaves without a committed grant (a first-use key is
+                // generated inside the transaction that records the lease, below)
+                let material = if record.mode == ReleaseMode::LeasedWorkingKey && first.is_none() {
+                    match self.working_key(&store_view, &record.key) {
                         Ok(m) => Some(m),
                         Err(status) => {
-                            drop(view);
+                            drop(store_view);
                             drop(applied);
                             tracing::warn!(
                                 status = status.name(),
@@ -728,24 +761,78 @@ impl Session<'_> {
                 } else {
                     None
                 };
-                if let Some(fault) = view.fault() {
+                if let Some(fault) = store_view.fault() {
                     return Err(format!("store read: {fault}"));
                 }
-                drop(view);
+                drop(store_view);
                 let mut grant = lease_grant(version_state, &record, renew_after_ms)?;
-                if let Err(e) = store.record_lease(&ctx.entry, &record) {
-                    drop(applied);
-                    let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
-                    tracing::error!(
-                        code = e.code().unwrap_or("-"),
-                        error = %e,
-                        status = status.name(),
-                        "AcquireLease refused: the lease record did not commit"
-                    );
-                    return Ok(refusal(status, None));
-                }
+                let committed = match &first {
+                    None => store.record_lease(&ctx.entry, &record).map(|()| None),
+                    Some(f) => {
+                        let made = core::cell::RefCell::new(None);
+                        let rule =
+                            |d: &NamespaceKeyDomainRecord, kek: &KeyRef, working: &KeyRef| {
+                                let (keys, slot) =
+                                    pool::first_fingerprint(&self.auth.roots, d, kek, working)?;
+                                *made.borrow_mut() = Some(slot);
+                                Some(keys)
+                            };
+                        store
+                            .record_first_use_fingerprint_lease(&ctx.entry, &record, f, &rule)
+                            .map(|()| made.into_inner())
+                    }
+                };
+                let first_key = match committed {
+                    Ok(slot) => slot,
+                    // a concurrent first use committed version 1 first: this request is an ordinary lease on it
+                    Err(StoreError::Conflict(why)) if first.is_some() => {
+                        drop(store);
+                        drop(applied);
+                        tracing::info!(
+                            why,
+                            "AcquireLease: the fingerprint key was created meanwhile; deciding again as an ordinary lease"
+                        );
+                        return self.decide_acquire(a, req, acq, body, false);
+                    }
+                    Err(e) => {
+                        drop(applied);
+                        let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
+                        // NO_FIRST_KEY and a namespace without a key domain are ERR_UNSUPPORTED here; the client sees
+                        // KEY_UNAVAILABLE (storage: ERR_DEPENDENCY_UNAVAILABLE before any byte)
+                        let unsupported = matches!(e, StoreError::Unsupported(_));
+                        tracing::error!(
+                            code = e.code().unwrap_or(if unsupported { "ERR_UNSUPPORTED" } else { "-" }),
+                            no_first_key = matches!(e, StoreError::Unsupported(NO_FIRST_KEY)),
+                            error = %e,
+                            status = status.name(),
+                            "AcquireLease refused: the lease record did not commit"
+                        );
+                        return Ok(refusal(status, None));
+                    }
+                };
+                let created = first_key.is_some();
+                let material = match first_key {
+                    // SEAM-22 INV-KMS-03: only the working key leaves, and only on a mode-1 grant
+                    Some(slot) if record.mode == ReleaseMode::LeasedWorkingKey => {
+                        // SEAM-15 INV-KEY-12: the key leaves its locked slot only into a buffer wiped on drop
+                        let bytes = slot
+                            .expose(|b| zeroize::Zeroizing::new(b.to_vec()))
+                            .ok_or("the first-use working key slot could not be read")?;
+                        Some(wire::Material::working_key(bytes))
+                    }
+                    Some(_) | None => material,
+                };
                 *applied = index;
                 drop(applied);
+                if created {
+                    // SEAM-15 INV-KEY-27: no key byte or key ID
+                    tracing::info!(
+                        cause = "first-use",
+                        entry = index,
+                        policy_created = first.as_ref().is_some_and(|f| f.creates_policy()),
+                        "AcquireLease created the namespace's fingerprint key, version 1, with its first lease"
+                    );
+                }
                 let leased = material.is_some();
                 grant.material = material;
                 // SEAM-15 INV-KEY-27: versions and sizes only, never a key byte or key ID
@@ -763,10 +850,10 @@ impl Session<'_> {
                 })
             }
             LeaseDecision::Denied(status, detail) => {
-                if let Some(fault) = view.fault() {
+                if let Some(fault) = store_view.fault() {
                     tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
                 }
-                drop(view);
+                drop(store_view);
                 drop(applied);
                 tracing::info!(status = status.name(), row = ?detail.row, "AcquireLease refused");
                 Ok(refusal(status, Some(detail)))
@@ -1317,8 +1404,9 @@ mod pool {
     use nv_stx_kms_core::custody::{
         KEY_WRAP_V1_WRAPPED_LEN, PoolDek, SecretSlot, WorkingKeyWrapContext, WrapContext,
     };
-    use nv_stx_kms_core::state::records::KeyVersionRecord;
-    use nv_stx_kms_core::state::store::NamespaceRoots;
+    use nv_stx_kms_core::state::records::{KeyVersionRecord, NamespaceKeyDomainRecord};
+    use nv_stx_kms_core::state::store::{FirstFingerprintKeys, NamespaceRoots};
+    use nv_stx_kms_proto::keyref::KeyRef;
     use nv_stx_kms_proto::registry::KeyStatus;
 
     /// `count` pool DEKs wrapped under `record`'s KEK with `wrap_ctx`. A build without CP-022 has no custody to issue
@@ -1355,6 +1443,29 @@ mod pool {
         {
             let _ = (roots, kek, ctx, blob);
             Err(KeyStatus::ProfileUnsupported)
+        }
+    }
+
+    /// The first-use material of a namespace's `fingerprint` key (S4.9 slice 1): version 1 of its KEK, a fresh KEK from
+    /// CP-022 wrapped under the namespace's NRK (the NRK the key domain record names; the rule of op 0x0201's first
+    /// key, never exported), and version 1 of its working key, 32 fresh bytes in a locked slot wrapped under that KEK
+    /// with `kms-kwp-ctx-v1` and its `NXK1` 0x0302 context (export permitted), plus that slot for the mode-1 grant.
+    /// `None` (refused `NO_FIRST_KEY`, nothing written) when the namespace has no roots here, they are not the record's
+    /// NRK, or custody fails; a build without CP-022 makes none.
+    pub(super) fn first_fingerprint(
+        roots: &NamespaceRoots,
+        domain: &NamespaceKeyDomainRecord,
+        kek: &KeyRef,
+        working: &KeyRef,
+    ) -> Option<(FirstFingerprintKeys, SecretSlot)> {
+        #[cfg(feature = "provider-cp-022")]
+        {
+            imp::first_fingerprint(roots, domain, kek, working)
+        }
+        #[cfg(not(feature = "provider-cp-022"))]
+        {
+            let _ = (roots, domain, kek, working);
+            None
         }
     }
 
@@ -1405,8 +1516,11 @@ mod pool {
             NamespaceSession, PoolDek, PoolKek, ProviderCredentialRef, ProviderOperation,
             ProviderResult, SecretSlot, WorkingKeyWrapContext, WrapContext, kek_wrap_context,
         };
-        use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
-        use nv_stx_kms_core::state::store::NamespaceRoots;
+        use nv_stx_kms_core::state::records::{
+            KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord,
+        };
+        use nv_stx_kms_core::state::store::{FirstFingerprintKeys, NamespaceRoots, VersionCreate};
+        use nv_stx_kms_proto::keyref::KeyRef;
         use nv_stx_kms_proto::registry::KeyStatus;
 
         /// The custody provider ID of a pool session (in memory only; nothing persists it).
@@ -1517,6 +1631,82 @@ mod pool {
                     }
                 }
             })
+        }
+
+        pub(super) fn first_fingerprint(
+            roots: &NamespaceRoots,
+            domain: &NamespaceKeyDomainRecord,
+            kek: &KeyRef,
+            working: &KeyRef,
+        ) -> Option<(FirstFingerprintKeys, SecretSlot)> {
+            use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+            use nv_stx_kms_core::custody::{
+                SecretArena, working_key_len, working_key_wrap_context,
+            };
+            let scope = kek.domain().scope();
+            let Some((nrk, nrk_slot)) = roots.nrk_slot(scope) else {
+                tracing::warn!(
+                    code = "ERR_UNSUPPORTED",
+                    "first-use fingerprint: no roots are held here for this namespace"
+                );
+                return None;
+            };
+            // the rule of op 0x0201's first key: only under the NRK the key domain record names
+            if *nrk != domain.nrk {
+                tracing::warn!(
+                    code = "ERR_UNSUPPORTED",
+                    "first-use fingerprint: the held roots are not this namespace's NRK"
+                );
+                return None;
+            }
+            let mut session = open(scope).ok()?;
+            // SEAM-22 INV-KMS-03: the KEK is generated in custody and persisted only wrapped under its NRK
+            let kek_blob = match session.execute(ProviderOperation::GenerateKekUnderRoot {
+                key: *kek,
+                root: *nrk,
+                nrk: nrk_slot,
+                ctx: kek_wrap_context(kek, nrk),
+            }) {
+                Ok(ProviderResult::KekWrapped { blob, .. }) => blob,
+                Ok(_) => return None,
+                Err(e) => {
+                    // SEAM-22 INV-KMS-30: the custody error names no key byte
+                    tracing::warn!(code = "ERR_UNSUPPORTED", error = %e, "first-use fingerprint: CP-022 KEK generation failed");
+                    return None;
+                }
+            };
+            let len = working_key_len(working.domain().purpose())?;
+            // SEAM-22 INV-KMS-31: the working key lives in a locked, non-dumpable slot
+            let mut slot = SecretArena::new(1, len).ok()?.alloc().ok()?;
+            // SEAM-22 INV-KMS-04: generated independently from the OS-backed generator, never derived
+            slot.fill(|b| SystemRandom::new().fill(b).ok()).flatten()?;
+            let wrapped = match session.execute(ProviderOperation::Wrap {
+                wrapping: *kek,
+                ctx: working_key_wrap_context(working, kek),
+                secret: &slot,
+            }) {
+                Ok(ProviderResult::Wrapped { blob, .. }) => blob,
+                Ok(_) => return None,
+                Err(e) => {
+                    tracing::warn!(code = "ERR_UNSUPPORTED", error = %e, "first-use fingerprint: CP-022 wrap failed");
+                    return None;
+                }
+            };
+            let keys = FirstFingerprintKeys {
+                kek: VersionCreate {
+                    material: KeyMaterialRef::Software { blob: kek_blob },
+                    wrap_alg: KMS_KWP_CTX_V1,
+                    wrapped_under: Some(*nrk),
+                    export_permitted: false,
+                },
+                working: VersionCreate {
+                    material: KeyMaterialRef::Software { blob: wrapped },
+                    wrap_alg: KMS_KWP_CTX_V1,
+                    wrapped_under: Some(*kek),
+                    export_permitted: true,
+                },
+            };
+            Some((keys, slot))
         }
 
         pub(super) fn unwrap(

@@ -5,6 +5,8 @@
 pub mod publication;
 // RecordDirectory 0x22 and the inline ManifestPage 0x20 body (SEAM-03 0.13 §3.6.11, R9-R12).
 pub mod record_directory;
+// S4.9 slice 1: the CP-009 FingerprintIndex 0x21 value (pilot schema 0x0354): candidate records of one keyed fingerprint.
+pub mod fingerprint_index;
 // The ReadPolicyState read set: BucketNameCatalog 0x02, BucketRecord 0x03, PolicyDocument 0x06 and S3CredentialById
 // 0x45 (SEAM-03 0.16 §3.6.11, R13-R16).
 pub mod policy_state;
@@ -133,6 +135,9 @@ pub mod member_lease;
 // CP-019 access only (`infra_assign`, `assign_cache`).
 pub mod service_assignment;
 pub mod telemetry_assignment;
+// q192 G5 PR3 (part A): the infrastructure Pool 0x08 record, one XFS pool's registration beside the signed catalog's
+// pools[] rows (pilot schema 0x0355); CP-019 access only (`pool_record` writes it, `infra_registry` reads it).
+pub mod pool;
 // NodeMdCapabilities infrastructure 0x23: the metadata capabilities one storage node's binary supports, written with
 // its MemberLease acquire or rejoin (S6.23, the md.cleared_at gate; pilot schema 0x0346; CP-019 access only).
 pub mod node_md_capabilities;

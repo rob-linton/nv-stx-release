@@ -4088,7 +4088,7 @@ mod job_lease {
             Box<
                 dyn core::future::Future<
                         Output = Result<
-                            (nv_stx_metadata::authority::ReadTs, CatalogPage),
+                            (nv_stx_metadata::authority::ReadTs, HostPage),
                             CatalogReadError,
                         >,
                     > + Send
@@ -4134,7 +4134,14 @@ mod job_lease {
                         resume: None,
                     },
                 };
-                Ok((at, page))
+                let versions = vec![
+                    RowVersion {
+                        generation: [0x31; 16],
+                        null_version: true,
+                    };
+                    page.rows.len()
+                ];
+                Ok((at, HostPage { page, versions }))
             })
         }
     }
@@ -4209,6 +4216,251 @@ mod job_lease {
                 .all(|(_, live)| *live > std::time::Duration::from_secs(50)),
             "each page's context lives for the snapshot's lease (55 s), not 10 s: {asked:?}"
         );
+    }
+
+    /// (S4.25 sweep) A catalog host whose one page serves rows `a` (generation 0x3A, the null version) and `b`
+    /// (generation 0x3B, a versioned one), each with the version it read kept host-side.
+    struct Served {
+        mem: Mem,
+    }
+
+    const SERVED_A: [u8; 16] = [0x3A; 16];
+    const SERVED_B: [u8; 16] = [0x3B; 16];
+
+    impl CatalogRead for Served {
+        fn page<'a>(
+            &'a self,
+            _source: Option<&'a RequestContext>,
+            _bucket: BucketId,
+            _at: Option<nv_stx_metadata::authority::ReadTs>,
+            _after: Option<&'a [u8]>,
+            _bound: PageBound,
+        ) -> core::pin::Pin<
+            Box<
+                dyn core::future::Future<
+                        Output = Result<
+                            (nv_stx_metadata::authority::ReadTs, HostPage),
+                            CatalogReadError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            use nv_stx_metadata::authority::ReadSnapshot as _;
+            Box::pin(async move {
+                let scope = MetadataScope::from_verified(
+                    &ctx(),
+                    nv_stx_metadata::authority::ScopePurpose::ObjectIo,
+                )
+                .map_err(|_| CatalogReadError::Refused)?;
+                let at = self
+                    .mem
+                    .read_snapshot(&scope, None)
+                    .await
+                    .map_err(|_| CatalogReadError::Retry)?
+                    .read_ts();
+                let row = |k: &str| nv_stx_extension::broker::job::CatalogRow {
+                    key: k.as_bytes().to_vec(),
+                    logical_length: 1,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                };
+                let page = CatalogPage {
+                    rows: vec![row("a"), row("b")],
+                    done: true,
+                    resume: None,
+                };
+                let versions = vec![
+                    RowVersion {
+                        generation: SERVED_A,
+                        null_version: true,
+                    },
+                    RowVersion {
+                        generation: SERVED_B,
+                        null_version: false,
+                    },
+                ];
+                Ok((at, HostPage { page, versions }))
+            })
+        }
+    }
+
+    /// (S4.25 sweep) The sink's double: keeps each delete proposal as (key, generation, null version) and answers from
+    /// a script by key (default `Applied`).
+    #[derive(Default)]
+    struct DeleteSink {
+        seen: Mutex<Vec<Proposed>>,
+        answers: Mutex<Vec<(Vec<u8>, Answer)>>,
+    }
+
+    /// A delete proposal as the sink saw it: key, generation, null version.
+    type Proposed = (Vec<u8>, [u8; 16], bool);
+    /// The sink's scripted answer.
+    type Answer = Result<MutationOutcome, PublishFailure>;
+
+    use nv_stx_extension_api::publication::{MutationOutcome, MutationProposal};
+
+    impl PublicationSink for DeleteSink {
+        fn publish_derived<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            _p: &'a DerivedOutputProposal,
+        ) -> nv_stx_extension_api::publication::PublishFuture<'a> {
+            Box::pin(async { Err(PublishFailure::Refused(nv_stx_errors::ext::EXT_UNSUPPORTED)) })
+        }
+
+        fn apply_mutation<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            m: &'a nv_stx_extension_api::publication::MutationRequest,
+        ) -> nv_stx_extension_api::publication::MutationFuture<'a> {
+            let MutationProposal::Delete {
+                key,
+                generation,
+                null_version,
+                ..
+            } = &m.proposal;
+            self.seen
+                .lock()
+                .unwrap()
+                .push((key.clone(), *generation, *null_version));
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k == key)
+                .map_or(Ok(MutationOutcome::Applied), |(_, a)| *a);
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// (S4.25 sweep, SEAM-03 owner's conditions) A job's delete proposal for a key other than its event's, through the
+    /// real feed and its job lease port.
+    /// - DENY: a key the snapshot never served is `Absent` and never reaches the sink (no live-head fallback); a
+    ///   proposal before the first page is `ERR_SNAPSHOT_EXPIRED`, and one after the snapshot closed (its served
+    ///   versions dropped with it) `EXT_HANDLE_INVALID`.
+    /// - DENY: a served key whose head moved after the page (a client's write: the sink's in-transaction recheck finds
+    ///   the served version no longer current, `IO_PRECONDITION_FAILED`) is `Absent`, never a delete of the newer
+    ///   version; object-io's `s425_sweep_a_stale_fence_or_a_failed_delete_never_writes_the_cursor` shows that delete
+    ///   leaves every row untouched.
+    /// - ALLOW: a served unchanged key is proposed at exactly the version its page read (and its null flag) and applied.
+    #[test]
+    fn s425_sweep_a_served_key_deletes_at_its_served_version_and_nothing_else() {
+        static NOW: AtomicU64 = AtomicU64::new(240_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        use nv_stx_extension::broker::job::ProposalAnswer;
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        let s = Arc::new(JobScript::default());
+        let sink = Arc::new(DeleteSink::default());
+        sink.answers.lock().unwrap().push((
+            b"b".to_vec(),
+            Err(PublishFailure::Refused(
+                nv_stx_errors::io::IO_PRECONDITION_FAILED,
+            )),
+        ));
+        let f = Arc::new(
+            CommittedFeed::new(
+                Box::new(JobPort(s.clone())),
+                Arc::default(),
+                crate::stamp::tests::ANY,
+            )
+            .with_jobs(Jobs::with_holder(A, now))
+            .with_catalog(Arc::new(Served {
+                mem: Mem::default(),
+            }))
+            .with_sink(sink.clone()),
+        );
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let answers = answers.clone();
+            *s.act.lock().unwrap() = Some(Box::new(move |lease| {
+                let mut a = answers.lock().unwrap();
+                lease.catalog_open().unwrap();
+                a.push(lease.propose_delete(b"a"));
+                lease.catalog_scan(None, 256, 64 * 1024).unwrap();
+                for k in [&b"zz"[..], &b"a"[..], &b"b"[..]] {
+                    a.push(lease.propose_delete(k));
+                }
+                lease.catalog_close();
+                // the served versions went with the snapshot
+                a.push(lease.propose_delete(b"a"));
+                Vec::new()
+            }));
+        }
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (1, 0));
+        assert_eq!(
+            *answers.lock().unwrap(),
+            vec![
+                Err(ExtError::SnapshotExpired),
+                Ok(ProposalAnswer::Absent),
+                Ok(ProposalAnswer::Applied),
+                Ok(ProposalAnswer::Absent),
+                Err(ExtError::HandleInvalid),
+            ],
+            "before a page; DENY never served; ALLOW served unchanged; DENY served but moved since; DENY closed"
+        );
+        assert_eq!(
+            *sink.seen.lock().unwrap(),
+            vec![
+                (b"a".to_vec(), SERVED_A, true),
+                (b"b".to_vec(), SERVED_B, false),
+            ],
+            "only served keys reach the sink, each at the version its page read"
+        );
+    }
+
+    /// (S4.25 sweep) A snapshot's served versions are bounded. ALLOW: it keeps the version of every row it served, up to
+    /// `MAX_SERVED_ROWS`. DENY: past the bound the lowest keys (the earliest pages) go first, so a proposal for one of
+    /// them is absent (nothing deleted).
+    #[test]
+    fn s425_sweep_a_snapshots_served_versions_are_bounded() {
+        let mut snap = Snapshot {
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            at: None,
+            last: None,
+            served: BTreeMap::new(),
+        };
+        let v = |n: u8| RowVersion {
+            generation: [n; 16],
+            null_version: false,
+        };
+        let page = |keys: core::ops::Range<usize>| HostPage {
+            page: CatalogPage {
+                rows: keys
+                    .clone()
+                    .map(|i| nv_stx_extension::broker::job::CatalogRow {
+                        key: format!("k/{i:05}").into_bytes(),
+                        logical_length: 1,
+                        etag: Vec::new(),
+                        last_modified_ns: 1,
+                        storage_class: 0,
+                    })
+                    .collect(),
+                done: false,
+                resume: None,
+            },
+            versions: keys.map(|_| v(7)).collect(),
+        };
+        snap.serve(&page(0..256));
+        assert_eq!(snap.served.len(), 256);
+        assert_eq!(snap.served.get(&b"k/00000"[..]), Some(&v(7)));
+        for p in 1..17 {
+            snap.serve(&page(p * 256..(p + 1) * 256));
+        }
+        assert_eq!(snap.served.len(), MAX_SERVED_ROWS);
+        assert!(
+            !snap.served.contains_key(&b"k/00255"[..]),
+            "the lowest page went first"
+        );
+        assert!(snap.served.contains_key(&b"k/00256"[..]));
+        assert!(snap.served.contains_key(&b"k/04351"[..]));
     }
 }
 

@@ -827,6 +827,34 @@ impl GuardedTxn for MemTxn<'_> {
         })();
         async move { got }
     }
+    /// (S4.9 slice 1) As CP-019: the record's own RecordPin `0x23` prefix over the committed rows (this double's latest
+    /// state), bounded by the trait's limit rule.
+    fn record_pins_locked(
+        &mut self,
+        record: RecordId,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<crate::records::record_directory::RecordPin>, MdError>>
+    + Send {
+        use crate::records::record_directory::RecordPin;
+        let got = (|| {
+            check_record_pin_limit(limit)?;
+            let r = record_pin_range(&self.scope, record)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(r.start..r.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (revision, body))| {
+                    Ok((
+                        RecordPinKey::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record: RecordPin::decode_body(body, RecordPin::SCHEMA_VERSION)?,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, MdError>>()
+        })();
+        async move { got }
+    }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let key = k.encode(&self.scope)?;
         self.gate.put(&key, v, None)?;
@@ -3429,6 +3457,147 @@ fn pin_record_and_a_retire_on_the_same_entry_never_both_commit() {
         let pinned = read_back::<RecordPin>(&mem, &s, &pin_key(0x47)).is_some();
         assert_eq!(pinned, pin_first, "the pin row exists only if the pin won");
     }
+}
+
+// ---- S4.9 slice 1: releasing a pin (`record_pins::unpin_record`) and the bounded pin read that proves "no pin" ----
+
+use crate::record_pins::{Unpinned, others_pinned, unpin_record};
+
+/// One committed transaction: lock the entry, `unpin_record(pin)`, write the entry back, commit; answers what
+/// `unpin_record` reported and the entry it left.
+fn unpin_once(
+    mem: &Mem,
+    s: &MetadataScope,
+    pin: &RecordPinKey,
+) -> (Unpinned, RecordDirectoryEntry) {
+    block_on(async {
+        let mut t = mem
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let mut e = t
+            .get_for_update::<RecordDirectoryEntry>(&dir_key(PINNED))
+            .await
+            .unwrap()
+            .unwrap()
+            .record;
+        let u = unpin_record(&mut t, &mut e, pin).await.unwrap();
+        t.put(&dir_key(PINNED), &e).unwrap();
+        t.commit(None).await.unwrap();
+        (u, e)
+    })
+}
+
+/// ALLOW: two holders pin; releasing one deletes only its row, decrements the hint once and reports the record still
+/// pinned; releasing the other leaves hint 0, no row, and "not pinned"; releasing a pin not held changes nothing.
+#[test]
+fn unpin_record_releases_one_holder_and_reports_the_rest() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    seed_pinnable(&mem, &s, &directory_entry(PINNED), true);
+    pin_once(&mem, &s, &pin_req(0x47, 1, None)).unwrap();
+    pin_once(&mem, &s, &pin_req(0x48, 1, None)).unwrap();
+    let (u, e) = unpin_once(&mem, &s, &pin_key(0x47));
+    assert_eq!(
+        u,
+        Unpinned {
+            released: true,
+            pinned: true
+        }
+    );
+    assert_eq!(e.pin_count_hint, 1);
+    assert!(read_back::<RecordPin>(&mem, &s, &pin_key(0x47)).is_none());
+    assert!(read_back::<RecordPin>(&mem, &s, &pin_key(0x48)).is_some());
+    let (u, e) = unpin_once(&mem, &s, &pin_key(0x48));
+    assert_eq!(
+        u,
+        Unpinned {
+            released: true,
+            pinned: false
+        }
+    );
+    assert_eq!(e.pin_count_hint, 0);
+    // a pin this holder never held: nothing released, nothing pinned, the hint never goes below 0
+    let (u, e) = unpin_once(&mem, &s, &pin_key(0x49));
+    assert_eq!(
+        u,
+        Unpinned {
+            released: false,
+            pinned: false
+        }
+    );
+    assert_eq!(e.pin_count_hint, 0);
+}
+
+/// DENY (nv-stx2's ruling: the hint is never proof): a RecordPin row written WITHOUT its hint update still keeps the
+/// record pinned, from the bounded pin read; PRESERVE: the record with no row and hint 0 reads unpinned.
+#[test]
+fn a_pin_row_without_its_hint_still_pins_the_record() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    seed_pinnable(&mem, &s, &directory_entry(PINNED), true);
+    let record = RecordId::from_bytes([PINNED; 16]).unwrap();
+    let lone = |mem: &Mem| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let _ = t
+                .get_for_update::<RecordDirectoryEntry>(&dir_key(PINNED))
+                .await
+                .unwrap();
+            others_pinned(&mut t, record, &[]).await.unwrap()
+        })
+    };
+    assert!(!lone(&mem), "no row, hint 0: not pinned");
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.put(
+            &pin_key(0x50),
+            &RecordPin {
+                live_generation_at_pin: 1,
+                created_ns: 10,
+                expires_ns: None,
+            },
+        )
+        .unwrap();
+        t.commit(None).await.unwrap();
+    });
+    let entry = read_back::<RecordDirectoryEntry>(&mem, &s, &dir_key(PINNED)).unwrap();
+    assert_eq!(entry.pin_count_hint, 0, "harness: the hint was not updated");
+    assert!(lone(&mem), "the row alone keeps the record pinned");
+    let (u, _) = unpin_once(&mem, &s, &pin_key(0x47));
+    assert!(
+        u.pinned,
+        "releasing another holder never retires past the row"
+    );
+    // the read is bounded to the record's own prefix: another record's pin never counts
+    let other = RecordId::from_bytes([PINNED + 1; 16]).unwrap();
+    let theirs = block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.record_pins_locked(other, 16).await.unwrap()
+    });
+    assert!(theirs.is_empty());
+    // the limit rule: 0 and above 16 are refused before the store
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        for bad in [0, 17] {
+            assert_eq!(
+                code(&t.record_pins_locked(record, bad).await.unwrap_err()),
+                md::MD_KEY_MALFORMED
+            );
+        }
+    });
 }
 
 /// S2.7 (nv-stx3's L1), DENY: an InstallationAdmin scope with no tenant (only a test can build one) gets no gate, so

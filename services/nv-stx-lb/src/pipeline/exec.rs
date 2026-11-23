@@ -336,6 +336,9 @@ pub(crate) struct ExecFail {
     pub(crate) rule: &'static str,
     /// The CommitId an `ERR_OUTCOME_UNKNOWN` after a permit is reconciled by (`Accepted`'s), when the lb holds one.
     pub(crate) commit: Option<[u8; 16]>,
+    /// (S4.32 S5) The retry hint storage's refusal carried (`ErrorStatus.retry_after_ms`, SEAM-20 decoded), rendered
+    /// as the S3 `Retry-After` (DESIGN §3.6 R1: a lone server's 503 with `Retry-After: 5`); `None` when it carried none.
+    pub(crate) retry_after_ms: Option<u32>,
 }
 
 fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
@@ -343,6 +346,7 @@ fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
         code,
         rule,
         commit: None,
+        retry_after_ms: None,
     }
 }
 
@@ -4358,7 +4362,13 @@ fn peer_fail(
     if declined && ErrorCode::from_wire(decoded.wire_code) != Some(decoded.code) {
         return fail(err::ERR_RESERVE_EXHAUSTED, rule);
     }
-    fail(decoded.code, rule)
+    // SEAM-08 INV-RPC-27: (S4.32 S5) storage's retry hint is a relative duration, passed through as the S3 Retry-After
+    ExecFail {
+        retry_after_ms: decoded
+            .retry_after
+            .map(nv_stx_errors::RetryAfter::as_millis),
+        ..fail(decoded.code, rule)
+    }
 }
 
 async fn recv_until(stream: &mut Stream, until: tokio::time::Instant) -> Result<Inbound, ExecFail> {
