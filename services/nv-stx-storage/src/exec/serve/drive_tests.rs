@@ -459,6 +459,26 @@ fn real_pool_on(
     target: u64,
     node: [u8; 16],
 ) -> (Root, XfsStore) {
+    real_pool_ids(
+        tag,
+        pool_id,
+        alloc,
+        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        target,
+        node,
+    )
+}
+
+/// [`real_pool_on`] drawing its segment IDs from `ids` (S4.32 S4e: a golden test's own deterministic source, so its
+/// stored bytes do not depend on the other tests' draws of [`SEG_DRAW`]).
+fn real_pool_ids(
+    tag: &str,
+    pool_id: DriveId,
+    alloc: [u8; 16],
+    ids: Arc<dyn SegmentIdSource>,
+    target: u64,
+    node: [u8; 16],
+) -> (Root, XfsStore) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
@@ -489,7 +509,7 @@ fn real_pool_on(
     )
     .unwrap();
     std::fs::create_dir(path.join("t")).unwrap();
-    let store = open_store_on(&path, pool_id, ids, target, node);
+    let store = open_store_ids(&path, pool_id, ids, target, node);
     (Root(path), store)
 }
 
@@ -511,6 +531,23 @@ fn open_store_on(
     target: u64,
     node: [u8; 16],
 ) -> XfsStore {
+    open_store_ids(
+        path,
+        pool_id,
+        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        target,
+        node,
+    )
+}
+
+/// [`open_store_on`] drawing its segment IDs from `ids`.
+fn open_store_ids(
+    path: &std::path::Path,
+    pool_id: DriveId,
+    ids: Arc<dyn SegmentIdSource>,
+    target: u64,
+    node: [u8; 16],
+) -> XfsStore {
     let root = std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
     XfsStore::new(
         root,
@@ -525,7 +562,7 @@ fn open_store_on(
             target_size_bytes: target,
             first_segment_generation: 1,
         },
-        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        ids,
         Arc::new(BaselineRepr),
     )
 }
