@@ -5093,6 +5093,1218 @@ mod bed_rerun {
                             .is_none()
                     );
                 }
+
+                /// S4.32 S6r part 2: the copies re-protect pass end to end, in process: a real C3 PUT (the coordinator's
+                /// copy on its bed's real CP-014 pools, the peers' on their own real pools through the real C4 target),
+                /// one holder lost, one pass on the owner (real census read path over the store's rows, the kernel's
+                /// real mints, real C4 stages to a real target, the CAS through the storage tests' metadata double and
+                /// its REAL ScopeGate).
+                mod s432_s6r {
+                    use super::*;
+
+                    use std::collections::BTreeSet;
+                    use std::sync::Mutex;
+                    use std::sync::atomic::{AtomicU64, AtomicUsize};
+                    use std::time::Duration;
+
+                    use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
+                    use nv_stx_metadata::authority::{
+                        CensusCursor, CensusPage, CensusPart, GuardedTxn, MarkerPut, MdError,
+                        MetadataAuthority, MetadataScope, ReadSnapshot, Record, RecordOwnerKey,
+                        SnapshotRecord, TxnOptions, Versioned, commit_placed,
+                        directory_census_page, directory_census_range, snapshot_key,
+                        snapshot_scope,
+                    };
+                    use nv_stx_metadata::records::cluster_membership::{
+                        ClusterMembership, Member, MemberState,
+                    };
+                    use nv_stx_metadata::records::member_lease::MemberLease;
+                    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                    use nv_stx_metadata::records::record_directory::{
+                        ProtectionState, RecordOwner,
+                    };
+                    use nv_stx_object_io::pipeline::get::SnapshotSource;
+                    use nv_stx_types::context::{ProtectionCensusGrant, RequestContext};
+                    use nv_stx_types::id::{AdmissionId, ClusterId, CommitId, NamespaceId};
+                    use nv_stx_types::scope::NamespaceScope;
+                    use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+                    use crate::exec::audit_sealer::run_tests::ctx as put_ctx;
+                    use crate::exec::membership::MembershipPort;
+                    use crate::exec::outbox_scan::{GrantLive, LiveFuture};
+                    use crate::exec::reprotect::pass::{
+                        CopySteps, FactsSource, KernelAuthority, LocalCopies, MemberFacts,
+                        MintFuture, PASS_MAX_ROWS, Pass, PassAuthority, Peers, Report, StepFactory,
+                        StoreCopies, Throttle, UnitAuthority,
+                    };
+                    use crate::exec::reprotect::{
+                        CasWrite, ReprotectStep, ReprotectView, StageFuture, StepKind, Unit,
+                    };
+                    use crate::exec::serve::drive_tests::peer_stage_tests::acceptor_kit::InProcConnector;
+
+                    /// The new server's node.
+                    const D: [u8; 16] = [0xB4; 16];
+
+                    fn ns() -> NamespaceScope {
+                        *put_ctx().scope()
+                    }
+
+                    /// Another namespace of the same tenant.
+                    fn ns2() -> NamespaceScope {
+                        NamespaceScope {
+                            tenant: ns().tenant,
+                            namespace: NamespaceId::from_bytes([0x82; 16]).unwrap(),
+                        }
+                    }
+
+                    fn local(me: [u8; 16]) -> LocalService {
+                        let issuer = ServiceInstanceRef {
+                            node: id(me),
+                            role: ServiceRole::Storage,
+                        };
+                        LocalService {
+                            issuer,
+                            admission: nv_stx_types::context::AdmissionRef {
+                                admission: AdmissionId::from_bytes([0x1F; 16]).unwrap(),
+                                generation: nv_stx_types::generation::AdmissionGeneration::new(2)
+                                    .unwrap(),
+                                service: issuer,
+                            },
+                        }
+                    }
+
+                    /// The live view of storage instance `me`: the PUT's namespace at its own values, and `ns2()`;
+                    /// `epoch_bump` moves both namespaces' epoch (a fence between two mints).
+                    #[derive(Clone)]
+                    struct Live {
+                        local: LocalService,
+                        epoch_bump: u64,
+                    }
+
+                    impl LiveAuthority for Live {
+                        fn admission(
+                            &self,
+                            s: &ServiceInstanceRef,
+                        ) -> Option<nv_stx_types::context::AdmissionRef> {
+                            (*s == self.local.issuer).then_some(self.local.admission)
+                        }
+                        fn namespace(&self, s: &NamespaceScope) -> Option<LiveNamespace> {
+                            let c = put_ctx();
+                            (*s == ns() || *s == ns2()).then(|| LiveNamespace {
+                                profile: *c.profile(),
+                                policy_generation: c.policy_generation(),
+                                storage_format: c.storage_format(),
+                                namespace_epoch: nv_stx_types::generation::NamespaceEpoch::new(
+                                    c.fencing().namespace_epoch.get() + self.epoch_bump,
+                                )
+                                .unwrap(),
+                            })
+                        }
+                        fn endpoint(
+                            &self,
+                            _: &NamespaceScope,
+                            _: nv_stx_types::id::EndpointId,
+                        ) -> Option<nv_stx_types::generation::EndpointGeneration>
+                        {
+                            None
+                        }
+                        fn bucket(
+                            &self,
+                            _: &NamespaceScope,
+                            _: BucketId,
+                        ) -> Option<nv_stx_types::context::BucketContext> {
+                            None
+                        }
+                    }
+
+                    struct Grants(Live);
+
+                    impl GrantLive for Grants {
+                        fn local(&self) -> LocalService {
+                            self.0.local
+                        }
+                        fn live(&self, _: NamespaceScope) -> LiveFuture<'_> {
+                            Box::pin(std::future::ready(Ok(
+                                Box::new(self.0.clone()) as Box<dyn LiveAuthority + Send>
+                            )))
+                        }
+                    }
+
+                    fn kernel(me: [u8; 16], epoch_bump: u64) -> KernelAuthority {
+                        KernelAuthority {
+                            grants: Box::new(Grants(Live {
+                                local: local(me),
+                                epoch_bump,
+                            })),
+                            cluster: ClusterId::from_bytes([0x18; 16]).unwrap(),
+                        }
+                    }
+
+                    /// The kernel's mints, counted (Q2 (e)); the repair context optionally from `ctx_from` (a mismatch).
+                    struct Counted<'k> {
+                        grants: &'k KernelAuthority,
+                        ctx_from: Option<(&'k KernelAuthority, NamespaceScope)>,
+                        census: AtomicUsize,
+                    }
+
+                    impl PassAuthority for Counted<'_> {
+                        fn census_grant(
+                            &self,
+                            ns: NamespaceScope,
+                        ) -> MintFuture<'_, ProtectionCensusGrant> {
+                            self.census.fetch_add(1, SeqCst);
+                            self.grants.census_grant(ns)
+                        }
+                        fn repair_ctx(
+                            &self,
+                            ns: NamespaceScope,
+                        ) -> MintFuture<'_, Arc<RequestContext>> {
+                            match self.ctx_from {
+                                Some((k, other)) => k.repair_ctx(other),
+                                None => self.grants.repair_ctx(ns),
+                            }
+                        }
+                    }
+
+                    /// The census read path over the store's committed rows, paged by nv-stx-metadata's own census
+                    /// range and page builders (the cursors, key layout and ProtectionCensus gate are the product's).
+                    /// Every row's revision is 1 here: nothing the census reads is ever used as a CAS revision (Q2 (c)).
+                    /// `fail_after_rows`: pages of at most one raw row, and the page after the first one that returned a
+                    /// row fails `MD_SNAPSHOT_TOO_OLD` (Q2 (d)).
+                    struct Census {
+                        md: Arc<Outbox>,
+                        fail_after_rows: bool,
+                    }
+
+                    struct CensusSnap {
+                        scope: MetadataScope,
+                        rows: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+                        fail_after_rows: bool,
+                        found: bool,
+                    }
+
+                    impl ReadSnapshot for CensusSnap {
+                        fn scope(&self) -> &MetadataScope {
+                            &self.scope
+                        }
+                        fn snapshot_version(&self) -> core::num::NonZeroU64 {
+                            core::num::NonZeroU64::MIN
+                        }
+                        fn get<R: SnapshotRecord>(
+                            &mut self,
+                            k: &R::Key,
+                        ) -> impl std::future::Future<
+                            Output = Result<Option<Versioned<R>>, MdError>,
+                        > + Send {
+                            let out = snapshot_key::<R>(&self.scope, k, std::time::Instant::now())
+                                .and_then(|key| {
+                                    self.rows
+                                        .get(&key)
+                                        .map(|b| {
+                                            R::decode_body(b, R::SCHEMA_VERSION).map(|record| {
+                                                Versioned {
+                                                    record,
+                                                    revision: 1,
+                                                }
+                                            })
+                                        })
+                                        .transpose()
+                                });
+                            std::future::ready(out)
+                        }
+                        fn scan_directory_census(
+                            &mut self,
+                            part: CensusPart,
+                            after: Option<CensusCursor>,
+                            limit: u32,
+                        ) -> impl std::future::Future<Output = Result<CensusPage, MdError>> + Send
+                        {
+                            if self.fail_after_rows && self.found {
+                                return std::future::ready(Err(NvStxError::builder(
+                                    nv_stx_errors::md::MD_SNAPSHOT_TOO_OLD,
+                                )
+                                .build()));
+                            }
+                            let limit = if self.fail_after_rows { 1 } else { limit };
+                            let out = directory_census_range(
+                                &self.scope,
+                                part,
+                                after.as_ref(),
+                                limit,
+                                std::time::Instant::now(),
+                            )
+                            .and_then(|range| {
+                                let pairs: Vec<(Vec<u8>, Vec<u8>)> = self
+                                    .rows
+                                    .range(range.start..range.end)
+                                    .take(limit as usize)
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                directory_census_page(&self.scope, part, pairs, limit, |_, body| {
+                                    <RecordDirectoryEntry as Record>::decode_body(
+                                        body,
+                                        <RecordDirectoryEntry as Record>::SCHEMA_VERSION,
+                                    )
+                                    .map(|record| Versioned {
+                                        record,
+                                        revision: 1,
+                                    })
+                                })
+                            });
+                            if out.as_ref().is_ok_and(|p| !p.rows.is_empty()) {
+                                self.found = true;
+                            }
+                            std::future::ready(out)
+                        }
+                    }
+
+                    impl SnapshotSource for Census {
+                        type Snap<'a> = CensusSnap;
+                        fn open_snapshot<'a>(
+                            &'a self,
+                            scope: &'a MetadataScope,
+                        ) -> impl std::future::Future<Output = Result<CensusSnap, NvStxError>> + Send + 'a
+                        {
+                            // the pass reads its candidates under the ProtectionCensus scope only (Q2)
+                            assert_eq!(
+                                scope.purpose(),
+                                nv_stx_metadata::authority::ScopePurpose::ProtectionCensus
+                            );
+                            let rows = self
+                                .md
+                                .mem
+                                .rows
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|(k, (_, b))| (k.clone(), b.clone()))
+                                .collect();
+                            std::future::ready(
+                                snapshot_scope(scope, None, std::time::Instant::now()).map(
+                                    |scope| CensusSnap {
+                                        scope,
+                                        rows,
+                                        fail_after_rows: self.fail_after_rows,
+                                        found: false,
+                                    },
+                                ),
+                            )
+                        }
+                    }
+
+                    /// The W1 facts after the loss: the PUT's snapshot, eligible `C` and `D` (B is down).
+                    struct FixedW1(W1View);
+
+                    impl W1Source for FixedW1 {
+                        fn view(&self) -> Option<W1View> {
+                            Some(self.0.clone())
+                        }
+                    }
+
+                    /// The membership record (B Fenced: released) and the lease rows: each live member's row renews
+                    /// on every read, so this node's LeaseWatch sees it change within its TTL.
+                    struct Port {
+                        rec: ClusterMembership,
+                        live: Vec<[u8; 16]>,
+                        seq: AtomicU64,
+                    }
+
+                    impl MembershipPort for Port {
+                        fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
+                            Ok(Some((self.rec.clone(), 1)))
+                        }
+                        fn put(
+                            &self,
+                            _: NodeId,
+                            _: Option<u64>,
+                            _: &ClusterMembership,
+                        ) -> Result<u64, NvStxError> {
+                            Err(
+                                NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED)
+                                    .build(),
+                            )
+                        }
+                        fn add_pending_bucket(
+                            &self,
+                            _: NodeId,
+                            _: BucketId,
+                            _: u64,
+                        ) -> Result<
+                            nv_stx_cp_019_tikv_metadata::authority::PendingAddOutcome,
+                            NvStxError,
+                        > {
+                            Err(
+                                NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED)
+                                    .build(),
+                            )
+                        }
+                        fn leases(
+                            &self,
+                            nodes: &[NodeId],
+                        ) -> Result<Vec<Option<MemberLease>>, NvStxError> {
+                            let seq = self.seq.fetch_add(1, SeqCst);
+                            Ok(nodes
+                                .iter()
+                                .map(|n| {
+                                    self.live.contains(n.as_bytes()).then(|| MemberLease {
+                                        node: n.as_bytes().to_vec(),
+                                        instance: vec![0x11; 16],
+                                        generation: 1,
+                                        renew_seq: seq,
+                                        ttl_ms: 20_000,
+                                        renew_ms: 5_000,
+                                        ..MemberLease::default()
+                                    })
+                                })
+                                .collect())
+                        }
+                    }
+
+                    struct Clock(std::time::Instant);
+
+                    impl crate::exec::member_clock::WindowClock for Clock {
+                        fn now(&self) -> Duration {
+                            self.0.elapsed()
+                        }
+                        fn sleep(&self, d: Duration) {
+                            std::thread::sleep(d);
+                        }
+                    }
+
+                    /// The facts of node `me` after B's loss: B listed Fenced, every other member's lease live.
+                    fn facts_of(w: &World, me: [u8; 16]) -> MemberFacts {
+                        let mut view = w.cluster.view().unwrap();
+                        view.eligible = vec![id(C), id(D)];
+                        let member = |n: [u8; 16], s: MemberState| Member {
+                            node: n.to_vec(),
+                            state: s as i32,
+                            instance_generation: 1,
+                            protocol: 1,
+                            fenced_at_generation: u64::from(s == MemberState::Fenced),
+                            ..Member::default()
+                        };
+                        let f = MemberFacts {
+                            own: id(me),
+                            w1: Arc::new(FixedW1(view)),
+                            port: Arc::new(Port {
+                                rec: ClusterMembership {
+                                    cluster_epoch: 1,
+                                    protocol_floor: 1,
+                                    created_on_empty: false,
+                                    members: vec![
+                                        member(COORD, MemberState::Active),
+                                        member(B, MemberState::Fenced),
+                                        member(C, MemberState::Active),
+                                        member(D, MemberState::Active),
+                                    ],
+                                },
+                                live: vec![COORD, C, D],
+                                seq: AtomicU64::new(1),
+                            }),
+                            clock: Arc::new(Clock(std::time::Instant::now())),
+                            watch: crate::exec::membership::LeaseWatch::default(),
+                            absence: Mutex::new(crate::exec::reprotect::pass::Absence::default()),
+                            absent_after: Duration::from_secs(600),
+                        };
+                        // the first lease read is a first sighting: nobody is live until the second
+                        assert!(f.facts(&BTreeSet::new()).is_some());
+                        f
+                    }
+
+                    /// The coordinator's stored copies: the bed's drive set under each allocation's READ scope.
+                    fn local_copies(w: &World) -> Arc<dyn LocalCopies> {
+                        Arc::new(StoreCopies {
+                            store: w.bed.drives(),
+                            scope_of: Box::new(|ns: &NamespaceScope, l: &nv_stx_format::locator::RecordLocatorV1| {
+                                Some(nv_stx_encoded_store::store::StoreScope {
+                                    capability: tid(0x99),
+                                    tenant: ns.tenant,
+                                    namespace: ns.namespace,
+                                    allocation: nv_stx_types::id::AllocationId::from_bytes(
+                                        l.allocation_id,
+                                    )
+                                    .ok()?,
+                                    allocation_generation: 1,
+                                    ops: nv_stx_encoded_store::store::StoreOps::READ,
+                                    writer_epoch: None,
+                                })
+                            }),
+                        })
+                    }
+
+                    /// The repair lanes of node `me` to `w`'s holders, each with a fault of its own (index = holder).
+                    fn lanes(w: &World, me: [u8; 16]) -> (Arc<Peers>, Vec<Arc<NodeFault>>) {
+                        let mut conn = InProcConnector::new(id(me));
+                        let faults = w
+                            .holders
+                            .iter()
+                            .map(|h| conn.with(h, facts_of_holder(*h.node.as_bytes())))
+                            .collect();
+                        (
+                            Arc::new(Peers::new(
+                                conn.factory(),
+                                crate::exec::copier::default_tuning(),
+                            )),
+                            faults,
+                        )
+                    }
+
+                    fn facts_of_holder(
+                        n: [u8; 16],
+                    ) -> nv_stx_kernel::authority::replica_write::ReplicaTarget
+                    {
+                        crate::exec::serve::drive_tests::peer_stage_tests::acceptor_kit::facts_of(n)
+                    }
+
+                    fn steps(w: &World, me: [u8; 16], peers: Arc<Peers>) -> CopySteps {
+                        CopySteps {
+                            me: id(me),
+                            issuer: nv_stx_types::topology::InstanceRef {
+                                id: tid(0x42),
+                                generation: nv_stx_types::generation::InstanceGeneration::new(1)
+                                    .unwrap(),
+                            },
+                            peers,
+                            local: local_copies(w),
+                            placement_generation: 1,
+                        }
+                    }
+
+                    /// A C3 PUT on COORD, B, C (D is not eligible yet), then B lost (its session down). Answers the
+                    /// world, the store and the published row.
+                    fn c3_then_lose_b(
+                        tag: &str,
+                        rt: &tokio::runtime::Runtime,
+                        seed: u64,
+                    ) -> (World, Arc<Outbox>, Vec<u8>) {
+                        let w = world(tag, &[B, C, D], rt);
+                        *w.cluster.eligible.lock().unwrap() = vec![B, C];
+                        let body = ec_plain_body(1000, seed);
+                        let (r, md) = put(rt, &w, &body, RECORD_PATH);
+                        r.expect("C3 acknowledged");
+                        let e = &md.mem.rows_of::<RecordDirectoryEntry>()[0];
+                        let want: BTreeSet<Vec<u8>> =
+                            [COORD, B, C].iter().map(|n| n.to_vec()).collect();
+                        assert_eq!(nodes_of(e), want, "harness: C3 on COORD, B, C");
+                        w.faults[0].down.store(true, SeqCst);
+                        (w, md, body)
+                    }
+
+                    fn the_row(md: &Outbox) -> RecordDirectoryEntry {
+                        let rows = md.mem.rows_of::<RecordDirectoryEntry>();
+                        assert_eq!(rows.len(), 1, "one record");
+                        rows.into_iter().next().unwrap()
+                    }
+
+                    fn run_pass<F: StepFactory>(
+                        rt: &tokio::runtime::Runtime,
+                        me: [u8; 16],
+                        md: &Arc<Outbox>,
+                        census: &Census,
+                        facts: &dyn FactsSource,
+                        authority: &dyn PassAuthority,
+                        steps: &F,
+                    ) -> Report {
+                        let pass = Pass {
+                            me: id(me),
+                            md: &md.mem,
+                            snaps: census,
+                            facts,
+                            authority,
+                            steps,
+                            max_rows: PASS_MAX_ROWS,
+                        };
+                        rt.block_on(pass.run(ns(), &mut Throttle::per_source()))
+                    }
+
+                    fn census(md: &Arc<Outbox>) -> Census {
+                        Census {
+                            md: Arc::clone(md),
+                            fail_after_rows: false,
+                        }
+                    }
+
+                    fn record_of(
+                        e: &RecordDirectoryEntry,
+                    ) -> (RecordId, nv_stx_types::id::SecurityDomainId) {
+                        (
+                            RecordId::from_bytes(
+                                <[u8; 16]>::try_from(e.record_id.as_slice()).unwrap(),
+                            )
+                            .unwrap(),
+                            nv_stx_types::id::SecurityDomainId::from_bytes(
+                                <[u8; 16]>::try_from(e.security_domain.as_slice()).unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                    }
+
+                    /// Waits (at most 10 s) until `h` shows a stage in `state`.
+                    fn wait_stage(h: &Holder, state: u32) -> bool {
+                        let until = std::time::Instant::now() + Duration::from_secs(10);
+                        while std::time::Instant::now() < until {
+                            if h.stages().iter().any(|(_, _, s)| *s == state) {
+                                return true;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        false
+                    }
+
+                    /// S4.32 S6r part 2 (i) ALLOW, end to end: after a C3 PUT on COORD, B, C and B's loss (released:
+                    /// Fenced), a pass on a NON-owner (C: COORD is the lowest live holder by server) does nothing;
+                    /// one pass on the owner COORD stages one more copy from its own copy onto D (the only free server)
+                    /// and CASes the row: it now holds a placement on D, a node on a distinct server, and the copy read
+                    /// back from D's own pool is SHA-256-equal to the body. The pass took one census grant (Q2 (e)), the
+                    /// commit wrote the row and its marker and deleted nothing (Q1 (c)), and a second pass finds the
+                    /// row at three live servers and does nothing more.
+                    #[test]
+                    fn s432_s6r_a_lost_holders_copy_is_restored_on_a_new_server() {
+                        let rt = mt();
+                        let (w, md, body) = c3_then_lose_b("s6r-e2e", &rt, 0x56E);
+                        let before = the_row(&md);
+                        // the non-owner: C sees the row in scope, but COORD owns it
+                        let (peers_c, _) = lanes(&w, C);
+                        let k_c = kernel(C, 0);
+                        let r = run_pass(
+                            &rt,
+                            C,
+                            &md,
+                            &census(&md),
+                            &facts_of(&w, C),
+                            &k_c,
+                            &steps(&w, C, peers_c),
+                        );
+                        assert_eq!(
+                            (r.candidates, r.repaired),
+                            (0, 0),
+                            "a non-owner acts on nothing: {r:?}"
+                        );
+                        assert_eq!(
+                            (r.refused, r.scan_ended),
+                            (None, None),
+                            "harness: the non-owner's pass ran with its facts: {r:?}"
+                        );
+                        assert!(r.scanned > 0, "harness: the census read the rows: {r:?}");
+                        assert_eq!(the_row(&md), before, "the row is unchanged");
+                        assert!(w.holders[2].stages().is_empty(), "nothing staged on D");
+                        // the owner
+                        let (peers, _) = lanes(&w, COORD);
+                        let k = kernel(COORD, 0);
+                        let counted = Counted {
+                            grants: &k,
+                            ctx_from: None,
+                            census: AtomicUsize::new(0),
+                        };
+                        let facts = facts_of(&w, COORD);
+                        let s = steps(&w, COORD, peers);
+                        let r = run_pass(&rt, COORD, &md, &census(&md), &facts, &counted, &s);
+                        assert_eq!((r.candidates, r.repaired, r.abandoned), (1, 1, 0), "{r:?}");
+                        assert_eq!(counted.census.load(SeqCst), 1, "one census grant per pass");
+                        let after = the_row(&md);
+                        let want: BTreeSet<Vec<u8>> =
+                            [COORD, B, C, D].iter().map(|n| n.to_vec()).collect();
+                        assert_eq!(nodes_of(&after), want, "one more placement, on D");
+                        assert_eq!(
+                            after.placements[..3],
+                            before.placements[..],
+                            "every placement kept"
+                        );
+                        let added = after.placements.last().unwrap();
+                        assert_eq!(added.node_id, D.to_vec());
+                        // D's server (4) is none of the live holders' (1, 3)
+                        let snap = w.cluster.view().unwrap().snapshot;
+                        let server = |n: [u8; 16]| snap.node(&id(n)).and_then(|v| v.server);
+                        assert!(
+                            server(D).is_some()
+                                && server(D) != server(COORD)
+                                && server(D) != server(C)
+                        );
+                        let d = &w.holders[2];
+                        assert_eq!(added.pool_id, d.pool.to_vec(), "D's own pool");
+                        let (record, domain) = record_of(&after);
+                        let loc = nv_stx_format::locator::decode_locator(&added.locator).unwrap();
+                        assert_eq!(
+                            sha(&d.read(&rt, record, domain, loc, body.len())),
+                            sha(&body),
+                            "the new copy reads back SHA-256-equal from D"
+                        );
+                        assert!(
+                            d.stages().iter().all(|(_, _, s)| *s == state::DURABLE),
+                            "D holds the stage durable"
+                        );
+                        // Q1 (c): the commit's write set holds no delete
+                        assert!(
+                            md.mem
+                                .last_writes
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .all(|(_, v, _)| v.is_some()),
+                            "no delete"
+                        );
+                        // at three live servers: nothing more to do
+                        let r = run_pass(&rt, COORD, &md, &census(&md), &facts, &counted, &s);
+                        assert_eq!(r.repaired, 0, "{r:?}");
+                        assert_eq!(the_row(&md), after);
+                    }
+
+                    /// A step that lets `hook` change the row after the inner step staged (the row changes between the
+                    /// stage and the commit).
+                    struct Hooked<'m> {
+                        inner: CopySteps,
+                        md: &'m Outbox,
+                    }
+
+                    struct HookedStep<'m> {
+                        inner: crate::exec::reprotect::pass::CopyStep,
+                        md: &'m Outbox,
+                    }
+
+                    impl<'m> StepFactory for Hooked<'m> {
+                        type Step = HookedStep<'m>;
+                        fn step(&self, auth: UnitAuthority) -> HookedStep<'m> {
+                            HookedStep {
+                                inner: self.inner.step(auth),
+                                md: self.md,
+                            }
+                        }
+                    }
+
+                    impl ReprotectStep for HookedStep<'_> {
+                        type Staged = crate::exec::reprotect::pass::Staged;
+                        fn kind(&self) -> StepKind {
+                            self.inner.kind()
+                        }
+                        fn applies(&self, unit: &Unit, view: &ReprotectView<'_>) -> bool {
+                            self.inner.applies(unit, view)
+                        }
+                        fn stage<'a>(
+                            &'a self,
+                            unit: &'a Unit,
+                            view: &'a ReprotectView<'a>,
+                        ) -> StageFuture<'a, Self::Staged> {
+                            Box::pin(async move {
+                                let staged = self.inner.stage(unit, view).await?;
+                                // another writer commits a change to the row (a new revision) before this unit's CAS
+                                let key = unit.rows[0].key.clone();
+                                let sc = MetadataScope::for_maintenance(
+                                    &put_ctx(),
+                                    put_ctx().deadline(),
+                                );
+                                let mut t = self
+                                    .md
+                                    .mem
+                                    .begin(&sc, TxnOptions::publication(sc.deadline()))
+                                    .await?;
+                                let row = t
+                                    .get_for_update::<RecordDirectoryEntry>(&key)
+                                    .await?
+                                    .unwrap();
+                                let next = RecordDirectoryEntry {
+                                    live_generation: row.record.live_generation + 1,
+                                    ..row.record.clone()
+                                };
+                                t.put_if_revision(&key, &next, Some(row.revision))?;
+                                let commit = CommitId::from_bytes([0x3B; 16]).unwrap();
+                                let marker = PublicationMarker {
+                                    commit_id: commit.as_bytes().to_vec(),
+                                    outcome: MarkerOutcome::Committed as i32,
+                                    bucket_id: key.bucket.as_bytes().to_vec(),
+                                    key: Vec::new(),
+                                    generation: commit.as_bytes().to_vec(),
+                                    expires_after_ns: 0,
+                                };
+                                commit_placed(t, MarkerPut::standalone, marker).await?;
+                                Ok(staged)
+                            })
+                        }
+                        fn writes(
+                            &self,
+                            unit: &Unit,
+                            staged: &Self::Staged,
+                            view: &ReprotectView<'_>,
+                        ) -> Result<Vec<CasWrite>, NvStxError> {
+                            self.inner.writes(unit, staged, view)
+                        }
+                        fn abandon(&self, staged: Self::Staged) {
+                            self.inner.abandon(staged);
+                        }
+                    }
+
+                    /// S4.32 S6r part 2 (ii) DENY, a lost CAS (M4): the row changes between the stage and the commit:
+                    /// nothing is written (the row is the other writer's, no placement on D), the unit is counted
+                    /// changed, never repaired, and its stage on D is abandoned (from a spawned task, M5).
+                    #[test]
+                    fn s432_s6r_a_row_changed_after_the_stage_writes_nothing_and_abandons() {
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-cas", &rt, 0x5CA);
+                        let before = the_row(&md);
+                        let (peers, _) = lanes(&w, COORD);
+                        let k = kernel(COORD, 0);
+                        let hooked = Hooked {
+                            inner: steps(&w, COORD, peers),
+                            md: &md,
+                        };
+                        let r = run_pass(
+                            &rt,
+                            COORD,
+                            &md,
+                            &census(&md),
+                            &facts_of(&w, COORD),
+                            &k,
+                            &hooked,
+                        );
+                        assert_eq!((r.repaired, r.changed, r.abandoned), (0, 1, 1), "{r:?}");
+                        let after = the_row(&md);
+                        assert_eq!(after.placements, before.placements, "no placement added");
+                        assert_eq!(
+                            after.live_generation,
+                            before.live_generation + 1,
+                            "the other writer's row"
+                        );
+                        assert!(
+                            wait_stage(&w.holders[2], state::ABANDONED),
+                            "D's stage abandoned"
+                        );
+                    }
+
+                    /// S4.32 S6r part 2 (Q2 (b)) DENY: a census grant and a repair context that disagree (another
+                    /// namespace's context; the same namespace at a moved epoch) refuse the pass before any act:
+                    /// nothing staged, nothing written. PRESERVE: the matching pair repairs (test (i)).
+                    #[test]
+                    fn s432_s6r_a_grant_and_context_mismatch_refuses_the_pass() {
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-q2b", &rt, 0x52B);
+                        let before = the_row(&md);
+                        let k = kernel(COORD, 0);
+                        let moved = kernel(COORD, 1);
+                        for (from, other, what) in [
+                            (&k, ns2(), "another namespace"),
+                            (&moved, ns(), "a moved epoch"),
+                        ] {
+                            let (peers, _) = lanes(&w, COORD);
+                            let a = Counted {
+                                grants: &k,
+                                ctx_from: Some((from, other)),
+                                census: AtomicUsize::new(0),
+                            };
+                            let r = run_pass(
+                                &rt,
+                                COORD,
+                                &md,
+                                &census(&md),
+                                &facts_of(&w, COORD),
+                                &a,
+                                &steps(&w, COORD, peers),
+                            );
+                            assert_eq!(
+                                r.refused,
+                                Some("grant and context disagree"),
+                                "{what}: {r:?}"
+                            );
+                            assert_eq!(r.repaired, 0, "{what}");
+                            assert_eq!(the_row(&md), before, "{what}: nothing written");
+                            assert!(w.holders[2].stages().is_empty(), "{what}: nothing staged");
+                        }
+                    }
+
+                    /// S4.32 S6r part 2 (Q2 (d)): a census page that fails `MD_SNAPSHOT_TOO_OLD` after the candidate was
+                    /// read ends the scan only: the pass reports the scan's end and still repairs the candidate under
+                    /// its own deadline.
+                    #[test]
+                    fn s432_s6r_a_snapshot_too_old_ends_the_scan_not_the_acts() {
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-q2d", &rt, 0x5D2D);
+                        let (peers, _) = lanes(&w, COORD);
+                        let k = kernel(COORD, 0);
+                        let failing = Census {
+                            md: Arc::clone(&md),
+                            fail_after_rows: true,
+                        };
+                        let r = run_pass(
+                            &rt,
+                            COORD,
+                            &md,
+                            &failing,
+                            &facts_of(&w, COORD),
+                            &k,
+                            &steps(&w, COORD, peers),
+                        );
+                        assert_eq!(
+                            r.scan_ended,
+                            Some(nv_stx_errors::md::MD_SNAPSHOT_TOO_OLD),
+                            "{r:?}"
+                        );
+                        assert_eq!((r.candidates, r.repaired), (1, 1), "{r:?}");
+                        assert!(nodes_of(&the_row(&md)).contains(D.as_slice()));
+                    }
+
+                    /// S4.32 S6r part 2 (M3): a row stored Retiring is never acted on (nor Retired): no stage, no write.
+                    #[test]
+                    fn s432_s6r_a_retiring_row_is_skipped() {
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-m3", &rt, 0x5E3);
+                        for state in [ProtectionState::Retiring, ProtectionState::Retired] {
+                            md.mem.replace_all::<RecordDirectoryEntry>(|mut e| {
+                                e.protection_state = state as i32;
+                                e.retiring_since_ts = Some(7);
+                                e
+                            });
+                            let before = the_row(&md);
+                            let (peers, _) = lanes(&w, COORD);
+                            let k = kernel(COORD, 0);
+                            let r = run_pass(
+                                &rt,
+                                COORD,
+                                &md,
+                                &census(&md),
+                                &facts_of(&w, COORD),
+                                &k,
+                                &steps(&w, COORD, peers),
+                            );
+                            assert_eq!((r.candidates, r.repaired), (0, 0), "{state:?}: {r:?}");
+                            assert_eq!(the_row(&md), before, "{state:?}");
+                            assert!(
+                                w.holders[2].stages().is_empty(),
+                                "{state:?}: nothing staged"
+                            );
+                        }
+                    }
+
+                    /// The row's key and revision, read through its RecordOwner intent under `sc`.
+                    fn keyed(
+                        rt: &tokio::runtime::Runtime,
+                        md: &Outbox,
+                        sc: &MetadataScope,
+                        record: RecordId,
+                    ) -> Option<(
+                        nv_stx_metadata::authority::RecordDirectoryKey,
+                        Versioned<RecordDirectoryEntry>,
+                    )> {
+                        rt.block_on(async {
+                            let mut t = md
+                                .mem
+                                .begin(sc, TxnOptions::publication(sc.deadline()))
+                                .await
+                                .ok()?;
+                            let owner = t
+                                .get::<RecordOwner>(&RecordOwnerKey { record })
+                                .await
+                                .ok()??;
+                            let key = nv_stx_metadata::authority::RecordDirectoryKey {
+                                bucket: BucketId::from_bytes(
+                                    <[u8; 16]>::try_from(owner.record.bucket_id.as_slice()).ok()?,
+                                )
+                                .ok()?,
+                                key: nv_stx_types::name::ObjectKey::from_wire_bytes(
+                                    &owner.record.key,
+                                )
+                                .ok()?,
+                                record,
+                            };
+                            let row = t.get::<RecordDirectoryEntry>(&key).await.ok()??;
+                            let _ = t.rollback().await;
+                            Some((key, row))
+                        })
+                    }
+
+                    /// `next` at `key` over `revision` under `sc`, locked and committed with a standalone marker, as the
+                    /// pass commits.
+                    fn cas(
+                        rt: &tokio::runtime::Runtime,
+                        md: &Outbox,
+                        sc: &MetadataScope,
+                        key: &nv_stx_metadata::authority::RecordDirectoryKey,
+                        next: &RecordDirectoryEntry,
+                        revision: u64,
+                    ) -> Result<(), NvStxError> {
+                        rt.block_on(async {
+                            let mut t = md
+                                .mem
+                                .begin(sc, TxnOptions::publication(sc.deadline()))
+                                .await?;
+                            let _ = t
+                                .get_for_update::<RecordOwner>(&RecordOwnerKey {
+                                    record: key.record,
+                                })
+                                .await?;
+                            let _ = t.get_for_update::<RecordDirectoryEntry>(key).await?;
+                            t.put_if_revision(key, next, Some(revision))?;
+                            let commit = CommitId::from_bytes([0x3C; 16]).unwrap();
+                            let marker = PublicationMarker {
+                                commit_id: commit.as_bytes().to_vec(),
+                                outcome: MarkerOutcome::Committed as i32,
+                                bucket_id: key.bucket.as_bytes().to_vec(),
+                                key: Vec::new(),
+                                generation: commit.as_bytes().to_vec(),
+                                expires_after_ns: 0,
+                            };
+                            commit_placed(t, MarkerPut::standalone, marker)
+                                .await
+                                .map(|_| ())
+                        })
+                    }
+
+                    /// S4.32 S6r part 2 (iii), through the REAL ScopeGate (SEAM-03 Q1 (d)) on each family and op the S6r
+                    /// and S6e (c) transactions write. ALLOW under the repair context's maintenance scope (GcPlanning):
+                    /// the RecordOwner and RecordDirectory locked reads, an add-placement `put_if_revision` and its
+                    /// standalone marker commit; then S6e (c)'s Retiring write commits the same way. DENY: the same
+                    /// write from another namespace's repair context reaches no row of this namespace (its intent read
+                    /// finds nothing) and its CAS over this row's revision is refused at commit; this namespace's row is
+                    /// unchanged.
+                    #[test]
+                    fn s432_s6r_the_real_scope_gate_admits_the_repair_writes_in_their_own_namespace_only()
+                     {
+                        let rt = mt();
+                        let (_w, md, _) = c3_then_lose_b("s6r-gate", &rt, 0x5A7);
+                        let k = kernel(COORD, 0);
+                        let mine = rt.block_on(k.repair_ctx(ns())).unwrap();
+                        let other = rt.block_on(k.repair_ctx(ns2())).unwrap();
+                        let sc = MetadataScope::for_maintenance(&mine, mine.deadline());
+                        assert_eq!(
+                            sc.purpose(),
+                            nv_stx_metadata::authority::ScopePurpose::GcPlanning
+                        );
+                        let (record, _) = record_of(&the_row(&md));
+                        let (key, row) =
+                            keyed(&rt, &md, &sc, record).expect("the row, in its own namespace");
+                        // DENY first: another namespace's context
+                        let osc = MetadataScope::for_maintenance(&other, other.deadline());
+                        assert!(
+                            keyed(&rt, &md, &osc, record).is_none(),
+                            "another namespace reads no intent of this row"
+                        );
+                        let mut added = row.record.clone();
+                        added.placements.push(added.placements[0].clone());
+                        added.placements.last_mut().unwrap().node_id = D.to_vec();
+                        let refused = cas(&rt, &md, &osc, &key, &added, row.revision).unwrap_err();
+                        assert_eq!(
+                            refused.code(),
+                            nv_stx_errors::md::MD_CONFLICT,
+                            "{refused:?}"
+                        );
+                        assert_eq!(the_row(&md), row.record, "this namespace's row unchanged");
+                        // ALLOW: the add-placement write
+                        cas(&rt, &md, &sc, &key, &added, row.revision)
+                            .expect("the add-placement write commits");
+                        assert_eq!(the_row(&md), added);
+                        // ALLOW: S6e (c)'s Retiring write
+                        let (_, row) = keyed(&rt, &md, &sc, record).unwrap();
+                        let retiring = RecordDirectoryEntry {
+                            protection_state: ProtectionState::Retiring as i32,
+                            retiring_since_ts: Some(7),
+                            ..row.record.clone()
+                        };
+                        cas(&rt, &md, &sc, &key, &retiring, row.revision)
+                            .expect("the Retiring write commits");
+                        assert_eq!(
+                            the_row(&md).protection_state,
+                            ProtectionState::Retiring as i32
+                        );
+                    }
+
+                    /// S4.32 S6r part 2 (iv), SEAM-03 Q2 (a) DENY: the census scope stays read-only: a write
+                    /// transaction under the pass's ProtectionCensus grant is refused (`MD_SCOPE_VIOLATION`) by the real
+                    /// ScopeGate, and the row is unchanged. PRESERVE: the same scope reads the row in a snapshot (the
+                    /// pass's candidates, test (i)).
+                    #[test]
+                    fn s432_s6r_a_write_under_the_census_scope_is_refused() {
+                        let rt = mt();
+                        let (_w, md, _) = c3_then_lose_b("s6r-census", &rt, 0x5CE);
+                        let k = kernel(COORD, 0);
+                        let mine = rt.block_on(k.repair_ctx(ns())).unwrap();
+                        let (record, _) = record_of(&the_row(&md));
+                        let sc = MetadataScope::for_maintenance(&mine, mine.deadline());
+                        let (key, row) = keyed(&rt, &md, &sc, record).unwrap();
+                        let grant = rt.block_on(k.census_grant(ns())).unwrap();
+                        let census_scope = MetadataScope::for_protection_census(grant);
+                        let mut next = row.record.clone();
+                        next.live_generation += 1;
+                        let refused = rt.block_on(async {
+                            match md
+                                .mem
+                                .begin(
+                                    &census_scope,
+                                    TxnOptions::publication(census_scope.deadline()),
+                                )
+                                .await
+                            {
+                                Err(e) => e,
+                                Ok(mut t) => {
+                                    match t.put_if_revision(&key, &next, Some(row.revision)) {
+                                        Err(e) => e,
+                                        Ok(()) => t.commit(None).await.unwrap_err(),
+                                    }
+                                }
+                            }
+                        });
+                        assert_eq!(
+                            refused.code(),
+                            nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                            "{refused:?}"
+                        );
+                        assert_eq!(the_row(&md), row.record, "unchanged");
+                    }
+
+                    /// S4.32 S6r part 2 (vi), SEAM-14 owner nv-stx7's ruling, at the REAL C4 target (D): a ReplicaWrite
+                    /// token `issue_replica_write` mints from the repair write context (no PUT session) for the record and
+                    /// D stages it there (ALLOW). DENY: the token minted from another namespace's repair context, sent in
+                    /// this namespace's envelope, is refused; a token bound to another target node (C) is refused at D.
+                    /// Nothing is staged by either refusal.
+                    #[test]
+                    fn s432_s6r_the_repair_token_is_bound_to_its_namespace_and_target_node() {
+                        use crate::exec::peer_client::{PeerConnector, StageInput, stage_once};
+                        use nv_stx_kernel::authority::replica_write::{
+                            ReplicaWriteIssue, issue_replica_write,
+                        };
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-token", &rt, 0x570);
+                        let e = the_row(&md);
+                        let (record, domain) = record_of(&e);
+                        let local = e
+                            .placements
+                            .iter()
+                            .find(|p| p.node_id == COORD.to_vec())
+                            .unwrap();
+                        let rec = rt
+                            .block_on(local_copies(&w).read_whole(
+                                ns(),
+                                record,
+                                domain,
+                                nv_stx_format::locator::decode_locator(&local.locator).unwrap(),
+                                e.stored_length,
+                            ))
+                            .unwrap();
+                        let wire = crate::exec::peer_stage::staged_from_owned(&rec).unwrap();
+                        let k = kernel(COORD, 0);
+                        let mine = rt.block_on(k.repair_ctx(ns())).unwrap();
+                        let other = rt.block_on(k.repair_ctx(ns2())).unwrap();
+                        assert_eq!(mine.access(), nv_stx_types::context::AccessClass::Write);
+                        let mut conn = InProcConnector::new(id(COORD));
+                        for h in &w.holders {
+                            let _ = conn.with(h, facts_of_holder(*h.node.as_bytes()));
+                        }
+                        let commit = CommitId::from_bytes([0x3D; 16]).unwrap();
+                        let scope = crate::exec::copier::peer_scope(&mine, commit);
+                        let mut send = |ctx: &RequestContext, target: [u8; 16], stage: u8| {
+                            let call = conn.session(id(D), 5_000).unwrap();
+                            let token = issue_replica_write(
+                                &ReplicaWriteIssue {
+                                    ctx,
+                                    commit_id: commit,
+                                    allocation:
+                                        nv_stx_auth::capability::ReplicaAllocation::TargetChosen,
+                                    placement: nv_stx_types::generation::PlacementGeneration::new(
+                                        1,
+                                    )
+                                    .unwrap(),
+                                    record_ids: &[record],
+                                    target: facts_of_holder(target),
+                                    issuer: nv_stx_types::topology::InstanceRef {
+                                        id: tid(0x42),
+                                        generation:
+                                            nv_stx_types::generation::InstanceGeneration::new(1)
+                                                .unwrap(),
+                                    },
+                                    issued_at_ms: 0,
+                                    ttl_ms: None,
+                                },
+                                nv_stx_types::id::ScopedCapabilityId::from_bytes(
+                                    [0x40 + stage; 16],
+                                )
+                                .unwrap(),
+                                call.cap_key(),
+                            )
+                            .expect("issue_replica_write takes the repair write context (R1)");
+                            stage_once(
+                                call,
+                                &StageInput {
+                                    scope: &scope,
+                                    stage_id: [stage; 16],
+                                    allocation:
+                                        nv_stx_auth::capability::ReplicaAllocation::TargetChosen
+                                            .to_wire(),
+                                    role: nv_stx_rpc::peer::role::REPLICA,
+                                    index: 1,
+                                    placement_generation: 1,
+                                    topology_generation: crate::exec::topology_generation().get(),
+                                    capability: token.token().to_vec(),
+                                    records: std::slice::from_ref(&wire),
+                                },
+                                5_000,
+                            )
+                        };
+                        let d = &w.holders[2];
+                        let refused = send(&other, D, 0x61);
+                        assert!(
+                            matches!(
+                                refused,
+                                Err(crate::exec::peer_client::StageError::Refused(..))
+                            ),
+                            "another namespace: {refused:?}"
+                        );
+                        let refused = send(&mine, C, 0x62);
+                        assert!(
+                            matches!(
+                                refused,
+                                Err(crate::exec::peer_client::StageError::Refused(..))
+                            ),
+                            "another node: {refused:?}"
+                        );
+                        assert!(
+                            d.stages().iter().all(|(_, _, s)| *s != state::DURABLE),
+                            "nothing staged by a refusal"
+                        );
+                        let receipt = send(&mine, D, 0x63)
+                            .expect("the repair token stages on its own target");
+                        assert_eq!(receipt.receipts.len(), 1);
+                        assert!(
+                            d.stages()
+                                .iter()
+                                .any(|(_, st, s)| *st == [0x63; 16] && *s == state::DURABLE)
+                        );
+                    }
+
+                    /// S4.32 S6r part 2 (Q2 (c)): the census's rows are a filter only: here every census row reads at
+                    /// revision 1, which is no revision the store holds after the PUT and the repair; the repair still
+                    /// commits, so its CAS used the revision its own read under lock gave.
+                    #[test]
+                    fn s432_s6r_the_census_revision_is_never_the_cas_revision() {
+                        let rt = mt();
+                        let (w, md, _) = c3_then_lose_b("s6r-q2c", &rt, 0x52C);
+                        // move the row's stored revision past 1 (an unrelated committed change), so a CAS at the census's
+                        // revision 1 would be refused
+                        let k = kernel(COORD, 0);
+                        let mine = rt.block_on(k.repair_ctx(ns())).unwrap();
+                        let sc = MetadataScope::for_maintenance(&mine, mine.deadline());
+                        let (record, _) = record_of(&the_row(&md));
+                        for _ in 0..2 {
+                            let (key, row) = keyed(&rt, &md, &sc, record).unwrap();
+                            let next = RecordDirectoryEntry {
+                                live_generation: row.record.live_generation + 1,
+                                ..row.record.clone()
+                            };
+                            cas(&rt, &md, &sc, &key, &next, row.revision).unwrap();
+                        }
+                        let (_, row) = keyed(&rt, &md, &sc, record).unwrap();
+                        assert_ne!(
+                            row.revision, 1,
+                            "harness: the stored revision is not the census's"
+                        );
+                        let (peers, _) = lanes(&w, COORD);
+                        let r = run_pass(
+                            &rt,
+                            COORD,
+                            &md,
+                            &census(&md),
+                            &facts_of(&w, COORD),
+                            &k,
+                            &steps(&w, COORD, peers),
+                        );
+                        assert_eq!(r.repaired, 1, "{r:?}");
+                    }
+                }
             }
 
             /// S5.9 task 7 (CT-IO-52 tier A): the SEAM-05 §3.29 write-phase failpoints (W1..W5), armed by the bed's
