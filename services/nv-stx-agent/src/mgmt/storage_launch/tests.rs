@@ -2074,27 +2074,38 @@ fn p2_xo_a_the_ticker_waits_out_the_backoff_and_retries_after_a_reset() {
     assert!(!l.launch_is_owed());
 }
 
-/// XO MAJOR (a) DENY: with storage running under its token T, an apply's relaunch whose preset drop-in, either worker
-/// unit start, or configuration install fails restarts nothing, owes nothing and keeps T and its copy: the cluster
-/// session check still reaches the stand-in answering T (requests still served), and `current.json` stays on the
-/// running generation. ALLOW: once the step succeeds, the relaunch runs (generation 2, the token renewed).
+/// XO MAJOR (a) and the coordinator's ruling (23 Nov 2026). DENY: with storage running under its token T, an apply's
+/// relaunch whose preset drop-in, either worker unit start, or configuration install fails restarts nothing and keeps
+/// T and its copy: the cluster session check still reaches the stand-in answering T (requests still served), and
+/// `current.json` stays on the running generation. The relaunch is owed to the ticker: each look runs it again (still
+/// nothing restarted while the step fails), the backoff doubles to the cap, and the fifth consecutive failure is
+/// audited exactly once (reason 2, outcome failed, the refused step's DEP code: the helper's own, or
+/// `DEP_INSTALL_INCOMPLETE`). ALLOW: once the step succeeds, the ticker's look relaunches storage on the new values
+/// (generation 2, the token renewed), the debt clears and the count resets.
 #[test]
 fn p2_xo_a_a_failed_step_before_the_restart_keeps_the_token_and_storage_serves() {
-    let refused = || {
-        Answered::Refused(
-            Some("DEP_HELPER_REFUSED".into()),
-            "refused by the test".into(),
-        )
-    };
-    for (case, answers, install_fails) in [
-        ("drop-in", vec![refused()], false),
-        ("worker slots", vec![Answered::Executed, refused()], false),
+    const CODE: &str = "DEP_MODE_EPOCH_STALE";
+    let refused = || Answered::Refused(Some(CODE.into()), "refused by the test".into());
+    for (case, answers, install_fails, code) in [
+        ("drop-in", vec![refused()], false, CODE),
+        (
+            "worker slots",
+            vec![Answered::Executed, refused()],
+            false,
+            CODE,
+        ),
         (
             "worker ctl socket",
             vec![Answered::Executed, Answered::Executed, refused()],
             false,
+            CODE,
         ),
-        ("configuration install", vec![], true),
+        (
+            "configuration install",
+            vec![],
+            true,
+            "DEP_INSTALL_INCOMPLETE",
+        ),
     ] {
         let mut p = p2_card();
         p.apply(&p2_doc(Some(P2_ONE), false));
@@ -2114,7 +2125,7 @@ fn p2_xo_a_a_failed_step_before_the_restart_keeps_the_token_and_storage_serves()
         p.apply(&p2_doc(Some(P2_TWO), false));
         p.settle();
         // and the relaunch's own outcome, the same step failing again
-        *p.helper.answers.lock().unwrap() = answers.into();
+        *p.helper.answers.lock().unwrap() = answers.clone().into();
         assert!(
             matches!(p.launcher.relaunch_for_config(), ConfigRelaunched::Kept(_)),
             "{case}"
@@ -2124,7 +2135,15 @@ fn p2_xo_a_a_failed_step_before_the_restart_keeps_the_token_and_storage_serves()
             "{case}: storage was restarted"
         );
         assert!(p.scc.holds_launch(), "{case}: the token was released");
-        assert!(!p.launcher.launch_is_owed(), "{case}");
+        assert!(
+            !p.launcher.launch_is_owed(),
+            "{case}: a launch (not the relaunch) is owed"
+        );
+        assert!(
+            p.launcher.config_is_owed(),
+            "{case}: the relaunch is not owed"
+        );
+        assert_eq!(p.launcher.relaunch.backoff().0, 2, "{case}");
         assert_eq!(read_copy(&p._rt.0, launch_copy::STORAGE), copy, "{case}");
         assert_eq!(
             scc_resolve(&p.scc).map(|a| a.status).ok(),
@@ -2137,19 +2156,67 @@ fn p2_xo_a_a_failed_step_before_the_restart_keeps_the_token_and_storage_serves()
             "{case}"
         );
         assert!(p.relaunched().is_empty(), "{case}");
-        // ALLOW: the step succeeds, the relaunch runs
+        // the ticker's looks while the step keeps failing: owed, retried, backed off, audited once at the bound
+        for i in 3..=6u32 {
+            *p.helper.answers.lock().unwrap() = answers.clone().into();
+            assert_eq!(p.launcher.relaunch_owed(), None, "{case}: look {i}");
+            assert!(p.launcher.config_is_owed(), "{case}: look {i}");
+            let (failures, wait, audited) = p.launcher.relaunch.backoff();
+            assert_eq!(failures, i, "{case}");
+            assert_eq!(
+                wait,
+                Duration::from_millis(1 << (i - 1)).min(Duration::from_millis(4)),
+                "{case}: look {i}"
+            );
+            assert_eq!(audited, i >= RELAUNCH_FAILURES_AUDITED, "{case}: look {i}");
+            assert_eq!(
+                p.failures().len(),
+                usize::from(i >= RELAUNCH_FAILURES_AUDITED),
+                "{case}: look {i}"
+            );
+            assert!(p.scc.holds_launch(), "{case}: look {i}");
+        }
+        assert!(
+            unit_ops(&p.requests()[before..]).is_empty(),
+            "{case}: storage was restarted while the step failed"
+        );
+        let failures = p.failures();
+        let (got, m) = &failures[0];
+        assert_eq!(got, code, "{case}");
+        assert_eq!(
+            (m.reason, m.from_generation, m.to_generation),
+            (REASON_LAUNCH_FAILING, 1, 1),
+            "{case}"
+        );
+        assert!(m.values_sha256.is_empty());
+        // ALLOW: the step succeeds; the ticker's next look relaunches storage on the new values and the debt clears
         if install_fails {
             std::fs::remove_file(&squatter).unwrap();
         }
-        assert!(
-            matches!(
-                p.launcher.relaunch_for_config(),
-                ConfigRelaunched::Relaunched { from: 1, to: 2, .. }
-            ),
+        assert_eq!(p.launcher.relaunch_owed(), None, "{case}");
+        assert_eq!(
+            unit_ops(&p.requests()[before..]),
+            [UnitOp::Restart],
             "{case}"
         );
         assert!(p.scc.holds_launch());
+        assert!(!p.launcher.config_is_owed(), "{case}: still owed");
+        assert!(!p.launcher.launch_is_owed(), "{case}");
+        assert_eq!(
+            p.launcher.relaunch.backoff(),
+            (0, Duration::ZERO, false),
+            "{case}"
+        );
+        assert_eq!(
+            p.current(),
+            (2, serde_json::json!({"marker": "/srv/p2/marker-two"})),
+            "{case}"
+        );
         assert_ne!(p.token_at(p.requests().len() - 1), t, "{case}");
+        // one failure record and the relaunch's own
+        assert_eq!(p.relaunched().len(), 2, "{case}");
+        assert_eq!(p.failures().len(), 1, "{case}");
+        assert_eq!(p.launcher.relaunch_owed(), None, "{case}");
         drop(p);
         let (_, conns) = s.join().unwrap();
         assert_eq!(conns.len(), 1, "{case}");
