@@ -627,14 +627,14 @@ fn s58_deny_an_lb_release_with_a_changed_foreign_or_escaping_role_file_writes_no
     check(&b, &d, "an escaping path");
     n += 1;
     // each row missing
-    for i in 0..LB_FILES.len() {
+    for (i, file) in LB_FILES.iter().enumerate() {
         let mut role = lb_role_files();
         role.remove(i);
         let d = stage_lb(&b, role);
         let r = run_rec(&b, &op(n), &install(&d), &mut s);
-        let cause = format!("the release lists role files but not {}", LB_FILES[i].0);
+        let cause = format!("the release lists role files but not {}", file.0);
         refused(&b, &op(n), r, "DEP_HELPER_REFUSED", &cause);
-        check(&b, &d, LB_FILES[i].0);
+        check(&b, &d, file.0);
         n += 1;
     }
     // staged beside the rows, unlisted
