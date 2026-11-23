@@ -472,6 +472,12 @@ pub(crate) struct DataPath {
 }
 
 impl DataPath {
+    /// (S4.18 T4-3f-2b commit C) Every namespace with an allocation on an open pool of this node: the namespaces a
+    /// restart's restore re-drive reads the RestoreHead of (as the reclaimer's scrub seeds, one read per pass each).
+    pub(crate) fn namespaces(&self) -> Vec<NamespaceScope> {
+        pool_namespaces(self.pools.iter().flat_map(|p| p.allocations.iter()))
+    }
+
     /// The kernel store scope of a read or reclaim on `pool`: its own namespace's allocation there, under the token's
     /// capability. Never WRITE ([`store_scope`]).
     fn store_scope_on(

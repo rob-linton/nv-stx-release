@@ -406,13 +406,18 @@ const IMPORT_ADMIT_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/
 /// `(package, file)` of storage's job request handler (S3.9 slice 5; nv-stx's kernel ruling (A) and nv-stx7's A1): it
 /// may name the decision acceptance only, never `mint_backup_read_context`.
 const JOB_REQUEST_HANDLER: (&str, &str) = ("nv-stx-storage", "src/scc_metadata/job_request.rs");
+/// `(package, file)` of storage's restore stage product (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2):
+/// the restart re-drive's one minter of the restore resume context.
+const STAGE_PRODUCT: (&str, &str) = ("nv-stx-storage", "src/recovery_methods/stage/product.rs");
 /// The kernel functions of the backup read feature, each with its product callers: the repository mint only in the
 /// `repository.get` handler, the import package mint only in the import handler, and the decision acceptance both run
 /// (and, as main has it, the job request handler). The import never names main's export-read mint
 /// (`mint_export_read_context`, [`EXPORT_READ_FNS`]): the SEAM-14 owner nv-stx7's ruling of 22 November 2026.
-const BACKUP_READ_FNS: [(&str, &[(&str, &str)]); 3] = [
+const BACKUP_READ_FNS: [(&str, &[(&str, &str)]); 4] = [
     ("mint_backup_read_context", &[REPOSITORY_GET_HANDLER]),
     ("mint_import_read_context", &[IMPORT_ADMIT_HANDLER]),
+    // (S4.18 T4-3f-2b commit C) the restart resume mint, only in the stage product
+    ("mint_restore_resume_context", &[STAGE_PRODUCT]),
     (
         "accept_owner_read_decision",
         &[

@@ -2124,6 +2124,23 @@ details_schema = "audit-event.v1.proto#BakRestoreStageFailed"
 owner_seam     = "SEAM-24"
 arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
 
+# S4.18 T4-3f-2b commit C (the SEAM-18 owner's ruling, nv-stx3, 23 November 2026; SEAM-14 owner nv-stx7's Q-S14-2): a
+# Staging or Staged restore that storage found after a restart with no driver, either resumed (cause 1 restart re-drive,
+# actor the record's `requested_by`, never storage; written in the same batch as the first resumed step) or failed
+# closed because it was still not resumed one RESTORE_LEASE_TTL after the restart pass first saw it (cause 2 restart past
+# TTL, a system actor, in the same batch as the Failed transition, with the registered code). One record per resume, not
+# per step; a second restart re-drive writes a second record. The envelope `reason` (22) never carries the cause.
+# Details the restore, the stage generation, the state found (4 Staging, 5 Staged), the cause and, for cause 2 only, the
+# code; identifiers and numbers only (SEAM-24 INV-BAK-10).
+[[kind]]
+code           = 0x00090012
+name           = "bak.restore.resumed"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakRestoreResumed"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (restores recorded in the namespace's security audit); SEAM-24 §3.14.2 (staging); SEAM-24 §3.19 (audit)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

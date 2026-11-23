@@ -609,6 +609,7 @@ async fn ct_bak_21_t43f2b_a_live_stage_lease_renews_a_staging_restore() {
             authority: AuthorityScope::Cluster(ClusterId::from_bytes([0xC1; 16]).unwrap()),
         },
         state_generation: 1,
+        resumed: None,
     };
     assert!(stages.kernel_started(*ctx.scope(), restore, generation, requester));
     stages.set_live(&restore, generation, true);

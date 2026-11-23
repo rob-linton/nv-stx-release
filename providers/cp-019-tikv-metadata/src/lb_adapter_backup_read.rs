@@ -725,6 +725,124 @@ where
     Ok(Some(r))
 }
 
+/// What one restart resume reads (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2 (2)): the restore's
+/// namespace, the restore and its record's stored `requested_by`. No session exists: the generation is read, not given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreResumeAsk {
+    /// The namespace whose open RestoreHead names the restore.
+    pub scope: NamespaceScope,
+    /// The RestoreRecord's `requested_by` (field 21).
+    pub principal: PrincipalId,
+    /// The RestoreRecord `0xB0` kind `0x06` row's ID.
+    pub restore: RestoreId,
+}
+
+/// The current authority a restart resume is guarded by, read in one snapshot ([`read_restore_resume`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestoreResumeView {
+    /// The principal's Principal `0x04` state generation now (the generation a live session would be verified at).
+    pub state_generation: u64,
+    /// Its namespace PrincipalMirror facts now: Active, homed in the scope's tenant.
+    pub facts: nv_stx_metadata::lb_adapter::PrincipalFacts,
+    /// The restore's record now.
+    pub record: RestoreRecord,
+}
+
+/// Reads the current authority of `ask.principal` over `ask.restore` for a restart resume, in **one** snapshot,
+/// read-only, exactly as a live request's checks would read it: the namespace stand-in (none:
+/// `AUZ_DEPENDENCY_UNAVAILABLE`); the principal's Principal `0x04` row, Active, giving its current state generation;
+/// the #2308 owner check at that generation ([`is_owner`]); its namespace PrincipalMirror (Active, homed in the scope's
+/// tenant); the RestoreRecord row under the scope's own key, naming the principal as `requested_by`. `Ok(None)` is the
+/// one answer for a suspended, deleted or absent principal, a lost ownership or membership, a record fault, or a missing
+/// or foreign restore: the caller fails the restore closed.
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a restore row that does not
+/// decode; the store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss): the caller retries, never fails.
+pub async fn read_restore_resume<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &RestoreResumeAsk,
+) -> Result<Option<RestoreResumeView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: restore resume: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    let principal = ask.principal;
+    let mut key = KeyBuf::administrative(
+        AdminScope::Tenant(*scope.tenant.as_bytes()),
+        FAMILY_PRINCIPAL,
+    )?;
+    key.id(principal.as_bytes())?;
+    let p = match read_record::<PrincipalRecord, _>(&mut snap, key.finish()?).await {
+        Ok(p) => p,
+        Err(e) if record_fault(&e) => None,
+        Err(e) => return Err(e),
+    };
+    // SEAM-14 INV-AUZ-30: (nv-stx7's Q-S14-2 (2)) the principal as it stands now: a suspended or deleted one is no
+    // longer Active, an absent one has no row; either fails the restore closed
+    let Some(state_generation) = p
+        .filter(|p| {
+            p.state == PRINCIPAL_ACTIVE
+                && p.principal_id.as_slice() == principal.as_bytes().as_slice()
+        })
+        .map(|p| p.state_generation)
+    else {
+        tracing::info!("md.broker: restore resume: the requester is not an active principal now");
+        return Ok(None);
+    };
+    // SEAM-14 INV-AUZ-62 OD-AUZ-30: the #2308 owner check at the generation read now, as a live session's
+    if !is_owner(&mut snap, scope, principal, state_generation).await? {
+        tracing::info!(
+            "md.broker: restore resume: the requester is not this tenant's active root now"
+        );
+        return Ok(None);
+    }
+    // SEAM-14 INV-AUZ-13: the requester acts here only as an Active member, homed in this tenant (its mirror now)
+    let member = match stored_facts(&mut snap, scope, &principal).await {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => stand_ins.principal_facts(scope, &principal),
+        Err(e) if record_fault(&e) => None,
+        Err(e) => return Err(e),
+    };
+    let Some(member) = member.filter(|f| {
+        f.facts.membership == MembershipFact::Active
+            && matches!(f.facts.home, PrincipalHome::Tenant(t) if t == scope.tenant)
+    }) else {
+        tracing::info!(
+            "md.broker: restore resume: the requester's namespace mirror is not active now"
+        );
+        return Ok(None);
+    };
+    // SEAM-03 INV-MD-05: another namespace's restore is not under this key; the same answer as none
+    let key = RestoreRecordKey {
+        restore: ask.restore,
+    }
+    .encode_in(scope)?;
+    let Some(record) = read_record::<RestoreRecord, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    if record.restore_id.as_slice() != ask.restore.as_bytes().as_slice() {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    }
+    // SEAM-14 INV-AUZ-62: the record's own requester only
+    if record.requested_by.as_slice() != principal.as_bytes().as_slice() {
+        return Ok(None);
+    }
+    Ok(Some(RestoreResumeView {
+        state_generation,
+        facts: member.facts,
+        record,
+    }))
+}
+
 /// What one import read names (S4.18 T5-2, `metadata.import.get`): the pinned namespace, the verified owner and the
 /// session's state generation, and the import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

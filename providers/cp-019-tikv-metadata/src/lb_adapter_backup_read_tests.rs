@@ -407,6 +407,72 @@ fn t41_read_restore_deny_non_owner_foreign_unknown() {
     );
 }
 
+fn resume_ask(who: u8, rd: u8) -> RestoreResumeAsk {
+    RestoreResumeAsk {
+        scope: ns_a(),
+        principal: principal(who),
+        restore: RestoreId::from_bytes([rd; 16]).unwrap(),
+    }
+}
+
+fn get_resume(
+    m: &MemPolicyStore,
+    a: &RestoreResumeAsk,
+) -> Result<Option<RestoreResumeView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_restore_resume(m, &&fx, a))
+}
+
+/// S4.18 T4-3f-2b commit C (SEAM-14 owner nv-stx7's Q-S14-2 (2)): the restart resume's guard read, at CURRENT
+/// generations. ALLOW: the record's requester, the tenant's active root, reads its restore with the state generation
+/// it has NOW (a moved generation, which a session's check would refuse as stale, is the one read). DENY, each the one
+/// `None` that fails the restore closed: a suspended requester, a deleted (absent) one, another principal than the
+/// record's requester, another namespace's restore. FAIL CLOSED (retried, never failed): no stand-in
+/// (`AUZ_DEPENDENCY_UNAVAILABLE`), quorum loss (`MD_QUORUM_UNAVAILABLE`).
+#[test]
+fn ct_bak_21_t43f2b_c_resume_guard_reads_the_requester_at_current_generations() {
+    use crate::test_doubles::backup_read::{principal_key, principal_row};
+    use nv_stx_metadata::records::cluster_session::PRINCIPAL_ACTIVE;
+    let mut m = world();
+    put_restore(&mut m, &ns_a(), 0xD1);
+    put_restore(&mut m, &crate::test_doubles::backup_read::ns_b(), 0xD2);
+    // ALLOW: as stored, then at a generation moved since any session
+    let v = get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap().unwrap();
+    assert_eq!(v.state_generation, PSG);
+    assert_eq!(v.record.restore_id, vec![0xD1; 16]);
+    assert_eq!(v.facts.membership, MembershipFact::Active);
+    principal_row(&mut m, OWNER, PRINCIPAL_ACTIVE, PSG + 3);
+    let v = get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap().unwrap();
+    assert_eq!(v.state_generation, PSG + 3, "the generation read now");
+    // DENY: not the record's requester; another namespace's restore
+    assert!(get_resume(&m, &resume_ask(OTHER, 0xD1)).unwrap().is_none());
+    assert!(get_resume(&m, &resume_ask(OWNER, 0xD2)).unwrap().is_none());
+    // DENY: suspended, then deleted
+    principal_row(&mut m, OWNER, PRINCIPAL_ACTIVE + 1, PSG + 4);
+    assert!(get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap().is_none());
+    principal_row(&mut m, OWNER, PRINCIPAL_ACTIVE, PSG + 5);
+    assert!(get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap().is_some());
+    m.remove(&principal_key(OWNER));
+    assert!(get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap().is_none());
+    // FAIL CLOSED: a foreign tenant's namespace has no stand-in here; quorum loss
+    let foreign = RestoreResumeAsk {
+        scope: NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([0x77; 16]).unwrap(),
+            ..ns_a()
+        },
+        ..resume_ask(OWNER, 0xD1)
+    };
+    assert_eq!(
+        get_resume(&m, &foreign).unwrap_err().code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    m.set_down(true);
+    assert_eq!(
+        get_resume(&m, &resume_ask(OWNER, 0xD1)).unwrap_err().code(),
+        md::MD_QUORUM_UNAVAILABLE
+    );
+}
+
 fn source_ask(who: u8) -> ImportSourceAsk {
     ImportSourceAsk {
         scope: ns_a(),

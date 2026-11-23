@@ -51,6 +51,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,11 @@ pub(crate) const HANDLE_TTL_MS: u64 = 300_000;
 /// (d2) How long a started restore's `StageRestore` dispatch may run, and so how long its lease stays live: the handle's
 /// lifetime (ruling Q-4); never renewed (a resume is a new start).
 pub(crate) const STAGE_LEASE_TTL: Duration = Duration::from_millis(HANDLE_TTL_MS);
+
+/// (S4.18 T4-3f-2b commit C; the SEAM-24 owner's ruling (A)) A restore's own TTL after a restart: the record lease's
+/// (SEAM-05 OD-IO-15), counted on this process's monotonic clock from the restart pass's first sighting of it (the
+/// reclaimer's C5 anchor). One still not resumed after it is failed closed.
+pub(crate) use nv_stx_object_io::pipeline::reclaim::RESTORE_LEASE_TTL;
 
 /// The kernel's clock for restore handles (the product's is `product_start::RestoreHandleClock`).
 pub(crate) trait StageClock: Send + Sync {
@@ -212,7 +218,7 @@ struct Held {
 /// Whom a restore stages for (nv-stx7's Q-6): the restore start's verified caller, as the start's dispatch carried it
 /// (SEAM-17 fields 4 and 14). The restore read path authorizes as this principal, and only while it is the record's
 /// `requested_by`; never as storage's service identity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     any(not(test), not(feature = "backup-loopback")),
     allow(
@@ -224,6 +230,63 @@ pub(crate) struct StageRequester {
     pub(crate) principal: nv_stx_types::principal::PrincipalContext,
     /// The Principal `0x04` state generation its session was verified at (never 0).
     pub(crate) state_generation: u64,
+    /// (S4.18 T4-3f-2b commit C) A restart resume: the principal is then taken only from the kernel's resume context
+    /// (`None`: the restore start's own verified caller).
+    pub(crate) resumed: Option<Arc<Resumed>>,
+}
+
+impl StageRequester {
+    /// The restore start's verified caller at the state generation its session was verified at.
+    pub(crate) const fn verified(
+        principal: nv_stx_types::principal::PrincipalContext,
+        state_generation: u64,
+    ) -> Self {
+        Self {
+            principal,
+            state_generation,
+            resumed: None,
+        }
+    }
+}
+
+/// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2, SEAM-18 owner nv-stx3's ruling) A restore resumed after
+/// a restart: the kernel's resume context (bound to the restore, its namespace and its stored `requested_by`), the
+/// state it was found in, and whether its one `bak.restore.resumed` row (cause 1) is still owed.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "backup-loopback"), allow(dead_code))]
+pub(crate) struct Resumed {
+    /// The kernel's resume context (`None` only for the scripted port of the tests, whose reads do not authorize).
+    #[cfg(feature = "backup-loopback")]
+    pub(crate) context: Option<nv_stx_kernel::authority::RestoreResumeContext>,
+    /// The state found: 4 Staging, 5 Staged.
+    pub(crate) state: u32,
+    /// The cause-1 row is owed until the first resumed step that writes commits it; shared by every re-mint of the
+    /// same restart resume (one row per resume, never per step).
+    pub(crate) pending: Arc<AtomicBool>,
+}
+
+impl Resumed {
+    /// A scripted resume (tests): no kernel context.
+    #[cfg(test)]
+    pub(crate) fn scripted(state: u32, pending: Arc<AtomicBool>) -> Self {
+        Self {
+            #[cfg(feature = "backup-loopback")]
+            context: None,
+            state,
+            pending,
+        }
+    }
+}
+
+/// (S4.18 T4-3f-2b commit C) Why a restore found after a restart is failed closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestartFail {
+    /// Still not resumed one [`RESTORE_LEASE_TTL`] after the restart pass first saw it (`bak.restore.resumed` cause 2),
+    /// in the state found (4 Staging, 5 Staged).
+    PastTtl(u32),
+    /// The resume's guard refused it for good (a suspended, deleted or absent requester, a revoked grant, a policy
+    /// refusal), with that code (`bak.restore.stage_failed` step 1).
+    Refused(ErrorCode),
 }
 
 /// One restore the kernel started (module docs "Leases").
@@ -519,6 +582,53 @@ pub(crate) trait StagePort: Send + Sync {
         code: ErrorCode,
         step: FailStep,
     ) -> Result<(), ErrorCode>;
+    /// (S4.18 T4-3f-2b commit C) Every namespace with an allocation on this node: whose RestoreHead a restart's
+    /// re-drive reads, once per pass each (none by default).
+    fn restart_namespaces(&self) -> Vec<NamespaceScope> {
+        Vec::new()
+    }
+    /// (S4.18 T4-3f-2b commit C) The namespace's open restore when it is `Staging` or `Staged` (CP-019's `open_staging`
+    /// under storage's own `RestoreAdmin` scope; none by default).
+    ///
+    /// # Errors
+    /// The registered code of a read that did not complete (the caller skips the namespace for the pass).
+    fn open_staging(&self, scope: NamespaceScope) -> Result<Option<RestoreRecord>, ErrorCode> {
+        let _ = scope;
+        Ok(None)
+    }
+    /// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2 (1), (2)) The resumed requester of `record`'s restore:
+    /// the guard read of the current authority (the stored `requested_by` via the namespace PrincipalMirror and the
+    /// Principal row at their current generations), the kernel's resume mint, then the RestoreStage grant and policy
+    /// decided exactly as a live request's (no repository read). `pending` is the resume's one owed audit row.
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` or `AUZ_DENIED` when the guard refuses for good (the restore is failed closed); any
+    /// other code is transient (backed off). `ERR_FEATURE_PLANNED` by default.
+    fn resume(
+        &self,
+        scope: NamespaceScope,
+        restore: RestoreId,
+        record: &RestoreRecord,
+        pending: Arc<AtomicBool>,
+    ) -> Result<StageRequester, ErrorCode> {
+        let _ = (scope, restore, record, pending);
+        Err(err::ERR_FEATURE_PLANNED)
+    }
+    /// (S4.18 T4-3f-2b commit C) Fails `fence`'s restore of `scope` found after a restart (CP-019's `fail_staging`:
+    /// Failed, discard owed, reservation released) under storage's own maintenance authority, never the resume
+    /// context, with `why`'s audit row.
+    ///
+    /// # Errors
+    /// CP-019's code (nothing written). `ERR_FEATURE_PLANNED` by default.
+    fn fail_at_restart(
+        &self,
+        scope: NamespaceScope,
+        fence: &StageFence,
+        why: RestartFail,
+    ) -> Result<(), ErrorCode> {
+        let _ = (scope, fence, why);
+        Err(err::ERR_FEATURE_PLANNED)
+    }
 }
 
 /// The stage methods (module docs).
@@ -530,6 +640,9 @@ pub(crate) struct StageMethods<P> {
     /// (T4-3f-2b) The automatic re-drive's backoff: per restore, the transient refusals in a row and when it may be
     /// driven again ([`StageMethods::redrive_pass`]).
     pub(crate) redrive: Mutex<HashMap<[u8; 16], (u32, Instant)>>,
+    /// (S4.18 T4-3f-2b commit C) Each restore a restart pass found with no lease here, and when it first saw it (the
+    /// TTL anchor, the SEAM-24 owner's ruling (A)).
+    pub(crate) restart: Mutex<HashMap<[u8; 16], Instant>>,
 }
 
 impl<P> core::fmt::Debug for StageMethods<P> {
@@ -1700,7 +1813,7 @@ impl<P: StagePort> StageMethods<P> {
                     // fail closed for this namespace only: none of its restores is driven this pass
                     unreadable.push(lease.scope);
                     run.read_errors += 1;
-                    self.back_off(&lease, now);
+                    self.back_off(&lease.restore, now);
                     tracing::warn!(
                         tenant = %lease.scope.tenant,
                         namespace = %lease.scope.namespace,
@@ -1722,37 +1835,19 @@ impl<P: StagePort> StageMethods<P> {
                 self.settle(&lease);
                 continue;
             };
-            if fenced(&record, &fence, RestoreRecordState::Staging) {
-                self.renew(&record);
-                if self.redispatch(&lease, &record, starter) {
-                    run.redispatched += 1;
-                    self.redrive_ok(&lease);
-                } else {
-                    run.retried += 1;
-                    self.back_off(&lease, now);
-                }
-            } else if fenced(&record, &fence, RestoreRecordState::Staged) {
-                self.renew(&record);
-                match self.verified(&lease, &fence, &record) {
-                    Ok(_) => {
-                        run.verified += 1;
-                        self.settle(&lease);
-                    }
-                    // a refusal for good forgot the lease (the restore failed or moved on)
-                    Err(_) if self.stages.get(&lease.restore).is_none() => {
-                        run.failed += 1;
-                        self.redrive_ok(&lease);
-                    }
-                    Err(_) => {
-                        run.retried += 1;
-                        self.back_off(&lease, now);
-                    }
+            // (commit C) a restart resume's next dispatch takes a fresh resume context, after the same guard read
+            let lease = if fenced(&record, &fence, RestoreRecordState::Staging) {
+                match self.refreshed(&lease, &record, &fence, now, &mut run) {
+                    Some(l) => l,
+                    None => continue,
                 }
             } else {
-                // SEAM-24 INV-BAK-12: a restore that is over, or no longer at this lease's generation, is never driven
-                self.settle(&lease);
-            }
+                lease
+            };
+            self.drive(&lease, &record, &fence, starter, now, &mut run);
         }
+        // (S4.18 T4-3f-2b commit C) the restores a restart left with no lease here
+        self.restart_pass(starter, now, &mut run);
         if run != RedriveRun::default() {
             tracing::info!(
                 redispatched = run.redispatched,
@@ -1791,7 +1886,7 @@ impl<P: StagePort> StageMethods<P> {
             lease.scope,
             lease.restore,
             lease.generation,
-            lease.requester,
+            lease.requester.clone(),
             &request,
         );
         self.stages.live(&lease.restore, lease.generation)
@@ -1805,9 +1900,9 @@ impl<P: StagePort> StageMethods<P> {
     }
 
     /// Backs `lease`'s restore off after a transient refusal: twice the last wait, from the interval up to the cap.
-    fn back_off(&self, lease: &StageLease, now: Instant) {
+    fn back_off(&self, restore: &RestoreId, now: Instant) {
         if let Ok(mut m) = self.redrive.lock() {
-            let e = m.entry(*lease.restore.as_bytes()).or_insert((0, now));
+            let e = m.entry(*restore.as_bytes()).or_insert((0, now));
             e.0 = e.0.saturating_add(1);
             let wait = REDRIVE_INTERVAL
                 .saturating_mul(1u32 << e.0.min(6))
@@ -1817,16 +1912,263 @@ impl<P: StagePort> StageMethods<P> {
     }
 
     /// Clears `lease`'s restore's backoff.
-    fn redrive_ok(&self, lease: &StageLease) {
+    fn redrive_ok(&self, restore: &RestoreId) {
         if let Ok(mut m) = self.redrive.lock() {
-            m.remove(lease.restore.as_bytes());
+            m.remove(restore.as_bytes());
         }
     }
 
     /// Nothing more to drive: the lease forgotten and the backoff cleared.
     fn settle(&self, lease: &StageLease) {
         self.stages.forget(lease);
-        self.redrive_ok(lease);
+        self.redrive_ok(&lease.restore);
+    }
+
+    /// (S4.18 T4-3f-2b commit C) When the restart pass first saw `restore` (now, the first time).
+    fn first_seen(&self, restore: &RestoreId, now: Instant) -> Instant {
+        self.restart
+            .lock()
+            .map_or(now, |mut m| *m.entry(*restore.as_bytes()).or_insert(now))
+    }
+
+    /// (S4.18 T4-3f-2b commit C) Drops `restore`'s restart sighting (resumed, or failed closed).
+    fn unseen(&self, restore: &RestoreId) {
+        if let Ok(mut m) = self.restart.lock() {
+            m.remove(restore.as_bytes());
+        }
+    }
+
+    /// (S4.18 T4-3f-2b commit C) A resumed lease's requester minted again for its next dispatch (a resume context lives
+    /// one dispatch, [`nv_stx_kernel`]'s `RESTORE_RESUME_MAX_DEADLINE`), after the same guard read; the owed audit row
+    /// carried over, never owed twice. A lease that is no restart resume is returned as is. `None` when it was refused
+    /// (for good: failed closed; else backed off).
+    fn refreshed(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        fence: &StageFence,
+        now: Instant,
+        run: &mut RedriveRun,
+    ) -> Option<StageLease> {
+        let Some(resumed) = lease.requester.resumed.as_ref() else {
+            return Some(lease.clone());
+        };
+        match self.port.resume(
+            lease.scope,
+            lease.restore,
+            record,
+            Arc::clone(&resumed.pending),
+        ) {
+            Ok(requester) => self
+                .stages
+                .kernel_started(lease.scope, lease.restore, lease.generation, requester)
+                .then(|| self.stages.get(&lease.restore))
+                .flatten(),
+            Err(c) => {
+                self.refused(lease.scope, fence, c, now, run);
+                None
+            }
+        }
+    }
+
+    /// (S4.18 T4-3f-2b commit C) A resume's refusal `c`: for good (the guard's concealed answer or a policy deny), the
+    /// restore is failed closed under storage's own authority; any other code backs it off.
+    fn refused(
+        &self,
+        scope: NamespaceScope,
+        fence: &StageFence,
+        c: ErrorCode,
+        now: Instant,
+        run: &mut RedriveRun,
+    ) {
+        // SEAM-14 INV-AUZ-30: (nv-stx7's Q-S14-2 (2)) a suspended, deleted or absent requester, a revoked grant or a
+        // policy refusal fails the restore closed: Failed, discard owed, reservation released
+        if c == err::ERR_CONCEALED_NOT_FOUND || c == nv_stx_errors::auz::AUZ_DENIED {
+            match self
+                .port
+                .fail_at_restart(scope, fence, RestartFail::Refused(c))
+            {
+                Ok(()) => {
+                    run.failed += 1;
+                    self.unseen(&fence.restore);
+                    self.redrive_ok(&fence.restore);
+                    if let Some(l) = self.stages.get(&fence.restore) {
+                        self.stages.forget(&l);
+                    }
+                }
+                Err(e) => {
+                    run.retried += 1;
+                    self.back_off(&fence.restore, now);
+                    tracing::warn!(restore = %fence.restore.to_text(), code = %e, "recovery: a refused resume's failure was not recorded");
+                }
+            }
+            tracing::warn!(
+                restore = %fence.restore.to_text(),
+                code = %c,
+                "recovery: a restore's requester no longer authorizes its resume; the restore is failed closed"
+            );
+        } else {
+            run.retried += 1;
+            self.back_off(&fence.restore, now);
+            tracing::warn!(restore = %fence.restore.to_text(), code = %c, "recovery: a restore's resume was not possible now; backed off");
+        }
+    }
+
+    /// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2, the SEAM-24 owner's ruling (A)) The restart pass: each
+    /// namespace with an allocation here, its open restore read once (storage's own `RestoreAdmin` scope; a read error
+    /// skips that namespace only, counted), and a `Staging` or `Staged` restore this process holds no lease of (after a
+    /// restart: every one; a running restore always has one):
+    /// - one [`RESTORE_LEASE_TTL`] or more after this pass first saw it: failed closed under storage's own maintenance
+    ///   authority (`bak.restore.resumed` cause 2), with no resume context minted and no RestoreStage read;
+    /// - else, when its backoff has passed: resumed ([`StagePort::resume`]: the guard read at current generations, the
+    ///   kernel's resume mint, the live request's grant and policy), its lease recorded with the resumed requester, then
+    ///   driven as the idle re-drive drives it (Staging: dispatched again at its cursor; Staged: verified). Its one
+    ///   `bak.restore.resumed` row (cause 1) commits with its first resumed step that writes. A refusal for good fails
+    ///   it closed; a transient one backs it off (the TTL still runs).
+    fn restart_pass(
+        &self,
+        starter: Option<&dyn crate::recovery_host::runs::CheckpointStarter>,
+        now: Instant,
+        run: &mut RedriveRun,
+    ) {
+        let mut found: Vec<[u8; 16]> = Vec::new();
+        for scope in self.port.restart_namespaces() {
+            let record = match self.port.open_staging(scope) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(c) => {
+                    // fail closed for this namespace only
+                    run.read_errors += 1;
+                    tracing::warn!(
+                        tenant = %scope.tenant,
+                        namespace = %scope.namespace,
+                        code = %c,
+                        "recovery: a namespace's open restore could not be read after a restart; skipped this pass"
+                    );
+                    continue;
+                }
+            };
+            let Ok(restore) = restore_of(&record.restore_id) else {
+                continue;
+            };
+            found.push(*restore.as_bytes());
+            // a restore this process drives is the idle re-drive's
+            if self.stages.get(&restore).is_some() {
+                self.unseen(&restore);
+                continue;
+            }
+            let (Some(generation), Ok(plan_digest)) = (
+                NonZeroU64::new(record.stage_generation),
+                <[u8; 32]>::try_from(record.plan_digest.as_slice()),
+            ) else {
+                continue;
+            };
+            let fence = StageFence {
+                restore,
+                plan_digest,
+                generation,
+            };
+            let first = self.first_seen(&restore, now);
+            if now.saturating_duration_since(first) >= RESTORE_LEASE_TTL {
+                // SEAM-24 INV-BAK-12: (the SEAM-24 owner's ruling (A)) past its own TTL: failed closed, never hanging,
+                // under storage's own maintenance authority; no resume context and no RestoreStage read
+                match self.port.fail_at_restart(
+                    scope,
+                    &fence,
+                    RestartFail::PastTtl(u32::try_from(record.state).unwrap_or(0)),
+                ) {
+                    Ok(()) => {
+                        run.failed += 1;
+                        self.unseen(&restore);
+                        self.redrive_ok(&restore);
+                        tracing::warn!(
+                            restore = %restore.to_text(),
+                            stage_generation = generation.get(),
+                            "recovery: a restore found after a restart was not resumed within its TTL; failed closed"
+                        );
+                    }
+                    Err(c) => {
+                        run.retried += 1;
+                        tracing::warn!(restore = %restore.to_text(), code = %c, "recovery: a past-TTL restore's failure was not recorded");
+                    }
+                }
+                continue;
+            }
+            if !self.due(&restore, now) {
+                continue;
+            }
+            let state = record.state;
+            match self
+                .port
+                .resume(scope, restore, &record, Arc::new(AtomicBool::new(true)))
+            {
+                Ok(requester) => {
+                    let lease = self
+                        .stages
+                        .kernel_started(scope, restore, generation, requester)
+                        .then(|| self.stages.get(&restore))
+                        .flatten();
+                    let Some(lease) = lease else {
+                        continue;
+                    };
+                    self.unseen(&restore);
+                    tracing::info!(
+                        restore = %restore.to_text(),
+                        stage_generation = generation.get(),
+                        state,
+                        "recovery: a restore found after a restart is resumed as its requester"
+                    );
+                    self.drive(&lease, &record, &fence, starter, now, run);
+                }
+                Err(c) => self.refused(scope, &fence, c, now, run),
+            }
+        }
+        // a restore no longer found open (finished, failed or aborted elsewhere) keeps no sighting
+        if let Ok(mut m) = self.restart.lock() {
+            m.retain(|k, _| found.contains(k));
+        }
+    }
+
+    /// One drive of `lease`'s restore found `Staging` or `Staged` at `fence` (the idle re-drive's and the restart's).
+    fn drive(
+        &self,
+        lease: &StageLease,
+        record: &RestoreRecord,
+        fence: &StageFence,
+        starter: Option<&dyn crate::recovery_host::runs::CheckpointStarter>,
+        now: Instant,
+        run: &mut RedriveRun,
+    ) {
+        if fenced(record, fence, RestoreRecordState::Staging) {
+            self.renew(record);
+            if self.redispatch(lease, record, starter) {
+                run.redispatched += 1;
+                self.redrive_ok(&lease.restore);
+            } else {
+                run.retried += 1;
+                self.back_off(&lease.restore, now);
+            }
+        } else if fenced(record, fence, RestoreRecordState::Staged) {
+            self.renew(record);
+            match self.verified(lease, fence, record) {
+                Ok(_) => {
+                    run.verified += 1;
+                    self.settle(lease);
+                }
+                // a refusal for good forgot the lease (the restore failed or moved on)
+                Err(_) if self.stages.get(&lease.restore).is_none() => {
+                    run.failed += 1;
+                    self.redrive_ok(&lease.restore);
+                }
+                Err(_) => {
+                    run.retried += 1;
+                    self.back_off(&lease.restore, now);
+                }
+            }
+        } else {
+            // SEAM-24 INV-BAK-12: a restore that is over, or no longer at this lease's generation, is never driven
+            self.settle(lease);
+        }
     }
 }
 

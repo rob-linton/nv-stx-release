@@ -292,6 +292,40 @@ async fn finish<T: GuardedTxn>(
     staged: Result<StageWritten, MdError>,
     what: &'static str,
 ) -> Result<StageWritten, MdError> {
+    finish_with(txn, staged, what, None).await
+}
+
+/// (S4.18 T4-3f-2b commit C) A step's own row `draft` and, when given, a resumed restore's `bak.restore.resumed` row
+/// after it, in ONE emit: two emits in one transaction would both read the partition head as stored and claim one
+/// order (`GuardedTxn::emit_all`). The step's row's position.
+pub(crate) async fn emit_with<T: GuardedTxn>(
+    txn: &mut T,
+    draft: OutboxEventDraft,
+    resumed: Option<&OutboxEventDraft>,
+) -> Result<OutboxPosition, MdError> {
+    let mut evs = vec![draft];
+    evs.extend(resumed.cloned());
+    txn.emit_all(evs)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| malformed("outbox emit gave no position"))
+}
+
+/// (S4.18 T4-3f-2b commit C) [`finish`] with the caller's `resumed` row (`bak.restore.resumed`, nv-stx3's SEAM-18
+/// ruling) for a step that emits no row of its own (a staged batch): emitted in the step's own transaction, only when
+/// the step writes (never on a replay or a refusal), so it commits with the first resumed step or not at all.
+async fn finish_with<T: GuardedTxn>(
+    mut txn: T,
+    staged: Result<StageWritten, MdError>,
+    what: &'static str,
+    resumed: Option<OutboxEventDraft>,
+) -> Result<StageWritten, MdError> {
+    let staged = match (staged, resumed) {
+        // SEAM-18 INV-TEL-02: the resume's row commits with the step that writes, or not at all
+        (Ok(w), Some(draft)) if !w.replayed => emit_one(&mut txn, draft).await.map(|_| w),
+        (s, _) => s,
+    };
     match staged {
         // the commit is self-marked (the scope's CommitId): no marker row
         Ok(w) if !w.replayed => txn.commit(None).await.map(|_| w).inspect_err(|e| {
@@ -326,7 +360,11 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: StagingTxn,
 {
-    stage_batch_inner(store, scope, fence, index, frames, None).await
+    // (commit C) boxed: the batch's future is over clippy's large-future bound (16 KiB) with the resumed row
+    Box::pin(stage_batch_inner(
+        store, scope, fence, index, frames, None, None,
+    ))
+    .await
 }
 
 /// (S4.18 T4-3f-2a, plan item 5) One restored record's placements: the copies the restore wrote under its source
@@ -359,7 +397,46 @@ where
     A: MetadataAuthority,
     for<'t> A::Txn<'t>: StagingTxn,
 {
-    stage_batch_inner(store, scope, fence, index, frames, Some(fills)).await
+    Box::pin(stage_batch_inner(
+        store,
+        scope,
+        fence,
+        index,
+        frames,
+        Some(fills),
+        None,
+    ))
+    .await
+}
+
+/// (S4.18 T4-3f-2b commit C) [`stage_batch_with_records`] carrying a resumed restore's `bak.restore.resumed` row,
+/// emitted in the batch's own transaction when the batch writes (a replayed batch writes nothing, the row included).
+///
+/// # Errors
+/// As [`stage_batch_with_records`].
+pub async fn stage_batch_resumed<A>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    index: u32,
+    frames: &[u8],
+    fills: &[RecordFill],
+    resumed: Option<OutboxEventDraft>,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+{
+    Box::pin(stage_batch_inner(
+        store,
+        scope,
+        fence,
+        index,
+        frames,
+        Some(fills),
+        resumed,
+    ))
+    .await
 }
 
 /// The staged value of each `0x22` row of `rows` (by row index): its snapshot body filled from `fills`. With no
@@ -421,6 +498,7 @@ async fn stage_batch_inner<A>(
     index: u32,
     frames: &[u8],
     fills: Option<&[RecordFill]>,
+    resumed: Option<OutboxEventDraft>,
 ) -> Result<StageWritten, MdError>
 where
     A: MetadataAuthority,
@@ -449,7 +527,7 @@ where
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let out = stage_rows(&mut txn, fence, index, digest, count, staged).await;
-    finish(txn, out, "stage_batch").await
+    finish_with(txn, out, "stage_batch", resumed).await
 }
 
 async fn stage_rows<T: StagingTxn>(
@@ -509,12 +587,32 @@ where
     A: MetadataAuthority,
     F: StagedAudit,
 {
+    complete_stage_resumed(store, scope, fence, report, audit, None).await
+}
+
+/// (S4.18 T4-3f-2b commit C) [`complete_stage`] carrying a resumed restore's `bak.restore.resumed` row, emitted in the
+/// completion's own transaction when it writes.
+///
+/// # Errors
+/// As [`complete_stage`].
+pub async fn complete_stage_resumed<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    report: &CompleteReport,
+    audit: F,
+    resumed: Option<OutboxEventDraft>,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: StagedAudit,
+{
     stage_scope(scope, Some(fence))?;
     within(scope.deadline())?;
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = stage_complete(&mut txn, fence, report, audit).await;
+    let out = stage_complete(&mut txn, fence, report, audit, resumed.as_ref()).await;
     finish(txn, out, "complete_stage").await
 }
 
@@ -523,6 +621,7 @@ async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
     fence: &StageFence,
     report: &CompleteReport,
     audit: F,
+    resumed: Option<&OutboxEventDraft>,
 ) -> Result<StageWritten, MdError> {
     let key = RestoreRecordKey {
         restore: fence.restore,
@@ -562,7 +661,8 @@ async fn stage_complete<T: GuardedTxn, F: StagedAudit>(
         rows: report.rows,
         chain: report.chain,
     })?;
-    let at = emit_one(txn, draft).await?;
+    // SEAM-18 INV-TEL-02: (commit C) a resumed restore's row in the same emit
+    let at = emit_with(txn, draft, resumed).await?;
     written(fence.restore, &record, Some(at), false)
 }
 
@@ -582,6 +682,26 @@ where
     A: MetadataAuthority,
     F: StagingFailedAudit,
 {
+    fail_staging_resumed(store, scope, fence, code, audit, None).await
+}
+
+/// (S4.18 T4-3f-2b commit C) [`fail_staging`] carrying a resumed restore's `bak.restore.resumed` row, emitted in the
+/// Failed transition's own transaction.
+///
+/// # Errors
+/// As [`fail_staging`].
+pub async fn fail_staging_resumed<A, F>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    code: &str,
+    audit: F,
+    resumed: Option<OutboxEventDraft>,
+) -> Result<StageWritten, MdError>
+where
+    A: MetadataAuthority,
+    F: StagingFailedAudit,
+{
     let (_, n, _) = stage_scope(scope, Some(fence))?;
     let b = code.as_bytes();
     if !(b.first().is_some_and(u8::is_ascii_uppercase)
@@ -595,7 +715,7 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    let out = stage_fail(&mut txn, n, fence, code, audit).await;
+    let out = stage_fail(&mut txn, n, fence, code, audit, resumed.as_ref()).await;
     finish(txn, out, "fail_staging").await
 }
 
@@ -605,6 +725,7 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
     fence: &StageFence,
     code: &str,
     audit: F,
+    resumed: Option<&OutboxEventDraft>,
 ) -> Result<StageWritten, MdError> {
     // SEAM-24 INV-BAK-12: (T4-3f-2b item 2) Staging, or Staged at the same fence (the verify re-read's refusal); never
     // a Verified restore, nor a stale or foreign fence
@@ -657,7 +778,8 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
         discard_pending: record.discard_pending,
         batches_staged: u64::from(record.staged_batches),
     })?;
-    let at = emit_one(txn, draft).await?;
+    // SEAM-18 INV-TEL-02: (commit C) a resumed restore's row in the same emit
+    let at = emit_with(txn, draft, resumed).await?;
     written(fence.restore, &record, Some(at), false)
 }
 
@@ -749,6 +871,58 @@ pub async fn pending_discard<A: MetadataAuthority>(
     let answer = pending_of(&mut txn, n).await;
     let _ = txn.rollback().await;
     answer
+}
+
+/// (S4.18 T4-3f-2b commit C) The namespace's open restore when it is `Staging` or `Staged`: what a restart's re-drive
+/// finds, read once per namespace per pass under the namespace's `RestoreAdmin` scope (storage's own grant, no actor),
+/// in one read-only transaction. `None` for no open restore or one in any other state.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED` for a head naming a restore that is not there; `MD_DEADLINE`; the
+/// store's class: the caller skips that namespace for the pass (fail closed), never the others.
+pub async fn open_staging<A: MetadataAuthority>(
+    store: &A,
+    scope: &MetadataScope,
+) -> Result<Option<RestoreRecord>, MdError> {
+    if scope.purpose() != ScopePurpose::RestoreAdmin || scope.self_marked_commit().is_none() {
+        return Err(violation());
+    }
+    let n = scope.namespace_id().ok_or_else(violation)?;
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let answer = open_staging_of(&mut txn, n).await;
+    let _ = txn.rollback().await;
+    answer
+}
+
+async fn open_staging_of<T: GuardedTxn>(
+    txn: &mut T,
+    n: NamespaceId,
+) -> Result<Option<RestoreRecord>, MdError> {
+    let Some(head) = txn
+        .get::<RestoreHead>(&RestoreHeadKey { namespace: n })
+        .await?
+        .and_then(|h| h.record.open)
+    else {
+        return Ok(None);
+    };
+    let open = <[u8; 16]>::try_from(head.as_slice())
+        .ok()
+        .and_then(|b| RestoreId::from_bytes(b).ok())
+        .ok_or_else(|| malformed("restore head open is not a RestoreId"))?;
+    let held = txn
+        .get::<RestoreRecord>(&RestoreRecordKey { restore: open })
+        .await?
+        .ok_or_else(|| malformed("the restore head names a restore that is not there"))?
+        .record;
+    // SEAM-24 INV-BAK-12: only a restore still staging or staged is a re-drive's; a discard owed is the create's
+    Ok(matches!(
+        held.state(),
+        RestoreRecordState::Staging | RestoreRecordState::Staged
+    )
+    .then_some(held))
 }
 
 async fn pending_of<T: GuardedTxn>(
@@ -868,8 +1042,9 @@ impl crate::authority::TikvAuthority {
         index: u32,
         frames: &[u8],
         fills: &[RecordFill],
+        resumed: Option<OutboxEventDraft>,
     ) -> Result<StageWritten, MdError> {
-        stage_batch_with_records(self, scope, fence, index, frames, fills).await
+        stage_batch_resumed(self, scope, fence, index, frames, fills, resumed).await
     }
 
     /// (S4.18 T4-3f-2a) The live `0x22` rows at `keys` ([`live_records`]).
@@ -894,8 +1069,13 @@ impl crate::authority::TikvAuthority {
         fence: &StageFence,
         report: &CompleteReport,
         audit: F,
+        resumed: Option<OutboxEventDraft>,
     ) -> Result<StageWritten, MdError> {
-        complete_stage(self, scope, fence, report, audit).await
+        // (commit C) boxed: over clippy's large-future bound with the resumed row
+        Box::pin(complete_stage_resumed(
+            self, scope, fence, report, audit, resumed,
+        ))
+        .await
     }
 
     /// (S4.18 T4-3d) Fails the staging ([`fail_staging`]).
@@ -908,8 +1088,12 @@ impl crate::authority::TikvAuthority {
         fence: &StageFence,
         code: &str,
         audit: F,
+        resumed: Option<OutboxEventDraft>,
     ) -> Result<StageWritten, MdError> {
-        fail_staging(self, scope, fence, code, audit).await
+        Box::pin(fail_staging_resumed(
+            self, scope, fence, code, audit, resumed,
+        ))
+        .await
     }
 
     /// One bounded discard step of the scope's restore ([`discard_step`]).
@@ -932,5 +1116,16 @@ impl crate::authority::TikvAuthority {
         scope: &MetadataScope,
     ) -> Result<Option<RestoreId>, MdError> {
         pending_discard(self, scope).await
+    }
+
+    /// (S4.18 T4-3f-2b commit C) The namespace's open restore when it is `Staging` or `Staged` ([`open_staging`]).
+    ///
+    /// # Errors
+    /// As [`open_staging`].
+    pub async fn restore_open_staging(
+        &self,
+        scope: &MetadataScope,
+    ) -> Result<Option<RestoreRecord>, MdError> {
+        open_staging(self, scope).await
     }
 }

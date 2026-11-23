@@ -106,6 +106,21 @@ where
         Ok((grant, commit, policy_generation))
     }
 
+    /// (S4.18 T4-3f-2b commit C) A `RestoreAdmin` scope of `ns` with no actor (`MetadataScope::for_restore_admin`), from
+    /// the kernel's grant on the live view: storage's own maintenance read of the namespace's open restore after a
+    /// restart, never the resume context.
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` (no grant now), the live view's own code.
+    pub(crate) async fn restore_admin_scope(
+        &self,
+        ns: NamespaceScope,
+    ) -> Result<MetadataScope, ErrorCode> {
+        let (grant, commit, _) = self.live_grant(ns).await?;
+        // SEAM-03 INV-MD-02: from the kernel's grant on the live view only; no actor: storage's own maintenance
+        Ok(MetadataScope::for_restore_admin(grant, commit, None))
+    }
+
     /// (S4.18 T4-3d) A `RestoreStage` scope of `restore` in `ns` (`MetadataScope::for_restore_stage`), from the kernel's
     /// grant on the live view as [`Self::ticket_scope`], and where its audit rows are written.
     pub(crate) async fn restore_stage_scope(
@@ -345,6 +360,25 @@ pub(crate) fn kernel_audit(
     outcome: proto::audit_outcome::Outcome,
     details: Details,
 ) -> Result<OutboxEventDraft, MdError> {
+    audit_by(at, ns, kind_code, resource, action, outcome, details, None)
+}
+
+/// (S4.18 T4-3f-2b commit C) [`kernel_audit`] whose actor is `principal` when given (a restart re-drive acts as the
+/// restore's requester, nv-stx3's SEAM-18 ruling), the storage kernel otherwise.
+///
+/// # Errors
+/// As [`kernel_audit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn audit_by(
+    at: &AuditAt,
+    ns: NamespaceScope,
+    kind_code: u32,
+    resource: (&str, &[u8; 16]),
+    action: u32,
+    outcome: proto::audit_outcome::Outcome,
+    details: Details,
+    principal: Option<nv_stx_types::id::PrincipalId>,
+) -> Result<OutboxEventDraft, MdError> {
     use proto::{actor::Actor as ActorForm, audit_source::Source};
     let internal = || NvStxError::builder(err::ERR_INTERNAL).build();
     let mut e = OsEntropy::new();
@@ -382,10 +416,21 @@ pub(crate) fn kernel_audit(
             })),
         }),
         // SEAM-24 INV-BAK-01: the kernel decides a checkpoint's verdict, never CP-005
+        // SEAM-14 INV-AUZ-62: (commit C) a restart re-drive is its requester's act, never storage's
         actor: Some(proto::Actor {
-            actor: Some(ActorForm::System(proto::SystemActor {
-                service: "nv-stx-storage".into(),
-            })),
+            actor: Some(principal.map_or_else(
+                || {
+                    ActorForm::System(proto::SystemActor {
+                        service: "nv-stx-storage".into(),
+                    })
+                },
+                |p| {
+                    ActorForm::Principal(proto::PrincipalActor {
+                        principal_id: p.as_bytes().to_vec(),
+                        ..Default::default()
+                    })
+                },
+            )),
         }),
         target: Some(proto::AuditTarget {
             scope: Some(tscope),

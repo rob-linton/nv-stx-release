@@ -373,6 +373,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_RESTORE_STAGED, &LEAF),
         (kinds::BAK_RESTORE_VERIFIED, &LEAF),
         (kinds::BAK_RESTORE_STAGE_FAILED, &MGT_MEMBER),
+        (kinds::BAK_RESTORE_RESUMED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
@@ -536,6 +537,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakRestoreStaged(_) => kinds::BAK_RESTORE_STAGED,
         Details::BakRestoreVerified(_) => kinds::BAK_RESTORE_VERIFIED,
         Details::BakRestoreStageFailed(_) => kinds::BAK_RESTORE_STAGE_FAILED,
+        Details::BakRestoreResumed(_) => kinds::BAK_RESTORE_RESUMED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
@@ -1878,6 +1880,23 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(error_code_ok(&m.code), "details.code")?;
             ensure((1..=3).contains(&m.step), "details.step")
         }
+        Details::BakRestoreResumed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-24 INV-BAK-10: (nv-stx3's ruling) identifiers and numbers only; the state found and the cause of
+            // their closed sets, an unknown value refused; a code exactly for cause 2 (restart past TTL), never cause 1
+            ensure(id16(&m.restore_id), "details.restore_id")?;
+            ensure(m.stage_generation >= 1, "details.stage_generation")?;
+            ensure(matches!(m.state, 4 | 5), "details.state")?;
+            match m.cause {
+                proto::BAK_RESUME_CAUSE_RESTART_REDRIVE => {
+                    ensure(m.code.is_empty(), "details.code")
+                }
+                proto::BAK_RESUME_CAUSE_RESTART_PAST_TTL => {
+                    ensure(error_code_ok(&m.code), "details.code")
+                }
+                _ => Err(AuditCodecError::Invalid("details.cause")),
+            }
+        }
         Details::MgtNamespaceLimitsUpdated(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
@@ -2847,6 +2866,30 @@ fn hook_denied_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
 }
 
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
+/// `bak.restore.resumed` (S4.18 T4-3f-2b commit C; nv-stx3's SEAM-18 ruling of 23 November 2026): the cause is the
+/// details' alone, never the envelope's `reason`; a restart re-drive (cause 1) is the restore's requester's, a principal
+/// actor, and a past-TTL failure (cause 2) a system actor's.
+fn resumed_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    use proto::actor::Actor as A;
+    // SEAM-18 INV-TEL-54: the cause is never carried in the envelope's operator-supplied reason
+    ensure(ev.reason.is_empty(), "reason")?;
+    let Some(proto::audit_details::Details::BakRestoreResumed(d)) =
+        ev.details.as_ref().and_then(|d| d.details.as_ref())
+    else {
+        return Err(AuditCodecError::Missing("details"));
+    };
+    let actor = ev.actor.as_ref().and_then(|a| a.actor.as_ref());
+    // SEAM-14 INV-AUZ-62: (nv-stx7's Q-S14-2) a resume acts as the requester, never as storage; a past-TTL failure is
+    // storage's own maintenance
+    // (an unknown cause is the details' own refusal)
+    let ok = match d.cause {
+        proto::BAK_RESUME_CAUSE_RESTART_REDRIVE => matches!(actor, Some(A::Principal(_))),
+        proto::BAK_RESUME_CAUSE_RESTART_PAST_TTL => matches!(actor, Some(A::System(_))),
+        _ => true,
+    };
+    ensure(ok, "actor")
+}
+
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
         return superseded_rules(ev);
@@ -2856,6 +2899,9 @@ fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
     }
     if ev.kind_code == kinds::EXT_HOOK_DENIED {
         return hook_denied_rules(ev);
+    }
+    if ev.kind_code == kinds::BAK_RESTORE_RESUMED {
+        return resumed_rules(ev);
     }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());

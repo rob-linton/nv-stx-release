@@ -1016,6 +1016,17 @@ impl Flat {
                     f.s(&format!("{p}code"), &x.code);
                     f.u(&format!("{p}step"), u64::from(x.step));
                 }
+                Some(Details::BakRestoreResumed(x)) => {
+                    let p = f.m("details.bak_restore_resumed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.u(&format!("{p}state"), u64::from(x.state));
+                    f.u(&format!("{p}cause"), u64::from(x.cause));
+                    f.s(&format!("{p}code"), &x.code);
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {

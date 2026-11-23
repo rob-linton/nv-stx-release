@@ -509,6 +509,22 @@ def hook_denied_rules(ev):
     need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
+def resumed_rules(ev):
+    """bak.restore.resumed (S4.18 T4-3f-2b commit C; nv-stx3's SEAM-18 ruling): the cause is the details' alone, never
+    the envelope's reason; a restart re-drive (cause 1) is its requester's (a principal actor), a past-TTL failure
+    (cause 2) a system actor's."""
+    need(not ev.get("reason", ""), "reason")
+    d = ev.get("details", {}).get("bak_restore_resumed")
+    if d is None:
+        raise Reject("Missing(details)")
+    a = ev.get("actor", {})
+    cause = d.get("cause", 0)
+    if cause == 1:
+        need("principal" in a, "actor")
+    elif cause == 2:
+        need("system" in a, "actor")
+
+
 def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
     if ev.get("kind_code") == K_SUPERSEDED:
@@ -519,6 +535,9 @@ def kind_rules(ev):
         return
     if ev.get("kind_code") == K_HOOK_DENIED:
         hook_denied_rules(ev)
+        return
+    if ev.get("kind_code") == K_BAK_RESTORE_RESUMED:
+        resumed_rules(ev)
         return
     if ev.get("kind_code") != K_REJECTED:
         return
@@ -875,6 +894,20 @@ def validate_member(name, m):
         need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
         need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
         need(1 <= m.get("step", 0) <= 3, "details.step")
+    elif name == "bak_restore_resumed":
+        # S4.18 T4-3f-2b commit C (nv-stx3's SEAM-18 ruling): the state found (4 Staging, 5 Staged), the cause (1 restart
+        # re-drive with no code, 2 restart past TTL with a registered code); an unknown value refused
+        common_ok(m.get("common"))
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
+        need(m.get("state", 0) in (4, 5), "details.state")
+        cause = m.get("cause", 0)
+        if cause == 1:
+            need(m.get("code", "") == "", "details.code")
+        elif cause == 2:
+            need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
+        else:
+            raise Reject("Invalid(details.cause)")
     elif name == "bak_export_started":
         # S4.18 T5-1: identifiers and numbers only (SEAM-24 §3.19 bak.export.*: IDs, scope digest, counts, trust
         # class); the request key's 8-byte fingerprint, never the key
@@ -1603,6 +1636,9 @@ K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 161
 # transaction; a system action of the same staging operation, action 161 reused
 K_BAK_RESTORE_VERIFIED = 0x00090010
 K_BAK_RESTORE_STAGE_FAILED = 0x00090011
+# S4.18 T4-3f-2b commit C (nv-stx3's SEAM-18 ruling): a restore found after a restart with no driver, resumed (cause 1,
+# actor its requester) or failed closed past its TTL (cause 2, a system actor); same stream and wire as stage_failed
+K_BAK_RESTORE_RESUMED = 0x00090012
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2803,6 +2839,26 @@ def goldens():
         "common": common("namespaces.restores.stage", origin=2), "restore_id": restore_id, "stage_generation": 2,
         "batches_staged": 2, "code": "BAK_REPOSITORY_INTEGRITY", "step": 1}}
     g["kind-bak-restore-stage-failed"] = ev
+    # S4.18 T4-3f-2b commit C (nv-stx3's SEAM-18 ruling, 23 November 2026; cases 201 and 202, after case 200): after a
+    # restart storage found the Staging restore at generation 2 with no driver. Cause 1: resumed under the kernel's
+    # resume context, in the batch of its first resumed step, actor the record's requester (never storage); cause 2:
+    # still not resumed one TTL after the restart pass first saw it, failed closed in the batch of the Failed
+    # transition, a system actor, outcome failed with the code. One T1 record each, outbox partition 0; action 161
+    for n, name, actor, outcome, cause, code in (
+            (201, "kind-bak-restore-resumed-redrive", {"principal": {"principal_id": PRINCIPAL}}, {"succeeded": {}},
+             1, ""),
+            (202, "kind-bak-restore-resumed-past-ttl", {"system": {"service": "nv-stx-storage"}},
+             {"failed": {"error_code": "BAK_RESTORE_STATE_CONFLICT"}}, 2, "BAK_RESTORE_STATE_CONFLICT")):
+        ev = base(n, K_BAK_RESTORE_RESUMED)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 3}},
+                  actor=actor,
+                  target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": restore_id},
+                  action=RESTORES_STAGE, outcome=outcome, request_id=REQ, trace_id=REQ)
+        ev["details"] = {"bak_restore_resumed": {
+            "common": common("namespaces.restores.stage", origin=2), "restore_id": restore_id, "stage_generation": 2,
+            "state": 4, "cause": cause, "code": code}}
+        g[name] = ev
     # S4.18 T5-1: the namespace owner's POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export opens an export
     # of the whole namespace (no named buckets) from that checkpoint: one T1 record in the open's own transaction,
     # outbox partition 0; actor the dispatch's principal, target the export, action 151, origin http-cluster
@@ -3632,6 +3688,27 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # S4.18 T4-3f-2b commit C (nv-stx3's SEAM-18 ruling): a re-drive with a code, a past-TTL failure without one, a zero
+    # restore, generation 0, an unknown state or cause, the cause in the envelope's reason, a re-drive by a system actor
+    rr = "bak_restore_resumed"
+    for case, pair, reason, fn in (
+            ("refuse-restore-resumed-redrive-with-code", "kind-bak-restore-resumed-redrive", "Invalid(details.code)",
+             lambda e: e["details"][rr].update(code="BAK_RESTORE_STATE_CONFLICT")),
+            ("refuse-restore-resumed-past-ttl-without-code", "kind-bak-restore-resumed-past-ttl",
+             "Invalid(details.code)", lambda e: e["details"][rr].update(code="")),
+            ("refuse-restore-resumed-restore-id-zero", "kind-bak-restore-resumed-redrive",
+             "Invalid(details.restore_id)", lambda e: e["details"][rr].update(restore_id=bytes(16))),
+            ("refuse-restore-resumed-stage-generation-zero", "kind-bak-restore-resumed-redrive",
+             "Invalid(details.stage_generation)", lambda e: e["details"][rr].update(stage_generation=0)),
+            ("refuse-restore-resumed-state-6", "kind-bak-restore-resumed-redrive", "Invalid(details.state)",
+             lambda e: e["details"][rr].update(state=6)),
+            ("refuse-restore-resumed-cause-3", "kind-bak-restore-resumed-redrive", "Invalid(details.cause)",
+             lambda e: e["details"][rr].update(cause=3)),
+            ("refuse-restore-resumed-reason-set", "kind-bak-restore-resumed-redrive", "Invalid(reason)",
+             lambda e: e.update(reason="restart re-drive")),
+            ("refuse-restore-resumed-redrive-system-actor", "kind-bak-restore-resumed-redrive", "Invalid(actor)",
+             lambda e: e.update(actor={"system": {"service": "nv-stx-storage"}}))):
+        mutate(case, pair, reason, fn)
     # F3 of #2150: a trust update naming its timestamp by anything but 64 lowercase hex, or freshness sequence 0
     mutate("refuse-trust-updated-timestamp-sha256-upper", "kind-mgt-trust-updated-timestamped",
            "Invalid(details.timestamp_sha256)",

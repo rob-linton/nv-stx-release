@@ -319,6 +319,7 @@ message AuditDetails {
     BakRestoreStaged bak_restore_staged = 589839;                     // 0x0009000F, SEAM-24 (S4.18 T4-3a)
     BakRestoreVerified bak_restore_verified = 589840;                 // 0x00090010, SEAM-24 (S4.18 T4-3b)
     BakRestoreStageFailed bak_restore_stage_failed = 589841;          // 0x00090011, SEAM-24 (S4.18 T4-3d)
+    BakRestoreResumed bak_restore_resumed = 589842;                   // 0x00090012, SEAM-24 (S4.18 T4-3f-2b C)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -717,6 +718,19 @@ message BakRestoreStageFailed {
   uint64 batches_staged = 4;                    // batches the record had staged (0 allowed)
   string code = 5;                              // a registered SEAM-20 code name, [A-Z][A-Z0-9_]{0,63}
   uint32 step = 6;                              // 1 stage, 2 complete, 3 verify; never 0 or another value
+}
+
+// bak.restore.resumed (S4.18 T4-3f-2b commit C; SEAM-24 §3.14.2, §3.19; the SEAM-18 owner's ruling of 23 November
+// 2026): a restore found after a restart with no driver was resumed (cause 1, actor its requested_by, in the batch of
+// the first resumed step) or failed closed past its TTL (cause 2, a system actor, in the batch of the Failed
+// transition). Identifiers and numbers only (SEAM-24 INV-BAK-10); never the cause in the envelope's reason.
+message BakRestoreResumed {
+  MgtCommon common = 1;                         // required
+  bytes restore_id = 2;                         // 16 B RestoreId, never all zero
+  uint64 stage_generation = 3;                  // >= 1
+  uint32 state = 4;                             // the state found: 4 Staging, 5 Staged; never another value
+  uint32 cause = 5;                             // 1 restart re-drive, 2 restart past TTL; never another value
+  string code = 6;                              // empty for cause 1; a registered SEAM-20 code name for cause 2
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured

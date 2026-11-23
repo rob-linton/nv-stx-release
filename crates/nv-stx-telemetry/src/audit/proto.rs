@@ -756,6 +756,9 @@ pub mod audit_details {
         /// 0x00090011 `bak.restore.stage_failed` (SEAM-24; S4.18 T4-3d).
         #[prost(message, tag = "589841")]
         BakRestoreStageFailed(super::BakRestoreStageFailed),
+        /// 0x00090012 `bak.restore.resumed` (SEAM-24; S4.18 T4-3f-2b commit C).
+        #[prost(message, tag = "589842")]
+        BakRestoreResumed(super::BakRestoreResumed),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1653,6 +1656,37 @@ pub struct BakRestoreStageFailed {
     /// 1 stage, 2 complete, 3 verify.
     #[prost(uint32, tag = "6")]
     pub step: u32,
+}
+
+/// `bak.restore.resumed` cause 1: a restart re-drive resumed the restore (actor its `requested_by`).
+pub const BAK_RESUME_CAUSE_RESTART_REDRIVE: u32 = 1;
+/// `bak.restore.resumed` cause 2: the restore was still not resumed one TTL after the restart pass first saw it, and was
+/// failed closed (a system actor).
+pub const BAK_RESUME_CAUSE_RESTART_PAST_TTL: u32 = 2;
+
+/// `BakRestoreResumed` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3f-2b commit C; the SEAM-18 owner's ruling of 23 November
+/// 2026): a restore found after a restart with no driver, resumed (cause 1) or failed closed past its TTL (cause 2).
+/// Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreResumed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub restore_id: Vec<u8>,
+    /// The stage generation found, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// The state found: 4 Staging, 5 Staged.
+    #[prost(uint32, tag = "4")]
+    pub state: u32,
+    /// 1 restart re-drive, 2 restart past TTL.
+    #[prost(uint32, tag = "5")]
+    pub cause: u32,
+    /// Empty for cause 1; a registered SEAM-20 code name for cause 2.
+    #[prost(string, tag = "6")]
+    pub code: String,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,

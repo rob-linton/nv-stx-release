@@ -232,6 +232,12 @@ pub mod op {
     /// refused; `nv-stx-metadata` opens only its read-only `ObjectIo` request scope for it, and every object-io write,
     /// delete and publication path refuses it. Equal to `nv-stx-metadata`'s `OP_EXPORT_READ`.
     pub const EXPORT_READ: OperationCode = OperationCode(0x7F05);
+    /// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2 (1), pilot allocation; 0x7F01-0x7F05 are taken on
+    /// main and every open branch) internal, no `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of
+    /// `mint_restore_resume_context` only, its one minter: a restart re-drive's resume of ONE restore, as its stored
+    /// `requested_by`, usable only for that restore's RestoreStage reads and staging writes. A request
+    /// (`mint_request_context`) or a claim (`revalidate`) naming it is refused.
+    pub const RESTORE_RESUME: OperationCode = OperationCode(0x7F06);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -484,11 +490,14 @@ pub fn mint_request_context(
     // `mint_rewrap_context`
     // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) nor the export-read operation, whose one minter is
     // `mint_export_read_context`
+    // SEAM-14 INV-AUZ-13: (S4.18 T4-3f-2b commit C, nv-stx7's Q-S14-2 (1)) nor the restore-resume operation, whose one
+    // minter is `mint_restore_resume_context`
     if req.operation == op::PARITY_SCRUB
         || req.operation == op::AUDIT_SEAL
         || req.operation == op::SCRUB_OPEN
         || req.operation == op::KEY_REWRAP
         || req.operation == op::EXPORT_READ
+        || req.operation == op::RESTORE_RESUME
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -1111,6 +1120,16 @@ pub use backup_read::{
     backup_export_root, backup_repository_root, mint_backup_read_context, mint_import_read_context,
 };
 
+/// (S4.18 T4-3f-2b commit C) The restart resume mint: the context a restore found after a restart is resumed under, as
+/// its stored `requested_by` (kernel feature `backup-read-mint`, nv-stx-storage's `backup-loopback` alone).
+#[cfg(feature = "backup-read-mint")]
+mod restore_resume;
+#[cfg(feature = "backup-read-mint")]
+pub use restore_resume::{
+    RESTORE_RESUME_MAX_DEADLINE, RESTORE_RESUME_USES, RestoreResumeAuthority, RestoreResumeContext,
+    ResumeMirrorFacts, mint_restore_resume_context,
+};
+
 /// (S3.9 slice 5b B2) The requested job's source-context mint: the read-only context a `job.requested` job's source is
 /// read under (kernel feature `job-source-mint`, nv-stx-storage's `dev-gate` alone).
 #[cfg(feature = "job-source-mint")]
@@ -1279,11 +1298,14 @@ pub fn revalidate(
     // `mint_rewrap_context` on the node that runs the step
     // SEAM-14 INV-AUZ-13: (S4.18 T5-1b, nv-stx7's C6) likewise the export-read operation, minted only by
     // `mint_export_read_context` on the node that runs the export
+    // SEAM-14 INV-AUZ-13: (S4.18 T4-3f-2b commit C, nv-stx7's Q-S14-2 (1)) likewise the restore-resume operation, minted
+    // only by `mint_restore_resume_context` on the node that re-drives the restore
     if claim.operation == op::PARITY_SCRUB
         || claim.operation == op::AUDIT_SEAL
         || claim.operation == op::SCRUB_OPEN
         || claim.operation == op::KEY_REWRAP
         || claim.operation == op::EXPORT_READ
+        || claim.operation == op::RESTORE_RESUME
     {
         return Err(DomainError::ScopeMismatch);
     }
@@ -4664,7 +4686,8 @@ mod tests {
             feature = "audit-seal-mint",
             feature = "scrub-open-mint",
             feature = "retire-census-mint",
-            feature = "export-read-mint"
+            feature = "export-read-mint",
+            feature = "backup-read-mint"
         ))]
         fn storage_live() -> Live {
             let mut l = live();
@@ -5355,6 +5378,214 @@ mod tests {
             // PRESERVE
             assert!(scrub_open(&l, &local(), ns(2), 20, deadline()).is_ok());
             assert!(scrub_open(&other_ns, &local(), ns(3), 21, deadline()).is_ok());
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
+        }
+
+        /// S4.18 T4-3f-2b commit C: the restart resume mint on `l` for restore `rd` of `scope`, requested by `who` with
+        /// mirror facts `mirror`.
+        #[cfg(feature = "backup-read-mint")]
+        fn resume(
+            l: &Live,
+            scope: NamespaceScope,
+            rd: u8,
+            who: u8,
+            mirror: ResumeMirrorFacts,
+            deadline: Deadline,
+        ) -> Result<RestoreResumeContext, DomainError> {
+            mint_restore_resume_context(
+                l,
+                &local(),
+                RestoreResumeAuthority {
+                    scope,
+                    cluster: ClusterId::from_bytes([18; 16]).unwrap(),
+                    restore: nv_stx_types::id::RestoreId::from_bytes([rd; 16]).unwrap(),
+                    requested_by: PrincipalId::from_bytes([who; 16]).unwrap(),
+                    mirror,
+                },
+                RequestId::from_bytes([65; 16]).unwrap(),
+                deadline,
+            )
+        }
+
+        #[cfg(feature = "backup-read-mint")]
+        fn member_of(scope: NamespaceScope) -> ResumeMirrorFacts {
+            ResumeMirrorFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(scope.tenant),
+                active: true,
+            }
+        }
+
+        /// S4.18 T4-3f-2b commit C ALLOW (SEAM-14 owner nv-stx7's Q-S14-2 (1)): an admitted storage instance mints a
+        /// resume context for a restore of its Active namespace: the operation is RESTORE_RESUME (0x7F06, no SEAM-07
+        /// code, after 0x7F01-0x7F05), access Read, no bucket, endpoint, object or fence; the principal is the record's
+        /// requester (never this instance's identity) under the cluster's authority, principal level only; it yields
+        /// that principal for its own restore's RestoreStage reads and staging writes.
+        #[cfg(feature = "backup-read-mint")]
+        #[test]
+        fn ct_auz_68_t43f2b_c_resume_context_is_the_requester_bound_to_its_restore() {
+            // independent oracle: the pilot allocation written as a literal; no S3 operation has it
+            assert_eq!(op::RESTORE_RESUME, OperationCode(0x7F06));
+            for taken in [
+                op::PARITY_SCRUB,
+                op::AUDIT_SEAL,
+                op::SCRUB_OPEN,
+                op::KEY_REWRAP,
+                op::EXPORT_READ,
+            ] {
+                assert_ne!(op::RESTORE_RESUME, taken);
+            }
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F06).is_none());
+            let r = resume(
+                &storage_live(),
+                ns(2),
+                0xD1,
+                0x50,
+                member_of(ns(2)),
+                deadline(),
+            )
+            .unwrap();
+            let rd = nv_stx_types::id::RestoreId::from_bytes([0xD1; 16]).unwrap();
+            assert_eq!(r.restore(), rd);
+            assert_eq!(r.scope(), ns(2));
+            let ctx = r.context();
+            assert_eq!(ctx.operation(), op::RESTORE_RESUME);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert!(ctx.bucket().is_none() && ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            let p = r.requester_for(&rd, op::GET_OBJECT).unwrap();
+            assert_eq!(*p.principal.as_bytes(), [0x50; 16]);
+            assert_ne!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes()
+            );
+            assert_ne!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert_eq!(r.requester_for(&rd, op::RESTORE_RESUME).unwrap(), p);
+        }
+
+        /// S4.18 T4-3f-2b commit C DENY (SEAM-14 owner nv-stx7's Q-S14-2 (1), the brief's test 4): the context is refused
+        /// for another restore's ID and for an operation that is no RestoreStage use (a PUT, a DELETE, the export read);
+        /// nothing is minted for an inactive or foreign-homed requester, a service identity or a backup writer, this
+        /// instance's own identity, an unbounded or passed deadline, an inactive namespace or a storage instance not
+        /// admitted; a request or a claim naming RESTORE_RESUME is refused. PRESERVE on the same fixtures.
+        #[cfg(feature = "backup-read-mint")]
+        #[test]
+        fn ct_auz_68_t43f2b_c_resume_context_is_refused_outside_its_restore_and_uses() {
+            let l = storage_live();
+            let mismatch = DomainError::ScopeMismatch;
+            let r = resume(&l, ns(2), 0xD1, 0x50, member_of(ns(2)), deadline()).unwrap();
+            let rd = nv_stx_types::id::RestoreId::from_bytes([0xD1; 16]).unwrap();
+            let other = nv_stx_types::id::RestoreId::from_bytes([0xD2; 16]).unwrap();
+            assert_eq!(
+                r.requester_for(&other, op::GET_OBJECT).unwrap_err(),
+                mismatch
+            );
+            for o in [
+                op::PUT_OBJECT,
+                op::DELETE_OBJECT,
+                op::EXPORT_READ,
+                op::SCRUB_OPEN,
+            ] {
+                assert_eq!(r.requester_for(&rd, o).unwrap_err(), mismatch, "{o:?}");
+            }
+            let deny = |m: Result<RestoreResumeContext, DomainError>, want, what: &str| {
+                assert_eq!(m.unwrap_err(), want, "{what}");
+            };
+            let mut inactive = member_of(ns(2));
+            inactive.active = false;
+            deny(
+                resume(&l, ns(2), 0xD1, 0x50, inactive, deadline()),
+                mismatch,
+                "inactive",
+            );
+            let mut foreign = member_of(ns(2));
+            foreign.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
+            deny(
+                resume(&l, ns(2), 0xD1, 0x50, foreign, deadline()),
+                mismatch,
+                "foreign home",
+            );
+            for kind in [
+                PrincipalKind::ServiceIdentity,
+                PrincipalKind::BackupWriter,
+                PrincipalKind::NodeMaintenance,
+            ] {
+                let mut k = member_of(ns(2));
+                k.kind = kind;
+                deny(
+                    resume(&l, ns(2), 0xD1, 0x50, k, deadline()),
+                    mismatch,
+                    "service kind",
+                );
+            }
+            let own = local().admission.admission.as_bytes()[0];
+            if *local().admission.admission.as_bytes() == [own; 16] {
+                deny(
+                    resume(&l, ns(2), 0xD1, own, member_of(ns(2)), deadline()),
+                    mismatch,
+                    "own identity",
+                );
+            }
+            let now = Instant::now();
+            deny(
+                resume(
+                    &l,
+                    ns(2),
+                    0xD1,
+                    0x50,
+                    member_of(ns(2)),
+                    Deadline::after(now, RESTORE_RESUME_MAX_DEADLINE + Duration::from_secs(1)),
+                ),
+                mismatch,
+                "an unbounded deadline",
+            );
+            deny(
+                resume(
+                    &l,
+                    ns(2),
+                    0xD1,
+                    0x50,
+                    member_of(ns(2)),
+                    Deadline::after(now, Duration::ZERO),
+                ),
+                mismatch,
+                "a deadline already passed",
+            );
+            let mut gone = l.clone();
+            gone.namespaces.remove(&ns(2));
+            deny(
+                resume(&gone, ns(2), 0xD1, 0x50, member_of(ns(2)), deadline()),
+                mismatch,
+                "inactive namespace",
+            );
+            deny(
+                resume(&live(), ns(2), 0xD1, 0x50, member_of(ns(2)), deadline()),
+                mismatch,
+                "not admitted",
+            );
+            // the mint is RESTORE_RESUME's only minter
+            let mut p = parts(2);
+            p.operation = op::RESTORE_RESUME;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                mismatch,
+                "mint_request_context never mints RESTORE_RESUME"
+            );
+            let mut c = claim();
+            c.operation = op::RESTORE_RESUME;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                mismatch,
+                "a claim never carries RESTORE_RESUME"
+            );
+            // PRESERVE
+            assert!(r.requester_for(&rd, op::GET_OBJECT).is_ok());
             assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
             assert!(check(&claim(), &peer(), &live()).is_ok());
         }

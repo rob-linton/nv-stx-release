@@ -128,13 +128,31 @@ where
 }
 
 /// The requester's own check (module docs "The restore read path"): the lease's requester the record's
-/// `requested_by`, else concealed.
+/// `requested_by`, else concealed. (S4.18 T4-3f-2b commit C) A restart resume's principal comes only from the kernel's
+/// resume context, for this restore and `operation` (a RestoreStage read or a staging write), never from elsewhere.
 #[cfg(feature = "backup-loopback")]
 fn requester_of(
     lease: &StageLease,
     record: &RestoreRecord,
+    operation: nv_stx_types::context::OperationCode,
 ) -> Result<super::StageRequester, ErrorCode> {
-    let requester = lease.requester;
+    let mut requester = lease.requester.clone();
+    if let Some(r) = requester.resumed.as_ref() {
+        // SEAM-14 INV-AUZ-62: (nv-stx7's Q-S14-2 (1)) the resume context only for its own restore and use
+        let principal = r
+            .context
+            .as_ref()
+            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?
+            .requester_for(&lease.restore, operation)
+            .map_err(|_| {
+                tracing::warn!(
+                    restore = %lease.restore.to_text(),
+                    "recovery: the restore's resume context does not stand for this use; refused"
+                );
+                err::ERR_CONCEALED_NOT_FOUND
+            })?;
+        requester.principal = principal;
+    }
     // SEAM-14 INV-AUZ-62: the restore's own requester, never storage's service identity nor another principal
     if record.requested_by.as_slice() != requester.principal.principal.as_bytes().as_slice() {
         tracing::warn!(
@@ -161,7 +179,8 @@ pub(crate) async fn requester_current<S: PolicyStateStore, G: GuardStandIns>(
     lease: &StageLease,
     record: &RestoreRecord,
 ) -> Result<(), ErrorCode> {
-    let requester = requester_of(lease, record)?;
+    // (commit C) a staging write's re-check: the resume operation stands for it
+    let requester = requester_of(lease, record, nv_stx_kernel::authority::op::RESTORE_RESUME)?;
     let ask = nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::RestoreAsk {
         scope: lease.scope,
         principal: requester.principal.principal,
@@ -198,7 +217,8 @@ async fn restore_authorize<S: PolicyStateStore, G: GuardStandIns>(
     // SEAM-14 INV-AUZ-34: under the restore's grant, minted now: an instance no longer admitted, or a namespace no
     // longer Active, reads nothing
     let _grant = crate::recovery_methods::port::policy_grant(live, deps.local, lease.scope)?;
-    let requester = requester_of(lease, record)?;
+    // (commit C) a RestoreStage read: the backup read mint's GetObject
+    let requester = requester_of(lease, record, nv_stx_kernel::authority::op::GET_OBJECT)?;
     // nv-stx 4 + SEAM-19 INV-DEP-14 (F1): storage's own development switch, read for this read; off is concealed
     if !deps.development {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -337,6 +357,85 @@ pub(crate) fn stage_failed_draft(
     )
 }
 
+/// (S4.18 T4-3f-2b commit C; nv-stx3's SEAM-18 ruling) The one `bak.restore.resumed` row (0x00090012) of `restore` at
+/// `generation`, found in `state` (4 Staging, 5 Staged) in `ns`: cause 1 (a restart re-drive) with no code, actor its
+/// requester `by` (never storage); or cause 2 (past its TTL) with the registered `code`, a system actor (`by` `None`),
+/// outcome failed with the code. Identifiers and numbers only.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the codec refuses the event: nothing commits.
+pub(crate) fn resumed_draft(
+    at: &AuditAt,
+    ns: NamespaceScope,
+    (restore, generation, state): (&nv_stx_types::id::RestoreId, u64, u32),
+    cause: u32,
+    code: &str,
+    by: Option<nv_stx_types::id::PrincipalId>,
+) -> Result<OutboxEventDraft, MdError> {
+    let outcome = if code.is_empty() {
+        Outcome::Succeeded(proto::Succeeded {})
+    } else {
+        Outcome::Failed(proto::Failed {
+            error_code: code.to_owned(),
+        })
+    };
+    // SEAM-24 INV-BAK-10: identifiers, numbers and the registered code only; the cause never in the envelope's reason
+    crate::recovery_methods::port::audit_by(
+        at,
+        ns,
+        nv_stx_telemetry::audit::kinds::BAK_RESTORE_RESUMED,
+        ("restore", restore.as_bytes()),
+        ACTION_RESTORES_STAGE,
+        outcome,
+        Details::BakRestoreResumed(proto::BakRestoreResumed {
+            common: Some(proto::MgtCommon {
+                origin: proto::MgtOrigin::HttpCluster as i32,
+                operation_name: OPERATION_RESTORES_STAGE.into(),
+                route_registry_version: u32::from(
+                    nv_stx_mgmt_api::generated::routes::REGISTRY_VERSION,
+                ),
+                accepted_async: true,
+            }),
+            restore_id: restore.as_bytes().to_vec(),
+            stage_generation: generation,
+            state,
+            cause,
+            code: code.to_owned(),
+        }),
+        by,
+    )
+}
+
+/// (S4.18 T4-3f-2b commit C) `lease`'s owed cause-1 row, when it is a restart resume whose row no step has committed.
+///
+/// # Errors
+/// As [`resumed_draft`].
+fn owed_resumed(lease: &StageLease, at: &AuditAt) -> Result<Option<OutboxEventDraft>, MdError> {
+    let Some(r) = lease.requester.resumed.as_ref() else {
+        return Ok(None);
+    };
+    if !r.pending.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(None);
+    }
+    resumed_draft(
+        at,
+        lease.scope,
+        (&lease.restore, lease.generation.get(), r.state),
+        nv_stx_telemetry::audit::proto::BAK_RESUME_CAUSE_RESTART_REDRIVE,
+        "",
+        // SEAM-14 INV-AUZ-62: (nv-stx3's ruling) the re-drive is the requester's act, never storage's
+        Some(lease.requester.principal.principal),
+    )
+    .map(Some)
+}
+
+/// (S4.18 T4-3f-2b commit C) Marks `lease`'s owed row committed, once a step that carried it wrote.
+fn resumed_written(lease: &StageLease, carried: bool) {
+    if carried && let Some(r) = lease.requester.resumed.as_ref() {
+        r.pending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl<S, G, X> StagePort for ProductStages<S, G, X>
 where
     S: PolicyStateStore + Send + Sync,
@@ -452,13 +551,19 @@ where
     ) -> Result<StageWritten, ErrorCode> {
         let w = &self.writer.writer;
         self.writer.rt.block_on(async {
-            let (scope, _) = w.restore_stage_scope(lease.scope, lease.restore).await?;
+            let (scope, at) = w.restore_stage_scope(lease.scope, lease.restore).await?;
+            let owed = owed_resumed(lease, &at).map_err(|e| code(&e))?;
+            let carried = owed.is_some();
             // (T4-3f-2a) a batch without a record row has no fill; CP-019 refuses a 0x22 row without one
-            w.meta
+            // SEAM-18 INV-TEL-02: (commit C) a resume's row commits with its first resumed step that writes
+            let written = w
+                .meta
                 .authority()
-                .restore_stage_batch_with_records(&scope, fence, index, frames, fills)
+                .restore_stage_batch_with_records(&scope, fence, index, frames, fills, owed)
                 .await
-                .map_err(|e| code(&e))
+                .map_err(|e| code(&e))?;
+            resumed_written(lease, carried && !written.replayed);
+            Ok(written)
         })
     }
 
@@ -550,13 +655,22 @@ where
         let ns = lease.scope;
         self.writer.rt.block_on(async {
             let (scope, at) = w.restore_stage_scope(ns, lease.restore).await?;
-            w.meta
+            let owed = owed_resumed(lease, &at).map_err(|e| code(&e))?;
+            let carried = owed.is_some();
+            let written = w
+                .meta
                 .authority()
-                .restore_complete_stage(&scope, fence, report, |f: &StagedFacts| {
-                    staged_draft(&at, ns, f)
-                })
+                .restore_complete_stage(
+                    &scope,
+                    fence,
+                    report,
+                    |f: &StagedFacts| staged_draft(&at, ns, f),
+                    owed,
+                )
                 .await
-                .map_err(|e| code(&e))
+                .map_err(|e| code(&e))?;
+            resumed_written(lease, carried && !written.replayed);
+            Ok(written)
         })
     }
 
@@ -565,22 +679,27 @@ where
         let ns = lease.scope;
         self.writer.rt.block_on(async {
             let (scope, at) = w.restore_stage_scope(ns, lease.restore).await?;
+            let owed = owed_resumed(lease, &at).map_err(|e| code(&e))?;
+            let carried = owed.is_some();
             // no V7 true-up yet: T4-3e passes its hook in place of NoTrueUp, which writes nothing
-            w.meta
+            let v = w
+                .meta
                 .authority()
-                .restore_verify_stage(
+                .restore_verify_stage_resumed(
                     &scope,
                     fence,
                     &NoTrueUp,
                     |f: &VerifiedFacts| verified_draft(&at, ns, f),
                     |f: &StagingFailedFacts| stage_failed_draft(&at, ns, f, FailStep::Verify),
+                    owed,
                 )
                 .await
-                .map(|v| Verification {
-                    state: v.written.state,
-                    refused: v.refused.map(super::stage_code),
-                })
-                .map_err(|e| code(&e))
+                .map_err(|e| code(&e))?;
+            resumed_written(lease, carried && !v.written.replayed);
+            Ok(Verification {
+                state: v.written.state,
+                refused: v.refused.map(super::stage_code),
+            })
         })
     }
 
@@ -623,14 +742,268 @@ where
         let name = failure.name().ok_or(err::ERR_INTERNAL)?;
         self.writer.rt.block_on(async {
             let (scope, at) = w.restore_stage_scope(ns, lease.restore).await?;
+            let owed = owed_resumed(lease, &at).map_err(|e| code(&e))?;
+            let carried = owed.is_some();
             w.meta
                 .authority()
-                .restore_fail_staging(&scope, fence, name, |f: &StagingFailedFacts| {
-                    stage_failed_draft(&at, ns, f, step)
-                })
+                .restore_fail_staging(
+                    &scope,
+                    fence,
+                    name,
+                    |f: &StagingFailedFacts| stage_failed_draft(&at, ns, f, step),
+                    owed,
+                )
+                .await
+                .map_err(|e| code(&e))?;
+            resumed_written(lease, carried);
+            Ok(())
+        })
+    }
+
+    fn restart_namespaces(&self) -> Vec<NamespaceScope> {
+        self.writer
+            .writer
+            .data
+            .get()
+            .map(|d| d.namespaces())
+            .unwrap_or_default()
+    }
+
+    fn open_staging(&self, ns: NamespaceScope) -> Result<Option<RestoreRecord>, ErrorCode> {
+        let w = &self.writer.writer;
+        self.writer.rt.block_on(async {
+            // SEAM-03 INV-MD-02: storage's own RestoreAdmin scope (no actor), never the resume context
+            let scope = w.restore_admin_scope(ns).await?;
+            w.meta
+                .authority()
+                .restore_open_staging(&scope)
+                .await
+                .map_err(|e| code(&e))
+        })
+    }
+
+    #[cfg(feature = "backup-loopback")]
+    fn resume(
+        &self,
+        ns: NamespaceScope,
+        restore: nv_stx_types::id::RestoreId,
+        record: &RestoreRecord,
+        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<super::StageRequester, ErrorCode> {
+        resume_product(self, ns, restore, record, pending)
+    }
+
+    fn fail_at_restart(
+        &self,
+        ns: NamespaceScope,
+        fence: &StageFence,
+        why: super::RestartFail,
+    ) -> Result<(), ErrorCode> {
+        let w = &self.writer.writer;
+        let past_ttl = nv_stx_errors::bak::BAK_RESTORE_STATE_CONFLICT;
+        let failure = match why {
+            super::RestartFail::PastTtl(_) => past_ttl,
+            super::RestartFail::Refused(c) => c,
+        };
+        let name = failure.name().ok_or(err::ERR_INTERNAL)?;
+        self.writer.rt.block_on(async {
+            // SEAM-24 INV-BAK-12: (the SEAM-24 owner's ruling (A)) storage's own RestoreStage scope from its grant on
+            // the live view: never the resume context, and no RestoreStage read
+            let (scope, at) = w.restore_stage_scope(ns, fence.restore).await?;
+            w.meta
+                .authority()
+                .restore_fail_staging(
+                    &scope,
+                    fence,
+                    name,
+                    |f: &StagingFailedFacts| match why {
+                        // cause 2: the system's act, in the Failed transition's batch (nv-stx3's ruling)
+                        super::RestartFail::PastTtl(state) => resumed_draft(
+                            &at,
+                            ns,
+                            (&f.restore, f.stage_generation.get(), state),
+                            nv_stx_telemetry::audit::proto::BAK_RESUME_CAUSE_RESTART_PAST_TTL,
+                            &f.code,
+                            None,
+                        ),
+                        super::RestartFail::Refused(_) => {
+                            stage_failed_draft(&at, ns, f, FailStep::Stage)
+                        }
+                    },
+                    None,
+                )
                 .await
                 .map(|_| ())
                 .map_err(|e| code(&e))
         })
     }
+}
+
+/// (S4.18 T4-3f-2b commit C) The product resume ([`StagePort::resume`]): this instance admitted now (else transient,
+/// nothing failed), then [`resume_authorize`] on the runtime with the recovery live view.
+#[cfg(feature = "backup-loopback")]
+fn resume_product<S, G, X>(
+    port: &ProductStages<S, G, X>,
+    ns: NamespaceScope,
+    restore: nv_stx_types::id::RestoreId,
+    record: &RestoreRecord,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<super::StageRequester, ErrorCode>
+where
+    S: PolicyStateStore + Send + Sync,
+    G: GuardStandIns + Send + Sync,
+    X: ExecSource,
+{
+    use nv_stx_kernel::ids::{self, Storage};
+    let w = &port.writer.writer;
+    let cluster = w.cluster.ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    // SEAM-13 INV-ID-09: an instance not admitted now resumes nothing, and fails nothing for it (transient)
+    let admission = w
+        .admitted
+        .admitted_now()
+        .map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let request_id = ids::mint::<Storage, nv_stx_types::id::RequestKind>(
+        &mut crate::exec::entropy::OsEntropy::new(),
+    )
+    .map_err(|_| err::ERR_INTERNAL)?;
+    let (store, stand_ins) = w.reads.policy_state();
+    let deps = Deps {
+        store,
+        stand_ins,
+        providers: port.reads.authz.as_ref(),
+        local: &w.service,
+        admission: Some(admission),
+        development: w.development.on(),
+    };
+    port.writer.rt.block_on(resume_authorize(
+        &deps,
+        async {
+            w.reads
+                .recovery_live(w.service, &*w.admitted, ns, &[])
+                .await
+                .map_err(|f| f.error.code())
+        },
+        cluster,
+        ns,
+        restore,
+        record,
+        pending,
+        request_id,
+    ))
+}
+
+/// (S4.18 T4-3f-2b commit C; SEAM-14 owner nv-stx7's Q-S14-2 (1), (2)) The resume's authorization, in this order, each
+/// refusal before anything after it: CP-019's guard read of the current authority in one snapshot
+/// (`read_restore_resume`: the requester Active at its current state generation, the tenant's root, an Active member
+/// by its namespace PrincipalMirror, the record its requester's; else concealed, for good); the live view; the
+/// kernel's resume mint, bound to the restore, its namespace and the stored `requested_by` (never storage's identity);
+/// then the restore read path's own authorization of the seal's key as the resumed requester, exactly as a live
+/// request's (the RestoreStage grant minted now, the owner's `s3:GetObject` decision accepted at the live policy
+/// generation), with no repository read. The requester carries the state found.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` or `AUZ_DENIED` for good (the restore fails closed); `ERR_DEPENDENCY_UNAVAILABLE`,
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, `MD_QUORUM_UNAVAILABLE` or the live view's code when transient; `ERR_INTERNAL` for a
+/// malformed record.
+#[cfg(feature = "backup-loopback")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resume_authorize<S, G, L, F>(
+    deps: &Deps<'_, S, G>,
+    live: F,
+    cluster: nv_stx_types::id::ClusterId,
+    ns: NamespaceScope,
+    restore: nv_stx_types::id::RestoreId,
+    record: &RestoreRecord,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    request_id: nv_stx_types::id::RequestId,
+) -> Result<super::StageRequester, ErrorCode>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    L: nv_stx_kernel::authority::LiveAuthority,
+    F: core::future::Future<Output = Result<L, ErrorCode>>,
+{
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::{
+        RestoreResumeAsk, read_restore_resume,
+    };
+    use nv_stx_kernel::authority::{
+        RESTORE_RESUME_MAX_DEADLINE, RestoreResumeAuthority, ResumeMirrorFacts,
+        mint_restore_resume_context, op,
+    };
+    use nv_stx_metadata::lb_adapter::MembershipFact;
+    let requested_by = <[u8; 16]>::try_from(record.requested_by.as_slice())
+        .ok()
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    let state = u32::try_from(record.state).map_err(|_| err::ERR_INTERNAL)?;
+    let generation =
+        core::num::NonZeroU64::new(record.stage_generation).ok_or(err::ERR_INTERNAL)?;
+    // SEAM-14 INV-AUZ-30: (Q-S14-2 (2)) the current authority, read now, never the start's session
+    let view = read_restore_resume(
+        deps.store,
+        deps.stand_ins,
+        &RestoreResumeAsk {
+            scope: ns,
+            principal: requested_by,
+            restore,
+        },
+    )
+    .await
+    .map_err(|e| store_code(&e))?
+    .ok_or_else(|| {
+        tracing::warn!(
+            restore = %restore.to_text(),
+            "recovery: the restore's requester no longer stands at its current generations; not resumed"
+        );
+        err::ERR_CONCEALED_NOT_FOUND
+    })?;
+    let live = live.await?;
+    // SEAM-14 INV-AUZ-62: (Q-S14-2 (1)) the kernel's narrow resume mint: this restore, as its stored requester
+    let context = mint_restore_resume_context(
+        &live,
+        deps.local,
+        RestoreResumeAuthority {
+            scope: ns,
+            cluster,
+            restore,
+            requested_by,
+            mirror: ResumeMirrorFacts {
+                kind: view.facts.kind,
+                home: view.facts.home,
+                active: view.facts.membership == MembershipFact::Active,
+            },
+        },
+        request_id,
+        Deadline::after(std::time::Instant::now(), RESTORE_RESUME_MAX_DEADLINE),
+    )
+    .map_err(|e| match e {
+        nv_stx_types::DomainError::StaleGeneration => err::ERR_DEPENDENCY_UNAVAILABLE,
+        _ => err::ERR_CONCEALED_NOT_FOUND,
+    })?;
+    let principal = context
+        .requester_for(&restore, op::RESTORE_RESUME)
+        .map_err(|_| err::ERR_CONCEALED_NOT_FOUND)?;
+    let requester = super::StageRequester {
+        principal,
+        state_generation: view.state_generation,
+        resumed: Some(std::sync::Arc::new(super::Resumed {
+            context: Some(context),
+            state,
+            pending,
+        })),
+    };
+    // SEAM-14 INV-AUZ-21: (Q-S14-2 (2)) the RestoreStage grant and the policy at their current generations, decided
+    // exactly as a live request's read of the restore's first object (its seal); nothing is read
+    let probe = StageLease {
+        scope: ns,
+        restore,
+        generation,
+        requester: requester.clone(),
+        session: None,
+        held: std::sync::Arc::default(),
+        live_until: None,
+    };
+    let seal = nv_stx_backup::verify::seal_key(view.record.resolved_seq);
+    restore_authorize(deps, &live, &probe, &view.record, &seal, request_id).await?;
+    Ok(requester)
 }

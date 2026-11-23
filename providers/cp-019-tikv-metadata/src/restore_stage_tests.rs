@@ -549,6 +549,120 @@ fn ct_bak_20_t43d_staging_record_reads_only_the_scopes_own_restore() {
     assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
 }
 
+/// S4.18 T4-3f-2b commit C: a restart's re-drive finds the namespace's open restore through its RestoreHead, under the
+/// RestoreAdmin scope only: `Staging` and `Staged` are found, a terminal restore and an empty head are not; a staging
+/// scope reads nothing (`MD_SCOPE_VIOLATION`).
+#[test]
+fn ct_bak_21_t43f2b_c_open_staging_finds_only_a_staging_or_staged_restore() {
+    use crate::restore_stage::open_staging;
+    let (mem, s) = validated_restore(R);
+    assert_eq!(block_on(open_staging(&mem, &s)).unwrap(), None, "Validated");
+    started(&mem, &s, R, 3, &Mutex::new(Vec::new())).unwrap();
+    let r = block_on(open_staging(&mem, &s)).unwrap().unwrap();
+    assert_eq!(
+        (r.state(), r.restore_id.clone()),
+        (RestoreRecordState::Staging, vec![R; 16])
+    );
+    let report = stage_600(&mem);
+    completed(&mem, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    let r = block_on(open_staging(&mem, &s)).unwrap().unwrap();
+    assert_eq!(r.state(), RestoreRecordState::Staged);
+    aborted(&mem, &s, R, 7, &Mutex::new(Vec::new())).unwrap();
+    assert_eq!(block_on(open_staging(&mem, &s)).unwrap(), None, "Aborted");
+    let e = block_on(open_staging(&mem, &sscope(A, R))).unwrap_err();
+    assert_eq!(e.code(), md::MD_SCOPE_VIOLATION);
+}
+
+/// S4.18 T4-3f-2b commit C (nv-stx3's SEAM-18 ruling): a resumed restore's `bak.restore.resumed` row commits in the
+/// transaction of the first step that writes, exactly one row more than the same step without it; a replayed batch
+/// writes nothing, the row included; a Failed transition carries it too.
+#[test]
+fn ct_bak_21_t43f2b_c_the_resumed_row_commits_with_the_step_that_writes() {
+    use crate::restore_stage::{fail_staging_resumed, stage_batch_resumed};
+    let batch = frames(A, 0, 3);
+    let (plain, _) = staging_restore();
+    block_on(stage_batch_resumed(
+        &plain,
+        &sscope(A, R),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        None,
+    ))
+    .unwrap();
+    let (mem, _) = staging_restore();
+    let w = block_on(stage_batch_resumed(
+        &mem,
+        &sscope(A, R),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        Some(draft(0x71)),
+    ))
+    .unwrap();
+    assert!(!w.replayed);
+    assert_eq!(
+        live_rows(&mem).len(),
+        live_rows(&plain).len() + 1,
+        "one row more: the resumed row"
+    );
+    // a replay writes nothing, the resumed row included
+    let before = mem.snapshot();
+    let w = block_on(stage_batch_resumed(
+        &mem,
+        &sscope(A, R),
+        &fence(R, 1),
+        0,
+        &batch,
+        &[],
+        Some(draft(0x72)),
+    ))
+    .unwrap();
+    assert!(w.replayed);
+    assert_eq!(mem.snapshot(), before);
+    // the Failed transition carries it in its own transaction
+    let (failed_plain, _) = staging_restore();
+    block_on(fail_staging(
+        &failed_plain,
+        &sscope(A, R),
+        &fence(R, 1),
+        "BAK_RESTORE_STATE_CONFLICT",
+        |_: &StagingFailedFacts| Ok(draft(0x73)),
+    ))
+    .unwrap();
+    let (failed, _) = staging_restore();
+    block_on(fail_staging_resumed(
+        &failed,
+        &sscope(A, R),
+        &fence(R, 1),
+        "BAK_RESTORE_STATE_CONFLICT",
+        |_: &StagingFailedFacts| Ok(draft(0x73)),
+        Some(draft(0x74)),
+    ))
+    .unwrap();
+    assert_eq!(live_rows(&failed).len(), live_rows(&failed_plain).len() + 1);
+    // the completion: its own bak.restore.staged row and the resumed row in ONE emit (two consecutive outbox orders,
+    // never one order claimed twice)
+    let (done_plain, _) = staging_restore();
+    let report = stage_600(&done_plain);
+    completed(&done_plain, R, 1, report, &Mutex::new(Vec::new())).unwrap();
+    let (done, _) = staging_restore();
+    let report = stage_600(&done);
+    let w = block_on(crate::restore_stage::complete_stage_resumed(
+        &done,
+        &sscope(A, R),
+        &fence(R, 1),
+        &report,
+        |_: &StagedFacts| Ok(draft(0x75)),
+        Some(draft(0x76)),
+    ))
+    .unwrap();
+    assert!(!w.replayed);
+    assert_eq!(live_rows(&done).len(), live_rows(&done_plain).len() + 1);
+}
+
 // S4.18 T4-3b: Staged → Verified, reusing this module's staging fixtures
 #[path = "restore_verify_tests.rs"]
 mod verify;

@@ -61,11 +61,11 @@ use nv_stx_metadata::value::FLAG_EXTERNAL_BODY;
 use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 
 use crate::count_versions::within;
-use crate::restore::{conflict, emit_one, fenced, free_head, malformed, policy_of};
+use crate::restore::{conflict, fenced, free_head, malformed, policy_of};
 use crate::restore_quota::release;
 use crate::restore_stage::{
     StageWritten, StagingFailedAudit, StagingFailedFacts, StagingTxn, check_staged_value,
-    stage_scope, written,
+    emit_with, stage_scope, written,
 };
 
 /// What the caller's `bak.restore.verified` row (and the T4-3e true-up) names.
@@ -533,20 +533,46 @@ where
     F: VerifiedAudit,
     G: StagingFailedAudit,
 {
+    verify_stage_resumed(store, scope, fence, true_up, audit, failed_audit, None).await
+}
+
+/// (S4.18 T4-3f-2b commit C) [`verify_stage`] carrying a resumed restore's `bak.restore.resumed` row (nv-stx3's
+/// SEAM-18 ruling): emitted in the verification's own transaction when it writes (Verified, or Failed by its refusal),
+/// or in the quota failure's fresh transaction; never on a replay.
+///
+/// # Errors
+/// As [`verify_stage`].
+pub async fn verify_stage_resumed<A, H, F, G>(
+    store: &A,
+    scope: &MetadataScope,
+    fence: &StageFence,
+    true_up: &H,
+    audit: F,
+    failed_audit: G,
+    resumed: Option<OutboxEventDraft>,
+) -> Result<VerifyWritten, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: StagingTxn,
+    H: VerifyTrueUp,
+    F: VerifiedAudit,
+    G: StagingFailedAudit,
+{
     let (t, n, _) = stage_scope(scope, Some(fence))?;
     within(scope.deadline())?;
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut failed_audit = Some(failed_audit);
+    // SEAM-18 INV-TEL-02: (commit C) the resume's row commits with the verification that writes, or not at all
     let out = stage_verify(
         &mut txn,
         (t, n),
         fence,
         scope.deadline(),
         true_up,
-        audit,
-        &mut failed_audit,
+        (audit, &mut failed_audit),
+        resumed.as_ref(),
     )
     .await;
     match out {
@@ -566,7 +592,7 @@ where
             // nothing released, for a retry
             match failed_audit {
                 Some(g) if e.code() == adm::ADM_QUOTA_EXCEEDED => {
-                    fail_quota(store, scope, n, fence, g).await
+                    fail_quota(store, scope, n, fence, g, resumed).await
                 }
                 _ => Err(e),
             }
@@ -575,13 +601,14 @@ where
 }
 
 /// The restore of `fence`, `Staged` at its generation, written `Failed{ADM_QUOTA_EXCEEDED}` with `discard_pending` and
-/// its reservation released, in one fresh transaction (the verifying one rolled back).
+/// its reservation released, in one fresh transaction (the verifying one rolled back), with the resumed row if any.
 async fn fail_quota<A, G>(
     store: &A,
     scope: &MetadataScope,
     n: NamespaceId,
     fence: &StageFence,
     failed_audit: G,
+    resumed: Option<OutboxEventDraft>,
 ) -> Result<VerifyWritten, MdError>
 where
     A: MetadataAuthority,
@@ -591,7 +618,8 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    match stage_quota_failed(&mut txn, n, fence, failed_audit).await {
+    let failed = stage_quota_failed(&mut txn, n, fence, failed_audit, resumed.as_ref()).await;
+    match failed {
         Ok(w) => txn.commit(None).await.map(|_| w).inspect_err(|e| {
             tracing::warn!(step = "commit", op = "verify_quota_failed", code = %e.code(), err = ?e, "cp-019: a restore's quota failure was not written");
         }),
@@ -608,6 +636,7 @@ async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
     n: NamespaceId,
     fence: &StageFence,
     failed_audit: G,
+    resumed: Option<&OutboxEventDraft>,
 ) -> Result<VerifyWritten, MdError> {
     let key = RestoreRecordKey {
         restore: fence.restore,
@@ -634,8 +663,8 @@ async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
     if !record.discard_pending {
         free_head(txn, n, fence.restore).await?;
     }
-    // SEAM-18 INV-TEL-02: the failure's row commits with the Failed record or not at all
-    let at = emit_one(
+    // SEAM-18 INV-TEL-02: the failure's row (and a resumed restore's) commits with the Failed record or not at all
+    let at = emit_with(
         txn,
         failed_audit(&StagingFailedFacts {
             restore: fence.restore,
@@ -646,6 +675,7 @@ async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
             // (S4.18 T4-3d) the batches staged when the true-up refused them (the record's cursor)
             batches_staged: u64::from(record.staged_batches),
         })?,
+        resumed,
     )
     .await?;
     Ok(VerifyWritten {
@@ -670,8 +700,8 @@ async fn stage_verify<T, H, F, G>(
     fence: &StageFence,
     deadline: Deadline,
     true_up: &H,
-    audit: F,
-    failed_audit: &mut Option<G>,
+    (audit, failed_audit): (F, &mut Option<G>),
+    resumed: Option<&OutboxEventDraft>,
 ) -> Result<VerifyWritten, MdError>
 where
     T: StagingTxn,
@@ -726,8 +756,9 @@ where
             record.state = RestoreRecordState::Verified as i32;
             // SEAM-03 INV-MD-12: by compare-and-set at the revision read, the generation unchanged
             txn.put_if_revision(&key, &record, Some(row.revision))?;
-            // SEAM-18 INV-TEL-02: bak.restore.verified commits with the Verified record or not at all
-            at = emit_one(txn, audit(&facts)?).await?;
+            // SEAM-18 INV-TEL-02: bak.restore.verified (and a resumed restore's row) commits with the Verified record
+            // or not at all
+            at = emit_with(txn, audit(&facts)?, resumed).await?;
             None
         }
         Err(code) => {
@@ -750,8 +781,9 @@ where
             let failed_audit = failed_audit
                 .take()
                 .ok_or_else(|| malformed("a verification's failure row was already used"))?;
-            // SEAM-18 INV-TEL-02: the failure's row commits with the Failed record or not at all
-            at = emit_one(
+            // SEAM-18 INV-TEL-02: the failure's row (and a resumed restore's) commits with the Failed record or not at
+            // all
+            at = emit_with(
                 txn,
                 failed_audit(&StagingFailedFacts {
                     restore: fence.restore,
@@ -762,6 +794,7 @@ where
                     // (S4.18 T4-3d) the batches staged when the verification refused them (the record's cursor)
                     batches_staged: u64::from(record.staged_batches),
                 })?,
+                resumed,
             )
             .await?;
             Some(code)
@@ -879,5 +912,37 @@ impl crate::authority::TikvAuthority {
         G: StagingFailedAudit,
     {
         verify_stage(self, scope, fence, true_up, audit, failed_audit).await
+    }
+
+    /// (S4.18 T4-3f-2b commit C) [`Self::restore_verify_stage`] carrying a resumed restore's `bak.restore.resumed` row
+    /// ([`verify_stage_resumed`]).
+    ///
+    /// # Errors
+    /// As [`verify_stage`].
+    pub async fn restore_verify_stage_resumed<H, F, G>(
+        &self,
+        scope: &MetadataScope,
+        fence: &StageFence,
+        true_up: &H,
+        audit: F,
+        failed_audit: G,
+        resumed: Option<OutboxEventDraft>,
+    ) -> Result<VerifyWritten, MdError>
+    where
+        H: VerifyTrueUp,
+        F: VerifiedAudit,
+        G: StagingFailedAudit,
+    {
+        // (commit C) boxed: over clippy's large-future bound with the resumed row
+        Box::pin(verify_stage_resumed(
+            self,
+            scope,
+            fence,
+            true_up,
+            audit,
+            failed_audit,
+            resumed,
+        ))
+        .await
     }
 }

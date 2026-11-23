@@ -92,6 +92,7 @@ fn requester_of(who: u8, generation: u64) -> StageRequester {
             authority: AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap()),
         },
         state_generation: generation,
+        resumed: None,
     }
 }
 
@@ -336,6 +337,27 @@ pub(super) struct RecordScript {
     pub(super) rereads: Mutex<Vec<[u8; 16]>>,
     /// (T4-3f-2b) The namespace whose restore record does not read (a store error).
     pub(super) record_fault: Mutex<Option<NamespaceScope>>,
+    /// (T4-3f-2b commit C) Whether the restart pass sees the home namespace (off: the earlier tests' world).
+    pub(super) restart_on: Mutex<bool>,
+    /// (commit C) Each resume's guard and mint (`resume` calls), and its scripted refusal.
+    pub(super) resumes: Mutex<u32>,
+    pub(super) resume_fault: Mutex<Option<ErrorCode>>,
+    /// (commit C) Each restart failure, as CP-019 wrote it.
+    pub(super) restart_fails: Mutex<Vec<RestartFail>>,
+    /// (commit C) The state of each `bak.restore.resumed` cause-1 row a resumed step carried (the product's
+    /// `owed_resumed`), in order.
+    pub(super) resumed_rows: Mutex<Vec<u32>>,
+}
+
+impl RecordScript {
+    /// (commit C) The product's rule, scripted: a step that writes carries the resume's owed row, once.
+    fn carry(&self, lease: &StageLease) {
+        if let Some(r) = lease.requester.resumed.as_ref()
+            && r.pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.resumed_rows.lock().unwrap().push(r.state);
+        }
+    }
 }
 
 fn written(r: &RestoreRecord, replayed: bool) -> StageWritten {
@@ -380,7 +402,7 @@ impl StagePort for Arc<Script> {
     }
     fn stage(
         &self,
-        _: &StageLease,
+        lease: &StageLease,
         fence: &StageFence,
         index: u32,
         frames: &[u8],
@@ -413,6 +435,7 @@ impl StagePort for Arc<Script> {
                 r.staged_rows = n.rows;
                 r.stage_chain = n.chain.to_vec();
                 r.last_batch_digest = n.last_digest.to_vec();
+                self.rec.carry(lease);
                 Ok(written(&r, false))
             }
             Admit::Replay => Ok(written(&r, true)),
@@ -474,7 +497,7 @@ impl StagePort for Arc<Script> {
     }
     fn complete(
         &self,
-        _: &StageLease,
+        lease: &StageLease,
         fence: &StageFence,
         report: &CompleteReport,
     ) -> Result<StageWritten, ErrorCode> {
@@ -492,9 +515,10 @@ impl StagePort for Arc<Script> {
             return Err(bak::BAK_RESTORE_STATE_CONFLICT);
         }
         r.state = RestoreRecordState::Staged as i32;
+        self.rec.carry(lease);
         Ok(written(&r, false))
     }
-    fn verify(&self, _: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode> {
+    fn verify(&self, lease: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode> {
         self.calls.lock().unwrap().push("verify");
         let mut r = self.record.lock().unwrap();
         if fenced(&r, fence, RestoreRecordState::Verified) {
@@ -513,6 +537,7 @@ impl StagePort for Arc<Script> {
         match next? {
             None => {
                 r.state = RestoreRecordState::Verified as i32;
+                self.rec.carry(lease);
                 Ok(Verification {
                     state: RestoreRecordState::Verified,
                     refused: None,
@@ -521,6 +546,7 @@ impl StagePort for Arc<Script> {
             Some(code) => {
                 r.state = RestoreRecordState::Failed as i32;
                 r.failure_code = code.name().unwrap().to_owned();
+                self.rec.carry(lease);
                 self.fails.lock().unwrap().push((code, FailStep::Verify));
                 Ok(Verification {
                     state: RestoreRecordState::Failed,
@@ -531,11 +557,12 @@ impl StagePort for Arc<Script> {
     }
     fn fail(
         &self,
-        _: &StageLease,
+        lease: &StageLease,
         fence: &StageFence,
         code: ErrorCode,
         step: FailStep,
     ) -> Result<(), ErrorCode> {
+        self.rec.carry(lease);
         let mut r = self.record.lock().unwrap();
         // (T4-3f-2b item 2) CP-019 fails a Staging restore, or a Staged one at the fence (the verify re-read)
         assert!(
@@ -556,6 +583,62 @@ impl StagePort for Arc<Script> {
         row: &RecordDirectoryEntry,
     ) -> Result<Vec<u8>, ErrorCode> {
         Script::read_restored(self, lease, row)
+    }
+    fn restart_namespaces(&self) -> Vec<NamespaceScope> {
+        if *self.rec.restart_on.lock().unwrap() {
+            vec![home()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn open_staging(&self, scope: NamespaceScope) -> Result<Option<RestoreRecord>, ErrorCode> {
+        if *self.rec.record_fault.lock().unwrap() == Some(scope) {
+            return Err(md::MD_QUORUM_UNAVAILABLE);
+        }
+        let r = self.record.lock().unwrap().clone();
+        Ok(matches!(
+            r.state(),
+            RestoreRecordState::Staging | RestoreRecordState::Staged
+        )
+        .then_some(r))
+    }
+    fn resume(
+        &self,
+        _: NamespaceScope,
+        restore: RestoreId,
+        record: &RestoreRecord,
+        pending: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StageRequester, ErrorCode> {
+        assert_eq!(restore, rd());
+        *self.rec.resumes.lock().unwrap() += 1;
+        if let Some(c) = *self.rec.resume_fault.lock().unwrap() {
+            return Err(c);
+        }
+        let mut r = requester();
+        r.resumed = Some(Arc::new(Resumed::scripted(
+            u32::try_from(record.state).unwrap(),
+            pending,
+        )));
+        Ok(r)
+    }
+    fn fail_at_restart(
+        &self,
+        _: NamespaceScope,
+        fence: &StageFence,
+        why: RestartFail,
+    ) -> Result<(), ErrorCode> {
+        let mut r = self.record.lock().unwrap();
+        assert!(
+            fenced(&r, fence, RestoreRecordState::Staging)
+                || fenced(&r, fence, RestoreRecordState::Staged)
+        );
+        r.state = RestoreRecordState::Failed as i32;
+        r.failure_code = match why {
+            RestartFail::PastTtl(_) => "BAK_RESTORE_STATE_CONFLICT".to_owned(),
+            RestartFail::Refused(c) => c.name().unwrap().to_owned(),
+        };
+        self.rec.restart_fails.lock().unwrap().push(why);
+        Ok(())
     }
 }
 
@@ -676,6 +759,7 @@ fn env_of(op: &EcdsaKeyPair, (objects, digest): (HashMap<String, Vec<u8>>, [u8; 
             clock: Some(Arc::clone(&clock) as Arc<dyn StageClock>),
             stages,
             redrive: Mutex::default(),
+            restart: Mutex::default(),
         },
         script,
         clock,
@@ -1348,6 +1432,9 @@ mod e2e;
 
 // S4.18 T4-3f-2a item 4: StageMetadata stages a batch's data records
 mod records;
+
+// S4.18 T4-3f-2b commit C: the restart re-drive under the kernel's resume context
+mod restart;
 
 // S4.18 T4-3d d1b: the product restore read path (the backup read mint is a backup-loopback build's only)
 #[cfg(feature = "backup-loopback")]

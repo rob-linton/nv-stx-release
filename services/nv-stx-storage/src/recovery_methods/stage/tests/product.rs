@@ -36,7 +36,7 @@ use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::topology::ServiceInstanceRef;
 
 use super::*;
-use crate::recovery_methods::stage::product::{requester_current, restore_read};
+use crate::recovery_methods::stage::product::{requester_current, restore_read, resume_authorize};
 use crate::scc_metadata::repository_get::{Deps, RepositoryRead};
 
 /// The loopback Destination's key prefix.
@@ -295,6 +295,39 @@ impl World {
             .block_on(requester_current(&*store, &fx, lease, record))
     }
 
+    /// (T4-3f-2b commit C) The product resume's authorization of `record`'s restore in `ns`, on the runtime as the
+    /// product port runs it: the guard read, the kernel's resume mint, the live request's grant and policy.
+    fn resume(
+        &self,
+        ns: NamespaceScope,
+        restore: RestoreId,
+        record: &RestoreRecord,
+        pending: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StageRequester, ErrorCode> {
+        let store = self.store.lock().unwrap();
+        let fx = self.fx.lock().unwrap();
+        let fx: &LbAdapterFixture = &fx;
+        let live = self.live.lock().unwrap().clone();
+        let deps = Deps {
+            store: &*store,
+            stand_ins: &fx,
+            providers: None,
+            local: &live.local,
+            admission: live.admission,
+            development: self.development,
+        };
+        self.rt.block_on(resume_authorize(
+            &deps,
+            async { Ok::<_, ErrorCode>(live.clone()) },
+            ClusterId::from_bytes(CLUSTER).unwrap(),
+            ns,
+            restore,
+            record,
+            pending,
+            RequestId::from_bytes([0x42; 16]).unwrap(),
+        ))
+    }
+
     fn asked(&self) -> Vec<(String, usize)> {
         self.reader.fake.asked.lock().unwrap().clone()
     }
@@ -427,6 +460,39 @@ impl StagePort for ProductPort {
     ) -> Result<Vec<u8>, ErrorCode> {
         self.script.read_restored(lease, row)
     }
+    fn restart_namespaces(&self) -> Vec<NamespaceScope> {
+        self.script.restart_namespaces()
+    }
+    fn open_staging(&self, scope: NamespaceScope) -> Result<Option<RestoreRecord>, ErrorCode> {
+        self.script.open_staging(scope)
+    }
+    fn resume(
+        &self,
+        scope: NamespaceScope,
+        restore: RestoreId,
+        record: &RestoreRecord,
+        pending: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<StageRequester, ErrorCode> {
+        *self.script.rec.resumes.lock().unwrap() += 1;
+        self.world.resume(scope, restore, record, pending)
+    }
+    fn fail_at_restart(
+        &self,
+        scope: NamespaceScope,
+        fence: &StageFence,
+        why: RestartFail,
+    ) -> Result<(), ErrorCode> {
+        self.script.fail_at_restart(scope, fence, why)
+    }
+}
+
+/// (T4-3f-2b commit C) A storage restart: the open stages (every lease and its requester), the re-drive backoffs and
+/// the restart sightings are gone; CP-019, the repository and the guard world stay. The restart pass is on.
+fn restart(p: &mut Product) {
+    p.methods.stages = Arc::new(OpenStages::default());
+    p.methods.redrive = Mutex::default();
+    p.methods.restart = Mutex::default();
+    *p.script.rec.restart_on.lock().unwrap() = true;
 }
 
 /// The kernel's stage methods over [`ProductPort`].
@@ -458,6 +524,7 @@ fn product(rows: &[usize]) -> Product {
         clock: e.methods.clock.clone(),
         stages,
         redrive: Mutex::default(),
+        restart: Mutex::default(),
     };
     Product {
         script: e.script,
@@ -770,5 +837,178 @@ fn t43d1b_the_product_port_enforces_its_own_960_kib_cap() {
             ("big".to_owned(), PART_READ_MAX),
             ("absent".to_owned(), PART_READ_MAX),
         ]
+    );
+}
+
+/// (S4.18 T4-3f-2b commit C; nv-stx7's Q-S14-2 (1)-(4), operator q134) CT-BAK-20 ALLOW through the product guard: a
+/// restart mid-Staging (batch 0 of 3 staged) drops every lease and requester; the restart pass reads the open restore,
+/// reads the root at its current generations, mints the kernel's resume context and authorizes the seal's read as a
+/// live request would, with no repository read; it dispatches the restore again at its generation, and the session's
+/// fresh `BeginStage` resumes at the cursor as the record's requester (the context's principal, op 0x7F06) and stages
+/// to Verified with no operator step. Exactly one `bak.restore.resumed` row (cause 1, state 4) rides with the first
+/// resumed batch.
+#[test]
+fn ct_bak_20_t43f2b_c_a_restart_mid_staging_resumes_to_verified_as_the_requester() {
+    let mut p = product(&[600]);
+    let t = p_begin(&p).unwrap();
+    p_stage(&p, &t, 0, 0).unwrap();
+    let before = p_asked(&p).len();
+    restart(&mut p);
+    let starts = Starts::default();
+    let run = p.methods.redrive_pass(Some(&starts));
+    assert_eq!((run.redispatched, run.failed, run.retried), (1, 0, 0));
+    assert_eq!(dispatched(&starts), vec![(RD.to_vec(), 1)]);
+    assert_eq!(
+        p_asked(&p).len(),
+        before,
+        "the resume's guard reads no repository object"
+    );
+    {
+        let l = p.methods.stages.get(&rd()).unwrap();
+        assert_eq!(l.requester.principal.principal.as_bytes(), &[OWNER; 16]);
+        assert_eq!(l.requester.state_generation, PSG);
+        let ctx = l
+            .requester
+            .resumed
+            .as_ref()
+            .unwrap()
+            .context
+            .as_ref()
+            .unwrap();
+        assert_eq!(ctx.restore(), rd());
+        assert_eq!(
+            ctx.context().operation(),
+            nv_stx_kernel::authority::op::RESTORE_RESUME
+        );
+    }
+    let t2 = p_begin(&p).unwrap();
+    p_stage(&p, &t2, 1, 0).unwrap();
+    assert!(p_stage(&p, &t2, 2, 0).unwrap().done);
+    assert_eq!(p_staged(&p), vec![0, 1, 2], "batch 0 is not staged again");
+    p_complete(&p, &t2).unwrap();
+    assert_eq!(
+        p.script.record.lock().unwrap().state(),
+        RestoreRecordState::Verified
+    );
+    assert_eq!(*p.script.rec.resumed_rows.lock().unwrap(), vec![4]);
+    assert!(p.script.fails.lock().unwrap().is_empty());
+    assert!(p.script.rec.restart_fails.lock().unwrap().is_empty());
+}
+
+/// (S4.18 T4-3f-2b commit C; nv-stx7's Q-S14-2 (2)) CT-BAK-20 DENY through the product guard: the requester was
+/// suspended, or its Principal row deleted, while storage was down. The restart pass's guard read refuses it at its
+/// current generation; the restore is failed closed (Failed, the discard and reservation release owed by CP-019's
+/// fail), nothing is dispatched or staged, no repository object is read and no resumed row is written.
+#[test]
+fn ct_bak_20_t43f2b_c_deny_a_requester_revoked_while_storage_was_down_fails_the_restore() {
+    for deleted in [false, true] {
+        let mut p = product(&[600]);
+        let t = p_begin(&p).unwrap();
+        p_stage(&p, &t, 0, 0).unwrap();
+        let reads = p_asked(&p);
+        restart(&mut p);
+        if deleted {
+            p.methods.port.world.store.lock().unwrap().remove(
+                &nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::principal_key(OWNER),
+            );
+        } else {
+            p.methods.port.world.principal(PRINCIPAL_SUSPENDED, PSG);
+        }
+        let starts = Starts::default();
+        let run = p.methods.redrive_pass(Some(&starts));
+        assert_eq!((run.failed, run.redispatched), (1, 0), "deleted {deleted}");
+        assert!(dispatched(&starts).is_empty());
+        assert_eq!(
+            p.script.record.lock().unwrap().state(),
+            RestoreRecordState::Failed
+        );
+        assert_eq!(
+            *p.script.rec.restart_fails.lock().unwrap(),
+            vec![RestartFail::Refused(err::ERR_CONCEALED_NOT_FOUND)]
+        );
+        assert_eq!(p_staged(&p), vec![0], "nothing staged after the restart");
+        assert_eq!(p_asked(&p), reads, "no repository read");
+        assert!(p.script.rec.resumed_rows.lock().unwrap().is_empty());
+        assert!(p.methods.stages.get(&rd()).is_none());
+        // nothing more to drive
+        assert_eq!(p.methods.redrive_pass(Some(&starts)), RedriveRun::default());
+    }
+}
+
+/// (S4.18 T4-3f-2b commit C; nv-stx7's Q-S14-2 (1), (2)) CT-BAK-20 DENY through the product guard: a restore whose
+/// requester holds no grant to it (another member of the tenant, not its root, so never the bucket owner's decision),
+/// and a restore whose namespace's RestoreStage grant is gone from the live view: failed closed, nothing dispatched,
+/// staged or read.
+#[test]
+fn ct_bak_20_t43f2b_c_deny_a_principal_without_the_restore_stage_grant_fails_the_restore() {
+    for case in ["other requester", "grant gone"] {
+        let mut p = product(&[600]);
+        restart(&mut p);
+        if case == "other requester" {
+            p.script.record.lock().unwrap().requested_by = vec![OTHER; 16];
+        } else {
+            p.methods.port.world.live.lock().unwrap().namespaces = vec![ns_b()];
+        }
+        let starts = Starts::default();
+        let run = p.methods.redrive_pass(Some(&starts));
+        assert_eq!((run.failed, run.redispatched), (1, 0), "{case}");
+        assert!(dispatched(&starts).is_empty(), "{case}");
+        assert_eq!(
+            p.script.record.lock().unwrap().state(),
+            RestoreRecordState::Failed,
+            "{case}"
+        );
+        assert!(p_staged(&p).is_empty(), "{case}");
+        assert!(p_asked(&p).is_empty(), "{case}");
+        assert!(
+            p.script.rec.resumed_rows.lock().unwrap().is_empty(),
+            "{case}"
+        );
+    }
+}
+
+/// (S4.18 T4-3f-2b commit C; nv-stx7's Q-S14-2 (1)) DENY: a resumed lease's context stands only for its own restore. A
+/// lease of another restore carrying it is refused by the requester re-check and by the read path (concealed), with no
+/// snapshot or object read.
+#[test]
+fn ct_auz_68_t43f2b_c_deny_the_resume_context_on_another_restores_lease() {
+    let w = descriptor_world();
+    let requester = w
+        .resume(
+            ns_a(),
+            rd(),
+            &RestoreRecord {
+                state: RestoreRecordState::Staging as i32,
+                stage_generation: 1,
+                ..record()
+            },
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .unwrap();
+    let other = RestoreId::from_bytes([0xD7; 16]).unwrap();
+    let s = OpenStages::default();
+    s.kernel_started(
+        ns_a(),
+        other,
+        NonZeroU64::new(1).unwrap(),
+        requester.clone(),
+    );
+    let l = s.get(&other).unwrap();
+    let snaps = w.snapshots();
+    assert_eq!(
+        w.requester_current(&l, &record()),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        w.read(&l, &record(), verify::DESCRIPTOR_KEY, PART_READ_MAX),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(w.snapshots(), snaps);
+    assert!(w.asked().is_empty());
+    // PRESERVE: on its own restore's lease the same requester reads
+    let mine = lease(ns_a(), requester);
+    assert_eq!(
+        w.read(&mine, &record(), verify::DESCRIPTOR_KEY, PART_READ_MAX),
+        Ok(Some(b"NXBK".to_vec()))
     );
 }

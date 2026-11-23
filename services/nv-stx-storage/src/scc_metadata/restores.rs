@@ -1840,10 +1840,8 @@ pub(crate) fn start<O: RestoreOps>(
                         "SCC restore start: a replayed start with a live stage lease (or a moved restore) is not dispatched again"
                     );
                 } else {
-                    let requester = StageRequester {
-                        principal: k.principal,
-                        state_generation: k.ask.principal_state_generation,
-                    };
+                    let requester =
+                        StageRequester::verified(k.principal, k.ask.principal_state_generation);
                     stage_dispatch(stages, starter, k.ask.scope, w.restore, g, requester, id);
                 }
             }
