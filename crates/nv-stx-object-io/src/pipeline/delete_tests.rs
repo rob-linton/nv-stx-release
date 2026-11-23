@@ -2553,3 +2553,277 @@ fn a_governance_version_is_removed_only_with_the_bypass_and_compliance_never() {
         assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
     }
 }
+
+// ---------------------------------------------------------------- S4.25 task 2: a job's proposed version delete
+
+use crate::pipeline::versioning::QualifiedTime;
+
+/// A job's rows as the delete transaction admits them: its own refusal (`None`: admitted) and whether the bucket
+/// policy its rights decision bound is still the bucket's.
+#[derive(Debug)]
+struct TestJob {
+    refuse: Option<nv_stx_errors::ErrorCode>,
+    policy_current: bool,
+}
+
+const HELD: TestJob = TestJob {
+    refuse: None,
+    policy_current: true,
+};
+
+impl DeleteJob for TestJob {
+    fn key(&self) -> nv_stx_metadata::authority::JobKey {
+        nv_stx_metadata::authority::JobKey {
+            job: nv_stx_types::id::JobId::from_bytes([0x5A; 16]).unwrap(),
+        }
+    }
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey {
+        nv_stx_metadata::authority::DestinationGrantKey {
+            grant: nv_stx_types::id::DestinationGrantId::from_bytes([0x5B; 16]).unwrap(),
+        }
+    }
+    fn admit(
+        &self,
+        _row: Option<&nv_stx_metadata::records::job::Job>,
+        _grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    ) -> Result<(), NvStxError> {
+        match self.refuse {
+            None => Ok(()),
+            Some(c) => Err(NvStxError::builder(c).build()),
+        }
+    }
+    fn admit_bucket(&self, _bucket: &BucketRecord) -> Result<(), NvStxError> {
+        if self.policy_current {
+            Ok(())
+        } else {
+            Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build())
+        }
+    }
+}
+
+/// A job's proposed delete of generation `g` named by `selector`, with `job`'s rows and retention time `now`.
+fn job_delete(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    job: &TestJob,
+    now: Option<QualifiedTime>,
+) -> Result<DeleteOutcome, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_job_version(
+        md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            versioning,
+            marker_generation: None,
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            metered: false,
+        },
+        JobDelete {
+            job,
+            retention_now: now,
+        },
+    ))
+}
+
+fn at(lower_ms: i64, upper_ms: i64) -> Option<QualifiedTime> {
+    Some(QualifiedTime {
+        lower_ms: u64::try_from(lower_ms).unwrap(),
+        upper_ms: u64::try_from(upper_ms).unwrap(),
+    })
+}
+
+/// S4.25 task 2, the version-current recheck. DENY: a proposal for a version that is no longer the key's current one
+/// (B was written over A since the job resolved A) is `IO_PRECONDITION_FAILED`, and every row of A stays. ALLOW: the
+/// current version B is deleted, and A becomes current again. A context naming no version is internal.
+#[test]
+fn s425_a_job_deletes_only_the_version_still_current() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let e = job_delete(
+        &md,
+        PublicVersionSelector::Null,
+        GEN_A,
+        Some(&p),
+        &HELD,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    let e = job_delete(
+        &md,
+        PublicVersionSelector::Current,
+        GEN_B,
+        Some(&p),
+        &HELD,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        e.code(),
+        err::ERR_INTERNAL,
+        "a job names the version, never Current"
+    );
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    let o = job_delete(&md, id_of(GEN_B), GEN_B, Some(&p), &HELD, None).unwrap();
+    assert_eq!(o.generation, generation(GEN_B));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_A; 16]);
+    // a replay of the applied proposal finds nothing to delete
+    let e = job_delete(&md, id_of(GEN_B), GEN_B, Some(&p), &HELD, None).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+}
+
+/// S4.25 task 2: in an unversioned bucket the current object is the key's null version: ALLOW deletes it.
+#[test]
+fn s425_a_job_deletes_an_unversioned_current_object() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty());
+}
+
+/// S4.25 task 2, the legal-hold recheck (SEAM-06 INV-LK-25). DENY: a hold ON refuses the job's delete
+/// (`LK_LEGAL_HOLD_ACTIVE`), even at a qualified time; every row stays. ALLOW: with the hold OFF the same proposal
+/// deletes the version.
+#[test]
+fn s425_a_legal_hold_refuses_a_jobs_delete_until_it_is_off() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    let now = at(NOW_UPPER, NOW_UPPER + 10);
+    let e = job_delete(&md, id_of(GEN_B), GEN_B, Some(&Locking), &HELD, now).unwrap_err();
+    assert_eq!(e.code(), lk::LK_LEGAL_HOLD_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    job_delete(&md, id_of(GEN_B), GEN_B, Some(&Locking), &HELD, now).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+}
+
+/// S4.25 task 2, the retention recheck (HARD RULE: never early). DENY: with no qualified time a retention cannot be
+/// judged (`LK_TIME_UNQUALIFIED`, a deferral); before its retain-until instant GOVERNANCE is `LK_RETENTION_ACTIVE`
+/// (a job never bypasses) and COMPLIANCE `LK_COMPLIANCE_IMMUTABLE`; a window whose upper bound is past the instant but
+/// whose lower bound is not is still early. Every row stays each time. ALLOW: once the window's lower bound has reached
+/// the instant, the version is deleted.
+#[test]
+fn s425_a_retention_refuses_a_jobs_delete_until_it_is_definitely_past() {
+    for mode in [RetentionMode::Governance, RetentionMode::Compliance] {
+        let ctx = context();
+        let md = Mem::default();
+        versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+        lock_enable(&md, &ctx);
+        let until = NOW_UPPER + 60_000;
+        set_ret(&md, Some(ret(mode, until)), PUT_ONLY, true).unwrap();
+        let active = match mode {
+            RetentionMode::Governance => lk::LK_RETENTION_ACTIVE,
+            RetentionMode::Compliance => lk::LK_COMPLIANCE_IMMUTABLE,
+        };
+        for (now, want) in [
+            (None, lk::LK_TIME_UNQUALIFIED),
+            (at(NOW_UPPER, NOW_UPPER + 10), active),
+            (at(until - 1, until + 1_000), active),
+        ] {
+            let e = job_delete(&md, id_of(GEN_B), GEN_B, Some(&Locking), &HELD, now).unwrap_err();
+            assert_eq!(e.code(), want, "{mode:?} at {now:?}");
+            assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+        }
+        job_delete(
+            &md,
+            id_of(GEN_B),
+            GEN_B,
+            Some(&Locking),
+            &HELD,
+            at(until, until + 10),
+        )
+        .unwrap();
+        assert_eq!(
+            version_rows(&md, &ctx, GEN_B),
+            (false, false, false),
+            "{mode:?}"
+        );
+    }
+}
+
+/// S4.25 task 2, the job fence and grant rechecks (SEAM-16 INV-EXT-33, SEAM-14 INV-AUZ-36), and the bucket policy the
+/// rights decision bound (SEAM-05 G2). DENY: the job's refusal of its rows (a moved fence, a grant that does not
+/// cover) or a moved bucket policy refuses the delete with that refusal, and the version stays. ALLOW: admitted rows
+/// delete it.
+#[test]
+fn s425_a_jobs_delete_is_admitted_on_its_rows_in_the_transaction() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    for (job, want) in [
+        (
+            TestJob {
+                refuse: Some(nv_stx_errors::md::MD_LEASE_FENCED),
+                policy_current: true,
+            },
+            nv_stx_errors::md::MD_LEASE_FENCED,
+        ),
+        (
+            TestJob {
+                refuse: Some(nv_stx_errors::ext::EXT_CAPABILITY_DENIED),
+                policy_current: true,
+            },
+            nv_stx_errors::ext::EXT_CAPABILITY_DENIED,
+        ),
+        (
+            TestJob {
+                refuse: None,
+                policy_current: false,
+            },
+            io::IO_PUBLISH_CONFLICT,
+        ),
+    ] {
+        let e = job_delete(&md, id_of(GEN_B), GEN_B, Some(&p), &job, None).unwrap_err();
+        assert_eq!(e.code(), want);
+        assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    }
+    job_delete(&md, id_of(GEN_B), GEN_B, Some(&p), &HELD, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+}
+
+/// S4.25 task 2, the namespace epoch recheck (SEAM-06; the delete's fenced bucket read). DENY: a fence moved to
+/// another epoch refuses the job's delete (`LK_NAMESPACE_EPOCH_STALE`, which the sink defers) and the object stays.
+/// ALLOW: at the context's epoch it is deleted.
+#[test]
+fn s425_a_jobs_delete_is_fenced_by_the_namespace_epoch() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_fence(&md, &ctx, &NamespaceFence::active(2));
+    let e = job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap_err();
+    assert_eq!(e.code(), lk::LK_NAMESPACE_EPOCH_STALE);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_A; 16], "the object stays");
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty());
+}

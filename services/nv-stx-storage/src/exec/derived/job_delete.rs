@@ -138,6 +138,35 @@ fn delete_failure(e: &NvStxError, job: &DeleteJobRow) -> PublishFailure {
     }
 }
 
+/// SEAM-06: the qualified time a proposal is decided at; none defers it (`LK_TIME_UNQUALIFIED`), before any read.
+fn qualified(window: Option<TimeWindow>) -> Result<TimeWindow, PublishFailure> {
+    window.ok_or_else(|| {
+        tracing::warn!("exec: a job's delete proposal is deferred: trusted time is not qualified");
+        PublishFailure::Retry(nv_stx_errors::lk::LK_TIME_UNQUALIFIED)
+    })
+}
+
+/// Per SEAM-14 §3.16, the invoking principal's own rights to the delete, from the fresh read: its product decision
+/// (a deny, or no invoker, refuses `EXT_CAPABILITY_DENIED`), decided in the snapshot that read the namespace's policy
+/// generation `ns_policy` (a disagreement is a broken read, deferred); a bucket that has folders defers, since no
+/// folder delete decision exists to evaluate. The bucket policy generation the decision bound, which the delete's
+/// transaction rechecks.
+fn rights(product: &JobProduct, folders: bool, ns_policy: u64) -> Result<u64, PublishFailure> {
+    let (policy, bucket_policy) = product_decision(product)?;
+    if policy != ns_policy {
+        return Err(PublishFailure::Retry(
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+        ));
+    }
+    if folders {
+        tracing::warn!(
+            "exec: a job's delete proposal in a bucket with folders is deferred: no folder delete decision exists"
+        );
+        return Err(PublishFailure::Retry(err::ERR_UNSUPPORTED));
+    }
+    Ok(bucket_policy)
+}
+
 impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
     /// The [`nv_stx_extension_api::publication::PublicationSink::apply_mutation`] of this sink (module docs).
     pub(super) async fn apply_delete(
@@ -169,14 +198,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             return Err(refused(err::ERR_CONCEALED_NOT_FOUND));
         };
         // SEAM-06: qualified time first; without it nothing is decided (deferred)
-        let Some(window) = (self.time)() else {
-            tracing::warn!(
-                "exec: a job's delete proposal is deferred: trusted time is not qualified"
-            );
-            return Err(PublishFailure::Retry(
-                nv_stx_errors::lk::LK_TIME_UNQUALIFIED,
-            ));
-        };
+        let window = qualified((self.time)())?;
         // per SEAM-14 §3.16: the invoking principal's own s3:DeleteObjectVersion, in one snapshot with the job's facts
         let (facts, folders, product) = self
             .reads
@@ -184,18 +206,7 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             .await
             .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
         let fresh = authority_read(&scope, bucket, facts)?;
-        let (policy, bucket_policy) = product_decision(&product)?;
-        if policy != fresh.policy_generation.get() {
-            return Err(PublishFailure::Retry(
-                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
-            ));
-        }
-        if folders {
-            tracing::warn!(
-                "exec: a job's delete proposal in a bucket with folders is deferred: no folder delete decision exists"
-            );
-            return Err(PublishFailure::Retry(ext::EXT_CAPABILITY_DENIED));
-        }
+        let bucket_policy = rights(&product, folders, fresh.policy_generation.get())?;
         let mut entropy = OsEntropy::new();
         let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
         let request_id =
@@ -310,5 +321,202 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
                 Err(f)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use nv_stx_metadata::records::destination_grant::GrantState;
+
+    const BUCKET: [u8; 16] = [0x14; 16];
+    const RELEASE: [u8; 32] = [0xD1; 32];
+    const NOW: u64 = 5_000;
+
+    fn row() -> DeleteJobRow {
+        DeleteJobRow {
+            job: JobId::from_bytes([0x6A; 16]).unwrap(),
+            fence: 7,
+            bucket: BucketId::from_bytes(BUCKET).unwrap(),
+            grant: DestinationGrantId::from_bytes([0x44; 16]).unwrap(),
+            release_digest: RELEASE,
+            now_ms: NOW,
+            bucket_policy: 3,
+            seen: Mutex::new(None),
+        }
+    }
+
+    fn job(state: JobState, fence: u64) -> Job {
+        Job {
+            job_id: vec![0x6A; 16],
+            state: u32::from(state.code()),
+            fence,
+            ..Job::default()
+        }
+    }
+
+    fn grant() -> DestinationGrant {
+        DestinationGrant {
+            grant_id: vec![0x44; 16],
+            bucket: BUCKET.to_vec(),
+            release_digest: RELEASE.to_vec(),
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![
+                nv_stx_metadata::records::destination_grant::ACTION_DERIVED_CREATE.into(),
+            ],
+            granted_by: vec![0x08; 16],
+            created_ms: 1_000,
+            expires_at_ms: 0,
+            generation: 1,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+        }
+    }
+
+    /// S4.25 task 2, the job fence recheck (SEAM-16 INV-EXT-33). DENY: no row, another fence, or a job that is no
+    /// longer leased or running is fenced (the sink answers `EXT_LEASE_FENCED`, nothing deleted). ALLOW: the lease's own
+    /// fence on a leased or running job.
+    #[test]
+    fn s425_a_delete_runs_only_under_the_jobs_own_lease() {
+        for (r, why) in [
+            (None, "no row"),
+            (Some(job(JobState::Running, 8)), "another fence"),
+            (Some(job(JobState::Succeeded, 7)), "ended"),
+        ] {
+            let j = row();
+            let e = j.admit(r.as_ref(), Some(&grant())).unwrap_err();
+            assert_eq!(delete_failure(&e, &j), PublishFailure::Fenced, "{why}");
+        }
+        for s in [JobState::Leased, JobState::Running] {
+            row().admit(Some(&job(s, 7)), Some(&grant())).unwrap();
+        }
+    }
+
+    /// S4.25 task 2, the grant recheck (SEAM-14 INV-AUZ-36), at the qualified window's upper bound. DENY: no grant, a
+    /// revoked one, one expired by the upper bound, another bucket or another release refuses `EXT_CAPABILITY_DENIED`.
+    /// ALLOW: an active grant for the bucket and release.
+    #[test]
+    fn s425_a_delete_needs_a_grant_covering_the_bucket_and_release() {
+        let mut revoked = grant();
+        revoked.state = u32::from(GrantState::Revoked.code());
+        revoked.revoked_ms = 2_000;
+        let mut expired = grant();
+        expired.expires_at_ms = NOW;
+        let mut other_bucket = grant();
+        other_bucket.bucket = vec![0x15; 16];
+        let mut other_release = grant();
+        other_release.release_digest = vec![0xD2; 32];
+        for (g, why) in [
+            (None, "absent"),
+            (Some(revoked), "revoked"),
+            (Some(expired), "expired"),
+            (Some(other_bucket), "another bucket"),
+            (Some(other_release), "another release"),
+        ] {
+            let j = row();
+            let e = j
+                .admit(Some(&job(JobState::Running, 7)), g.as_ref())
+                .unwrap_err();
+            assert_eq!(
+                delete_failure(&e, &j),
+                PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED),
+                "{why}"
+            );
+        }
+        row()
+            .admit(Some(&job(JobState::Running, 7)), Some(&grant()))
+            .unwrap();
+    }
+
+    /// S4.25 task 2, the bucket policy recheck (SEAM-05 G2). DENY: a bucket policy generation other than the one the
+    /// rights decision bound defers the delete (decided again). ALLOW: the same generation.
+    #[test]
+    fn s425_a_moved_bucket_policy_defers_the_delete() {
+        let mut b = BucketRecord {
+            bucket_policy_generation: 4,
+            ..BucketRecord::default()
+        };
+        let j = row();
+        let e = j.admit_bucket(&b).unwrap_err();
+        assert_eq!(
+            delete_failure(&e, &j),
+            PublishFailure::Retry(nv_stx_errors::io::IO_PUBLISH_CONFLICT)
+        );
+        b.bucket_policy_generation = 3;
+        row().admit_bucket(&b).unwrap();
+    }
+
+    /// S4.25 task 2, HARD RULE: what cannot be evaluated now defers, what is protected or stale is refused. DENY
+    /// (refused, never retried into a delete): a stale version, a legal hold, GOVERNANCE and COMPLIANCE retention.
+    /// DEFER: unqualified time, a moved epoch, a writer lock, a conflict, the store.
+    #[test]
+    fn s425_protected_is_refused_and_unevaluable_is_deferred() {
+        use nv_stx_errors::{io, lk, md};
+        let e = |c| NvStxError::builder(c).build();
+        for c in [
+            io::IO_PRECONDITION_FAILED,
+            lk::LK_LEGAL_HOLD_ACTIVE,
+            lk::LK_RETENTION_ACTIVE,
+            lk::LK_COMPLIANCE_IMMUTABLE,
+        ] {
+            assert_eq!(delete_failure(&e(c), &row()), PublishFailure::Refused(c));
+        }
+        for c in [
+            lk::LK_TIME_UNQUALIFIED,
+            lk::LK_NAMESPACE_EPOCH_STALE,
+            lk::LK_LOCK_HELD,
+            io::IO_PUBLISH_CONFLICT,
+            md::MD_QUORUM_UNAVAILABLE,
+        ] {
+            assert_eq!(delete_failure(&e(c), &row()), PublishFailure::Retry(c));
+        }
+    }
+
+    /// S4.25 task 2, the trusted-time recheck (SEAM-06). DENY: no qualified time defers before any read
+    /// (`LK_TIME_UNQUALIFIED`). ALLOW: a qualified window is used.
+    #[test]
+    fn s425_unqualified_time_defers_a_delete() {
+        assert_eq!(
+            qualified(None).unwrap_err(),
+            PublishFailure::Retry(nv_stx_errors::lk::LK_TIME_UNQUALIFIED)
+        );
+        let w = TimeWindow {
+            lower_ms: 10,
+            upper_ms: 20,
+        };
+        assert_eq!(qualified(Some(w)).unwrap().upper_ms, 20);
+    }
+
+    /// S4.25 task 2, the identity recheck (SEAM-14 §3.16). DENY: the invoking principal's denied (or undecided)
+    /// `s3:DeleteObjectVersion` refuses `EXT_CAPABILITY_DENIED`; a bucket with folders defers (no folder delete
+    /// decision); a decision from another namespace policy generation defers. ALLOW: an allowed decision answers the
+    /// bucket policy generation it bound.
+    #[test]
+    fn s425_a_delete_needs_the_invokers_own_rights() {
+        let allowed = JobProduct::Allowed {
+            policy_generation: 9,
+            bucket_policy_generation: 3,
+        };
+        for p in [
+            JobProduct::Denied("product_put_denied"),
+            JobProduct::NotAsked,
+        ] {
+            assert_eq!(
+                rights(&p, false, 9).unwrap_err(),
+                PublishFailure::Refused(ext::EXT_CAPABILITY_DENIED)
+            );
+        }
+        assert!(matches!(
+            rights(&allowed, true, 9),
+            Err(PublishFailure::Retry(_))
+        ));
+        assert!(matches!(
+            rights(&allowed, false, 10),
+            Err(PublishFailure::Retry(_))
+        ));
+        assert_eq!(rights(&allowed, false, 9).unwrap(), 3);
     }
 }
