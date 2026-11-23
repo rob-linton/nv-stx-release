@@ -23,6 +23,13 @@
 //! `cb_…` text only, checked before any connection. 204 (removed, or already removed) is exit 0; a problem exits by its
 //! kind and effect; no connection is 13.
 //!
+//! `sudo nv-stxctl console revoke <binding_id> [--socket <path>]` (S5.16 task 5; SEAM-17 §3.17.2 "Revoke credential";
+//! SEAM-23 §3.6.2): `POST /v1/system/console-bindings/{binding_id}/credentials/revoke` on `agent.mgmt.local`, node-root
+//! only, no body. It revokes the binding's console credential locally, with the console offline too: the binding goes
+//! `revoked` with its revoked floor at the current credential generation, its channel ends and is not dialled again
+//! until `console renew` re-authorizes it. 200 (the binding's view) is exit 0; a problem exits by its kind and effect;
+//! no connection is 13.
+//!
 //! `sudo nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4;
 //! SEAM-17 §3.17.2 "Renew credential"): `POST /v1/system/console-bindings/{binding_id}/credentials/renew` on
 //! `agent.mgmt.local`, node-root only. It re-authorizes the binding at its console with a fresh device-authorization
@@ -49,7 +56,8 @@ use crate::remote::{EXIT_USAGE, problem_exit};
 pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> --password-fd N|--password-prompt [--socket <path>]\n       \
      nv-stxctl node claim-info [--secret-out <new 0600 file>] [--socket <path>]   (the file is required unless the output is table)\n       \
      nv-stxctl console unregister <binding_id> [--socket <path>]\n       \
-     nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]";
+     nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]\n       \
+     nv-stxctl console revoke <binding_id> [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -86,6 +94,14 @@ pub(crate) struct Unregister {
     pub(crate) socket: PathBuf,
 }
 
+/// `console revoke` (S5.16 task 5; SEAM-23 §3.6.2): the same shape as [`Unregister`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Revoke {
+    /// The canonical `cb_…` text.
+    pub(crate) binding_id: String,
+    pub(crate) socket: PathBuf,
+}
+
 /// A local command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Local {
@@ -93,6 +109,7 @@ pub(crate) enum Local {
     ClaimInfo(ClaimInfo),
     Unregister(Unregister),
     Renew(Renew),
+    Revoke(Revoke),
 }
 
 /// `console renew` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4).
@@ -109,7 +126,7 @@ pub(crate) struct Renew {
 pub(crate) fn is_local(argv: &[&str]) -> bool {
     matches!(
         argv,
-        ["node", "claim" | "claim-info", ..] | ["console", "unregister" | "renew", ..]
+        ["node", "claim" | "claim-info", ..] | ["console", "unregister" | "renew" | "revoke", ..]
     )
 }
 
@@ -184,6 +201,21 @@ pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
             }))
         }
         ["console", "renew"] => Err("console renew needs a <binding_id>".to_owned()),
+        ["console", "revoke", id, rest @ ..] => {
+            // the canonical ID only, so it can never reshape the path
+            ConsoleBindingId::parse_text(id)
+                .map_err(|_| format!("{id} is not a console-binding ID (cb_…)"))?;
+            let socket = match rest {
+                [] => PathBuf::from(DEFAULT_SOCKET),
+                ["--socket", path] if !path.is_empty() => PathBuf::from(path),
+                [other, ..] => return Err(format!("unexpected argument {other:?}")),
+            };
+            Ok(Local::Revoke(Revoke {
+                binding_id: (*id).to_owned(),
+                socket,
+            }))
+        }
+        ["console", "revoke"] => Err("console revoke needs a <binding_id>".to_owned()),
         _ => parse_argv(argv).map(Local::Claim),
     }
 }
@@ -195,6 +227,44 @@ pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -
         Local::ClaimInfo(c) => run_claim_info(c, out, err),
         Local::Unregister(u) => run_unregister(u, out, err),
         Local::Renew(r) => run_renew(r, out, err),
+        Local::Revoke(r) => run_revoke(r, out, err),
+    }
+}
+
+/// The `console revoke` request bytes: no body, no `Idempotency-Key` (the row's rule is `not_applicable`; a repeat is
+/// the same `200` with nothing journalled).
+pub(crate) fn revoke_request(binding_id: &str) -> Vec<u8> {
+    format!(
+        "POST {CONSOLE_BINDINGS_PATH}/{binding_id}/credentials/revoke HTTP/1.1\r\nhost: localhost\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Runs `console revoke`: on `200` prints the binding's view (state `revoked`).
+pub(crate) fn run_revoke(r: &Revoke, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match exchange(&r.socket, &revoke_request(&r.binding_id)) {
+        Ok((200, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(
+                err,
+                "console binding {}: credential revoked; the card stops dialling its console until `console renew` \
+                 re-authorizes it",
+                r.binding_id
+            );
+            0
+        }
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", r.socket.display());
+            EXIT_TRANSPORT
+        }
     }
 }
 
@@ -849,6 +919,61 @@ mod tests {
             )
         );
         assert!(!r.contains("idempotency-key"));
+    }
+
+    /// S5.16 task 5. ALLOW: `console revoke <cb_…>` is a local verb on the default socket (or `--socket`), and its
+    /// request is exactly `POST /v1/system/console-bindings/<id>/credentials/revoke` with no body and no key; the
+    /// registry row it names is that route. DENY (usage, nothing sent): no ID, a non-canonical ID or one that would
+    /// reshape the path, an unknown flag, a repeated or empty `--socket`.
+    #[test]
+    fn console_revoke_parses_to_the_local_post() {
+        const CB: &str = "cb_00000000000000000000000001";
+        assert!(is_local(&["console", "revoke", CB]));
+        assert!(!is_local(&["console", "devices", "revoke"]));
+        assert_eq!(
+            parse_local(&["console", "revoke", CB]).unwrap(),
+            Local::Revoke(Revoke {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
+        );
+        assert_eq!(
+            parse_local(&["console", "revoke", CB, "--socket", "/tmp/s"]).unwrap(),
+            Local::Revoke(Revoke {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["console", "revoke"][..],
+            &["console", "revoke", "cb_x"],
+            &["console", "revoke", "../uploads"],
+            &["console", "revoke", "nd_00000000000000000000000001"],
+            &["console", "revoke", CB, "--force"],
+            &["console", "revoke", CB, "--socket"],
+            &["console", "revoke", CB, "--socket", ""],
+            &["console", "revoke", CB, "--socket", "/a", "--socket", "/b"],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(revoke_request(CB)).unwrap();
+        assert_eq!(
+            r,
+            format!(
+                "POST /v1/system/console-bindings/{CB}/credentials/revoke HTTP/1.1\r\nhost: localhost\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            )
+        );
+        assert!(!r.contains("idempotency-key"));
+        let row = nv_stx_mgmt_api::route::ROUTES
+            .iter()
+            .find(|r| r.operation.0 == "system.console_bindings.revoke");
+        assert!(
+            row.is_some_and(|s| s.path_template
+                == "/v1/system/console-bindings/{binding_id}/credentials/revoke"
+                && s.method == nv_stx_mgmt_api::route::Method::Post),
+            "{row:?}"
+        );
     }
 
     /// Per SEAM-17 §3.24.1 and SEAM-20 §3.16, the shape every generated key has: `ik_`, then 26 digits of lowercase

@@ -835,6 +835,16 @@ impl StorageLauncher {
             .op
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // q192 G3: the storage card is the one whose storage account is installed, read now (the release's install
+        // creates it), never latched at the agent's start; without it nothing is journalled or queued
+        if !self.units.account_installed(ServiceRole::Storage) {
+            let why = format!(
+                "the storage account is not installed, so this is not a storage card: {STORAGE_UNIT} is not admitted"
+            );
+            tracing::warn!(unit = STORAGE_UNIT, release = %artifact, reason = %why,
+                "storage launch: admission refused; nothing journalled or queued");
+            return Activated::Refused(why);
+        }
         // SEAM-19 INV-DEP-21: a running storage is never stopped or restarted by the first admission; the check runs
         // again here, under the lock the start and the ticker take, so no launch lands between it and the activation
         if let Err(why) = self.first_admission() {
@@ -911,7 +921,19 @@ impl StorageLauncher {
     ) -> AtStart {
         // the agent's start begins a new run of failures (module doc, "Retry")
         self.relaunch.reset();
-        let at = self.start();
+        // q192 G3: a card with no storage account at the agent's start reconciles and launches nothing, as before;
+        // the launcher is still attached below, so the install of a first storage release (which creates the account)
+        // is admitted in this process, without an agent restart
+        let at = if self.units.account_installed(ServiceRole::Storage) {
+            self.start()
+        } else {
+            tracing::info!(
+                unit = STORAGE_UNIT,
+                "storage launch: the storage account is not installed; storage is not launched at this start (a \
+                 storage release's install makes this a storage card, admitted then)"
+            );
+            AtStart::NotAdmitted("the storage account is not installed".into())
+        };
         if let Some(p) = packages {
             p.set_storage_launcher(Arc::clone(self));
         }

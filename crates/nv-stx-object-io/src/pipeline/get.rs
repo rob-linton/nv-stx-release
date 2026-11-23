@@ -77,12 +77,14 @@ use nv_stx_kernel::resources::buffers::{
 };
 use nv_stx_metadata::authority::{
     ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ObjectTagsKey, ReadSnapshot,
-    RecordDirectoryKey, ScopePurpose, ScopedRange, VersionReleaseRowKey,
+    RecordDirectoryKey, RecordOwnerKey, RecordPinKey, ScopePurpose, ScopedRange,
+    VersionReleaseRowKey, Versioned,
 };
+use nv_stx_metadata::record_pins::record_entry_key;
 use nv_stx_metadata::records::object_tags::ObjectTags;
 use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, RecordDirectoryEntry, SupersedingEnvelope,
+    ManifestPageBody, PinKind, RecordDirectoryEntry, RecordOwner, RecordPin, SupersedingEnvelope,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
@@ -500,6 +502,75 @@ fn md(e: NvStxError) -> GetError {
     } else {
         GetError::Metadata(e)
     }
+}
+
+/// (S4.9 slice 1) Fills each `None` of `entries` (the directory misses of `records`, in order, under the reader's own
+/// object) whose record a dedup PUT of another key in the same bucket owns: its RecordOwner `0x2B` row names that
+/// key, and the owner's entry is used only when this version holds its version pin on the record (RecordPin `0x23`
+/// `(record, Version, generation)`). Every read is of this GET's snapshot. Any other miss stays `None`, the normal
+/// directory-miss answer.
+async fn reused_entries<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    req: &GetRequest,
+    records: &[RecordId],
+    generation: &InternalGenerationId,
+    entries: &mut [Option<Versioned<RecordDirectoryEntry>>],
+) -> Result<(), GetError> {
+    let missing: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].is_none())
+        .collect();
+    let mut owner_keys = Vec::with_capacity(missing.len());
+    for &i in &missing {
+        let record = *records.get(i).ok_or(GetError::Internal)?;
+        owner_keys.push(RecordOwnerKey { record });
+    }
+    // SEAM-05 INV-IO-28: the owner rows, entries and pins are read in the snapshot the version was resolved in
+    let owners = snap
+        .get_many::<RecordOwner>(&owner_keys)
+        .await
+        .map_err(md)?;
+    if owners.len() != missing.len() {
+        return Err(GetError::Internal);
+    }
+    let mut found = Vec::new();
+    for ((&i, owner_key), owner) in missing.iter().zip(&owner_keys).zip(owners) {
+        let Some(owner) = owner else { continue };
+        let key = record_entry_key(&owner.record, owner_key.record).map_err(md)?;
+        // SEAM-05 INV-IO-14: slice 1 reuses within one bucket only, so an owner in another bucket is never followed
+        // (the snapshot's scope already confines every read to the reader's namespace)
+        if key.bucket != req.bucket || key.key == req.key {
+            continue;
+        }
+        let pin = RecordPinKey {
+            record: owner_key.record,
+            kind: PinKind::Version,
+            holder: *generation.as_bytes(),
+        };
+        found.push((i, key, pin));
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let dir_keys: Vec<RecordDirectoryKey> = found.iter().map(|(_, k, _)| k.clone()).collect();
+    let pin_keys: Vec<RecordPinKey> = found.iter().map(|&(_, _, p)| p).collect();
+    let owned = snap
+        .get_many::<RecordDirectoryEntry>(&dir_keys)
+        .await
+        .map_err(md)?;
+    let pins = snap.get_many::<RecordPin>(&pin_keys).await.map_err(md)?;
+    if owned.len() != found.len() || pins.len() != found.len() {
+        return Err(GetError::Internal);
+    }
+    for ((i, _, _), (entry, pin)) in found.into_iter().zip(owned.into_iter().zip(pins)) {
+        // SEAM-05 INV-IO-14: another key's record is read only by a version that holds its pin on it; without the pin
+        // the answer is the normal directory miss, never the owner's bytes
+        if let (Some(entry), Some(_)) = (entry, pin)
+            && let Some(slot) = entries.get_mut(i)
+        {
+            *slot = Some(entry);
+        }
+    }
+    Ok(())
 }
 
 /// What a record read must match, taken from the committed RecordDirectoryEntry only. Its fields are private and
@@ -2959,12 +3030,17 @@ impl<M: SnapshotSource> GetEngine<M> {
                 record,
             })
             .collect();
-        let entries = snap
+        let mut entries = snap
             .get_many::<RecordDirectoryEntry>(&keys)
             .await
             .map_err(md)?;
         if entries.len() != touched.len() {
             return Err(GetError::Internal);
+        }
+        // S4.9 slice 1: only a miss reads further (a version whose every entry is under its own key reads nothing more)
+        if entries.iter().any(Option::is_none) {
+            let records: Vec<RecordId> = touched.iter().map(|&(_, _, _, r)| r).collect();
+            reused_entries(snap, req, &records, generation, &mut entries).await?;
         }
         #[cfg(feature = "ec-provisional")]
         // S4.12b C3: borrowed from the engine, so a plan clones no authenticator
