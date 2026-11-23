@@ -290,6 +290,7 @@ fn s410b22_only_a_forward_may_omit_the_key_authority() {
     let both = DefaultsUpdate {
         encryption: open.clone(),
         compression: Some(CompressionDefaultBody::of(&Selection::None)),
+        dedup: None,
     };
     assert_eq!(decode_defaults_update(&both.encode()).unwrap(), both);
     let r = fwd.requested().unwrap().expect("selected");
@@ -429,6 +430,7 @@ fn s48_a_forwarded_defaults_update_decodes_only_in_its_two_forms() {
     let want = DefaultsUpdate {
         encryption: none_encryption(),
         compression: Some(builtin_compression()),
+        dedup: None,
     };
     assert_eq!(decode_defaults_update(&bytes).unwrap(), want);
     assert_eq!(want.encode(), bytes);
@@ -445,6 +447,7 @@ fn s48_a_forwarded_defaults_update_decodes_only_in_its_two_forms() {
         NamespaceDefaults {
             encryption: e,
             compression: c,
+            dedup: None,
         }
         .encode_to_vec()
     };
@@ -460,7 +463,136 @@ fn s48_a_forwarded_defaults_update_decodes_only_in_its_two_forms() {
         &DefaultsUpdate {
             encryption: none_encryption(),
             compression: Some(bad),
+            dedup: None,
         }
         .encode()
+    ));
+}
+
+/// S4.9 slice 1: the built-in CP-009 dedup default as a body (the value the `dedup-builtin-v2.hex` and
+/// `update-dedup-builtin.hex` fixtures lay by hand).
+fn builtin_dedup() -> DedupDefaultBody {
+    DedupDefaultBody::of(&Selection::Selected(
+        DedupSelection::new(
+            nv_stx_types::profile::BUILTIN_CP009_PROVIDER,
+            nv_stx_types::profile::BUILTIN_CP009_CHUNKING,
+        )
+        .unwrap(),
+    ))
+}
+
+/// S4.9 slice 1 ALLOW: field 3 decodes to the built-in selection and re-encodes byte for byte against the independent
+/// encoder; every body written before the field (each earlier fixture, the compression one included) reads as dedup
+/// none and re-encodes to its own bytes, so adding the field changed no stored body (old bytes unchanged golden).
+#[test]
+fn s49_golden_dedup_default_round_trips_and_pre_field_bodies_keep_their_bytes() {
+    let bytes = fixture("dedup-builtin-v2.hex");
+    let built = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE)
+        .with_dedup(Some(builtin_dedup()));
+    let got: NamespaceSecurityProfile = decode_body(&bytes).unwrap();
+    assert_eq!(got, built);
+    assert_eq!(encode_body(&built).unwrap(), bytes);
+    let Selection::Selected(d) = got.dedup_default().unwrap() else {
+        panic!("a selected dedup default decoded as none")
+    };
+    assert_eq!(d.provider(), &nv_stx_types::profile::BUILTIN_CP009_PROVIDER);
+    assert_eq!(d.chunking(), nv_stx_types::profile::BUILTIN_CP009_CHUNKING);
+    assert_eq!(got.compression_default().unwrap(), Selection::None);
+    for name in [
+        "none-v1.hex",
+        "selected-v2.hex",
+        "mvp-none-v1.hex",
+        "mvp-sealed-v1.hex",
+        "compression-builtin-v2.hex",
+    ] {
+        let old = fixture(name);
+        let got: NamespaceSecurityProfile = decode_body(&old).unwrap();
+        assert_eq!(got.dedup_default().unwrap(), Selection::None, "{name}");
+        assert_eq!(
+            got.defaults.as_ref().unwrap().dedup,
+            None,
+            "{name}: absent stays absent"
+        );
+        assert_eq!(encode_body(&got).unwrap(), old, "{name}: bytes unchanged");
+    }
+    // an explicit none is written as kind 1 and reads as none
+    let none = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE)
+        .with_dedup(Some(DedupDefaultBody::of(&Selection::None)));
+    let back: NamespaceSecurityProfile = decode_body(&encode_body(&none).unwrap()).unwrap();
+    assert_eq!(back.dedup_default().unwrap(), Selection::None);
+}
+
+/// S4.9 slice 1 DENY: every dedup default the rules refuse fails the record on both paths (never read as none): kind
+/// 0 and an unknown kind, a none with selection fields, a selected default without its provider or with a zero ID, an
+/// unknown chunking (raw-framing 0x0301, a compression code, an unregistered code) and a chunking version fixed-size
+/// does not define (0, i.e. absent, and 2).
+#[test]
+fn s49_an_unknown_kind_or_chunking_fails_the_record() {
+    let edits: [fn(&mut DedupDefaultBody); 10] = [
+        |d| d.kind = 0,
+        |d| d.kind = 3,
+        |d| {
+            d.kind = DEDUP_KIND_NONE;
+        },
+        |d| d.provider = None,
+        |d| d.provider.as_mut().unwrap().release = vec![0; 16],
+        |d| d.chunking_code = 0x0301,
+        |d| d.chunking_code = 0x0102,
+        |d| d.chunking_code = 0x03FF,
+        |d| d.chunking_version = 0,
+        |d| d.chunking_version = 2,
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut d = builtin_dedup();
+        edit(&mut d);
+        let p = NamespaceSecurityProfile::new(2, Some(none_encryption()), NONE).with_dedup(Some(d));
+        assert!(refused(&p), "edit {i}");
+    }
+}
+
+/// S4.9 slice 1: the forwarded update naming a dedup default. ALLOW: the fixture laid by the independent encoder
+/// decodes to the built-in selection with compression unnamed (kept), and [`DefaultsUpdate::encode`] lays the same
+/// bytes; an update naming both compression and dedup round-trips. DENY: a refused dedup default, and a
+/// NamespaceDefaults naming dedup without its encryption.
+#[test]
+fn s49_a_forwarded_update_names_dedup_and_keeps_its_rules() {
+    use prost::Message;
+    let bytes = fixture("update-dedup-builtin.hex");
+    let want = DefaultsUpdate {
+        encryption: none_encryption(),
+        compression: None,
+        dedup: Some(builtin_dedup()),
+    };
+    assert_eq!(decode_defaults_update(&bytes).unwrap(), want);
+    assert_eq!(want.encode(), bytes);
+    let both = DefaultsUpdate {
+        encryption: none_encryption(),
+        compression: Some(builtin_compression()),
+        dedup: Some(builtin_dedup()),
+    };
+    assert_eq!(decode_defaults_update(&both.encode()).unwrap(), both);
+    let malformed = |b: &[u8]| {
+        matches!(
+            decode_defaults_update(b),
+            Err(MdCodecError::ValueMalformed(_))
+        )
+    };
+    let mut bad = builtin_dedup();
+    bad.chunking_code = 0x0301;
+    assert!(malformed(
+        &DefaultsUpdate {
+            encryption: none_encryption(),
+            compression: None,
+            dedup: Some(bad),
+        }
+        .encode()
+    ));
+    assert!(malformed(
+        &NamespaceDefaults {
+            encryption: None,
+            compression: None,
+            dedup: Some(builtin_dedup()),
+        }
+        .encode_to_vec()
     ));
 }

@@ -71,6 +71,10 @@ mod peer_client_tests;
 #[cfg(feature = "provider-cp-010")]
 #[cfg(test)]
 pub(in crate::exec) mod cp010_e2e;
+// S4.9 slice 1: CP-009 dedup on PUT end to end (default and generic builds)
+#[cfg(feature = "provider-cp-009")]
+#[cfg(test)]
+pub(in crate::exec) mod cp009_e2e;
 
 /// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
 /// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
@@ -113,6 +117,7 @@ pub(in crate::exec) fn publish_request_default<'a>(
         copies: None,
         release: None,
         held_marker: false,
+        dedup: None,
     }
 }
 
@@ -459,6 +464,26 @@ fn real_pool_on(
     target: u64,
     node: [u8; 16],
 ) -> (Root, XfsStore) {
+    real_pool_ids(
+        tag,
+        pool_id,
+        alloc,
+        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        target,
+        node,
+    )
+}
+
+/// [`real_pool_on`] drawing its segment IDs from `ids` (S4.32 S4e: a golden test's own deterministic source, so its
+/// stored bytes do not depend on the other tests' draws of [`SEG_DRAW`]).
+fn real_pool_ids(
+    tag: &str,
+    pool_id: DriveId,
+    alloc: [u8; 16],
+    ids: Arc<dyn SegmentIdSource>,
+    target: u64,
+    node: [u8; 16],
+) -> (Root, XfsStore) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
@@ -489,7 +514,7 @@ fn real_pool_on(
     )
     .unwrap();
     std::fs::create_dir(path.join("t")).unwrap();
-    let store = open_store_on(&path, pool_id, ids, target, node);
+    let store = open_store_ids(&path, pool_id, ids, target, node);
     (Root(path), store)
 }
 
@@ -511,6 +536,23 @@ fn open_store_on(
     target: u64,
     node: [u8; 16],
 ) -> XfsStore {
+    open_store_ids(
+        path,
+        pool_id,
+        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        target,
+        node,
+    )
+}
+
+/// [`open_store_on`] drawing its segment IDs from `ids`.
+fn open_store_ids(
+    path: &std::path::Path,
+    pool_id: DriveId,
+    ids: Arc<dyn SegmentIdSource>,
+    target: u64,
+    node: [u8; 16],
+) -> XfsStore {
     let root = std::os::fd::OwnedFd::from(std::fs::File::open(path).unwrap());
     XfsStore::new(
         root,
@@ -525,7 +567,7 @@ fn open_store_on(
             target_size_bytes: target,
             first_segment_generation: 1,
         },
-        Arc::clone(ids) as Arc<dyn SegmentIdSource>,
+        ids,
         Arc::new(BaselineRepr),
     )
 }

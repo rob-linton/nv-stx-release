@@ -448,6 +448,14 @@ const LOCAL_VERBS: &[(&str, &str, Option<&str>)] = &[
         Some("needs a console binding (the console fixture)"),
     ),
     (
+        "console.revoke",
+        "mgmt",
+        Some(
+            "needs a console binding (the console fixture: console::tests::revoke drives its ALLOW over the same socket \
+             handler)",
+        ),
+    ),
+    (
         "recovery.login",
         "recovery",
         Some(
@@ -1803,6 +1811,7 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
         "local.recovery.policy.update",
         "system.console_bindings.delete",
         "system.console_bindings.credentials_renew",
+        "system.console_bindings.revoke",
     ] {
         let row = spec(op);
         assert!(
@@ -1856,6 +1865,9 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
     let renew = spec("system.console_bindings.credentials_renew")
         .path_template
         .replace("{binding_id}", CB);
+    let revoke = spec("system.console_bindings.revoke")
+        .path_template
+        .replace("{binding_id}", CB);
     let new_host = |tag: &str| {
         let id = stack::node_identity(&d.join(tag));
         let host = Arc::new(stack::bare_host(&id));
@@ -1875,7 +1887,7 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
     } else {
         let (id, host, l, sock) = new_host("deny");
         rt.spawn(crate::mgmt::local::serve(l, Arc::clone(&host)));
-        let rows: [(&str, Vec<&str>, String); 6] = [
+        let rows: [(&str, Vec<&str>, String); 7] = [
             (
                 "recovery.policy.show",
                 vec!["recovery", "policy", "show"],
@@ -1905,6 +1917,11 @@ fn local_verbs_allow_and_deny_over_the_local_socket() {
                 "console.renew",
                 vec!["console", "renew", CB],
                 post(&renew, "{}"),
+            ),
+            (
+                "console.revoke",
+                vec!["console", "revoke", CB],
+                format!("POST {revoke} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n"),
             ),
         ];
         // every agent.mgmt.local verb of LOCAL_VERBS has its DENY row here

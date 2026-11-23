@@ -32,12 +32,16 @@ use nv_stx_format::stripe::{
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, RecordId, SecurityDomainId};
 
-use super::super::drive_io::{DriveId, DynDriveIo};
-use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
+use nv_stx_errors::Deadline;
+
+use super::super::drive_io::DynDriveIo;
+use super::super::ec::{
+    CoderBufs, EcMember, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder, PeerPiece, PeerPieces,
+};
 use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, oldest_deadline, refuse, seal_record_with,
+    bind_store_scope, oldest_deadline, refuse, seal_record_with,
 };
 
 /// An EC session's plan and the stripes written so far, in object order.
@@ -46,7 +50,10 @@ pub(super) struct EcState<'s> {
     m: u8,
     coder: Arc<dyn ParityCoder>,
     drives: &'s dyn DynDriveIo,
-    pools: Vec<(DriveId, StoreScope)>,
+    members: Vec<EcMember>,
+    /// S4.32 S4e: the host's coordinator and the request's deadline, only when a member is a peer (`None`: every member
+    /// is local, S4.12's path unchanged).
+    peers: Option<(&'s dyn PeerPieces, Deadline)>,
     topology_generation: u64,
     /// The gather budget the stripe in flight's `k` records and `m` parity buffers hold beyond the session's own batch.
     _hold: Option<GatherHold>,
@@ -55,6 +62,26 @@ pub(super) struct EcState<'s> {
     written: Vec<Written>,
     /// S4.12b C2: the host's manifest-auth authenticator, which a sealed stripe's descriptor is tagged with.
     auth: Option<Arc<dyn DescriptorAuth>>,
+    /// S4.32 S5k (debug only): this PUT's number in the process ([`next_put`]), naming its members' durable lines.
+    put: u64,
+    /// S4.32 S5k (debug only): when [`PutSession::set_ec`] took the plan; each member's `ec.put_us` counts from it.
+    started: std::time::Instant,
+}
+
+/// S4.32 S5k: the erasure-coded PUTs this process began, numbering each PUT's durable lines (`ec.put`; a process-local
+/// sequence, no tenant or request data).
+static PUT_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The next PUT's `ec.put` (1, 2, ...).
+fn next_put() -> u64 {
+    PUT_SEQ
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
+/// The microseconds since `since` (saturating).
+fn elapsed_us(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// A written stripe: its ID, its members and their CRCs in member order, the parity records' receipts, and its data
@@ -115,8 +142,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// (S3 `503 SlowDown`) when no gather budget came within the wait: nothing is written, and the session writes
     /// nothing more (the PUT is never written plain for want of budget).
     pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
+        // S4.32 S5k: the PUT's start for its members' durable lines (debug only)
+        let started = std::time::Instant::now();
         // S4.8 task 3: compression under an EC layout is not served; refused, never written plain or as copies
-        if self.codec.is_some() {
+        // S4.9 slice 1: nor is deduplication (slice 4's)
+        if self.codec.is_some() || self.dedup.is_some() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
         if self.ec.is_some()
@@ -146,7 +176,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let (k, m) = (usize::from(plan.k), usize::from(plan.m));
         if k == 0
             || m == 0
-            || plan.pools.len() != k.saturating_add(m)
+            || plan.members.len() != k.saturating_add(m)
             || plan.topology_generation == 0
         {
             return Err(refuse(err::ERR_INTERNAL));
@@ -162,14 +192,41 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(refuse(err::ERR_INTERNAL));
         }
         let open = plan.drives.pool_ids();
-        for (i, (pool, scope)) in plan.pools.iter().enumerate() {
-            // SEAM-05 INV-IO-14: every fragment's scope is this request's own namespace, under WRITE with its epoch
-            bind_store_scope(ctx, scope, StoreOps::WRITE)?;
-            // SEAM-05 INV-IO-16: the k + m fragments sit on k + m distinct pools
-            if !open.contains(pool) || plan.pools[..i].iter().any(|(p, _)| p == pool) {
-                return Err(refuse(err::ERR_INTERNAL));
+        let mut any_peer = false;
+        for (i, member) in plan.members.iter().enumerate() {
+            let before = plan.members.get(..i).unwrap_or_default();
+            match member {
+                EcMember::Local { pool, scope } => {
+                    // SEAM-05 INV-IO-14: every fragment's scope is this request's own namespace, under WRITE with its
+                    // epoch
+                    bind_store_scope(ctx, scope, StoreOps::WRITE)?;
+                    // SEAM-05 INV-IO-16: the k + m fragments sit on k + m distinct pools
+                    let again = before
+                        .iter()
+                        .any(|b| matches!(b, EcMember::Local { pool: p, .. } if p == pool));
+                    if !open.contains(pool) || again {
+                        return Err(refuse(err::ERR_INTERNAL));
+                    }
+                }
+                EcMember::Peer { node, allocation } => {
+                    // SEAM-05 INV-IO-16: two members never name one peer allocation (one pool, S4.32 S4e); the
+                    // pools of the receipts are checked distinct again once the stripe is durable
+                    let again = before.iter().any(|b| {
+                        matches!(b, EcMember::Peer { node: n, allocation: a } if n == node && a == allocation)
+                    });
+                    if again || plan.peers.is_none() {
+                        return Err(refuse(err::ERR_INTERNAL));
+                    }
+                    any_peer = true;
+                }
             }
         }
+        // S4.32 S4e: the coordinator is held only by a plan with a peer member, so a node-local stripe keeps S4.12's
+        // path exactly
+        let peers = match plan.peers {
+            Some(p) if any_peer => Some((p, ctx.deadline())),
+            _ => None,
+        };
         // S4.12b A1: n whole stripes of k records each (A2: over one page too, published in chunks)
         if self.planned < k || !self.planned.is_multiple_of(k) {
             return plain(EcPlain::TooSmall);
@@ -209,12 +266,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             m: plan.m,
             coder: plan.coder,
             drives: plan.drives,
-            pools: plan.pools,
+            members: plan.members,
+            peers,
             topology_generation: plan.topology_generation,
             _hold: hold,
             stripes,
             written: Vec::with_capacity(stripes),
             auth: None,
+            put: next_put(),
+            started,
         });
         Ok(true)
     }
@@ -450,28 +510,55 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 staging_lease: *staging_lease,
             });
         }
-        let mut jobs = Vec::with_capacity(records.len());
-        for (r, (pool, scope)) in records.into_iter().zip(&s.pools) {
-            jobs.push(InFlight::issue(
-                s.drives,
-                *pool,
-                WriteJob {
-                    scope: scope.clone(),
-                    lane: LaneClass::LargeSequential,
-                    media: MediaClass::Nvme,
-                    records: vec![r],
-                    stream: None,
-                    // EC data and parity fragments keep the pool's path (SEAM-04 owner's condition 3)
-                    io: WriteIo::Pool,
-                },
-            ));
-        }
-        // SEAM-05 INV-IO-01: the stripe is durable only with all k + m fragments durable (SEAM-04 §3.12)
-        answered_all(&mut jobs).await;
-        let mut all = Vec::with_capacity(jobs.len());
-        for j in jobs {
-            all.extend(j.receipts()?);
-        }
+        let mut all = match s.peers {
+            // S4.12: every member is one of this node's pools (S4.32 S4e leaves this path as it was)
+            None => {
+                let mut jobs = Vec::with_capacity(records.len());
+                for (r, member) in records.into_iter().zip(&s.members) {
+                    let EcMember::Local { pool, scope } = member else {
+                        return Err(refuse(err::ERR_INTERNAL));
+                    };
+                    jobs.push(InFlight::issue(s.drives, *pool, member_job(scope, r)));
+                }
+                // SEAM-05 INV-IO-01: the stripe is durable only with all k + m fragments durable (SEAM-04 §3.12). S4.32
+                // S5k: the same wait as `answered_all`, timed, so each member's durable time is logged at debug
+                let put_us = answered_all_timed(&mut jobs, s.started).await;
+                let mut all = Vec::with_capacity(jobs.len());
+                for (member, (j, us)) in jobs.into_iter().zip(put_us).enumerate() {
+                    let rs = j.receipts()?;
+                    for r in &rs {
+                        tracing::debug!(
+                            ec.put = s.put,
+                            ec.stripe = %stripe_id,
+                            ec.stripe_index = stripe_index,
+                            ec.stripes = s.stripes,
+                            ec.k = s.k,
+                            ec.m = s.m,
+                            ec.member = member,
+                            ec.peer = false,
+                            ec.node = ?r.node,
+                            ec.put_us = us,
+                            "io.put: an erasure-coded member is durable"
+                        );
+                    }
+                    all.extend(rs);
+                }
+                all
+            }
+            // S4.32 S4e: some members are on peer servers
+            Some((peers, deadline)) => {
+                let timing = StripeTiming {
+                    put: s.put,
+                    stripe: &stripe_id,
+                    index: stripe_index,
+                    stripes: s.stripes,
+                    k: s.k,
+                    m: s.m,
+                    started: s.started,
+                };
+                write_across(s.drives, &s.members, peers, deadline, records, timing).await?
+            }
+        };
         if all.len() != k.saturating_add(m) {
             return Err(refuse(err::ERR_INTERNAL));
         }
@@ -495,6 +582,235 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         });
         Ok(())
     }
+}
+
+/// One local member's write job: its record alone on its pool's shared lane.
+fn member_job(scope: &StoreScope, r: OwnedRecord) -> WriteJob {
+    WriteJob {
+        scope: scope.clone(),
+        lane: LaneClass::LargeSequential,
+        media: MediaClass::Nvme,
+        records: vec![r],
+        stream: None,
+        // EC data and parity fragments keep the pool's path (SEAM-04 owner's condition 3)
+        io: WriteIo::Pool,
+    }
+}
+
+/// Polls every job once, so each is enqueued on its pool's writer threads, and returns without waiting for any.
+async fn enqueue(jobs: &mut [InFlight<'_>]) {
+    core::future::poll_fn(|cx| {
+        for j in jobs.iter_mut() {
+            j.step(cx);
+        }
+        core::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// [`answered_all`], with the microseconds from `started` at which each job was first seen answered (an upper bound
+/// for a job answered while the session was blocked on its peers).
+async fn answered_all_timed(jobs: &mut [InFlight<'_>], started: std::time::Instant) -> Vec<u64> {
+    let mut at: Vec<Option<u64>> = vec![None; jobs.len()];
+    core::future::poll_fn(|cx| {
+        let mut all = true;
+        for (j, t) in jobs.iter_mut().zip(at.iter_mut()) {
+            let ready = j.step(cx);
+            if ready && t.is_none() {
+                *t = Some(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+            all &= ready;
+        }
+        if all {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+    at.into_iter().map(|t| t.unwrap_or(0)).collect()
+}
+
+/// S4.32 S5k: what each member's durable line names besides the member, so the lines group per PUT and per stripe: the
+/// PUT's `ec.put`, the stripe's ID and index, the PUT's stripe count, the code, and the PUT's start (`ec.put_us`).
+#[derive(Clone, Copy)]
+struct StripeTiming<'a> {
+    put: u64,
+    stripe: &'a EcGroupId,
+    index: usize,
+    stripes: usize,
+    k: u8,
+    m: u8,
+    started: std::time::Instant,
+}
+
+/// S4.32 S4e: writes one stripe's `records` (member `i` = `records[i]`) over `members`, some of them on peer servers.
+/// The local members are enqueued on their pools first, then the peer members are staged through the host's `peers`
+/// (blocking this thread within the request's `deadline`), then the local writes are awaited, so both run at once.
+/// Each member's durable time is logged at debug (S4.32 S5k): `ec.durable_us` from this stripe's start (a peer's: from
+/// its stage's send), and `ec.put_us` from the PUT's (`timing.started`; a peer's: the stage call's start plus its own
+/// `durable_us`). The stripe is durable only when every one of its `k + m`
+/// members is (SEAM-05 INV-IO-01): a peer member with no receipt fails the stripe with the host's error, after the
+/// local writes ended (their records are orphans for the reclaimer, as any abandoned PUT's are).
+///
+/// # Errors
+/// The first peer member's error (`IO_ADMISSION_REJECTED`, 503, when the host found no target within the caps;
+/// `ERR_DEADLINE_EXCEEDED` with no time left); `ERR_INTERNAL` for a receipt that is not its member's record written
+/// whole by the node that answered, or two members on one pool.
+async fn write_across(
+    drives: &dyn DynDriveIo,
+    members: &[EcMember],
+    peers: &dyn PeerPieces,
+    deadline: Deadline,
+    records: Vec<OwnedRecord>,
+    timing: StripeTiming<'_>,
+) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+    let stripe_index = timing.index;
+    let n = members.len();
+    if records.len() != n {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let started = std::time::Instant::now();
+    // S4.32 S5k: this stripe's start from the PUT's, for each local member's `ec.put_us`
+    let stripe_at_us = u64::try_from(
+        started
+            .saturating_duration_since(timing.started)
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
+    let mut jobs = Vec::with_capacity(n);
+    let mut local_at = Vec::with_capacity(n);
+    let mut pieces = Vec::with_capacity(n);
+    // what each peer member's receipt must name: its member index, record, length and the CRC-32C of the bytes sent
+    let mut expect = Vec::with_capacity(n);
+    for (i, (r, member)) in records.into_iter().zip(members).enumerate() {
+        let index = u8::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        match member {
+            EcMember::Local { pool, scope } => {
+                jobs.push(InFlight::issue(drives, *pool, member_job(scope, r)));
+                local_at.push(i);
+            }
+            EcMember::Peer { node, allocation } => {
+                expect.push((i, r.record_id, r.logical_length, crc32c(&r.payload)));
+                pieces.push(PeerPiece {
+                    member: index,
+                    node: *node,
+                    allocation: *allocation,
+                    record: r,
+                });
+            }
+        }
+    }
+    // the local members are written on their pools' threads while the peers are staged
+    enqueue(&mut jobs).await;
+    let budget_ms = deadline
+        .remaining(std::time::Instant::now())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // S4.32 S5k: the stage call's start from the PUT's, for each peer member's `ec.put_us`
+    let stage_at_us = elapsed_us(timing.started);
+    let staged: Vec<Result<super::super::ec::PeerDurable, NvStxError>> = if budget_ms == 0 {
+        pieces
+            .iter()
+            .map(|_| Err(refuse(err::ERR_DEADLINE_EXCEEDED)))
+            .collect()
+    } else {
+        peers.stage(pieces, budget_ms)
+    };
+    let local_us = answered_all_timed(&mut jobs, started).await;
+    let mut slots: Vec<Option<DurabilityReceipt>> = vec![None; n];
+    for ((j, i), us) in jobs.into_iter().zip(local_at).zip(local_us) {
+        let mut rs = j.receipts()?;
+        let (Some(r), true) = (rs.pop(), rs.is_empty()) else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        tracing::debug!(
+            ec.put = timing.put,
+            ec.stripe = %timing.stripe,
+            ec.stripe_index = stripe_index,
+            ec.stripes = timing.stripes,
+            ec.k = timing.k,
+            ec.m = timing.m,
+            ec.member = i,
+            ec.peer = false,
+            ec.node = ?r.node,
+            ec.durable_us = us,
+            ec.put_us = stripe_at_us.saturating_add(us),
+            "io.put: an erasure-coded member is durable"
+        );
+        if let Some(s) = slots.get_mut(i) {
+            *s = Some(r);
+        }
+    }
+    if staged.len() != expect.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let mut failed: Option<NvStxError> = None;
+    for (res, (i, record_id, len, crc)) in staged.into_iter().zip(expect) {
+        match res {
+            // SEAM-05 INV-IO-01: a peer receipt (S4.32 S4e) counts only as this member's record, written whole and
+            // byte-equal (its stored CRC-32C is the CRC of the bytes sent) by the node that answered
+            Ok(d)
+                if d.receipt.record_id == record_id
+                    && d.receipt.logical_length == len
+                    && d.receipt.payload_crc32c == crc
+                    && d.receipt.node == d.node =>
+            {
+                tracing::debug!(
+                    ec.put = timing.put,
+                    ec.stripe = %timing.stripe,
+                    ec.stripe_index = stripe_index,
+                    ec.stripes = timing.stripes,
+                    ec.k = timing.k,
+                    ec.m = timing.m,
+                    ec.member = i,
+                    ec.peer = true,
+                    ec.node = ?d.node,
+                    ec.durable_us = d.durable_us,
+                    ec.put_us = stage_at_us.saturating_add(d.durable_us),
+                    "io.put: an erasure-coded member is durable"
+                );
+                if let Some(s) = slots.get_mut(i) {
+                    *s = Some(d.receipt);
+                }
+            }
+            Ok(_) => {
+                tracing::error!(
+                    ec.stripe_index = stripe_index,
+                    ec.member = i,
+                    "io.put: a peer member's receipt is not its record written whole; the stripe fails, nothing is acknowledged"
+                );
+                failed.get_or_insert(refuse(err::ERR_INTERNAL));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    ec.stripe_index = stripe_index,
+                    ec.member = i,
+                    err.code = %e.code(),
+                    "io.put: a peer member is not durable; the stripe fails, nothing is acknowledged"
+                );
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let all = slots
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // SEAM-05 INV-IO-16: the k + m members sit on k + m distinct pools, across servers too
+    for (i, r) in all.iter().enumerate() {
+        if all
+            .get(..i)
+            .unwrap_or_default()
+            .iter()
+            .any(|b| b.locator.pool_id == r.locator.pool_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+    }
+    Ok(all)
 }
 
 /// A sealed stripe's data member, sealed before the parity is computed: its ID, the suite the sealer applied and its

@@ -17,7 +17,10 @@ fn jdir(tag: &str) -> std::path::PathBuf {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("nvstx-r2-{tag}-{}-{n}", std::process::id()));
+    // the store's audit directory is the sibling `<dir>.audit`, outside the directory: cleared too, or a later same-named
+    // journal opens read-only beside its orphan audit- files (train evictions, 23 Nov 2026)
     let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&d));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
