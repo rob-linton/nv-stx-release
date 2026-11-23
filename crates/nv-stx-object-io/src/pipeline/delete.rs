@@ -182,43 +182,6 @@ pub fn admit_delete_job_row(
     Ok(next)
 }
 
-/// (S4.25 sweep) Why [`admit_delete_job_row`] refused an attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteJobRowRefusal {
-    /// The job row is gone, not leased or running, or at another fence: cancelled or taken over.
-    Fenced,
-    /// The key is at or below the job's delete cursor (Job field 22, raw byte order): a key this job already handled,
-    /// even if a client wrote it again since; nothing is deleted.
-    Behind,
-}
-
-/// (S4.25 sweep) The fence and cursor rule of a job's proposed delete, for a [`DeleteJob::admit`], as
-/// [`super::publication::admit_job_row`] is a derived publication's: only the lease at `fence` of a leased or running
-/// job deletes (SEAM-16 INV-EXT-33), and only a key strictly above the job's delete cursor, so a redelivery that scans
-/// again never deletes a key the job already handled. Otherwise the row to write, with `key` as its delete cursor. A
-/// takeover's claim keeps field 22 (it rewrites only the lease fields), so the cursor holds under a new fence too.
-///
-/// # Errors
-/// The refusal; the caller refuses the attempt with it.
-pub fn admit_delete_job_row(
-    row: Option<&nv_stx_metadata::records::job::Job>,
-    fence: u64,
-    key: &[u8],
-) -> Result<nv_stx_metadata::records::job::Job, DeleteJobRowRefusal> {
-    use nv_stx_metadata::records::job::JobState;
-    let Some(row) = row.filter(|r| {
-        r.fence == fence && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
-    }) else {
-        return Err(DeleteJobRowRefusal::Fenced);
-    };
-    if !row.delete_cursor.is_empty() && key <= row.delete_cursor.as_slice() {
-        return Err(DeleteJobRowRefusal::Behind);
-    }
-    let mut next = row.clone();
-    next.delete_cursor = key.to_vec();
-    Ok(next)
-}
-
 /// (S4.25 task 2) What a job's proposed version delete adds to a version DELETE: its job, and the qualified time a
 /// retention is judged at (`None`: unqualified, so any retention defers the delete, `LK_TIME_UNQUALIFIED`).
 #[derive(Clone, Copy, Debug)]
