@@ -98,6 +98,12 @@
 //! the required one ends the run as `HarnessFailure` with `reason`; a pointer that is absent (or not a string, number or
 //! boolean) ends it with `absent`, else `reason`. An absent pointer never counts as the required value. See [`run`].
 //!
+//! `precondition.missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }`, optional (S3.11): the refusal a
+//! route answers when the fixture is not there at all, so the step never reaches its `expect`. It is judged first: an
+//! answer with exactly that status and that problem `detail_code` ends the run as `HarnessFailure` with `reason`;
+//! any other answer is judged as before, so another refusal at the same status stays a product failure. `status` is
+//! a 4xx or 5xx other than `expect.status`; `detail_code` is 1-64 of `[A-Za-z0-9_]`.
+//!
 //! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
 //!
 //! ```toml
@@ -877,6 +883,17 @@ pub struct Precondition {
     /// The `harness_failure` when a pointer is absent; `None` uses `reason`.
     #[serde(default)]
     pub absent: Option<String>,
+    /// S3.11: the refusal that says the fixture is missing, judged before `expect` (module docs).
+    #[serde(default)]
+    pub missing: Option<MissingAnswer>,
+}
+
+/// A `precondition.missing` refusal (S3.11): the answer's status and the problem document's `detail_code`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingAnswer {
+    pub status: u16,
+    pub detail_code: String,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -1745,6 +1762,19 @@ fn precondition_errors(n: usize, s: &Step, p: &Precondition, e: &mut Vec<String>
         {
             e.push(format!(
                 "step {n}: precondition.{field} is not 1-{MAX_REASON_BYTES} printable ASCII bytes"
+            ));
+        }
+    }
+    if let Some(m) = &p.missing {
+        let expected = s.expect.as_ref().and_then(|x| x.status);
+        if !(400..=599).contains(&m.status) || expected == Some(m.status) {
+            e.push(format!(
+                "step {n}: precondition.missing.status is not a 4xx or 5xx other than expect.status"
+            ));
+        }
+        if !valid_code(&m.detail_code) {
+            e.push(format!(
+                "step {n}: precondition.missing.detail_code is not 1-64 of [A-Za-z0-9_]"
             ));
         }
     }
@@ -2968,6 +2998,52 @@ size = 1
         );
         assert_eq!(p.absent.as_deref(), Some("no state"));
         assert_eq!(sc.steps[1].precondition.as_ref().unwrap().absent, None);
+        assert_eq!(p.missing, None);
+    }
+
+    /// S3.11 ALLOW: `precondition.missing` parses with a 4xx or 5xx other than `expect.status` and a code. DENY: a
+    /// 2xx, `expect.status` itself, a status out of range, a malformed code and an unknown member are refused.
+    #[test]
+    fn a_precondition_missing_refusal_parses_and_is_bounded() {
+        let pre = |m: &str| {
+            format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"active\" }}, missing = {m}, reason = \"r\" }}\n"
+            )
+        };
+        let sc = parse(&pre(
+            "{ status = 503, detail_code = \"EXT_PROVIDER_MISSING\" }",
+        ))
+        .unwrap();
+        assert_eq!(
+            sc.steps[0].precondition.as_ref().unwrap().missing,
+            Some(MissingAnswer {
+                status: 503,
+                detail_code: "EXT_PROVIDER_MISSING".to_owned(),
+            })
+        );
+        for m in [
+            "{ status = 201, detail_code = \"X\" }",
+            "{ status = 204, detail_code = \"X\" }",
+            "{ status = 600, detail_code = \"X\" }",
+        ] {
+            refused(
+                &pre(m),
+                "step 1: precondition.missing.status is not a 4xx or 5xx other than expect.status",
+            );
+        }
+        for m in [
+            "{ status = 503, detail_code = \"\" }",
+            "{ status = 503, detail_code = \"EXT-MISSING\" }",
+        ] {
+            refused(
+                &pre(m),
+                "step 1: precondition.missing.detail_code is not 1-64 of [A-Za-z0-9_]",
+            );
+        }
+        refused(
+            &pre("{ status = 503, detail_code = \"X\", code = \"plugin_missing\" }"),
+            "unknown field `code`",
+        );
     }
 
     /// DENY: a `precondition` on a put (and every other non-mgmt op) or on a negative mgmt step, an empty or missing
