@@ -3380,6 +3380,110 @@ fn s43_a_copy_whose_row_names_another_segment_is_reclaimed_after_the_grace() {
     );
 }
 
+/// S4.32 S6r part 2 (M1, XO MAJOR): a record a C4 peer stage on this node pins ([`StagePins`]) is never taken, as a
+/// moved copy or as an orphan, however long past the grace (a stale sighting included), in the plan and again under the
+/// lock in the apply; once the pin is released the same copy is taken as before.
+/// - DENY (moved): segment 9 holds a copy of 0x43 whose row names [`ROW_SEGMENT`] (a re-protect copy its coordinator has
+///   not committed): sighted, then due, then pinned: never proposed; and a proposal made before the pin is refused under
+///   the lock (nothing unlinked).
+/// - DENY (orphan): a row-less record on an ended lease, pinned: never proposed.
+/// - ALLOW: the pins dropped (the stage abandoned), both segments are proposed and the moved one unlinked.
+///
+/// Falsifier: without the pin checks in `moved_taken` and `taken`, the DENY plans propose both segments and the apply
+/// unlinks segment 9.
+#[test]
+fn s432_s6r_a_pinned_record_is_never_taken_moved_or_orphan() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let live_record = record_of(0x43);
+    let stray = orphan(0x0A);
+    let store = FakeStore {
+        segments: vec![
+            segment(9, &[live_record], true),
+            with_leases(6, &[(stray, lease(0x5A))]),
+        ],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let first = RETIRED_AT + DELAY;
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    assert!(plan(first).is_empty(), "first sightings: kept");
+    // a proposal made while nothing was pinned (the stale sighting is due)
+    let due = plan(first + GRACE);
+    assert_eq!(due.len(), 2, "harness: unpinned, both are due: {due:?}");
+    let pins = live.stage_pins();
+    let pin = pins.pin(&[live_record, stray], Duration::from_secs(600));
+    assert!(live.is_pinned(live_record) && live.is_pinned(stray));
+    assert!(
+        plan(first + 100 * GRACE).is_empty(),
+        "pinned: neither the moved copy nor the orphan is proposed"
+    );
+    for d in &due {
+        assert!(
+            !block_on(apply_sweep(
+                &md,
+                &store,
+                &scope,
+                &rc,
+                d,
+                first + 100 * GRACE,
+                DELAY,
+                Some(o)
+            ))
+            .unwrap(),
+            "a proposal made before the pin is refused under the lock"
+        );
+    }
+    assert!(
+        store.reclaimed.lock().unwrap().is_empty(),
+        "nothing unlinked while pinned"
+    );
+    // a pin whose time ended holds nothing
+    let short = pins.pin(&[live_record], Duration::ZERO);
+    assert!(!short.holds());
+    drop(pin);
+    assert!(!live.is_pinned(live_record), "an ended pin holds nothing");
+    drop(short);
+    assert_eq!(pins.pinned(), 0);
+    // ALLOW: released (the stage abandoned), the same copies are taken
+    let due = plan(first + 101 * GRACE);
+    assert_eq!(due.len(), 2, "released: both proposed");
+    let moved = due
+        .iter()
+        .find(|d| d.records == vec![live_record])
+        .expect("the moved copy's segment");
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            moved,
+            first + 101 * GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap(),
+        "released: the stale copy's segment is unlinked"
+    );
+    assert_eq!(
+        state(&md, &ctx, live_record),
+        ProtectionState::Protected,
+        "the row is untouched"
+    );
+}
+
 /// S4.3 slice 2, XO-promoted review M1: a compacted source holding k = 3 moved copies (each `Protected` row names its
 /// copy in segment [`ROW_SEGMENT`]) frees after ONE grace from the pass that first sees it, not one grace per copy. The
 /// first pass sights every copy (the sweep reads on past a moved copy not yet due); inside the grace the source is kept;

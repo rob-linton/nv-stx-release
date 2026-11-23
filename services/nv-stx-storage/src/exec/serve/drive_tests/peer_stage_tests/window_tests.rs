@@ -1247,3 +1247,78 @@ async fn s432_s2b_session_end_releases_budget() {
     assert!(b.target.expire_stalled(&mut s).is_none());
     budget_is_free(&b, 0x9C).await;
 }
+
+/// S4.32 S6r M1 (nv-stx's S6e question, 23 Nov 2026: an EC rebuild of a large piece can stage for longer than the pin's
+/// time). ALLOW: a stage keeps its pin while it makes progress: with the pin aged to 1 s left before each window, every
+/// accepted window renews it to [`STAGE_PIN_TTL`], the stage turning durable renews it again, and the coordinator's
+/// probe answers `Durable`. DENY: a pin whose time ended is never revived by a later window: the stage still completes,
+/// but the probe answers it `Abandoned`, so its coordinator commits nothing.
+///
+/// Falsifier: without the renewal the pins stay at 1 s left (the `> renewed` checks fail).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s432_s6r_m1_an_accepted_window_renews_the_stage_pin_an_ended_one_stays_ended() {
+    use crate::exec::peer_stage::STAGE_PIN_TTL;
+    use std::time::Duration;
+    let live = Arc::new(nv_stx_object_io::pipeline::reclaim::LiveLeases::default());
+    let mut b = bed("s6r-m1-renew", [0xF3; 16]);
+    b.target = b.target.with_pins(live.stage_pins());
+    let mut w = Wire::ready();
+    let mut s = session(ServiceRole::Storage, COORD);
+    let renewed = STAGE_PIN_TTL - Duration::from_secs(60);
+    let win = MAX_WINDOW_POST as usize;
+
+    // ALLOW: three windows, each after the pin was aged to 1 s left
+    let p = payload_of(3 * win, 1);
+    let mut o = open(&b, &mut w, &mut s, windowed_body(0x71, &[(1, &p)]))
+        .await
+        .unwrap();
+    assert_eq!(b.target.pins_left().len(), 1, "pinned at open");
+    for chunk in p.chunks(win) {
+        b.target.age_pins(Duration::from_secs(1));
+        send_window(&b, &mut w, &mut s, &mut o, chunk)
+            .await
+            .unwrap();
+        let left = b.target.pins_left();
+        assert!(
+            left.iter().all(|l| *l > renewed),
+            "renewed by the window: {left:?}"
+        );
+    }
+    b.target.age_pins(Duration::from_secs(1));
+    let r = finish(&b, &mut w, &mut s, &o, p.len() as u64).await;
+    check_receipt(&r, 0x71, &[(1, &p)]);
+    let left = b.target.pins_left();
+    assert!(
+        left.iter().all(|l| *l > renewed),
+        "renewed when durable: {left:?}"
+    );
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x71),
+        Some(state::DURABLE),
+        "the probe finds the pin holding"
+    );
+
+    // DENY: the pin's time ends mid-stage; later windows do not revive it
+    let p = payload_of(2 * win, 2);
+    let mut o = open(&b, &mut w, &mut s, windowed_body(0x72, &[(2, &p)]))
+        .await
+        .unwrap();
+    b.target.age_pins(Duration::ZERO);
+    for chunk in p.chunks(win) {
+        send_window(&b, &mut w, &mut s, &mut o, chunk)
+            .await
+            .unwrap();
+    }
+    let r = finish(&b, &mut w, &mut s, &o, p.len() as u64).await;
+    check_receipt(&r, 0x72, &[(2, &p)]);
+    assert_eq!(
+        b.target.pins_left(),
+        vec![Duration::ZERO],
+        "an ended pin stays ended"
+    );
+    assert_eq!(
+        state_of(&stage_state(&b, &mut s).await, 0x72),
+        Some(state::ABANDONED),
+        "the probe answers a stage whose pin ended Abandoned"
+    );
+}

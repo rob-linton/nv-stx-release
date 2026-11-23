@@ -48,6 +48,16 @@
 //! orphans for the reclaimer under the coordinator's expired staging lease (SEAM-05 §3.25; the reclaimer's handling of
 //! a foreign coordinator's lease is S4's test).
 //!
+//! **Pins (S4.32 S6r part 2, M1: XO MAJOR of 23 November 2026).** With this node's reclaimer's pin set
+//! ([`PeerTarget::with_pins`]), a stage pins its records from its open, before any byte is written, until it is
+//! abandoned (`AbandonStage`, a failed write, a refused or stalled window), its entry is forgotten, or
+//! [`STAGE_PIN_TTL`] ends; the sweep never takes a pinned record's copy, as an orphan or as a moved copy
+//! (`LiveLeases::is_pinned`, rechecked under the row lock before any unlink). A re-protect copy is moved to the sweep
+//! until the row names it, so this is what keeps it between the stage and the coordinator's CAS. `StageStatus` answers
+//! a durable stage `Durable` only while its pin holds, and holds it [`PROBE_HOLD`] from that probe (the coordinator's
+//! commit-time probe, made with the row locked); a durable stage whose pin is gone is answered, and becomes,
+//! `Abandoned`.
+//!
 //! **Fetches (S4.32 S2f).** `FetchSource` (PEER 2) is served by this node as a HOLDER in [`fetch`]: a `PeerFetch`
 //! (kind 7) token verified against this node's own facts, each record read as stored from this node's own allocation
 //! (no decode), a per-purpose fetch budget, the non-terminal `FetchAccepted`, then the stored bytes in windows the
@@ -82,6 +92,7 @@ use nv_stx_format::locator::encode_locator;
 use nv_stx_format::record::{RecordKind, Tlv};
 use nv_stx_format::segment::LaneClass;
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo, OwnedRecord, WriteJob};
+use nv_stx_object_io::pipeline::reclaim::{RecordPin, StagePins};
 use nv_stx_rpc::exec::ExecError;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::peer::{
@@ -497,7 +508,27 @@ struct StageEntry {
 struct Stages {
     map: HashMap<([u8; 16], [u8; 16]), StageEntry>,
     next: u64,
+    /// (S4.32 S6r M1) Each open or durable stage's pin over its records, from before the write ([`STAGE_PIN_TTL`]); it
+    /// goes with its entry (forgotten, abandoned or failed).
+    pins: HashMap<([u8; 16], [u8; 16]), RecordPin>,
+    /// (S4.32 S6r M1) The pins a coordinator's `StageStatus` probe found holding, each held [`PROBE_HOLD`] from that
+    /// probe, whatever becomes of the entry; at most [`MAX_PROBED_PINS`]. Released by `AbandonStage` or their time.
+    probed: HashMap<([u8; 16], [u8; 16]), RecordPin>,
 }
+
+/// (S4.32 S6r part 2, M1: XO MAJOR of 23 November 2026) How long a stage's records stay pinned against this node's
+/// reclaimer from its open, unless abandoned first: a backstop far above any unit deadline (a re-protect unit's
+/// repair write context lives at most 60 s, stage and commit included; an EC stripe PUT's deadline is far below this).
+/// The pin, not a grace, keeps a staged copy (moved to the sweep until a row names it) from being unlinked before its
+/// coordinator's commit.
+pub(crate) const STAGE_PIN_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// (S4.32 S6r M1) How long a pin is held from the coordinator's commit-time probe (`StageStatus`, inside the
+/// transaction that writes the row): its commit ends within its context's deadline (at most 60 s), and a commit whose
+/// outcome is unknown settles within the metadata store's lock TTL (20 s past the last heartbeat).
+pub(crate) const PROBE_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+/// (S4.32 S6r M1) The most probed pins one target holds; past it a probe answers the stage `Abandoned` (fail closed:
+/// the coordinator commits nothing).
+pub(crate) const MAX_PROBED_PINS: usize = 16_384;
 
 /// This node as a C4 target.
 pub(crate) struct PeerTarget<H> {
@@ -515,6 +546,9 @@ pub(crate) struct PeerTarget<H> {
     budget: Arc<StageBudget>,
     /// S2f: the node's peer-fetch budgets, one per class (a client GET's Read never waits behind Repair).
     fetch_budgets: fetch::FetchBudgets,
+    /// (S4.32 S6r M1) This node's reclaimer's pin set; `None` pins nothing (and a probe then finds what the stage state
+    /// says, as before).
+    pins: Option<StagePins>,
 }
 
 /// A refusal: its status and code.
@@ -795,7 +829,15 @@ impl<H: StageHost> PeerTarget<H> {
                 used: Mutex::new(0),
             }),
             fetch_budgets: fetch::FetchBudgets::new(),
+            pins: None,
         }
+    }
+
+    /// (S4.32 S6r M1) Pins each stage's records in `pins` (this node's reclaimer's, `LiveLeases::stage_pins`) from its
+    /// open until it is abandoned, forgotten or its time ends; a `StageStatus` answers `Durable` only while its pin holds.
+    pub(crate) fn with_pins(mut self, pins: StagePins) -> Self {
+        self.pins = Some(pins);
+        self
     }
 
     /// The node's peer-stage budget set to `cap` bytes (a test's small node bound).
@@ -980,7 +1022,7 @@ impl<H: StageHost> PeerTarget<H> {
                 return Err((RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE));
             }
         }
-        self.open_stage(commit, stage_id, session.peer_node)?;
+        self.open_stage(commit, stage_id, session.peer_node, &record_ids)?;
         let records = body
             .records
             .iter()
@@ -1137,7 +1179,7 @@ impl<H: StageHost> PeerTarget<H> {
         };
         let mut ledger = GrantLedger::new(PEER_WINDOW, PEER_WINDOW_CREDITS)
             .map_err(|_| (RpcStatus::Failed, err::ERR_INTERNAL))?;
-        self.open_stage(w.commit, w.stage, session.peer_node)?;
+        self.open_stage(w.commit, w.stage, session.peer_node, &w.record_ids)?;
         let mut windows = Vec::with_capacity(usize::from(PEER_WINDOW_CREDITS));
         // grant no more windows than there are bytes left: each window carries at least one
         while u64::try_from(windows.len()).unwrap_or(u64::MAX) < total {
@@ -1303,6 +1345,11 @@ impl<H: StageHost> PeerTarget<H> {
                 r.payload.extend_from_slice(bytes);
                 st.received = st.received.saturating_add(u64::from(len));
                 st.ledger.released(seq).map_err(|_| malformed)?;
+                // S4.32 S6r M1: an accepted window is progress: the stage's pin runs its full time from now
+                {
+                    let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+                    Self::renew_pin(&mut s, st.commit, st.stage);
+                }
                 let mut out = vec![px::StreamEvent {
                     event: Some(px::stream_event::Event::WindowReleased(
                         px::WindowReleased { seq },
@@ -1533,14 +1580,62 @@ impl<H: StageHost> PeerTarget<H> {
             .collect()
     }
 
+    /// (S4.32 S6r M1 tests) Ends the time of every pin this target holds, as if [`STAGE_PIN_TTL`] (or a probe's
+    /// [`PROBE_HOLD`]) had passed.
+    #[cfg(test)]
+    pub(crate) fn expire_pins(&self) {
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        let Stages { pins, probed, .. } = &mut *s;
+        for p in pins.values_mut().chain(probed.values_mut()) {
+            p.hold_for(std::time::Duration::ZERO);
+        }
+    }
+
+    /// (S4.32 S6r M1 tests) What is left of each stage pin's time (probed pins excluded).
+    #[cfg(test)]
+    pub(crate) fn pins_left(&self) -> Vec<std::time::Duration> {
+        let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        s.pins.values().map(RecordPin::left).collect()
+    }
+
+    /// (S4.32 S6r M1 tests) Holds every stage pin (probed pins excluded) for `d` from now, as if most of its time had
+    /// passed.
+    #[cfg(test)]
+    pub(crate) fn age_pins(&self, d: std::time::Duration) {
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        for p in s.pins.values_mut() {
+            p.hold_for(d);
+        }
+    }
+
+    /// (S4.32 S6r M1, nv-stx's S6e question) Renews a live stage's pin for [`STAGE_PIN_TTL`] from now: on each accepted
+    /// window and when the stage turns durable, so a long stage (an EC rebuild of a large piece) keeps its pin while
+    /// it makes progress and its coordinator has the full TTL from the stage's end to probe it. A pin whose time already
+    /// ended is never revived (fail closed: the probe answers the stage `Abandoned`); with windows arriving at most
+    /// [`PEER_STAGE_STALL_MS`] apart an active stage never gets there.
+    fn renew_pin(s: &mut Stages, commit: [u8; 16], stage: [u8; 16]) {
+        if let Some(p) = s.pins.get_mut(&(commit, stage))
+            && p.holds()
+        {
+            p.hold_for(STAGE_PIN_TTL);
+        }
+    }
+
     fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {
         let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
         s.map.get(&(commit, stage)).map(|e| e.state)
     }
 
     /// Opens (commit, stage) for `owner`. A stage ID is used once: a stage in flight, durable, abandoned or of
-    /// another node is never opened again (a coordinator retries under a fresh `StageNonce`).
-    fn open_stage(&self, commit: [u8; 16], stage: [u8; 16], owner: NodeId) -> Result<(), Refused> {
+    /// another node is never opened again (a coordinator retries under a fresh `StageNonce`). (S4.32 S6r M1) With a pin
+    /// set, `records` are pinned before anything is written.
+    fn open_stage(
+        &self,
+        commit: [u8; 16],
+        stage: [u8; 16],
+        owner: NodeId,
+        records: &[RecordId],
+    ) -> Result<(), Refused> {
         let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
         if s.map.contains_key(&(commit, stage)) {
             return Err((RpcStatus::Conflict, io::IO_CANDIDATE_ABANDONED));
@@ -1556,6 +1651,8 @@ impl<H: StageHost> PeerTarget<H> {
             match oldest {
                 Some(k) => {
                     s.map.remove(&k);
+                    // its pin goes with it: a later probe finds no stage and its coordinator commits nothing
+                    s.pins.remove(&k);
                 }
                 None => return Err((RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)),
             }
@@ -1570,6 +1667,11 @@ impl<H: StageHost> PeerTarget<H> {
                 seq,
             },
         );
+        if let Some(pins) = &self.pins {
+            // S4.32 S6r M1: pinned before the write, so no sweep takes the copy before its coordinator decides
+            s.pins
+                .insert((commit, stage), pins.pin(records, STAGE_PIN_TTL));
+        }
         Ok(())
     }
 
@@ -1577,6 +1679,13 @@ impl<H: StageHost> PeerTarget<H> {
         let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = s.map.get_mut(&(commit, stage)) {
             e.state = to;
+        }
+        if to == state::ABANDONED {
+            // S4.32 S6r M1: an abandoned stage's records are the reclaimer's again
+            s.pins.remove(&(commit, stage));
+        } else if to == state::DURABLE {
+            // S4.32 S6r M1: the coordinator has the full pin time from the stage's end, however long the stage ran
+            Self::renew_pin(&mut s, commit, stage);
         }
     }
 
@@ -1597,16 +1706,21 @@ impl<H: StageHost> PeerTarget<H> {
         }
         let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0u32;
+        let mut released = Vec::new();
         for ((c, st), e) in &mut s.map {
             // only the stages this peer node opened: one coordinator never abandons another's
-            if *c == commit
-                && stage.is_none_or(|x| x == *st)
-                && e.owner == session.peer_node
-                && e.state != state::ABANDONED
-            {
-                e.state = state::ABANDONED;
-                n = n.saturating_add(1);
+            if *c == commit && stage.is_none_or(|x| x == *st) && e.owner == session.peer_node {
+                // S4.32 S6r M1: every pin of the stage is released, a probed one too
+                released.push((*c, *st));
+                if e.state != state::ABANDONED {
+                    e.state = state::ABANDONED;
+                    n = n.saturating_add(1);
+                }
             }
+        }
+        for k in released {
+            s.pins.remove(&k);
+            s.probed.remove(&k);
         }
         ok(proto::response_envelope::Body::StageAbandoned(
             pp::StageAbandoned { abandoned: n },
@@ -1614,14 +1728,50 @@ impl<H: StageHost> PeerTarget<H> {
     }
 
     fn status(&self, session: &PeerSession, commit: [u8; 16]) -> proto::ResponseEnvelope {
-        let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
-        let mut stages: Vec<_> = s
+        let mut s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        let mine: Vec<([u8; 16], [u8; 16])> = s
             .map
             .iter()
             .filter(|((c, _), e)| *c == commit && e.owner == session.peer_node)
-            .map(|((_, st), e)| pp::StageState {
+            .map(|(k, _)| *k)
+            .collect();
+        if self.pins.is_some() {
+            s.probed.retain(|_, p| p.holds());
+            for k in &mine {
+                if s.map.get(k).map(|e| e.state) != Some(state::DURABLE) {
+                    continue;
+                }
+                // (S4.32 S6r M1) a durable stage is answered Durable only while its pin holds:
+                // the probe moves it to the probed set, held PROBE_HOLD from now; one whose pin is gone or ended (or
+                // past the probed bound) is abandoned here, so its coordinator commits nothing
+                let held = s.probed.contains_key(k);
+                let pin = s.pins.remove(k).filter(RecordPin::holds);
+                let ok = match pin {
+                    Some(mut p) if s.probed.len() < MAX_PROBED_PINS => {
+                        p.hold_for(PROBE_HOLD);
+                        s.probed.insert(*k, p);
+                        true
+                    }
+                    _ => held,
+                };
+                if !ok {
+                    if let Some(e) = s.map.get_mut(k) {
+                        e.state = state::ABANDONED;
+                    }
+                    tracing::warn!(
+                        probed = s.probed.len(),
+                        "C4 StageStatus: a durable stage's pin is gone or ended (or the probed pins are at their bound); \
+                         the stage is abandoned and its records are the reclaimer's"
+                    );
+                }
+            }
+        }
+        let mut stages: Vec<_> = mine
+            .iter()
+            .filter_map(|k| s.map.get(k).map(|e| (k.1, e.state)))
+            .map(|(st, state)| pp::StageState {
                 stage_id: st.to_vec(),
-                state: e.state,
+                state,
             })
             .collect();
         stages.sort_by(|a, b| a.stage_id.cmp(&b.stage_id));

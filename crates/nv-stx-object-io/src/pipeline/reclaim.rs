@@ -135,11 +135,145 @@ pub struct DeadSegment {
 /// q79 C8d (nv-stx's SEAM-05 ruling of 13 November 2026): and, where storage can run more than one storage node, the
 /// hook ([`RemoteWindows`]) through which every upload-level retire asks whether another node may hold an answered,
 /// unpublished one-sync write of the bucket (a Complete whose pinned ASSEMBLY no metadata names yet).
+///
+/// S4.32 S6r part 2 (M1, XO MAJOR of 23 November 2026): and the records this node's C4 peer target holds staged for
+/// another node ([`StagePins`]): the sweep never takes a pinned record's copy, as an orphan or as a moved copy.
 #[derive(Debug, Default)]
 pub struct LiveLeases {
     held: Mutex<HashMap<[u8; 16], usize>>,
     completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
     remote: std::sync::OnceLock<std::sync::Arc<dyn RemoteWindows>>,
+    pins: StagePins,
+}
+
+/// S4.32 S6r part 2 (M1, XO MAJOR of 23 November 2026): the records a C4 peer stage on this node holds for its
+/// coordinator, from before the stage writes them until the coordinator abandons the stage or the pin's time ends
+/// (a backstop far above any unit deadline). A re-protect stage writes a copy of a record whose row already exists and
+/// does not name it yet: to the sweep that copy is *moved* (and an earlier abandoned attempt's sighting of the same
+/// record and segment can make it due at once), so without the pin it could be unlinked between the stage and the
+/// coordinator's CAS, and the row would then name a copy that is gone. The sweep checks the pin under the row lock, in
+/// the plan and again in the apply, before any unlink (`apply_sweep`); the coordinator's commit-time probe (C4
+/// `StageStatus`, answered `Durable` only while the pin holds) runs under its own lock of the same row.
+///
+/// In memory only, like the staging leases: after a restart no pin exists, and no stage either (a coordinator's probe
+/// then finds none and commits nothing). A clone is a handle to the same set.
+#[derive(Clone, Debug, Default)]
+pub struct StagePins {
+    inner: std::sync::Arc<Mutex<PinSet>>,
+}
+
+#[derive(Debug, Default)]
+struct PinSet {
+    next: u64,
+    /// Each pinned record's pins: (pin, held until).
+    by_record: HashMap<[u8; 16], Vec<(u64, std::time::Instant)>>,
+}
+
+/// One stage's pin over its records ([`StagePins::pin`]); dropping it releases them.
+#[derive(Debug)]
+pub struct RecordPin {
+    pins: StagePins,
+    id: u64,
+    records: Vec<[u8; 16]>,
+    until: std::time::Instant,
+}
+
+impl StagePins {
+    /// Pins `records` for `ttl` from now, until the returned pin drops or the time ends.
+    pub fn pin(&self, records: &[RecordId], ttl: std::time::Duration) -> RecordPin {
+        let until = std::time::Instant::now() + ttl;
+        let records: Vec<[u8; 16]> = records.iter().map(|r| *r.as_bytes()).collect();
+        let mut set = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = set.next;
+        set.next = set.next.wrapping_add(1);
+        for r in &records {
+            set.by_record.entry(*r).or_default().push((id, until));
+        }
+        RecordPin {
+            pins: self.clone(),
+            id,
+            records,
+            until,
+        }
+    }
+
+    /// Whether a pin whose time has not ended holds `record`. A poisoned set answers `true`: fail closed, nothing is
+    /// reclaimed.
+    #[must_use]
+    pub fn is_pinned(&self, record: RecordId) -> bool {
+        let now = std::time::Instant::now();
+        self.inner.lock().map_or(true, |set| {
+            set.by_record
+                .get(record.as_bytes())
+                .is_some_and(|v| v.iter().any(|(_, until)| *until > now))
+        })
+    }
+
+    /// The records pinned now (tests).
+    #[must_use]
+    pub fn pinned(&self) -> usize {
+        let now = std::time::Instant::now();
+        self.inner.lock().map_or(0, |set| {
+            set.by_record
+                .values()
+                .filter(|v| v.iter().any(|(_, until)| *until > now))
+                .count()
+        })
+    }
+}
+
+impl RecordPin {
+    /// Whether this pin's time has not ended.
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        std::time::Instant::now() < self.until
+    }
+
+    /// What is left of this pin's time (zero once it ended).
+    #[must_use]
+    pub fn left(&self) -> std::time::Duration {
+        self.until
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    /// Holds the pin for `ttl` from now instead (the coordinator's probe: what is left of its commit, then a margin).
+    pub fn hold_for(&mut self, ttl: std::time::Duration) {
+        let until = std::time::Instant::now() + ttl;
+        self.until = until;
+        let mut set = self
+            .pins
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for r in &self.records {
+            if let Some(v) = set.by_record.get_mut(r) {
+                for p in v.iter_mut().filter(|p| p.0 == self.id) {
+                    p.1 = until;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RecordPin {
+    fn drop(&mut self) {
+        let mut set = self
+            .pins
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for r in &self.records {
+            if let Some(v) = set.by_record.get_mut(r) {
+                v.retain(|p| p.0 != self.id);
+                if v.is_empty() {
+                    set.by_record.remove(r);
+                }
+            }
+        }
+    }
 }
 
 /// q79 C8d: another storage node's answered, unpublished one-sync writes, as its q90 NodeWindow row lists their buckets.
@@ -207,6 +341,18 @@ impl LiveLeases {
         self.held
             .lock()
             .map_or(true, |held| held.contains_key(lease.as_bytes()))
+    }
+
+    /// (S4.32 S6r M1) The handle through which this node's C4 peer target pins the records it stages ([`StagePins`]).
+    #[must_use]
+    pub fn stage_pins(&self) -> StagePins {
+        self.pins.clone()
+    }
+
+    /// (S4.32 S6r M1) Whether a peer stage on this node pins `record` ([`StagePins::is_pinned`]).
+    #[must_use]
+    pub fn is_pinned(&self, record: RecordId) -> bool {
+        self.pins.is_pinned(record)
     }
 
     /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).
@@ -386,9 +532,22 @@ pub struct Orphans<'a> {
 }
 
 impl Orphans<'_> {
-    /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan.
-    fn taken(&self, lease: StagingLeaseId, since: Option<u64>, now_ms: u64) -> bool {
-        !self.live.is_live(lease) && self.due(since, now_ms)
+    /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan;
+    /// (S4.32 S6r M1) nor one a peer stage on this node pins.
+    fn taken(
+        &self,
+        record: RecordId,
+        lease: StagingLeaseId,
+        since: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        !self.live.is_live(lease) && !self.live.is_pinned(record) && self.due(since, now_ms)
+    }
+
+    /// (S4.32 S6r M1) A moved copy sighted at `since` is taken once due, unless a peer stage on this node pins its
+    /// record (a re-protect copy its coordinator has not committed or abandoned yet).
+    fn moved_taken(&self, record: RecordId, since: Option<u64>, now_ms: u64) -> bool {
+        !self.live.is_pinned(record) && self.due(since, now_ms)
     }
 
     /// A sighting at least `grace_ms` old at `now_ms`.
@@ -2854,7 +3013,9 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                             floor.is_none() && moved(&row.record, allocation, seg.segment) && {
                                 let at = (*r.record_id.as_bytes(), seg.segment.segment_id);
                                 seen_moved.insert(at);
-                                o.due(
+                                // S4.32 S6r M1: sighted even while pinned; never taken while pinned
+                                o.moved_taken(
+                                    r.record_id,
                                     o.clock
                                         .observe_moved(r.record_id, at.1, now_ms, allocation),
                                     now_ms,
@@ -2865,7 +3026,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
                 (None, Some(o)) => {
                     absent.insert(*r.record_id.as_bytes());
                     let since = o.clock.observe(r.record_id, now_ms, allocation);
-                    o.taken(r.staging_lease, since, now_ms)
+                    o.taken(r.record_id, r.staging_lease, since, now_ms)
                 }
                 (None, None) => false,
             };
@@ -3054,14 +3215,16 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
                             &row.record,
                             *reclaim.allocation.as_bytes(),
                             dead_segment.segment,
-                        ) && o.due(
+                        ) && o.moved_taken(
+                            *r,
                             o.clock
                                 .first_moved(*r, dead_segment.segment.segment_id),
                             now_ms,
                         )
                     })
             }
-            (None, Some(o)) => o.taken(*lease, o.clock.first(*r), now_ms),
+            // S4.32 S6r M1: a pinned record is rechecked here too, under the lock and before any unlink
+            (None, Some(o)) => o.taken(*r, *lease, o.clock.first(*r), now_ms),
             (None, None) => false,
         };
         if !still_dead {
