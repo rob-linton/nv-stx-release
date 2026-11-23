@@ -667,7 +667,7 @@ impl ArtifactManifest {
         }
         if let Some(r) = self.build.records.iter().find(|r| {
             !self.entrypoints.iter().any(|e| e.name == r.entrypoint)
-                    // SEAM-19 owner ruling (A) (nv-stx, 23 November 2026): a native-dependency has no entrypoint, so
+                    // the SEAM-19 owner's ruling (A) (nv-stx, 23 November 2026): a native-dependency has no entrypoint, so
                     // its one (cdylib) record names the artifact; the verifier binds it to the one `lib/*.so`
                     && !(self.artifact_kind == ArtifactKind::NativeDependency
                         && self.entrypoints.is_empty()

@@ -1255,7 +1255,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
                 ),
             );
         }
-        // SEAM-19 owner ruling (A), nv-stx, 23 November 2026: a cdylib record is admitted only as the one record of a
+        // the SEAM-19 owner's ruling (A), nv-stx, 23 November 2026: a cdylib record is admitted only as the one record of a
         // native-dependency, bound to its one library ([`cdylib_library`]), and step 11 ties it to `xtask-dist`
         // provenance. A native-dependency's other shapes (no record, R37; or entrypoints with bin records) are
         // unchanged.
@@ -2135,7 +2135,7 @@ fn check_provenance(
             m.artifact_kind.as_str()
         ));
     }
-    // SEAM-19 owner ruling (A) (nv-stx, 23 November 2026): a cdylib record (step 4 bound it to the native-dependency's
+    // the SEAM-19 owner's ruling (A) (nv-stx, 23 November 2026): a cdylib record (step 4 bound it to the native-dependency's
     // one library) is built by `xtask dist --cdylib`, so its provenance is xtask-dist, never native-cmake
     if cdylib_record && build_type != Some(BUILD_TYPE_XTASK_DIST) {
         return Err(format!(
