@@ -1605,15 +1605,15 @@ impl CommittedFeed {
         use nv_stx_extension_api::publication::{
             MutationOutcome, MutationProposal, MutationRequest,
         };
-        let (Some(catalog), Some(sink)) = (self.catalog.as_ref(), self.sink.as_ref()) else {
+        let (true, Some(sink)) = (self.catalog.is_some(), self.sink.as_ref()) else {
             return Err(ExtError::Unsupported);
         };
         let Some(snap) = snapshot else {
             return Err(ExtError::HandleInvalid);
         };
-        let Some(at) = snap.at else {
+        if snap.at.is_none() {
             return Err(ExtError::SnapshotExpired);
-        };
+        }
         if std::time::Instant::now() >= snap.expires {
             return Err(ExtError::SnapshotExpired);
         }
@@ -1631,14 +1631,22 @@ impl CommittedFeed {
         {
             return Err(step_refused(&e));
         }
-        let (generation, null_version) =
-            match catalog.current_at(job.ctx, ev.bucket_id, at, &key).await {
-                Ok(None) => return Ok(StepAnswer::Proposal(ProposalAnswer::Absent)),
-                Ok(Some(v)) => v,
-                Err(CatalogReadError::Expired) => return Err(ExtError::SnapshotExpired),
-                Err(CatalogReadError::Refused) => return Err(ExtError::HandleInvalid),
-                Err(CatalogReadError::Retry) => return Err(ExtError::DependencyUnavailable),
-            };
+        // HARD RULE (XO, 23 Nov 2026): the target is the event's own version, fixed across redeliveries, never one
+        // resolved afresh at a redelivery's snapshot (that would find a client's later write, or the next version). Only
+        // the event's key; any other key of the snapshot has no such generation yet, so it is refused, nothing deleted
+        if key != ev.key {
+            tracing::info!(
+                "object.committed feed: a job's delete proposal names another key than its event's; refused (EXT_UNSUPPORTED)"
+            );
+            return Ok(StepAnswer::Proposal(ProposalAnswer::Refused(code_name(
+                nv_stx_errors::ext::EXT_UNSUPPORTED,
+            ))));
+        }
+        // the version row was absent when the event was read: nothing of it to delete
+        if ev.version_kind == 0 {
+            return Ok(StepAnswer::Proposal(ProposalAnswer::Absent));
+        }
+        let (generation, null_version) = (ev.generation, ev.version_kind == 1);
         let req = MutationRequest {
             proposal: MutationProposal::Delete {
                 bucket: ev.bucket_id,

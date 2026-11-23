@@ -336,10 +336,12 @@ impl CatalogSnapshot {
         Ok((rows, done))
     }
 
-    /// (S4.25 task 2, capability `mutation.propose:delete`) Proposes deleting the object `key` as this snapshot sees it
-    /// (method 0x000E): the host permanently deletes the version the key had at the snapshot, only while that version is
-    /// still the key's current one and after rechecking, at that moment, legal hold, retention, the job's fence and
-    /// grant and your binding's rights. Scan at least one page first (`ERR_SNAPSHOT_EXPIRED` before that, and past the
+    /// (S4.25 task 2, capability `mutation.propose:delete`) Proposes deleting the object `key` (method 0x000E). Today
+    /// the host deletes only the job's event's own object (its key, the version the event names) in a bucket that never
+    /// kept versions; another key, or a versioned bucket, is [`Proposal::Refused`] with `EXT_UNSUPPORTED`. It deletes
+    /// permanently, only while that version is still the key's current one, and after rechecking, at that moment, legal
+    /// hold, retention, the job's fence, its grant (which must name `nvstx:mutation.delete`) and your binding's rights.
+    /// Scan at least one page first (`ERR_SNAPSHOT_EXPIRED` before that, and past the
     /// snapshot's lease). [`Proposal::Applied`]: deleted; [`Proposal::Absent`]: nothing to delete (also the answer when a
     /// redelivered job proposes again); [`Proposal::Refused`]: nothing deleted, with the reason's code. `Err` with code
     /// `EXT_DEPENDENCY_UNAVAILABLE` when the host cannot decide now: nothing was deleted and the job is delivered again

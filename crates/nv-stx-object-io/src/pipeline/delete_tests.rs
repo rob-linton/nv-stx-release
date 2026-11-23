@@ -2703,6 +2703,36 @@ fn s425_a_job_deletes_an_unversioned_current_object() {
     assert!(head.record.current.is_empty());
 }
 
+/// S4.25 task 2, HARD RULE (XO, 23 Nov 2026): a job's delete targets its event's own version, the same generation at
+/// every redelivery. ALLOW: the first delivery deletes it. DENY: after that delete committed and a client wrote the key
+/// again, the redelivered proposal deletes nothing: every row, the client's object included, is byte-exact.
+#[test]
+fn s425_a_redelivered_delete_never_reaches_a_clients_later_write() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap();
+    put(&md, &ctx, GEN_B, 0x42);
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = job_delete(&md, PublicVersionSelector::Null, GEN_A, None, &HELD, None).unwrap_err();
+    assert!(
+        [io::IO_NOT_FOUND, io::IO_PRECONDITION_FAILED].contains(&e.code()),
+        "{}",
+        e.code()
+    );
+    assert!(
+        md.0.lock().unwrap().rows == before,
+        "the redelivery changed no row"
+    );
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(
+        head.record.current,
+        vec![GEN_B; 16],
+        "the client's object stays current"
+    );
+}
+
 /// S4.25 task 2, the legal-hold recheck (SEAM-06 INV-LK-25). DENY: a hold ON refuses the job's delete
 /// (`LK_LEGAL_HOLD_ACTIVE`), even at a qualified time; every row stays. ALLOW: with the hold OFF the same proposal
 /// deletes the version.

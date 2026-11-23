@@ -15,18 +15,21 @@
 //!
 //! In the delete's own transaction (object-io): the namespace epoch and the writer lock (the fenced BucketRecord read;
 //! `LK_*` defers), the job row at its fence and the grant row covering the bucket and release (locked; refused or
-//! fenced), the bucket policy the decision bound (moved: deferred), the version still the key's current one
+//! fenced; the grant must name `nvstx:mutation.delete`), the bucket policy the decision bound (moved, or a first folder
+//! since: deferred), a bucket that never kept versions (else `EXT_UNSUPPORTED`, refused: the feed proposes the event's
+//! own version, and a versioned bucket's expiry is a delete marker, a later kind), the version still the key's current one
 //! (`IO_PRECONDITION_FAILED`, refused), and its legal hold and retention judged at the sink's retention time
 //! ([`DerivedSink::retention_time`]: unqualified in every product build, OD-LK-25, so a version with a retention defers).
 use nv_stx_extension_api::publication::{
     MutationOutcome, MutationProposal, MutationRequest, OutputGrant, PublishFailure,
 };
 use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
-use nv_stx_metadata::records::destination_grant::DestinationGrant;
+use nv_stx_metadata::records::destination_grant::{
+    ACTION_MUTATION_DELETE, DestinationGrant, GrantDenied,
+};
 use nv_stx_metadata::records::job::{Job, JobState};
-use nv_stx_metadata::records::policy_state::BucketRecord;
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_object_io::pipeline::delete::{DeleteJob, DeleteRequest, JobDelete, delete_job_version};
-use nv_stx_object_io::pipeline::publication::admit_grant_row;
 use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::id::{CommitKind, DestinationGrantId, JobId, OutboxEventKind};
 use nv_stx_types::version::VersionToken;
@@ -39,6 +42,16 @@ enum Seen {
     Fenced,
     Denied,
     PolicyMoved,
+    Versioned,
+}
+
+/// Why the grant row does not cover a delete.
+#[derive(Debug)]
+enum GrantDenial {
+    Absent,
+    // read by the refusal's warn line
+    #[allow(dead_code)]
+    Denied(GrantDenied),
 }
 
 /// The job a proposed delete runs under ([`DeleteJob`]): its row at the lease's fence, its grant covering the bucket and
@@ -64,6 +77,7 @@ impl DeleteJobRow {
             Seen::Fenced => nv_stx_errors::md::MD_LEASE_FENCED,
             Seen::Denied => ext::EXT_CAPABILITY_DENIED,
             Seen::PolicyMoved => nv_stx_errors::io::IO_PUBLISH_CONFLICT,
+            Seen::Versioned => ext::EXT_UNSUPPORTED,
         })
         .build()
     }
@@ -92,8 +106,18 @@ impl DeleteJob for DeleteJobRow {
         if !held {
             return Err(self.refuse(Seen::Fenced));
         }
-        // SEAM-14 INV-AUZ-36: the revocation point, as an output's (the grant row read locked in this transaction)
-        if let Err(r) = admit_grant_row(grant, self.bucket, &self.release_digest, self.now_ms) {
+        // SEAM-14 INV-AUZ-36: the revocation point, as an output's (the grant row read locked in this transaction); the
+        // grant must name the delete action, so a grant to write outputs never lets the release delete
+        let covered = grant.ok_or(GrantDenial::Absent).and_then(|g| {
+            g.covers_action(
+                self.bucket.as_bytes(),
+                &self.release_digest,
+                self.now_ms,
+                ACTION_MUTATION_DELETE,
+            )
+            .map_err(GrantDenial::Denied)
+        });
+        if let Err(r) = covered {
             tracing::warn!(
                 reason = ?r,
                 "exec: a job's delete proposal is refused: its destination grant does not cover it (EXT_CAPABILITY_DENIED)"
@@ -108,6 +132,19 @@ impl DeleteJob for DeleteJobRow {
         if bucket.bucket_policy_generation != self.bucket_policy {
             return Err(self.refuse(Seen::PolicyMoved));
         }
+        // HARD RULE (nv-stx's read of 23 Nov 2026): only a bucket that never kept versions. The proposal names a key that
+        // the sink resolves afresh at each delivery's snapshot; where versions are kept, a redelivery after a committed
+        // delete (a lost ack, a deferred sibling) would resolve the next version and delete it too. An unversioned key has
+        // one version: a redelivery finds it gone (absent) or a client's later write, which the worker judges afresh.
+        // Refused for good, nothing deleted (a versioned bucket's lifecycle expiry is a delete marker: a later kind)
+        if bucket.versioning != Versioning::Unversioned as i32 {
+            return Err(self.refuse(Seen::Versioned));
+        }
+        // A first folder committed since the rights read: its folder policy was never decided here, so defer (the
+        // facts read defers a folders_ever bucket the same way)
+        if bucket.folders_ever {
+            return Err(self.refuse(Seen::PolicyMoved));
+        }
         Ok(())
     }
 }
@@ -120,6 +157,7 @@ fn delete_failure(e: &NvStxError, job: &DeleteJobRow) -> PublishFailure {
         Some(Seen::Fenced) => return PublishFailure::Fenced,
         Some(Seen::Denied) => return refused(ext::EXT_CAPABILITY_DENIED),
         Some(Seen::PolicyMoved) => return PublishFailure::Retry(io::IO_PUBLISH_CONFLICT),
+        Some(Seen::Versioned) => return refused(ext::EXT_UNSUPPORTED),
         None => {}
     }
     let c = e.code();
@@ -366,6 +404,7 @@ mod tests {
             binding_generation: 0,
             actions: vec![
                 nv_stx_metadata::records::destination_grant::ACTION_DERIVED_CREATE.into(),
+                ACTION_MUTATION_DELETE.into(),
             ],
             granted_by: vec![0x08; 16],
             created_ms: 1_000,
@@ -409,7 +448,12 @@ mod tests {
         other_bucket.bucket = vec![0x15; 16];
         let mut other_release = grant();
         other_release.release_digest = vec![0xD2; 32];
+        // a grant to write outputs only: it never lets the release delete
+        let mut create_only = grant();
+        create_only.actions =
+            vec![nv_stx_metadata::records::destination_grant::ACTION_DERIVED_CREATE.into()];
         for (g, why) in [
+            (Some(create_only), "no nvstx:mutation.delete"),
             (None, "absent"),
             (Some(revoked), "revoked"),
             (Some(expired), "expired"),
@@ -437,6 +481,7 @@ mod tests {
     fn s425_a_moved_bucket_policy_defers_the_delete() {
         let mut b = BucketRecord {
             bucket_policy_generation: 4,
+            versioning: Versioning::Unversioned as i32,
             ..BucketRecord::default()
         };
         let j = row();
@@ -446,6 +491,45 @@ mod tests {
             PublishFailure::Retry(nv_stx_errors::io::IO_PUBLISH_CONFLICT)
         );
         b.bucket_policy_generation = 3;
+        row().admit_bucket(&b).unwrap();
+        // a first folder since the rights read (folder policy never decided) defers too
+        b.folders_ever = true;
+        let j = row();
+        let e = j.admit_bucket(&b).unwrap_err();
+        assert_eq!(
+            delete_failure(&e, &j),
+            PublishFailure::Retry(nv_stx_errors::io::IO_PUBLISH_CONFLICT)
+        );
+    }
+
+    /// S4.25 task 2, HARD RULE (nv-stx's read: a redelivery after a committed delete must never reach the next
+    /// version). DENY: a bucket that keeps versions (Enabled, Suspended) or names none is refused for good
+    /// (`EXT_UNSUPPORTED`), in the transaction before any row is touched. ALLOW: an unversioned bucket.
+    #[test]
+    fn s425_a_delete_runs_only_in_a_bucket_that_never_kept_versions() {
+        for v in [
+            Versioning::Enabled,
+            Versioning::Suspended,
+            Versioning::Unspecified,
+        ] {
+            let b = BucketRecord {
+                bucket_policy_generation: 3,
+                versioning: v as i32,
+                ..BucketRecord::default()
+            };
+            let j = row();
+            let e = j.admit_bucket(&b).unwrap_err();
+            assert_eq!(
+                delete_failure(&e, &j),
+                PublishFailure::Refused(ext::EXT_UNSUPPORTED),
+                "{v:?}"
+            );
+        }
+        let b = BucketRecord {
+            bucket_policy_generation: 3,
+            versioning: Versioning::Unversioned as i32,
+            ..BucketRecord::default()
+        };
         row().admit_bucket(&b).unwrap();
     }
 
