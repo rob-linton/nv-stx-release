@@ -28,7 +28,8 @@
 //! `POST …/plugin-bindings/{plugin_binding_id}/enable` and `/disable`, take the same steps ([`change_input`], then the
 //! shared admission and grant): `target_chain` is exactly `[tenant, namespace, bucket]` and field 6 `path_params` names
 //! the binding as `plugin_binding_id`, re-parsed here (a malformed one is the concealed not-found); an enable has no body,
-//! a disable the body `{"teardown": "drain"}` (`cancel` is S3.6's: `ERR_FEATURE_PLANNED`, never a silent drain); an
+//! a disable the body `{"teardown": "drain" | "cancel"}` (S3.9, CT-EXT-38: `cancel` disables and bumps the generation in
+//! the change's one transaction, answered 200 only once it committed, never a silent drain); an
 //! enable stages the bed's `[dev_gate]` release, else (S2.7 3e, as a create) the binding's own pinned release when its
 //! tree is installed on this node, and is `EXT_PROVIDER_MISSING` when neither is; a disable needs none (SEAM-16
 //! INV-EXT-12). Then `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or
@@ -913,7 +914,7 @@ impl super::ProductHandler {
         };
         let req = nv_stx_cp_019_tikv_metadata::plugin_binding::BindingChange {
             binding: input.binding,
-            change: change.md(),
+            change: input.md(change),
         };
         let result = match staged {
             Some(r) => {
@@ -1003,6 +1004,20 @@ pub(super) struct ChangeInput {
     pub(super) bucket: BucketId,
     pub(super) binding: BindingId,
     pub(super) caller: super::Caller,
+    /// (S3.9, CT-EXT-38) A disable with teardown `cancel`; `false` for an enable and a drain.
+    pub(super) cancel: bool,
+}
+
+impl ChangeInput {
+    /// The CP-019 change this request names for the route's `change`.
+    pub(super) fn md(&self, change: Change) -> nv_stx_cp_019_tikv_metadata::plugin_binding::Change {
+        match change {
+            Change::Disable if self.cancel => {
+                nv_stx_cp_019_tikv_metadata::plugin_binding::Change::Cancel
+            }
+            _ => change.md(),
+        }
+    }
 }
 
 /// (S2.7 task 3 slice 3) The change routes' path parameter (field 6), as the agent and CP-023 name it.
@@ -1026,8 +1041,7 @@ fn binding_of(path_params: &[dispatch::PathParam]) -> Option<BindingId> {
 /// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, fields 4/9/14),
 /// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding: a malformed ID names none),
 /// `ERR_REVISION_CONFLICT` (an `If-Match`: the route takes none), `MGT_FIELD_INVALID` (an enable with a body; a disable
-/// whose body is not `{"teardown": "drain" | "cancel"}`), `ERR_FEATURE_PLANNED` (a disable with `cancel`: S3.6's drain
-/// and cancel of in-flight work).
+/// whose body is not `{"teardown": "drain" | "cancel"}`).
 pub(super) fn change_input(
     request: &DispatchRequest,
     change: Change,
@@ -1041,25 +1055,27 @@ pub(super) fn change_input(
         return Err(err::ERR_REVISION_CONFLICT);
     }
     let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
-    match change {
+    let cancel = match change {
         Change::Enable if !request.body.is_empty() => return Err(invalid),
-        Change::Enable => {}
+        Change::Enable => false,
         Change::Disable => {
             let body: DisableBody = serde_json::from_slice(&request.body).map_err(|_| invalid)?;
             match body.teardown.as_str() {
                 // DEV-1's drain: no in-flight work exists yet, so the binding is Disabled at once
-                "drain" => {}
-                // SEAM-17 INV-MGT-34: the cancel of in-flight work is S3.6's, never a silent drain
-                "cancel" => return Err(err::ERR_FEATURE_PLANNED),
+                "drain" => false,
+                // SEAM-16 INV-EXT-33: (S3.9, CT-EXT-38) the cancel disables and bumps the generation in one CP-019
+                // transaction, never a silent drain; the old generation's output commits are fenced from that commit
+                "cancel" => true,
                 _ => return Err(invalid),
             }
         }
-    }
+    };
     Ok(ChangeInput {
         scope,
         bucket,
         binding,
         caller,
+        cancel,
     })
 }
 
