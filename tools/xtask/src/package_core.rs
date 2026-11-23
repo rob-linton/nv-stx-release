@@ -41,8 +41,11 @@ pub const SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
 /// (SEAM-19 §3.8, status `proposed`; WP-M0-20 task 0, XO ruling (i), 12 November 2026). It is opt-in through
 /// `node.toml` `resources.preset`, and the default stays `empty-core@2`. `dev-combined-bf3-b3220@3` is `@2` with
 /// storage's open-file cap raised to 69,632 to fit storage's derived fd budget (66,688: the lb pool, the 16 C4 peer
-/// sessions and the rest; S5.6-3a-R1, XO ruling); `@2` keeps shipping, byte-identical.
-const SHIPPED_PRESETS: [(&str, &str); 4] = [
+/// sessions and the rest; S5.6-3a-R1, XO ruling); `@2` keeps shipping, byte-identical. `dev-combined-bf3-b3220@4` is
+/// `@3` for the `dev-combined-kms` profile: `@3`'s rows plus `nv-stx-kms.service` (memlock 64 MiB, so the memlock total
+/// is SEAM-19 §3.8's 580 MiB) and `nv-stx-provider@cp-006.service` (S4.27 PR-1, WP-D3-27; status `proposed`, opt-in
+/// like `@2` and `@3`).
+const SHIPPED_PRESETS: [(&str, &str); 5] = [
     (
         "empty-core@1",
         "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0",
@@ -57,6 +60,10 @@ const SHIPPED_PRESETS: [(&str, &str); 4] = [
     ),
     (
         "dev-combined-bf3-b3220@3",
+        "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+    ),
+    (
+        "dev-combined-bf3-b3220@4",
         "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
     ),
 ];
@@ -518,6 +525,27 @@ pub fn over_budget(rows: &[(&'static str, u64, u64)]) -> Vec<String> {
         .collect()
 }
 
+/// The §3.16 decision for rows over budget (S2.13, XO ruling of 22 November 2026): a core whose three dist records
+/// are all the `dev` profile (development_only by profile: opt-level 0 and debuginfo, never a footprint claim) packs,
+/// and its over-budget rows are returned as findings for the report; any other core over budget is refused, with
+/// `--development-only` or without it, so the flag is no way around the budget.
+///
+/// # Errors
+/// The refusal lines, when a row is over budget and some record is not the `dev` profile.
+pub fn budget_decision(d: &[DistOutput; 3], over: &[String]) -> Result<Vec<String>, Vec<String>> {
+    if over.is_empty() {
+        return Ok(Vec::new());
+    }
+    if d.iter().all(|o| o.record.profile == "dev") {
+        Ok(over
+            .iter()
+            .map(|m| format!("FINDING (dev-profile core, opt-level 0 + debuginfo, not a footprint claim): {m}"))
+            .collect())
+    } else {
+        Err(over.to_vec())
+    }
+}
+
 /// The control fields of the core package.
 pub fn control(version: &str, architecture: &str) -> Control {
     Control {
@@ -562,11 +590,17 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     for (r, b, l) in &rows {
         println!("package-core: {r:<14} {b:>10} bytes (budget {l})");
     }
-    if !over.is_empty() {
-        for m in &over {
-            eprintln!("package-core: {m}");
+    let budget_findings = match budget_decision(&d, &over) {
+        Ok(findings) => findings,
+        Err(refusals) => {
+            for m in &refusals {
+                eprintln!("package-core: {m}");
+            }
+            return Ok(false);
         }
-        return Ok(false);
+    };
+    for m in &budget_findings {
+        eprintln!("package-core: {m}");
     }
     let a = &d[0].record;
     let development_only = is_development_core(&d, o.development_only);
@@ -598,6 +632,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "source_revision": a.source.revision, "source_date_epoch": o.source_date_epoch,
         "development_only": development_only,
         "installed_bytes": rows.iter().map(|(r, b, l)| json!({"row": r, "bytes": b, "budget": l})).collect::<Vec<_>>(),
+        "budget_findings": budget_findings,
         "files": files,
     });
     // write the package then the report, each by atomic rename, so a report's presence implies the package
@@ -633,6 +668,30 @@ pub(crate) mod tests {
 
     pub(crate) fn packaging() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core")
+    }
+
+    /// S4.27 PR-1: the core ships `dev-combined-bf3-b3220@4`, bound to the r3 BOM like `@2` and `@3`, and the file it
+    /// packs (read as shipped, plain JSON) names that id, that BOM and the `dev-combined-kms` profile. Every earlier
+    /// preset keeps shipping (a revision is immutable, SEAM-19 §5).
+    #[test]
+    fn s427_the_core_ships_the_dev_combined_kms_preset_at4() {
+        const R3: &str = "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a";
+        assert!(SHIPPED_PRESETS.contains(&("dev-combined-bf3-b3220@4", R3)));
+        for id in [
+            "empty-core@1",
+            "empty-core@2",
+            "dev-combined-bf3-b3220@2",
+            "dev-combined-bf3-b3220@3",
+        ] {
+            assert!(SHIPPED_PRESETS.iter().any(|(i, _)| *i == id), "{id}");
+        }
+        let text =
+            std::fs::read(packaging().join("share/presets/dev-combined-bf3-b3220@4.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(v["id"], "dev-combined-bf3-b3220@4");
+        assert_eq!(v["bom"], R3);
+        assert_eq!(v["profile"], "dev-combined-kms");
+        assert_eq!(v["status"], "proposed");
     }
 
     /// CT-WS-69 (A5, option (a)), through `package_core::run`: a tree with a pending changelog fragment is refused
@@ -742,6 +801,50 @@ pub(crate) mod tests {
             assert_eq!(over.len(), 1, "row {} one byte over: {over:?}", at[i].0);
             assert!(over[0].starts_with(at[i].0));
         }
+    }
+
+    /// The §3.16 size refusal of SEAM-19 (S2.13, XO ruling 22 Nov 2026) is skipped only for a core that is dev BY
+    /// PROFILE. DENY: a release core over budget is refused without `--development-only` and with it (the flag makes
+    /// it a development core, never a smaller one), and so is a core with one release record among dev ones. ALLOW:
+    /// the dev-profile fault point core over budget packs, each over-budget row a FINDING; under budget, no finding.
+    #[test]
+    fn a_dev_profile_core_packs_over_budget_with_findings_and_no_other_core_does() {
+        let over = vec![
+            "nv-stx-agent: 56187328 bytes over its budget of 37748736 (SEAM-19 §3.16)".to_owned(),
+        ];
+        let release = three();
+        assert!(!is_development_core(&release, false));
+        assert_eq!(
+            budget_decision(&release, &over),
+            Err(over.clone()),
+            "DENY release core, no flag"
+        );
+        assert!(
+            is_development_core(&release, true),
+            "the flag makes it a development core"
+        );
+        assert_eq!(
+            budget_decision(&release, &over),
+            Err(over.clone()),
+            "DENY release core, --development-only"
+        );
+        let mut mixed = dev_failpoint_three();
+        mixed[2].record.profile = "release".into();
+        assert_eq!(
+            budget_decision(&mixed, &over),
+            Err(over.clone()),
+            "DENY one release record"
+        );
+        let dev = dev_failpoint_three();
+        let f = budget_decision(&dev, &over).expect("ALLOW dev-profile core over budget");
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("FINDING (dev-profile core"), "{f:?}");
+        assert!(
+            f[0].contains("nv-stx-agent: 56187328 bytes over its budget of 37748736"),
+            "{f:?}"
+        );
+        assert_eq!(budget_decision(&dev, &[]), Ok(Vec::new()));
+        assert_eq!(budget_decision(&release, &[]), Ok(Vec::new()));
     }
 
     /// S2.13 condition (2), an oracle independent of the build records: the manifests of the core package's three
@@ -976,6 +1079,7 @@ pub(crate) mod tests {
             "/usr/lib/nv-stx/core/share/bom/c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a.json",
             "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@2.json",
             "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@3.json",
+            "/usr/lib/nv-stx/core/share/presets/dev-combined-bf3-b3220@4.json",
             "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/trust/policy.json",

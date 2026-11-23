@@ -4,6 +4,7 @@
 //! start and the local `core update` verb) calls it: `start` plans a core update and, for an all-pass plan, queues
 //! `request`; `sources` are the card's facts the plan checks.
 
+pub(crate) mod fingerprint;
 pub(crate) mod reconcile;
 pub(crate) mod request;
 pub(crate) mod sources;

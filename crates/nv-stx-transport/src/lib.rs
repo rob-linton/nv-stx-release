@@ -19,6 +19,8 @@ pub mod local_ipc;
 /// INV-TR-45), which only this crate and the kernel's buffer broker can obtain (SEAM-01 CT-WS-66).
 pub mod mint;
 pub mod profile;
+/// SEAM-09 §3.17: the process's payload pool bytes, for `nvstx_transport_registered_bytes{service,pool}`.
+pub mod registered;
 pub mod segment;
 pub mod state;
 /// SEAM-09 §3.4 (0.12): the sealed record verifier, sealed the same way as [`mint`].

@@ -37,11 +37,12 @@ use nv_stx_auth::decision::{
 use nv_stx_errors::{ErrorCode, auz, err, md};
 use nv_stx_metadata::authority::{
     BackupPolicyKey, BackupStateKey, BucketNameKey, CheckpointKey, DestinationKey,
-    FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, MdError, NamespaceKey as _,
-    RestoreRecordKey,
+    FAMILY_BACKUP_RECORD, FAMILY_PRINCIPAL, FAMILY_TENANT_RECORD, ImportRecordKey, MdError,
+    NamespaceKey as _, RestoreRecordKey,
 };
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
+use nv_stx_metadata::records::backup_import::ImportRecord;
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
 use nv_stx_metadata::records::backup_state::{BackupState, Checkpoint};
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
@@ -49,7 +50,9 @@ use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE
 use nv_stx_metadata::records::restore::RestoreRecord;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::context::BucketContext;
-use nv_stx_types::id::{BackupPolicyId, CheckpointId, PrincipalId, RepositoryId, RestoreId};
+use nv_stx_types::id::{
+    BackupPolicyId, CheckpointId, ImportId, PrincipalId, RepositoryId, RestoreId,
+};
 use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::{Cbe as _, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
@@ -211,6 +214,66 @@ where
     G: GuardStandIns,
     F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
 {
+    let source = ImportSourceAsk {
+        scope: ask.scope,
+        principal: ask.principal,
+        principal_state_generation: ask.principal_state_generation,
+        dest_id: ask.dest_id,
+    };
+    read_source(store, stand_ins, providers, &source, Some(ask), target).await
+}
+
+/// What one import's package read names (S4.18 T5-2): the pinned destination namespace, the verified requester and
+/// the session's state generation, and the Destination `0x0E` row of THIS namespace the package is read through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportSourceAsk {
+    /// The import dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The Destination `0x0E` row's ID.
+    pub dest_id: [u8; 16],
+}
+
+/// Reads [`BackupReadView`] for one import's package read (S4.18 T5-2; nv-stx5's SEAM-24 ruling (ii), nv-stx7's SEAM-14
+/// OK): [`read_backup_target`]'s steps 1, 2, 4, 5 and 6 in one snapshot, without step 3 (an import names no
+/// repository). The Destination is still this namespace's cp-005 E-11 row, the caller still the tenant's Active root,
+/// the bucket Active and the decision the owner's `s3:GetObject` of the exact key over the R4 guards. `target` turns the
+/// Destination row into its bucket name and the package key (`None`: concealed). `Ok(None)` is the one concealed answer.
+///
+/// # Errors
+/// As [`read_backup_target`].
+pub async fn read_import_source<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    providers: Option<&AuthzProviders>,
+    ask: &ImportSourceAsk,
+    target: F,
+) -> Result<Option<BackupReadView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
+{
+    read_source(store, stand_ins, providers, ask, None, target).await
+}
+
+/// The module docs' steps over `ask`; step 3 (the policy naming the repository) only for `repository`'s ask.
+async fn read_source<S, G, F>(
+    store: &S,
+    stand_ins: &G,
+    providers: Option<&AuthzProviders>,
+    ask: &ImportSourceAsk,
+    repository: Option<&BackupReadAsk>,
+    target: F,
+) -> Result<Option<BackupReadView>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    F: FnOnce(&Destination) -> Option<(BucketName, ObjectKey)>,
+{
     let scope = &ask.scope;
     // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
     let Some(stand_in) = stand_ins.namespace_authority(scope) else {
@@ -234,7 +297,9 @@ where
     {
         return Ok(None);
     }
-    if !policy_names(&mut snap, ask).await? {
+    if let Some(r) = repository
+        && !policy_names(&mut snap, r).await?
+    {
         return Ok(None);
     }
     if !is_owner(
@@ -655,6 +720,70 @@ where
         return Ok(None);
     };
     if r.restore_id.as_slice() != ask.restore.as_bytes().as_slice() {
+        return Err(code(md::MD_VALUE_MALFORMED));
+    }
+    Ok(Some(r))
+}
+
+/// What one import read names (S4.18 T5-2, `metadata.import.get`): the pinned namespace, the verified owner and the
+/// session's state generation, and the import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportAsk {
+    /// The dispatch's pinned `[tenant, namespace]`.
+    pub scope: NamespaceScope,
+    /// The dispatch's verified principal (SEAM-17 field 4).
+    pub principal: PrincipalId,
+    /// The Principal `0x04` state generation its session was verified at (SEAM-17 field 14; never 0).
+    pub principal_state_generation: u64,
+    /// The ImportRecord `0xB0` kind `0x08` row's ID.
+    pub import: ImportId,
+}
+
+/// Reads the import `ask.import` of `ask.scope` for its owner in **one** snapshot, read-only, by
+/// [`read_backup_checkpoint`]'s rules: the namespace stand-in (none: `AUZ_DEPENDENCY_UNAVAILABLE`, D2); the #2308 owner
+/// check first ([`is_owner`]); the ImportRecord row under the scope's own key (another namespace's import is not under
+/// it). `Ok(None)` is the one concealed answer: a missing import, another namespace's, a non-owner, a stale session
+/// generation.
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` with no namespace stand-in; `MD_VALUE_MALFORMED` for a row that does not decode or names
+/// another import; the store's failure class (`MD_QUORUM_UNAVAILABLE` on quorum loss).
+pub async fn read_import_record<S, G>(
+    store: &S,
+    stand_ins: &G,
+    ask: &ImportAsk,
+) -> Result<Option<ImportRecord>, MdError>
+where
+    S: PolicyStateStore,
+    G: GuardStandIns,
+{
+    let scope = &ask.scope;
+    // SEAM-03 OD-MD-36: without the namespace's stand-in nothing is read; never a default view (D2)
+    if stand_ins.namespace_authority(scope).is_none() {
+        tracing::warn!("md.broker: import get: no namespace authority here; refused");
+        return Err(code(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    let mut snap = store.snapshot().await?;
+    // SEAM-14 INV-AUZ-62: the owner check first, so a non-owner reads no row of the namespace (concealed)
+    if !is_owner(
+        &mut snap,
+        scope,
+        ask.principal,
+        ask.principal_state_generation,
+    )
+    .await?
+    {
+        tracing::info!(
+            "md.broker: import get: the caller is not this tenant's active root; concealed"
+        );
+        return Ok(None);
+    }
+    // SEAM-03 INV-MD-05: another namespace's import is not under this key; the same answer as none
+    let key = ImportRecordKey { import: ask.import }.encode_in(scope)?;
+    let Some(r) = read_record::<ImportRecord, _>(&mut snap, key).await? else {
+        return Ok(None);
+    };
+    if r.import_id.as_slice() != ask.import.as_bytes().as_slice() {
         return Err(code(md::MD_VALUE_MALFORMED));
     }
     Ok(Some(r))

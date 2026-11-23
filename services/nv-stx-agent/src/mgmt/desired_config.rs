@@ -730,6 +730,86 @@ mod tests {
         assert_eq!(ACTION_CONFIG_APPLY, 97);
     }
 
+    /// CP-001 / S4.23 T2 (b) P1 (XO, the --merge ruling, item 2): storage's effective configuration is exactly the
+    /// applied document's storage values. An apply holding unrelated values and `webhook_egress` installs both (the
+    /// survival half: what `config apply --merge` sends is rendered whole); a later plain apply of a saved document
+    /// whose storage entry has no `webhook_egress` installs the next generation, and `current.json` no longer holds it
+    /// while the unrelated value stays. Relaunching storage on it is P2's.
+    #[test]
+    fn p1_a_plain_apply_without_webhook_egress_drops_it_from_current_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!(
+            "nvstx-desired-p1-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+        ));
+        let host = Arc::new(DesiredConfigHost::open(j, 1_762_400_000_000).unwrap());
+        let admin = PrincipalId::from_bytes([0x70; 16]).unwrap();
+        let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+        let with = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000},"webhook_egress":{"webhook_trust_anchors":"/var/lib/nv-stx/services/storage/webhook/hooks-ca.pem"}}},{"service":"kms","values":{"state_dir":"/s"}}]}"#;
+        let without = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000}}},{"service":"kms","values":{"state_dir":"/s"}}]}"#;
+        let applied = |key: &str, tag: &str, body: &[u8]| {
+            let Answer::Tagged(200, _, t) = host.apply(admin, key, Some(tag), body, &rq) else {
+                panic!("the apply was not accepted");
+            };
+            t
+        };
+        let services = d.join("services");
+        std::fs::create_dir_all(services.join("storage")).unwrap();
+        std::fs::set_permissions(
+            services.join("storage"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        let cfg = RoleConfig {
+            desired: Some(Arc::clone(&host)),
+            services_root: services.clone(),
+            preset: "empty-core@2".to_owned(),
+        };
+        let release = ArtifactDigest([0xa1; 32]);
+        let current = || {
+            let b = std::fs::read(
+                services
+                    .join("storage")
+                    .join(nv_stx_runtime::effective_file::CURRENT),
+            )
+            .unwrap();
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&b, "storage")
+                .unwrap()
+        };
+
+        assert_eq!(applied("k-p1-with-0001", "\"0\"", with), "\"1\"");
+        assert_eq!(
+            cfg.install("storage", &release),
+            Ok(Installed::Generation(1))
+        );
+        let one = current();
+        assert_eq!(one.generation, 1);
+        assert_eq!(one.values["listener"]["port"], 9000, "survives");
+        assert!(one.values.get("webhook_egress").is_some());
+
+        assert_eq!(applied("k-p1-without-01", "\"1\"", without), "\"2\"");
+        assert_eq!(
+            cfg.install("storage", &release),
+            Ok(Installed::Generation(2)),
+            "the generation went up"
+        );
+        let two = current();
+        assert_eq!(two.generation, 2);
+        assert!(
+            two.values.get("webhook_egress").is_none(),
+            "a plain apply without the table drops it: {:?}",
+            two.values
+        );
+        assert_eq!(two.values["listener"]["port"], 9000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The record's ceiling is the route's body bound, so every accepted body fits one record.
     #[test]
     fn the_route_bound_is_the_record_ceiling() {

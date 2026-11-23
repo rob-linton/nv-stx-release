@@ -24,7 +24,8 @@
 //!      (XO ruling M1, 9 November 2026): the card sends it empty, and the view's `completed` is the card's own
 //!      statement that committing has cleared. A view still `committing` keeps the card `installing` on any HELLO;
 //!      the next poll that reads `completed` makes it `active`, with no further reconnect needed;
-//!    - `failed_before_boundary`, `failed_after_boundary` or `reverted_uncommitted` → `failed` with the card's
+//!    - `failed_before_boundary`, `failed_after_boundary`, `reverted_uncommitted` or `superseded_by_loaded` (q134: the
+//!      card settled on its loaded core, the target's rollout did not complete) → `failed` with the card's
 //!      `detail_code` (a registered name, else `ERR_UNKNOWN_CODE`); `cancelled` → `failed` `ERR_CANCELLED`;
 //!    - `activation_uncertain`, a `completed` that the HELLO contradicts, a view that breaks SEAM-17's rules, or a
 //!      refused read → `waiting` with `ERR_OUTCOME_UNKNOWN`, re-read every [`UNCERTAIN_RECHECK_MS`];
@@ -633,7 +634,10 @@ async fn reconcile(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, i
             }
         }
         U::ActivationUncertain => uncertain(c, s, node, "the card reports activation_uncertain"),
-        U::FailedBeforeBoundary | U::FailedAfterBoundary | U::RevertedUncommitted => {
+        U::FailedBeforeBoundary
+        | U::FailedAfterBoundary
+        | U::RevertedUncommitted
+        | U::SupersededByLoaded => {
             let code = card_code(v.failure.as_ref().and_then(|p| p.detail_code.as_deref()));
             tracing::warn!(
                 f.deployment_job_id = %job.id,

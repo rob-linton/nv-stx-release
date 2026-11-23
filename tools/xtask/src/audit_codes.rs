@@ -228,6 +228,9 @@ pub const CODES: &[(u32, &str)] = &[
     // /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export, the action of CP-019's bak.export.started record.
     // 148-150 are taken on open PR branches
     (151, "namespaces.backups.export"),
+    // S4.18 T5-2 (SEAM-24 §3.16; nv-stx3's SEAM-18 allocation of 21 November 2026): POST
+    // /v1/namespaces/{namespace_id}/imports. 148-150 are taken on open PR branches (restore 149/150)
+    (152, "namespaces.imports.create"),
     // S4.14 (#3081): POST /v1/namespaces/{namespace_id}/keys/{key_id}/rotate and /revoke; 148 (s36 revoke), 149/150
     // (restores, landed) and 151/152 (S4.18 T5 export/import branches) are taken, so 153/154 (scan of 22 November 2026)
     (153, "namespaces.keys.rotate"),
@@ -247,6 +250,17 @@ pub const CODES: &[(u32, &str)] = &[
     // of 23 November 2026)
     (158, "namespaces.restores.validate"),
     (159, "namespaces.restores.start"),
+    // q134 (XO register, 23 November 2026): the action of the agent's dep.upgrade.settled record (0x000A000D), the
+    // agent settling a core upgrade's 0x8041 record by itself after the unsafe boundary; no route
+    (160, "agent.upgrade.settle"),
+    // S4.18 T4-3a: the action of CP-019's bak.restore.staged record (providers/cp-019-tikv-metadata/src/restore_stage.rs
+    // `ACTION_RESTORES_STAGE`), the staging writer's completion; its route is T4-3d's, no route yet. 161 (the XO's
+    // register: 160 is #3905's `agent.upgrade.settle`)
+    (161, "namespaces.restores.stage"),
+    // CP-001 / S4.23 T2 (b) P1 (XO number register, 23 November 2026; 161 is nv-stx5's #3939): PUT
+    // /v1/system/config/webhook-files/{webhook_file_name}, the action of the agent's dep.storage.webhook_file_installed
+    // record (0x000A000E)
+    (162, "system.config.webhook_files.put"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

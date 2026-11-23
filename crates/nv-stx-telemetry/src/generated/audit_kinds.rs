@@ -286,11 +286,23 @@ pub const BAK_RESTORE_FAILED: u32 = 0x0009_0009;
 /// `bak.export.started` (owner SEAM-24).
 pub const BAK_EXPORT_STARTED: u32 = 0x0009_000A;
 
+/// `bak.import.admitted` (owner SEAM-24).
+pub const BAK_IMPORT_ADMITTED: u32 = 0x0009_000B;
+
+/// `bak.import.refused` (owner SEAM-24).
+pub const BAK_IMPORT_REFUSED: u32 = 0x0009_000C;
+
 /// `bak.restore.validated` (owner SEAM-24).
 pub const BAK_RESTORE_VALIDATED: u32 = 0x0009_000D;
 
 /// `bak.restore.started` (owner SEAM-24).
 pub const BAK_RESTORE_STARTED: u32 = 0x0009_000E;
+
+/// `bak.restore.staged` (owner SEAM-24).
+pub const BAK_RESTORE_STAGED: u32 = 0x0009_000F;
+
+/// `bak.restore.verified` (owner SEAM-24).
+pub const BAK_RESTORE_VERIFIED: u32 = 0x0009_0010;
 
 /// `dep.core.enabled` (owner SEAM-19).
 pub const DEP_CORE_ENABLED: u32 = 0x000A_0001;
@@ -318,6 +330,12 @@ pub const DEV_MODE_REQUALIFY: u32 = 0x000A_000B;
 
 /// `dev.os_action.reconciled` (owner SEAM-17).
 pub const DEV_OS_ACTION_RECONCILED: u32 = 0x000A_000C;
+
+/// `dep.upgrade.settled` (owner SEAM-19).
+pub const DEP_UPGRADE_SETTLED: u32 = 0x000A_000D;
+
+/// `dep.storage.webhook_file_installed` (owner SEAM-19).
+pub const DEP_STORAGE_WEBHOOK_FILE_INSTALLED: u32 = 0x000A_000E;
 
 /// `con.binding.requested` (owner SEAM-23).
 pub const CON_BINDING_REQUESTED: u32 = 0x000B_0001;
@@ -1295,6 +1313,24 @@ pub const KINDS: &[KindRow] = &[
         owner_seam: "SEAM-24",
     },
     KindRow {
+        code: BAK_IMPORT_ADMITTED,
+        name: "bak.import.admitted",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportAdmitted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_IMPORT_REFUSED,
+        name: "bak.import.refused",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakImportRefused",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
         code: BAK_RESTORE_VALIDATED,
         name: "bak.restore.validated",
         streams: &[Stream::Namespace],
@@ -1309,6 +1345,24 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Namespace],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#BakRestoreStarted",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_STAGED,
+        name: "bak.restore.staged",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreStaged",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-24",
+    },
+    KindRow {
+        code: BAK_RESTORE_VERIFIED,
+        name: "bak.restore.verified",
+        streams: &[Stream::Namespace],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#BakRestoreVerified",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-24",
     },
@@ -1392,6 +1446,24 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "audit-event.v1.proto#DevOsActionReconciled",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-17",
+    },
+    KindRow {
+        code: DEP_UPGRADE_SETTLED,
+        name: "dep.upgrade.settled",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#DepUpgradeSettled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
+    },
+    KindRow {
+        code: DEP_STORAGE_WEBHOOK_FILE_INSTALLED,
+        name: "dep.storage.webhook_file_installed",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#DepStorageWebhookFileInstalled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-19",
     },
     KindRow {
         code: CON_BINDING_REQUESTED,

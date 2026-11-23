@@ -619,6 +619,41 @@ fn ct_bak_28_deny_incremental_or_encrypted_is_schema_unsupported() {
     );
 }
 
+/// CT-BAK-28 DENY (S4.18 T4-3b, ruling Q10): a checkpoint whose inventory lists data records is V4 until T4-3f stages
+/// records, refused at planning so nothing is staged.
+#[test]
+fn ct_bak_28_t43b_deny_inventory_records_v4() {
+    let op = key();
+    let a = anchor(&op);
+    let m = wire::Manifest {
+        inventory: Some(wire::Inventory {
+            records: 3,
+            stored_bytes: 4096,
+            ..Default::default()
+        }),
+        ..manifest(HOME)
+    };
+    assert_unsupported(
+        &refused(plan(&repo_of(&op, &m, HOME), &a)),
+        &["inventory records (3)"],
+    );
+}
+
+/// CT-BAK-28 ALLOW (S4.18 T4-3b): an inventory of zero records, as T2-1 writes it, still plans.
+#[test]
+fn ct_bak_28_t43b_allow_zero_inventory_plans() {
+    let op = key();
+    let a = anchor(&op);
+    let m = wire::Manifest {
+        inventory: Some(wire::Inventory {
+            merkle_root: vec![0; 32],
+            ..Default::default()
+        }),
+        ..manifest(HOME)
+    };
+    assert_eq!(plan(&repo_of(&op, &m, HOME), &a).unwrap().seq, SEQ);
+}
+
 const ALL_STATES: [RestoreState; 10] = [
     RestoreState::Planning,
     RestoreState::Planned,

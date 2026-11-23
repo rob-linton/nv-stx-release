@@ -842,6 +842,13 @@ pub const ROLE_TMPFILES: [RoleTmpfilesRow; 2] = [
                 AGENT_ACCOUNT,
                 "nvstx-storage",
             ),
+            // CP-001 / S4.23 T2 (b) P1: the webhook files, the helper's install_webhook_file's directory
+            dir(
+                "/var/lib/nv-stx/services/storage/webhook",
+                0o700,
+                "nvstx-storage",
+                "nvstx-storage",
+            ),
             dir(
                 "/var/lib/nv-stx/keys/storage",
                 0o700,

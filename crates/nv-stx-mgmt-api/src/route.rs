@@ -706,6 +706,66 @@ mod tests {
         ));
     }
 
+    /// S4.18 T5-2 (SEAM-24 §3.16, §3.18; SEAM-17 §3.20): the two import rows are CP-005's (`backup`), cluster authority
+    /// only; the create is keyed and audited (code 152, nv-stx3's allocation), the get is a read; each relays only its
+    /// own inner metadata operation.
+    #[test]
+    fn the_imports_rows_are_cluster_backup_dispatches() {
+        use crate::discovery::ProviderRole;
+        use crate::dispatch::{
+            OPERATION_BACKUP_OPEN, OPERATION_BACKUPS_CREATE, OPERATION_IMPORT_ADMIT,
+            OPERATION_IMPORT_GET, OPERATION_IMPORTS_CREATE, OPERATION_IMPORTS_GET,
+            inner_operation_allowed as ok,
+        };
+        let ns = "ns_01h00000000000000000000000";
+        let create_path = format!("/v1/namespaces/{ns}/imports");
+        let (c, ps) = resolve("POST", &create_path).unwrap();
+        assert_eq!(c.operation.0, OPERATION_IMPORTS_CREATE);
+        assert_eq!(ps, vec![("namespace_id", ns)]);
+        let im = "im_01h00000000000000000000000";
+        let get_path = format!("/v1/namespaces/{ns}/imports/{im}");
+        let (g, ps) = resolve("GET", &get_path).unwrap();
+        assert_eq!(g.operation.0, OPERATION_IMPORTS_GET);
+        assert_eq!(ps, vec![("namespace_id", ns), ("import_id", im)]);
+        for r in [c, g] {
+            assert_eq!(
+                r.class,
+                RouteClass::ProductDispatch {
+                    role: ProviderRole::Backup
+                }
+            );
+            assert_eq!(
+                r.authorities,
+                AuthoritySet {
+                    node: false,
+                    cluster: true
+                }
+            );
+            assert_eq!(r.revision, RevisionRule::None);
+            assert_eq!(r.feature, "API-C11");
+        }
+        assert_eq!(c.idempotency, IdempotencyRule::Required);
+        assert_eq!(c.audit_code, Some(152));
+        assert_eq!(c.body, BodyKind::Json { max_bytes: 16384 });
+        assert_eq!(g.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(g.audit_code, None);
+        assert_eq!(g.body, BodyKind::None);
+        // the list is not a route (GET item only in T5-2)
+        assert!(resolve("GET", &format!("/v1/namespaces/{ns}/imports")).is_none());
+        // ALLOW: each route's own inner operation
+        assert!(ok(OPERATION_IMPORTS_CREATE, OPERATION_IMPORT_ADMIT));
+        assert!(ok(OPERATION_IMPORTS_GET, OPERATION_IMPORT_GET));
+        // DENY: another route's inner operation, and a bound import operation outside its route
+        assert!(!ok(OPERATION_IMPORTS_CREATE, OPERATION_IMPORT_GET));
+        assert!(!ok(OPERATION_IMPORTS_GET, OPERATION_IMPORT_ADMIT));
+        assert!(!ok(OPERATION_IMPORTS_CREATE, OPERATION_BACKUP_OPEN));
+        assert!(!ok(OPERATION_BACKUPS_CREATE, OPERATION_IMPORT_ADMIT));
+        assert!(!ok(
+            "namespaces.backup_policies.create",
+            OPERATION_IMPORT_ADMIT
+        ));
+    }
+
     /// S4.10b2-1b: the key-domain registration row is CP-023's (`ProductAdmin`), cluster authority, its body a JSON of
     /// at most 256 bytes, an `Idempotency-Key` required, audit code 157 (nv-stx3's SEAM-18 allocation). DENY: its two
     /// inner operations are relayed inside no dispatch by the general relay ([`crate::dispatch::inner_operation_allowed`]),

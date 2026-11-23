@@ -216,6 +216,11 @@ mod tests {
             checked.iter().any(|i| i == "dev-combined-bf3-b3220@3"),
             "{checked:?}"
         );
+        // S4.27 PR-1: the dev-combined-kms preset @4 keeps @3's storage cap
+        assert!(
+            checked.iter().any(|i| i == "dev-combined-bf3-b3220@4"),
+            "{checked:?}"
+        );
         assert!(
             checked.iter().any(|i| i == "dev-generic-c7i-16xlarge@4"),
             "{checked:?}"
