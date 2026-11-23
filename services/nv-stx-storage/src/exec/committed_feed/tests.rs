@@ -4184,6 +4184,8 @@ mod s32_output_port {
         /// (S4.24 slice 1) The job's bucket's current objects a catalog snapshot answers (`None`: `EXT_UNSUPPORTED`).
         catalog: Option<Vec<nv_stx_extension::broker::job::CatalogRow>>,
         catalog_reads: AtomicU64,
+        /// (S4.25 slice 3) The scans answered before every later one is `ERR_SNAPSHOT_EXPIRED` (`None`: never).
+        catalog_expires_after: Option<u64>,
     }
 
     impl Feed {
@@ -4236,7 +4238,10 @@ mod s32_output_port {
             max_bytes: usize,
         ) -> Result<nv_stx_extension::broker::job::CatalogPage, ExtError> {
             let rows = self.catalog.as_ref().ok_or(ExtError::Unsupported)?;
-            self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            let before = self.catalog_reads.fetch_add(1, Ordering::SeqCst);
+            if self.catalog_expires_after.is_some_and(|n| before >= n) {
+                return Err(ExtError::SnapshotExpired);
+            }
             let mut page = Vec::new();
             let mut bytes = 0;
             let mut rest = rows
@@ -5147,6 +5152,134 @@ mod s32_output_port {
         let ((d, o, out), _, _) = run("noout", vec!["catalog.snapshot".to_owned()]);
         assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
         assert!(out.is_none(), "no output capability: nothing staged");
+    }
+
+    /// (S4.25 slice 3 part 1) The real CP-004 worker answers a `job.requested` job under its binding (settings: one
+    /// expiry rule; output: the binding's grant) with the bucket's candidate report: one snapshot paged to its end
+    /// through 0x0010 (300 objects: two pages of at most 256), written as the job's one JSON output.
+    /// - ALLOW: the staged report is exactly the oracle built here (200 matches under `logs/`, the earliest due, the
+    ///   newest Last-Modified, the generation from the SHA-256 of the binding's settings), the snapshot closed.
+    /// - DENY: a snapshot that expires after its first page, and settings the worker cannot use, stage nothing (the
+    ///   second reads no catalog); without `catalog.snapshot` nothing is read or staged.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn s425_cp004_writes_the_candidate_report_from_one_snapshot() {
+        use nv_stx_extension::broker::job::CatalogRow;
+        const T0: i64 = 1_767_225_600_000_000_000;
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        const RULE: &[u8] = br#"{"expire_after_days":30,"prefix":"logs/","rule_id":"logs-30d"}"#;
+        let (exe, digest) =
+            crate::exec::tests::put_admit_gate::build_plugin("cp-004-lifecycle", "s425-cp004");
+        // data/000..099, then logs/100..299 (key order); Last-Modified T0 - (i % 50) days
+        let rows: Vec<CatalogRow> = (0..300u64)
+            .map(|i| CatalogRow {
+                key: format!("{}/{i:03}", if i < 100 { "data" } else { "logs" }).into_bytes(),
+                logical_length: 1,
+                etag: format!("\"{i:032x}\"").into_bytes(),
+                last_modified_ns: T0 - i64::try_from(i % 50).unwrap() * DAY,
+                storage_class: 0,
+            })
+            .collect();
+        let generation: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, RULE)
+            .as_ref()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let oracle = format!(
+            "{{\"earliest_due_key\":\"logs/149\",\"earliest_due_ns\":{},\"expire_after_days\":30,\
+             \"format\":\"cp-004.report.v1\",\"generation\":\"{generation}\",\"latest_modified_ns\":{T0},\
+             \"matched\":200,\"prefix\":\"logs/\",\"rule_id\":\"logs-30d\",\"scanned\":300}}",
+            T0 - 49 * DAY + 30 * DAY
+        );
+        let mut grant = live(1);
+        grant.release_digest = digest.to_vec();
+        let run = |tag: &str, settings: &[u8], capabilities: Vec<String>, expires: Option<u64>| {
+            let scratch = std::env::temp_dir()
+                .join(format!("nvstx-storage-s425-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let s = crate::exec::put_admit::supervised(
+                &crate::config::DevWorkerConfig {
+                    exe: exe.clone(),
+                    scratch: scratch.clone(),
+                    release_digest: digest,
+                    slot: None,
+                    committed: true,
+                    output_grant: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                    capabilities,
+                    webhooks: None,
+                    pre_publish: false,
+                    get_admit: false,
+                    put_inspect: false,
+                },
+                None,
+            )
+            .unwrap();
+            let feed = Feed {
+                catalog: Some(rows.clone()),
+                catalog_expires_after: expires,
+                ..Feed::with([Some(grant.clone())])
+            };
+            // the bucket's own binding: its settings reach the worker, and its output grant is the job's
+            let mut ev = event(64 * 1024);
+            ev.binding = Some(Arc::new(crate::exec::binding_gate::Bound {
+                binding: [1; 16],
+                generation: 1,
+                release: digest,
+                settings: Some(settings.to_vec()),
+                output: Some(DestinationGrantId::from_bytes(GRANT).unwrap()),
+                set_generation: 0,
+                namespace: Some([0x41; 16]),
+                tenant: None,
+                bucket: None,
+            }));
+            let got = WorkerDeliver::new(s.observe, digest)
+                .unwrap()
+                .for_kind(FeedKind::REQUESTED)
+                .expect("job.requested is catalogued")
+                .with_output(Some(terms(1024 * 1024)))
+                .deliver_job(&ev, &feed);
+            let _ = std::fs::remove_dir_all(&scratch);
+            let steps = feed.steps.lock().unwrap().clone();
+            (got, feed.catalog_reads.load(Ordering::SeqCst), steps)
+        };
+        let both = || vec!["catalog.snapshot".to_owned(), "derived.create".to_owned()];
+        // ALLOW
+        let ((d, o, out), reads, steps) = run("allow", RULE, both(), None);
+        assert_eq!((d, o), (Delivery::Delivered, ACK));
+        let report = out.expect("the report is staged");
+        assert_eq!(
+            report.key,
+            b".nvstx-derived/cp-004/k1/v2.lifecycle-report.json"
+        );
+        assert_eq!(report.content_type, b"application/json");
+        assert_eq!(String::from_utf8(report.body).unwrap(), oracle);
+        assert!(reads >= 2, "paged: {reads} reads");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.starts_with("catalog"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["catalog open", "catalog close"]
+        );
+        // DENY: the snapshot expires after its first page: no report, never a partial one
+        let ((d, o, out), reads, _) = run("expired", RULE, both(), Some(1));
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "an expired snapshot: no report");
+        assert_eq!(reads, 2, "the second page is the one refused");
+        // DENY: settings the worker cannot use: no snapshot is read, nothing staged
+        let ((d, o, out), reads, _) = run("unusable", br#"{"expire_after_days":0}"#, both(), None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "unusable settings: no report");
+        assert_eq!(reads, 0);
+        // DENY: no catalog.snapshot
+        let ((d, o, out), reads, _) = run("nocat", RULE, vec!["derived.create".to_owned()], None);
+        assert_eq!((d, o), (Delivery::Delivered, OBSERVER_ERROR));
+        assert!(out.is_none(), "no catalog: no report");
+        assert_eq!(reads, 0, "no catalog read without the capability");
     }
 
     /// (S3.9 slice 5a) The real CP-008 worker answers a `job.requested` job (hook 0x0016) with the same summary of the
