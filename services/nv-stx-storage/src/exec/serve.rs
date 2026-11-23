@@ -4498,18 +4498,27 @@ pub(super) fn scan_replay(
             floor_seq = f.floor_seq,
             skipped = scan.skipped,
             scanned = scan.scanned.len(),
-            "BENCH REPLAY: the replay floor bounds the scan (settled segments are not read again)"
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
+            "BENCH REPLAY:the replay floor bounds the scan (settled segments are not read again)"
         ),
         FloorState::Absent => tracing::info!(
             namespace = %scope.namespace,
             scanned = scan.scanned.len(),
-            "BENCH REPLAY: no replay floor; every segment is scanned"
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
+            "BENCH REPLAY:no replay floor; every segment is scanned"
         ),
         FloorState::Invalid { code } => tracing::warn!(
             namespace = %scope.namespace,
             code = %code,
             scanned = scan.scanned.len(),
-            "BENCH REPLAY: the replay floor is unusable; every segment is scanned (fail-safe, never a skip)"
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
+            "BENCH REPLAY:the replay floor is unusable; every segment is scanned (fail-safe, never a skip)"
         ),
         FloorState::OtherGeneration {
             allocation_generation,
@@ -4518,7 +4527,10 @@ pub(super) fn scan_replay(
             floor_generation = allocation_generation,
             allocation_generation = read.allocation_generation,
             scanned = scan.scanned.len(),
-            "BENCH REPLAY: the replay floor is of another allocation generation; every segment is scanned (fail-safe)"
+            scan_workers = scan.scan_workers,
+            bytes_read = scan.bytes_read,
+            max_segment_bytes = scan.max_segment_bytes,
+            "BENCH REPLAY:the replay floor is of another allocation generation; every segment is scanned (fail-safe)"
         ),
     }
     for t in &scan.torn {
