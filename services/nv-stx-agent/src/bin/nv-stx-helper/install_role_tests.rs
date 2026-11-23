@@ -752,6 +752,12 @@ fn storage_bed(storage_account: bool) -> Bed {
 
 /// A staged and installed data-service release whose manifest lists `nv-stx-storage.service` and `bin/nv-stx-storage`.
 fn storage_release(b: &Bed) -> ArtifactDigest {
+    storage_release_pinning(b, &[])
+}
+
+/// [`storage_release`] whose manifest pins each `(name, digest)` as a native-dependency (none: `dependencies` as the
+/// fixture writes it).
+fn storage_release_pinning(b: &Bed, deps: &[(&str, &ArtifactDigest)]) -> ArtifactDigest {
     let mut fs = files(STORAGE_EP);
     fs.push((
         "units/nv-stx-storage.service",
@@ -763,6 +769,12 @@ fn storage_release(b: &Bed) -> ArtifactDigest {
     let unit_file = fs.last().unwrap();
     v["units"] = json!([{"unit": STORAGE_UNIT, "path": unit_file.0,
                          "sha256": hex(&nv_stx_package::sha256(&unit_file.1))}]);
+    if !deps.is_empty() {
+        v["dependencies"] = deps
+            .iter()
+            .map(|(n, d)| json!({"name": n, "artifact_kind": "native-dependency", "artifact_digest": d.to_string()}))
+            .collect();
+    }
     let m = jcs(&v).unwrap();
     let d = stage_in(&b.state, &m, &fs);
     install_by_hand(b, &d, &fs);
@@ -849,6 +861,89 @@ fn storage_activation_verb_is_accepted_on_a_storage_card_only() {
             ("storage", STORAGE_EP),
         ),
         Ok(d)
+    );
+}
+
+/// The CP-012 EC native-dependency's name and release, spelled out (the SEAM-19 owner's ruling P2, 23 November 2026).
+const EC_ND: &str = "cp-012-ec";
+const EC_ND_1: &str = "cp-012-ec-0.1.0-aaaaaaaaaaaa";
+
+/// ALLOW (the SEAM-19 owner's ruling P2 of 23 November 2026, CP-012 PR 3a): a storage release pinning an installed,
+/// verified native-dependency activates; nothing is bound (a role has no bind location: no `installations/` link and
+/// nothing beneath `roles/storage/` but the link and generation). DENY (condition 2): the same activation of a storage
+/// release pinning a digest that is not on the card is refused with `DEP_DEPENDENCY_MISSING`, changing nothing.
+#[test]
+fn storage_activation_verifies_a_pinned_native_dependency_and_binds_nothing() {
+    // DENY: the pinned native-dependency is not on the card
+    let b = storage_bed(true);
+    let missing: ArtifactDigest = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+    let d = storage_release_pinning(&b, &[(EC_ND, &missing)]);
+    let j = vec![s_at(5, &d, 1, ActivationState::Activating)];
+    put(&b, &op(1), 5, json!({"role": "storage"}), &d, 0);
+    let e = run_with(&b, &j, &mut NoFailpoints).unwrap_err();
+    assert_eq!(e.code, "DEP_DEPENDENCY_MISSING", "{}", e.detail);
+    assert!(
+        e.detail
+            .contains("the native dependency cp-012-ec: its staged manifest"),
+        "{}",
+        e.detail
+    );
+    assert_eq!(s_state(&b), (None, None));
+    // ALLOW: the pinned native-dependency installed (the InstallRelease verb) and verified
+    let b = storage_bed(true);
+    let nd = super::tests::native_dep::installed_nd(&b, 41, EC_ND, EC_ND_1, b"\x7fELF cp-012-ec");
+    let d = storage_release_pinning(&b, &[(EC_ND, &nd)]);
+    let j = vec![s_at(5, &d, 1, ActivationState::Activating)];
+    put(&b, &op(2), 5, json!({"role": "storage"}), &d, 0);
+    assert_eq!(run_with(&b, &j, &mut NoFailpoints), Ok(Done::Executed));
+    assert_eq!(
+        s_state(&b),
+        (
+            Some(format!("../../releases/{}", hex(&d.0))),
+            Some("1\n".to_owned())
+        )
+    );
+    let installs = b.state.join("installations");
+    assert!(
+        !installs.exists() || std::fs::read_dir(&installs).unwrap().next().is_none(),
+        "a role binds nothing"
+    );
+    let mut under: Vec<String> = std::fs::read_dir(b.state.join("roles/storage"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    under.sort();
+    assert_eq!(under, ["active", "generation"]);
+}
+
+/// DENY (ruling P2: storage only): a kms-service release pinning the same installed native-dependency is still refused
+/// at its activation, changing nothing.
+#[test]
+fn kms_activation_still_refuses_a_pinned_native_dependency() {
+    let b = kms_bed();
+    let nd = super::tests::native_dep::installed_nd(&b, 42, EC_ND, EC_ND_1, b"\x7fELF cp-012-ec");
+    let fs = kms_files(b"pins");
+    let mut v: Value = serde_json::from_slice(&kms_manifest(
+        "kms-service",
+        "kms-service",
+        &fs,
+        &[KMS_UNIT],
+    ))
+    .unwrap();
+    v["dependencies"] = json!([{"name": EC_ND, "artifact_kind": "native-dependency",
+                                "artifact_digest": nd.to_string()}]);
+    let m = jcs(&v).unwrap();
+    let d = stage_in(&b.state, &m, &fs);
+    install_by_hand(&b, &d, &fs);
+    let j = vec![at(5, &d, 1, ActivationState::Activating)];
+    let r = activate(&b, &op(3), 5, &d, 0, &j);
+    refused(
+        &b,
+        &op(3),
+        r,
+        "DEP_HELPER_REFUSED",
+        "pins the native dependency cp-012-ec, which a role cannot bind",
+        &(None, None),
     );
 }
 
