@@ -3,16 +3,19 @@
 //! The record-level LZ4 codec of D35 item 3b. The **software codec** runs on every node, generic host or BlueField:
 //! BF3 has no hardware compression, so compression is always on the CPU cores (SEAM-10 "No hardware compression on
 //! BF3; LZ4 compression is budgeted on Arm CPU", [ARCH] MVP §2 L70, §10 L635). A **DOCA decoder** is selected only
-//! explicitly and, until SEAM-10's DOCA LZ4 decompression is qualified (OD-FFI-15), selecting it fails closed: it never
-//! falls back to the software decoder (SEAM-16 §3.32, XO ruling R-J). Its dependency, `nv-stx-nvidia`, exists only with
-//! Cargo feature `doca` (OD-EXT-31 (a)), so a generic-host build carries no NVIDIA crate.
+//! explicitly, never falls back to the software decoder (SEAM-16 §3.32, XO ruling R-J), and exists only with Cargo
+//! feature `doca` (OD-EXT-31 (a)), so a generic-host build carries no NVIDIA crate and refuses it. With the feature it
+//! is selected only over a device CP-015 lends ([`select_decoder_with_device`]), decodes the LZ4 block form only, and
+//! releases no device byte before it is verified against a CPU decode of the same record ([`VerifiedDeviceDecoder`];
+//! SEAM-10 owner's ruling on OD-FFI-15, S4.8 task 2). Without a lent device, `select_decoder(Doca)` is refused.
 //!
 //! **Both LZ4 forms, never a default.** A record's form is carried by its `compression_version` (`ReprTag.version`) under
 //! code `0x0102 lz4`, and SEAM-02 §3.11 (0.11) fixes each version in full: **1** LZ4 block; **2** LZ4 frame, FLG `0x68`,
 //! BD `0x40`, no checksums; **3** as 2 with block and content checksums, FLG `0x7C`. Any other version, or a frame whose
 //! descriptor differs from its version's, is refused. Every call names an [`Lz4Form`]; this crate picks no default.
-//! Which version the DOCA decompression path accepts is SEAM-10 OD-FFI-15 (card-only); the software decoder reads all
-//! three.
+//! The DOCA decoder takes version 1 (block) only, by the SEAM-10 owner's ruling on OD-FFI-15 (whether the device
+//! decodes it correctly is proved per record by the verifier, and qualified on the card); the software decoder reads
+//! all three.
 //!
 //! Frame form parameters are explicit and recorded in the golden vectors, because OD-FFI-15's DOCA answer may depend on
 //! them (whether DOCA's `lz4_stream` task is the LZ4 frame format is itself unconfirmed, SEAM-10's owner): 64 KiB
@@ -38,12 +41,19 @@
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use lz4_flex::frame::{BlockMode, BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
 
-// The DOCA decoder's crate, linked only with feature `doca`; nothing calls it until the decoder exists (SEAM-10).
+// The DOCA engine adapter, only with feature `doca` (its crate, nv-stx-nvidia, is linked only then).
 #[cfg(feature = "doca")]
-use nv_stx_nvidia as _;
+mod doca;
+// The device-output verifier: pure Rust, in every build, so its rules are tested off card with a fake device.
+mod verified;
+
+#[cfg(feature = "doca")]
+pub use doca::DocaLz4Device;
+pub use verified::{DeviceFault, Lz4BlockDevice, VerifiedDeviceDecoder};
 
 /// The largest logical (uncompressed) record length the decoder accepts: SEAM-04 §3.22's `max_record_payload` upper
 /// bound (16 MiB). A record's payload never exceeds it, so a larger `logical_length` is refused before any allocation.
@@ -125,6 +135,9 @@ pub enum CodecError {
     /// A caller-supplied output buffer is shorter than the call needs ([`max_encoded_len`] for encoding, exactly the
     /// logical length for decoding); nothing was written that the caller may use.
     OutputTooSmall { need: usize, have: usize },
+    /// The device decoder's output was refused: a device error or timeout, an output length other than the record's,
+    /// or bytes that differ from the CPU decode of the same record. Nothing was written to the caller's buffer.
+    DeviceRefused,
 }
 
 impl fmt::Display for CodecError {
@@ -138,6 +151,9 @@ impl fmt::Display for CodecError {
             CodecError::Encode => write!(f, "LZ4 encoding failed"),
             CodecError::OutputTooSmall { need, have } => {
                 write!(f, "output buffer of {have} bytes, {need} needed")
+            }
+            CodecError::DeviceRefused => {
+                f.write_str("the device decoder's output failed verification")
             }
         }
     }
@@ -417,24 +433,34 @@ fn frame_ends_exactly(c: &[u8]) -> bool {
 }
 
 /// A decoder a profile selected.
-#[derive(Clone, Copy, Debug)]
+// Copy only without feature `doca`: the DOCA decoder holds the lent device.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "doca"), derive(Copy))]
 #[non_exhaustive]
 pub enum Decoder {
     /// The software decoder.
     Software(SoftwareCodec),
+    /// The DOCA decoder over a lent device, every output verified before release (feature `doca`).
+    #[cfg(feature = "doca")]
+    Doca(VerifiedDeviceDecoder),
 }
+
+/// The locator a refusal log names when the caller of [`Decoder::decode_into`] gave none.
+const NO_LOCATOR: &str = "(none given: Decoder::decode_into)";
 
 impl Decoder {
     /// The choice this decoder was selected by.
     pub fn choice(&self) -> DecoderChoice {
         match self {
             Decoder::Software(_) => DecoderChoice::Software,
+            #[cfg(feature = "doca")]
+            Decoder::Doca(_) => DecoderChoice::Doca,
         }
     }
 
     /// Decompresses one record payload with the selected decoder: the same contract as [`SoftwareCodec::decode`].
     /// Every decoder decodes every encoder's records of the named form to the same plaintext (SEAM-16 §3.32 R-J);
-    /// encoder outputs need not be byte-identical.
+    /// encoder outputs need not be byte-identical. The DOCA decoder refuses the frame forms.
     pub fn decode(
         &self,
         form: Lz4Form,
@@ -443,29 +469,75 @@ impl Decoder {
     ) -> Result<Vec<u8>, CodecError> {
         match self {
             Decoder::Software(c) => c.decode(form, compressed, logical_len),
+            #[cfg(feature = "doca")]
+            Decoder::Doca(_) => {
+                if logical_len > MAX_LOGICAL_LEN {
+                    return Err(CodecError::LogicalLengthTooLarge(logical_len));
+                }
+                let mut out = vec![0u8; logical_len];
+                self.decode_into(form, compressed, &mut out)?;
+                Ok(out)
+            }
         }
     }
 
-    /// [`SoftwareCodec::decode_into`]'s contract on the selected decoder.
+    /// [`SoftwareCodec::decode_into`]'s contract on the selected decoder; a refusal log names no locator (use
+    /// [`Decoder::decode_into_at`]).
     pub fn decode_into(
         &self,
         form: Lz4Form,
         compressed: &[u8],
         out: &mut [u8],
     ) -> Result<(), CodecError> {
+        self.decode_into_at(form, compressed, out, &NO_LOCATOR)
+    }
+
+    /// [`Decoder::decode_into`], with the record's locator (or the caller's identifying context) for the refusal log
+    /// of a device decoder. The software decoder does not log.
+    pub fn decode_into_at(
+        &self,
+        form: Lz4Form,
+        compressed: &[u8],
+        out: &mut [u8],
+        locator: &dyn fmt::Display,
+    ) -> Result<(), CodecError> {
         match self {
-            Decoder::Software(c) => c.decode_into(form, compressed, out),
+            Decoder::Software(c) => {
+                let _ = locator;
+                c.decode_into(form, compressed, out)
+            }
+            #[cfg(feature = "doca")]
+            Decoder::Doca(d) => d.decode_into(form, compressed, out, locator),
         }
     }
 }
 
-/// Selects the decoder a provider profile names. `Doca` is refused in every build of this version: without feature
-/// `doca` the decoder is not compiled in, and with it SEAM-10's DOCA LZ4 decompression is not yet qualified. A refusal
-/// is never answered with the software decoder.
+/// Selects the decoder a provider profile names, with no device lent: `Doca` is refused in every build (without
+/// feature `doca` the decoder is not compiled in; with it, there is no device to run it on). A refusal is never
+/// answered with the software decoder.
 pub fn select_decoder(choice: DecoderChoice) -> Result<Decoder, CodecError> {
+    select_decoder_with_device(choice, None)
+}
+
+/// Selects the decoder a provider profile names, over the device CP-015 lends (SEAM-10 OD-FFI-17). `Doca` with a
+/// device, in a build with feature `doca`, is the [`VerifiedDeviceDecoder`] over it; `Doca` without feature `doca` or
+/// without a device is refused. `Software` ignores the device.
+pub fn select_decoder_with_device(
+    choice: DecoderChoice,
+    device: Option<Arc<dyn Lz4BlockDevice>>,
+) -> Result<Decoder, CodecError> {
     match choice {
         DecoderChoice::Software => Ok(Decoder::Software(SoftwareCodec)),
         // SEAM-16 INV-EXT-39: a selected engine that is missing fails explicitly, never a silent switch (R-J)
-        DecoderChoice::Doca => Err(CodecError::Unavailable(DecoderChoice::Doca)),
+        #[cfg(feature = "doca")]
+        DecoderChoice::Doca => match device {
+            Some(d) => Ok(Decoder::Doca(VerifiedDeviceDecoder::new(d))),
+            None => Err(CodecError::Unavailable(DecoderChoice::Doca)),
+        },
+        #[cfg(not(feature = "doca"))]
+        DecoderChoice::Doca => {
+            drop(device);
+            Err(CodecError::Unavailable(DecoderChoice::Doca))
+        }
     }
 }
