@@ -153,6 +153,9 @@ pub mod record_value;
 /// `0x0D`) and aborted, each in one transaction under the kernel-minted RestoreAdmin grant scope; T4-2 adds validate
 /// (Planned to Validated or Failed), start (to Staging at the next stage generation) and the stage-fence check.
 pub mod restore;
+/// S4.18 T4-3a: a restore's staging writes into the NamespaceStaging `0x31` domain under the RestoreStage scope (stage
+/// a batch at the fence, complete to Staged, fail) and the bounded, resumable discard of an aborted or failed restore.
+pub mod restore_stage;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
 /// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.

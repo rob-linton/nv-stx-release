@@ -6163,6 +6163,20 @@ fn op_line() -> String {
     format!("GET /v1/operations/{OP} HTTP/1.1")
 }
 
+/// The most polls `wait_operation` can make within `limit` at `pace` (remote.rs `wait_operation`: a poll, then a pause
+/// of `pace.first`, doubling up to `pace.cap`, each pause clamped to the deadline; the poll after the clamped pause is
+/// the last). `std::thread::sleep` never returns early and every exchange takes time, so a slow builder only lowers
+/// the real count: the bound holds under any load.
+fn most_polls(limit: Duration, pace: Pace) -> usize {
+    let (mut slept, mut pause, mut polls) = (Duration::ZERO, pace.first, 1);
+    while slept < limit {
+        slept += pause.min(limit - slept);
+        pause = pause.saturating_mul(2).min(pace.cap);
+        polls += 1;
+    }
+    polls
+}
+
 /// How many stderr lines are exactly `line`.
 fn count_lines(err: &str, line: &str) -> usize {
     err.lines().filter(|l| *l == line).count()
@@ -6338,9 +6352,9 @@ fn wait_exits_13_on_cancelled() {
 }
 
 /// Never terminal within the limit (SEAM-20 INV-ERR-26): exit 17 (`EXIT_ACCEPTED`), never 0. With a real 1 s limit the
-/// run polls more than once, ends after at least 1 s and within the backoff cap of it, prints the LAST body it read
-/// (each body differs by an extra member, which the read tolerates) and says how to read the outcome. A zero limit
-/// stops after the first poll, also for `awaiting_reconciliation` and `queued`.
+/// run polls more than once and at most as often as the pacing allows in 1 s, ends after at least 1 s, prints the LAST
+/// body it read (each body differs by an extra member, which the read tolerates) and says how to read the outcome. A
+/// zero limit stops after the first poll, also for `awaiting_reconciliation` and `queued`.
 #[test]
 fn wait_times_out_with_17_and_the_last_body() {
     let pace = Pace {
@@ -6377,7 +6391,13 @@ fn wait_times_out_with_17_and_the_last_body() {
         "{err}"
     );
     assert!(ran >= Duration::from_secs(1), "{ran:?}");
-    assert!(ran < Duration::from_secs(3), "{ran:?}");
+    // the pacing (first pause, doubling, cap, the last pause clamped to the deadline) is checked by the poll count,
+    // which load can only lower, not by a wall-clock upper bound a loaded builder breaks (u2445: 3.38 s); then only a
+    // hang guard
+    let most = most_polls(Duration::from_secs(1), pace);
+    assert_eq!(most, 24, "5+10+20+40 ms, then 50 ms pauses to 1 s");
+    assert!(lines.len() <= most, "{} polls > {most}", lines.len());
+    assert!(ran < Duration::from_secs(30), "{ran:?}");
 
     for state in ["awaiting_reconciliation", "queued"] {
         let body = op_body(state, "");
