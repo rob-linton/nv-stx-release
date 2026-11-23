@@ -313,26 +313,28 @@ pub(crate) const fn cluster_layout_is_ec(
         )
 }
 
-/// S4.32 S4e (design §5 row S4e): the cluster layout's parity coder at start. CP-012 is loaded only when the effective
-/// layout is EC (`cluster_ec`, [`cluster_layout_is_ec`]): otherwise nothing is loaded and nothing is refused, whatever
-/// `[ec_provider]` says (absent, or naming a library that would not load). With it, the node-local layout's coder is
-/// reused when `ec_layout` loaded one (one load per process), else [`installed_coder`] loads it from `provider`.
-/// (S4.12's `ec_layout` keeps its own rule in [`at_start`], unchanged: SEAM-04 owner ruling 4(b), a node that holds
-/// or reads EC members keeps its decoder.)
+/// S4.32 S4e (design §5 row S4e): the cluster layout's parity coder at start. S4e-3 (SEAM-04 owner ruling OD-PF-14 (b),
+/// nv-stx5's MED-1 on #3996): CP-012 is loaded when the cluster's effective layout is EC (`cluster_ec`,
+/// [`cluster_layout_is_ec`]) OR the node holds or reads EC members ([`holds_ec_members`]), whatever the cluster layout,
+/// so degraded reads and repair of existing cluster stripes keep working after a switch to `replica3` (or with the gate
+/// closed). With neither, nothing is loaded and nothing is refused. The node's decoder `loaded` (the write setup's or the
+/// read/repair-only one, [`decoder`]) is reused when there is one (one load per process), else [`installed_coder`]
+/// loads it from `provider`.
 ///
 /// # Errors
 /// The refusal's text (a configuration error, exit 78): an effective EC layout with no `[ec_provider]`, a library the
 /// loader refuses, or a coder of another scheme.
 pub(crate) fn cluster_coder_at_start(
     cluster_ec: bool,
-    node_local: Option<&EcSetup>,
+    loaded: Option<&Arc<dyn ParityCoder>>,
     provider: Option<&EcProviderConfig>,
 ) -> Result<Option<Arc<dyn ParityCoder>>, String> {
-    if !cluster_ec {
+    // SEAM-04 OD-PF-14: ruling (b), the decoder of the members a node holds never depends on the cluster layout
+    if !cluster_ec && !holds_ec_members(provider) {
         return Ok(None);
     }
-    if let Some(s) = node_local {
-        return Ok(Some(Arc::clone(&s.coder)));
+    if let Some(c) = loaded {
+        return Ok(Some(Arc::clone(c)));
     }
     let Some(p) = provider else {
         return Err(format!(

@@ -478,14 +478,19 @@ fn s432_s5_the_startup_line_names_the_protection_in_effect() {
     assert_eq!((p.servers_tolerated, p.domain), (0, "node"));
 }
 
-/// S4.32 S4e, CP-012 only when the cluster's effective layout is EC (the gate open AND an EC key value).
-/// PRESERVE (the oracle that the loader is never reached: `[ec_provider]` names a library that does not exist, so any
-/// open would fail): the gate closed (main's constant) under every key value, and the gate open with `replica3`, load
-/// nothing and refuse nothing, with or without `[ec_provider]`; a 1-member `local-dev` start without `ec_layout` and
-/// without `[ec_provider]` (main's `at_start`, then this) is not refused and installs no coder.
-/// DENY: the gate open under `ec4p2` or `ec4p2-from6` reaches the loader (the absent library refuses the start, naming
-/// the key), and without `[ec_provider]` refuses the start. ALLOW: with `ec_layout` loaded, its coder is reused (one
-/// load per process).
+/// S4.32 S4e, CP-012 for the cluster layout when its effective layout is EC (the gate open AND an EC key value), and,
+/// S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), nv-stx5's MED-1 on #3996), whenever the node holds EC members
+/// (`[ec_provider]`), whatever the cluster layout. `[ec_provider]` names a library that does not exist, so an open
+/// fails: the oracle of whether the loader is reached.
+/// - PRESERVE / DENY (no EC members): without `[ec_provider]`, the gate closed (main's constant) under every key value
+///   and the gate open with `replica3` load nothing and refuse nothing; a 1-member `local-dev` start without
+///   `ec_layout` and without `[ec_provider]` (main's `at_start`, then this) is not refused and installs no coder.
+/// - ALLOW (S4e-3): with `[ec_provider]`, the gate closed or `replica3` still gives the cluster coder: the node's
+///   decoder when one is loaded (reused, no second load), else the loader is reached (the absent library refuses the
+///   start, naming the key: never skipped).
+/// - DENY: the gate open under `ec4p2` or `ec4p2-from6` reaches the loader (the absent library refuses the start, naming
+///   the key), and without `[ec_provider]` refuses the start. ALLOW: with `ec_layout` loaded, its coder is reused (one
+///   load per process).
 #[test]
 fn s432_s4e_cp012_is_loaded_only_when_the_cluster_layout_is_ec() {
     use nv_stx_topology::layout::DefaultLayout::{Ec4p2, Ec4p2From6, Replica3};
@@ -499,30 +504,42 @@ fn s432_s4e_cp012_is_loaded_only_when_the_cluster_layout_is_ec() {
         !std::hint::black_box(EC_GATE_OPEN),
         "the EC gate is closed on main"
     );
-    for key in [Ec4p2, Ec4p2From6, Replica3] {
-        let ec = cluster_layout_is_ec(key, EC_GATE_OPEN);
-        assert!(!ec, "{key:?}: gate closed");
+    let refused = |ec: bool| match cluster_coder_at_start(ec, None, Some(&absent)) {
+        Err(e) => e,
+        Ok(_) => panic!("the absent library loaded"),
+    };
+    let decoder = test_coder();
+    let not_ec = [Ec4p2, Ec4p2From6, Replica3]
+        .map(|key| (key, cluster_layout_is_ec(key, EC_GATE_OPEN)))
+        .into_iter()
+        .chain([(Replica3, cluster_layout_is_ec(Replica3, true))]);
+    for (key, ec) in not_ec {
+        assert!(!ec, "{key:?}: gate closed, or open with no EC key value");
+        // no EC members: nothing loaded, nothing refused
+        assert!(cluster_coder_at_start(ec, None, None).unwrap().is_none());
         assert!(
-            cluster_coder_at_start(ec, None, Some(&absent))
+            cluster_coder_at_start(ec, Some(&decoder), None)
                 .unwrap()
                 .is_none()
         );
-        assert!(cluster_coder_at_start(ec, None, None).unwrap().is_none());
-    }
-    let ec = cluster_layout_is_ec(Replica3, true);
-    assert!(!ec, "gate open, no EC key value");
-    assert!(
-        cluster_coder_at_start(ec, None, Some(&absent))
+        // S4e-3: EC members ([ec_provider]): the node's decoder, else the loader is reached
+        let kept = cluster_coder_at_start(ec, Some(&decoder), Some(&absent))
             .unwrap()
-            .is_none()
-    );
+            .expect("the decoder of the members the node holds");
+        assert!(Arc::ptr_eq(&kept, &decoder), "{key:?}: reused");
+        let e = refused(ec);
+        assert!(
+            e.contains("ec_provider") && e.contains("cannot open"),
+            "{key:?}: {e}"
+        );
+    }
     // the 1-member local-dev start of main: no ec_layout, no [ec_provider]
     let local = at_start(None, None).unwrap();
     assert!(local.is_none());
     assert!(
         cluster_coder_at_start(
             cluster_layout_is_ec(Ec4p2, EC_GATE_OPEN),
-            local.as_ref(),
+            super::decoder(local.as_ref(), None).as_ref(),
             None
         )
         .unwrap()
@@ -548,7 +565,7 @@ fn s432_s4e_cp012_is_loaded_only_when_the_cluster_layout_is_ec() {
     let node_local = setup(Some(EcLayout { k: 4, m: 2 }), Some(test_coder()))
         .unwrap()
         .unwrap();
-    let reused = cluster_coder_at_start(true, Some(&node_local), Some(&absent))
+    let reused = cluster_coder_at_start(true, Some(&node_local.coder), Some(&absent))
         .unwrap()
         .unwrap();
     assert!(Arc::ptr_eq(&reused, &node_local.coder));

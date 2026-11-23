@@ -1121,9 +1121,10 @@ pub(crate) async fn product_prestart(
                     crate::ec::read_coder_at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                         .map_err(StartError::Config)?,
                 )
-                // S4.32 S4e: CP-012 for the cluster layout only when it is EC (the gate open and an EC value of
-                // protection.default_layout, which the catalog does not carry yet: its default); never while the gate
-                // is closed, and no start is refused then for a missing [ec_provider]
+                // S4.32 S4e: CP-012 for the cluster layout when it is EC (the gate open and an EC value of
+                // protection.default_layout, which the catalog does not carry yet: its default); no start is refused for
+                // a missing [ec_provider] while the gate is closed. S4e-3 (SEAM-04 OD-PF-14 (b)): and whenever the node
+                // holds EC members ([ec_provider]), reusing the decoder loaded above
                 .with_cluster_ec(
                     crate::ec::cluster_layout_is_ec(
                         nv_stx_topology::layout::DefaultLayout::default(),
@@ -1950,7 +1951,8 @@ async fn start_and_serve(
                 crate::ec::read_coder_at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                     .map_err(StartError::Config)?,
             )
-            // S4.32 S4e: CP-012 for the cluster layout only when it is EC (as the product start above)
+            // S4.32 S4e: CP-012 for the cluster layout when it is EC or the node holds EC members (as the product start
+            // above)
             .with_cluster_ec(
                 crate::ec::cluster_layout_is_ec(
                     nv_stx_topology::layout::DefaultLayout::default(),

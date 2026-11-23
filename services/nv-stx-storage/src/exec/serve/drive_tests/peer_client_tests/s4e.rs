@@ -38,6 +38,10 @@ use crate::exec::ec::{cluster_pieces, cluster_plan};
 use crate::exec::peer_client::ec::{PeerEcStager, PieceMint, PiecePlan, PieceScope};
 use crate::exec::serve::write_scopes;
 
+// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the cluster coder after a switch to replica3, and a degraded GET of this stripe
+#[cfg(test)]
+mod s4e3;
+
 /// One storage node with `n` pools, each with the namespace's allocation: its own node, server and C4 target.
 struct Node {
     node: [u8; 16],
