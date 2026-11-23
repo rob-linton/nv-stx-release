@@ -179,6 +179,9 @@ pub enum MutationProposal {
         key: Vec<u8>,
         /// The version to delete: the key's current version at the snapshot.
         generation: [u8; 16],
+        /// Whether that version is the key's null version (S3 `versionId=null`), as the snapshot read it; otherwise it
+        /// is named by its version token.
+        null_version: bool,
     },
 }
 
