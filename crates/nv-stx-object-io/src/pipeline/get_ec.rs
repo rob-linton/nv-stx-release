@@ -115,10 +115,46 @@ pub(super) struct EcStripe {
     /// S4.32 S4f: each member's [`Route`] under the GET that bound the stripe (set at open with `scopes`; the scrub
     /// sets none, and then each member is read at `req.locator` and nothing is fetched).
     routes: OnceLock<Vec<Route>>,
-    /// S4.32 S4f: the host's fetcher and the GET's pinned generation, set at open when a member has a peer route.
-    remote: OnceLock<(Arc<dyn MemberFetcher>, InternalGenerationId)>,
+    /// S4.32 S4f: the host's fetcher and the GET's pinned generation, set at open when a member has a peer route;
+    /// (S5e, S4f review M2) with the GET's one [`Holders`] memory, shared by every stripe the GET bound.
+    remote: OnceLock<(Arc<dyn MemberFetcher>, InternalGenerationId, Arc<Holders>)>,
     /// S4.32 S4f: each member's record as fetched and checked, once per stripe (shared by its windows and pieces).
     fetched: Mutex<Vec<Option<Arc<FetchedMember>>>>,
+}
+
+/// S4.32 S5e (S4f review M2): one GET's memory of its peer holders, shared by every stripe it bound. A holder whose
+/// fetch failed is not asked again for the rest of the GET (each later member it holds is decoded from its stripe, or
+/// read from another placement), and fetches from one holder take turns, so a dead or hung holder costs the GET one
+/// attempt and one exchange budget, never one per window. The turn is an async lock: no thread blocks on it, and no
+/// `std::sync` lock is held across a fetch.
+#[derive(Default)]
+pub(super) struct Holders {
+    failed: Mutex<Vec<NodeId>>,
+    turns: Mutex<Vec<(NodeId, Arc<tokio::sync::Mutex<()>>)>>,
+}
+
+impl Holders {
+    fn failed(&self, node: &NodeId) -> bool {
+        self.failed.lock().map_or(true, |f| f.contains(node))
+    }
+
+    fn fail(&self, node: NodeId) {
+        if let Ok(mut f) = self.failed.lock()
+            && !f.contains(&node)
+        {
+            f.push(node);
+        }
+    }
+
+    fn turn(&self, node: NodeId) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let mut t = self.turns.lock().ok()?;
+        if let Some((_, m)) = t.iter().find(|(n, _)| *n == node) {
+            return Some(Arc::clone(m));
+        }
+        let m = Arc::new(tokio::sync::Mutex::new(()));
+        t.push((node, Arc::clone(&m)));
+        Some(m)
+    }
 }
 
 /// A verified data member's kind, representation, staging lease and TLVs (one PUT wrote every data member with them).
@@ -630,6 +666,8 @@ pub(super) fn bind_stripes(
     fetcher: Option<&Arc<dyn MemberFetcher>>,
 ) -> Result<(), GetError> {
     let own = ctx.scope();
+    // S4.32 S5e (S4f review M2): one holder memory for the whole GET, across its stripes
+    let holders = Arc::new(Holders::default());
     for (r, lost) in reads.iter().zip(degraded) {
         let Some((stripe, index)) = &r.ec else {
             continue;
@@ -654,7 +692,9 @@ pub(super) fn bind_stripes(
             if let Some(f) = fetcher
                 && routes.iter().any(|r| !r.peers.is_empty())
             {
-                let _ = stripe.remote.set((Arc::clone(f), *generation));
+                let _ = stripe
+                    .remote
+                    .set((Arc::clone(f), *generation, Arc::clone(&holders)));
             }
             let _ = stripe.routes.set(routes);
             let _ = stripe.scopes.set(bound);
@@ -744,7 +784,16 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
     }
     // S4.32 S4f: a member this node does not hold, or whose own read failed, is first fetched whole from its peer
     // placements (the other copy of a converted member, design §3.7 step 4(c)); only when no fetch gives it is it
-    // decoded from the stripe. Nothing is fetched without a peer route (a node-local stripe reads as before)
+    // decoded from the stripe. Nothing is fetched without a peer route (a node-local stripe reads as before).
+    // (S4.32 S5e, S4f review M2) A stripe this GET already rebuilt serves the member from its rebuild, before any fetch
+    if let Some(d) = stripe.rebuilt_now()
+        && let Some(bytes) = d.frags.get(index)
+    {
+        if own_read_failed {
+            stripe.offer_repair(index, bytes, None);
+        }
+        return serve_rebuilt(pool, win, bytes);
+    }
     if let Some(got) = stripe.fetch_member(index, &win.live).await {
         return serve_rebuilt(pool, win, &got.payload);
     }
@@ -1818,6 +1867,11 @@ impl EcStripe {
 }
 
 impl EcStripe {
+    /// S4.32 S5e (S4f review M2): the stripe's data fragments when this GET already rebuilt it, else `None`.
+    fn rebuilt_now(&self) -> Option<Arc<Rebuilt>> {
+        self.rebuilt.lock().ok().and_then(|r| r.clone())
+    }
+
     /// S4.32 S4f: member `i`'s read at the placement its route names (its first placement without a route: the
     /// scrub's binding, and S4.12's).
     fn routed(&self, i: usize, member: &Member) -> ReadRequest {
@@ -1850,7 +1904,7 @@ impl EcStripe {
         {
             return Some(got);
         }
-        let (fetcher, generation) = self.remote.get()?;
+        let (fetcher, generation, holders) = self.remote.get()?;
         let route = self.routes.get()?.get(index)?;
         let (ctx, member) = (self.origin.get()?, self.members.get(index)?);
         let kind = if self.sealed && index >= usize::from(self.k) {
@@ -1861,6 +1915,24 @@ impl EcStripe {
         for p in &route.peers {
             if !live.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
+            }
+            // S4.32 S5e (S4f review M2): a holder that failed this GET is not asked again; fetches from one holder take
+            // turns, and a turn taken after a failure finds it failed
+            if holders.failed(&p.node) {
+                continue;
+            }
+            let turn = holders.turn(p.node)?;
+            let _turn = turn.lock().await;
+            if holders.failed(&p.node) {
+                continue;
+            }
+            if let Some(got) = self
+                .fetched
+                .lock()
+                .ok()
+                .and_then(|f| f.get(index).cloned().flatten())
+            {
+                return Some(got);
             }
             match fetcher.fetch(ctx, generation, p).await {
                 Ok(got)
@@ -1883,20 +1955,26 @@ impl EcStripe {
                     }
                     return Some(got);
                 }
-                Ok(got) => tracing::warn!(
-                    stripe = ?self.stripe_id,
-                    member = index,
-                    holder = ?p.node,
-                    kind = got.kind,
-                    "io.get: a fetched stripe member failed its descriptor check (identity, kind, span or CRC); it is not used"
-                ),
-                Err(e) => tracing::warn!(
-                    stripe = ?self.stripe_id,
-                    member = index,
-                    holder = ?p.node,
-                    code = %e.0,
-                    "io.get: a stripe member's fetch from its peer holder failed"
-                ),
+                Ok(got) => {
+                    holders.fail(p.node);
+                    tracing::warn!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        kind = got.kind,
+                        "io.get: a fetched stripe member failed its descriptor check (identity, kind, span or CRC); it is not used, and the holder is not asked again by this GET"
+                    );
+                }
+                Err(e) => {
+                    holders.fail(p.node);
+                    tracing::warn!(
+                        stripe = ?self.stripe_id,
+                        member = index,
+                        holder = ?p.node,
+                        code = %e.0,
+                        "io.get: a stripe member's fetch from its peer holder failed; the holder is not asked again by this GET"
+                    );
+                }
             }
         }
         None

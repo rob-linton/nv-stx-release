@@ -12,6 +12,7 @@ pub mod allow_all;
 pub mod audit_codes;
 pub mod audit_kinds;
 pub mod benchmark;
+pub mod cdylib_nvx;
 pub mod ci;
 pub mod codegen;
 pub mod consumers;
@@ -140,6 +141,13 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     refuses a library that is not an AArch64 shared object with the row's
                                     DT_SONAME, a vendor-pins file other than the one compiled into it, or a
                                     dirty-tree build (S4.13 slice 3)
+  package-native-dep --nvx --name cp-012-ec --dist DIR --out DIR [--deployment-profile P] --trust-policy FILE
+       --kernel-min M.N --security-version N --license SPDX
+                                    the unsigned native-dependency .nvx of one `dist --cdylib` output (the
+                                    in-process provider library at lib/lib<crate>.so, its one cdylib build record,
+                                    SBOM and unsafe inventory) and its signing-request.json; refuses a record that is
+                                    not a clean release cdylib record binding the library, or a library that is not
+                                    an ELF64 LE shared object of the record's target (CP-012 EC packaging)
   package-runtime --nvx --component tikv|pd --arch arm64|amd64 --tarball FILE --out DIR --trust-policy FILE
        --kernel-min M.N --security-version N --license SPDX
                                     the unsigned third-party-runtime .nvx of the pinned TiKV or PD v8.5.8 binary
@@ -458,6 +466,19 @@ pub fn run(args: &[String]) -> Result<bool> {
                 flag(args, n)
                     .ok_or_else(|| anyhow::anyhow!("package-native-dep needs {n}\n{USAGE}"))
             };
+            // the cdylib form: one `dist --cdylib` output (CP-012 EC packaging)
+            if let Some(dist) = flag(args, "--dist") {
+                return cdylib_nvx::run(
+                    &root,
+                    &cdylib_nvx::Opts {
+                        name: need("--name")?,
+                        dist: PathBuf::from(dist),
+                        out: PathBuf::from(need("--out")?),
+                        deployment_profile: flag(args, "--deployment-profile"),
+                        nvx: nvx_flags(args, "package-native-dep --nvx", false)?,
+                    },
+                );
+            }
             let sv = need("--security-version")?;
             native_nvx::run(&native_nvx::Opts {
                 name: need("--name")?,

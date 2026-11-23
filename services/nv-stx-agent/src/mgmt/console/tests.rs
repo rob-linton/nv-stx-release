@@ -47,6 +47,7 @@ struct TmpDir(PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&self.0));
     }
 }
 fn tmp(tag: &str) -> TmpDir {
@@ -56,7 +57,10 @@ fn tmp(tag: &str) -> TmpDir {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
+    // the store's audit directory is the sibling `<dir>.audit`, outside the directory: cleared too, or a later same-named
+    // journal opens read-only beside its orphan audit- files (train evictions, 23 Nov 2026)
     let _ = std::fs::remove_dir_all(&p);
+    let _ = std::fs::remove_dir_all(crate::journal::store::audit_dir_of(&p));
     std::fs::create_dir_all(&p).unwrap();
     TmpDir(p)
 }
@@ -1789,6 +1793,10 @@ mod reauth;
 
 /// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
 mod unbind;
+
+/// S5.16 task 5: the card-local credential revoke (console offline) and the console-revocation handler, each DENY paired
+/// with an ALLOW.
+mod revoke;
 
 /// S5.5 slice 2 (Q4): DENY: a credential of another MK key epoch (an MK rotation) or unreadable floors dial nothing.
 /// ALLOW: the credential at the floors' key epoch dials.

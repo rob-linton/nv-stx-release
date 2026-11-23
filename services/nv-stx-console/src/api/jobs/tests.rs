@@ -59,6 +59,10 @@ fn served(tag: &str) -> (PathBuf, Arc<Console>, String) {
             &LoginName::new("root-admin").unwrap(),
             &SecretBytes::submitted(PASSWORD.as_bytes()),
             &[4, 127, 0, 0, 1],
+            // a request's permit deadline, as the sign-in route passes it
+            nv_stx_auth::local::permit_deadline(
+                std::time::Instant::now() + crate::api::REQUEST_DEADLINE,
+            ),
         )
         .unwrap();
     (d, c, v.principal_id.to_text())
