@@ -559,6 +559,9 @@ impl ProviderOpsDeps for Deps {
     fn development(&self) -> bool {
         self.development
     }
+    fn boot_epoch(&self) -> Option<u32> {
+        Some(1)
+    }
 }
 
 // ---- requests and values -------------------------------------------------------------------------------------------
@@ -1773,3 +1776,7 @@ mod p2_5;
 // (S4.20 P3 prerequisite) route-origin records.commit of Invoice 0x1C and BillingSystem 0x1F, and their route reads
 #[path = "tests_p3.rs"]
 mod p3;
+
+// (S4.20 P3) a route commit's T1 audit event, its Idempotency 0x0B record, the replay and the probe, over this same store
+#[path = "tests_p3_audit.rs"]
+mod p3_audit;

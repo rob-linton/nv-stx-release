@@ -338,6 +338,118 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BillingInvoiceDraft": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices (S4.20 P3; SEAM-25 §3.17 and §3.25): the namespace of the path's tenant to invoice and the billing period [period_start_ms, period_end_ms), canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals. No other field (400 otherwise)",
+        "properties": {
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "period_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "period_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" }
+        },
+        "required": ["namespace_id", "period_start_ms", "period_end_ms"],
+        "type": "object"
+      },
+      "BillingInvoiceFinalize": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize (S4.20 P3; SEAM-25 §3.17 and §3.25): the empty object {}; the invoice and its revision come from the path and If-Match. Any field is 400",
+        "properties": {},
+        "type": "object"
+      },
+      "BillingInvoiceView": {
+        "additionalProperties": false,
+        "description": "One invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25), the same bytes from the create, the finalize and the get for the same revision. revision is the invoice's decimal revision (ETag and If-Match \"r<revision>\"). The period is [period_start_ms, period_end_ms) in epoch milliseconds as decimal strings. engine is the rating engine (rating-v1), rate_versions the rate plan versions the lines were rated by, each with its digest. Money (unit_price, amount, subtotal, adjustments_total, total) is a canonical exact decimal string in currency, never a number; quantities are exact decimal strings in the meter's base unit. draft_inputs_digest is the SHA-256 of the draft's rating inputs. labels mark a draft rated on a development clock or a development ledger interval. finalization is present only once the invoice is finalized: its gap-free number <prefix>-<yyyy>-<seq:06>, seq, the finalization time, its time quality and the digest of the inputs it pinned",
+        "properties": {
+          "adjustments_total": { "maxLength": 64, "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "draft_inputs_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "engine": { "maxLength": 64, "type": "string" },
+          "finalization": {
+            "additionalProperties": false,
+            "properties": {
+              "finalized_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+              "inputs_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+              "number": { "maxLength": 64, "type": "string" },
+              "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "time_quality": { "enum": ["qualified", "unqualified", "test_clock"], "type": "string" }
+            },
+            "required": ["number", "seq", "finalized_at_ms", "time_quality", "inputs_digest"],
+            "type": "object"
+          },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "labels": {
+            "additionalProperties": false,
+            "properties": {
+              "development_clock": { "type": "boolean" },
+              "development_interval": { "type": "boolean" }
+            },
+            "required": ["development_clock", "development_interval"],
+            "type": "object"
+          },
+          "lines": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "amount": { "maxLength": 64, "type": "string" },
+                "kind": {
+                  "enum": ["usage", "recurring", "correction", "adjustment", "estimate", "true_up"],
+                  "type": "string"
+                },
+                "meter": { "maxLength": 64, "type": "string" },
+                "meter_version": { "minimum": 0, "type": "integer" },
+                "quantity_base_units": { "pattern": "^-?(0|[1-9][0-9]{0,38})$", "type": "string" },
+                "segment_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+                "segment_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+                "tier_index": { "minimum": 0, "type": "integer" },
+                "unit_price": { "maxLength": 64, "type": "string" }
+              },
+              "required": ["kind", "amount"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "period_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "period_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "rate_versions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                "rate_plan_version_id": { "maxLength": 64, "type": "string" },
+                "state": { "enum": ["draft", "active", "retired"], "type": "string" }
+              },
+              "required": ["rate_plan_version_id", "state", "digest"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "revision": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "state": { "enum": ["draft", "finalized", "discarded"], "type": "string" },
+          "subtotal": { "maxLength": 64, "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "total": { "maxLength": 64, "type": "string" }
+        },
+        "required": [
+          "invoice_id",
+          "tenant_id",
+          "namespace_id",
+          "state",
+          "revision",
+          "period_start_ms",
+          "period_end_ms",
+          "currency",
+          "engine",
+          "rate_versions",
+          "lines",
+          "subtotal",
+          "adjustments_total",
+          "total",
+          "draft_inputs_digest",
+          "labels"
+        ],
+        "type": "object"
+      },
       "BillingUsageView": {
         "additionalProperties": false,
         "description": "One namespace's metered usage (S4.20 P1b-3c1; SEAM-25 §3.25, the owner's rulings of 19 November 2026): CP-023's IntervalUsage rows of the window [from_ms, to_ms), from_ms floored to the ledger interval interval_ms, in (interval_start_ms, meter ordinal, key) order, and the namespace's GapRecords that overlap the window (first page only, at most 256; gaps_truncated when more exist). (S4.20 P2-6, additive) Each row carries its interval's interval_state (open, closing, closed, closed_with_gaps; an interval with no IntervalStatus row is open; clients treat an unknown value as provisional), its labels and its provisional flag, false only for closed and closed_with_gaps intervals not labelled development_clock or time-unqualified. labels name the interval's close reasons (gap and producer-silent with count, the GapRecords of that kind overlapping the interval, and count_complete, false when the namespace holds more GapRecords than a page reads so count is a lower bound; reconciliation-not-run; time-unqualified) and development_clock. provisional is false only when every interval of the window qualifies. watermark_ms is the end of the window's leading run of production-closed intervals (closed or closed_with_gaps, not development_clock: the interval closer's cursor as the window sees it, from trusted time, never the wall clock), absent when the window's first interval is not production-closed. A meter is its base-catalogue ID; bucket_id and principal_id are null when the row has none (principal_kind anonymous). Quantities are exact decimal strings in the meter's base unit, never numbers. A gap's to_ms is null when open-ended; producer_id and boot_epoch are null on a gap of no producer. next is the opaque cursor of the next page, absent at the end. (S4.20 P2-5, additive and optional) corrections lists the UsageCorrections (SEAM-25 §3.12.3) linked to the production-closed intervals this page enters: late evidence for a closed interval is a correction, never an edit, so the corrected interval's rows keep their state, quantity and provisional flag. They ride the page that enters their interval (never a page of their own; a page with no room for an interval holding corrections ends before it), are the namespace's own only, follow the meter filter, at most 256 a page; corrections_truncated is true when one interval holds more. Both are absent when the page holds none",
@@ -11412,6 +11524,200 @@
           "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/billing/invoices": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.invoices.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceDraft" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceView" } }
+            },
+            "description": "The new draft invoice"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Draft one namespace's invoice for a closed billing period (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.create through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; a namespace of another tenant is the concealed 404. The body is {namespace_id, period_start_ms, period_end_ms}: period_start_ms and period_end_ms are canonical decimal strings of epoch milliseconds aligned to the one-hour ledger interval, at most 24 intervals apart; any other field is 400. The agent lends exactly one kernel-minted InvoiceId for the dispatch. The draft is rated by the built-in rate plan version pinned to rating-v1 from the namespace's closed IntervalUsage 0x16 rows (an interval of the period not closed is 409 BIL_INTERVAL_NOT_CLOSED, an unresolved gap 409 BIL_UNRESOLVED_GAP) and inserted in one transaction with its T1 audit event (bil.invoice.drafted) and the actor's idempotency record; a same-key replay answers the original draft. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.billing.invoices.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}": {
+      "get": {
+        "operationId": "tenants.billing.invoices.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceView" } }
+            },
+            "description": "The invoice",
+            "headers": {
+              "ETag": {
+                "description": "the invoice revision, `\"r<revision>\"`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One invoice of a namespace, draft or finalized (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading its own Invoice 0x1C rows through storage's records.read, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.get through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. The answer is the invoice, byte-identical to the create's or the finalize's answer for the same revision; ETag is the invoice revision, \"r<revision>\"",
+        "x-nv-stx-action": "mgmt:tenants.billing.invoices.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "invoice_id",
+          "required": true,
+          "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "invoice_id",
+          "required": true,
+          "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.invoices.finalize",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceFinalize" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingInvoiceView" } }
+            },
+            "description": "The finalized invoice"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Finalize one draft invoice of a namespace (S4.20 P3; SEAM-25 §3.17 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A system-home super administrator only (mgmt:tenants.billing.invoices.finalize through an Active System system.super-admin binding; system.billing-admin is later): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the namespace_id query word]; a namespace of another tenant, and an invoice of another tenant or namespace, are the concealed 404. Synchronous 200 (SEAM-25 §3.25's 202 with an operation is a MINOR of this slice). If-Match is the invoice revision, \"r<revision>\" (missing is 428, stale is 412); the body is {} (any field is 400). One transaction compare-and-sets the invoice to finalized with its gap-free number <prefix>-<yyyy>-<seq:06> from the tenant's BillingSystem number counter, with its T1 audit event (bil.invoice.finalized) and the actor's idempotency record. A finalized invoice refuses a finalize under another key, a recalculation or an adjustment with 409 BIL_INVOICE_FINALIZED (correct it with a credit note); a same-key replay answers the identical finalized invoice. If-Match and Idempotency-Key are required",
+        "x-nv-stx-action": "mgmt:tenants.billing.invoices.finalize",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/billing/usage": {
       "get": {

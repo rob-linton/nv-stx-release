@@ -84,6 +84,13 @@
 //!   every scope refusal of a route commit is the concealed not-found, as a route read's. The route reads Invoice by key
 //!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only.
 //!   The chain stays `[Tenant, Namespace]` (the grant is minted for one Active namespace of the tenant).
+//! - (S4.20 P3) A ROUTE `records.commit` is audited by storage, not by the provider ([`route_audit`]): it carries the
+//!   route's principal and idempotency binding (fields 4 and 9, the agent's inner hop copies them), names exactly one
+//!   Invoice write that is a draft's insert or a finalization's compare-and-set bound to that principal and key, and
+//!   commits in one transaction with the actor's namespace Idempotency `0x0B` record and the T1 `bil.invoice.drafted`
+//!   or `bil.invoice.finalized` event on outbox partition 0, under a route scope naming the actor; a same-key replay
+//!   writes nothing and answers the stored invoice ID and `AuditRef`; a commit of no writes is the replay probe. Any
+//!   other route commit is refused (concealed): nothing a route writes goes unaudited.
 //!
 //! Every refusal before the store answers one WARN naming its reason code and the origin, never a key or a value
 //! (B6). A refused grant is concealed (`ERR_CONCEALED_NOT_FOUND`).
@@ -759,6 +766,10 @@ pub(crate) enum Refusal {
     /// (S4.20 P2-2, nv-stx5's Q3) A prefix other than exactly the family's prefix through its `namespace_id`, or a
     /// cursor, on a family the caller reads by that prefix only.
     PrefixNotExact,
+    /// (S4.20 P3) A ROUTE commit storage cannot audit: no principal or idempotency binding, not exactly one Invoice
+    /// write, or a transition other than a draft's insert or a finalization bound to this dispatch
+    /// ([`route_audit::check_route_commit`]).
+    Unaudited,
 }
 
 impl Refusal {
@@ -788,6 +799,7 @@ impl Refusal {
             Self::OtherTenant => "other_tenant",
             Self::KeysOnly => "keys_only_family",
             Self::PrefixNotExact => "prefix_not_exact",
+            Self::Unaudited => "route_commit_unaudited",
         }
     }
 
@@ -815,7 +827,8 @@ impl Refusal {
             | Self::OtherNamespace
             | Self::AckBeyond
             | Self::KeysOnly
-            | Self::PrefixNotExact => md::MD_SCOPE_VIOLATION,
+            | Self::PrefixNotExact
+            | Self::Unaudited => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -1041,7 +1054,8 @@ pub(crate) fn check_commit(
     body: &[u8],
 ) -> Result<CheckedCommit, Refusal> {
     let c: RecordsCommit = serde_json::from_slice(body).map_err(|_| Refusal::Shape)?;
-    if c.writes.is_empty() && c.ack.is_none() {
+    // (S4.20 P3) a ROUTE commit of no writes is the finalize replay probe ([`route_audit`]): it writes nothing
+    if c.writes.is_empty() && c.ack.is_none() && caller != Caller::Route {
         return Err(Refusal::Shape);
     }
     // SEAM-16 INV-EXT-15: (S4.20 P3 prerequisite) a ROUTE commit writes its invoice rows only: it moves no outbox
@@ -1391,6 +1405,8 @@ pub(crate) async fn commit_records<M: MetadataAuthority>(
         written: u32::try_from(c.writes.len().saturating_add(usize::from(moved)))
             .unwrap_or(u32::MAX),
         acked_order: acked.map(|(o, _)| o),
+        audit_ref: None,
+        replayed_resource: None,
     })
 }
 
@@ -1426,6 +1442,9 @@ pub(crate) trait ProviderOpsDeps {
     fn trusted_now(&self) -> Result<(QualifiedNow, TimeQuality), TimeUnavailable>;
     /// (S4.20 P2-2) Whether the node's development epoch is active (the test clock's read time needs it).
     fn development(&self) -> bool;
+    /// (S4.20 P3) This process's audit `boot_epoch` (the S1 spool's boot, at least 1): a ROUTE commit's T1 event names
+    /// it; `None` writes nothing (a live audit source names its real boot).
+    fn boot_epoch(&self) -> Option<u32>;
 }
 
 fn problem(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
@@ -1619,6 +1638,16 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
         Ok(c) => c,
         Err(r) => return refuse_caller(op, provider, caller, r, id),
     };
+    // SEAM-18 INV-TEL-02: (S4.20 P3) a ROUTE commit is one audited invoice transition (or the replay probe), else
+    // nothing is granted
+    let route = if caller == Caller::Route {
+        match route_audit::check_route_commit(request, &ns, &checked) {
+            Ok(rc) => Some(rc),
+            Err(r) => return refuse_caller(op, provider, caller, r, id),
+        }
+    } else {
+        None
+    };
     // SEAM-03 INV-MD-02: (nv-stx5's C1) an ack in a namespace this node serves now, with the consumer registered
     if ack_only && !deps.served().serves(checked.consumer, &ns) {
         return refuse(op, provider, Refusal::NotServed, id);
@@ -1652,17 +1681,42 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
         Ok(c) => c,
         Err(code) => return problem(code, id),
     };
-    let scope = match MetadataScope::for_provider_owned_records(
-        grant,
-        commit,
-        checked.consumer,
-        // SEAM-03 INV-MD-02: (S4.20 P3 prerequisite) the store's gate admits only the caller's own families
-        &families_of(provider, caller),
-    ) {
+    // SEAM-03 INV-MD-02: (S4.20 P3 prerequisite) the store's gate admits only the caller's own families; (S4.20 P3) a
+    // ROUTE scope names the dispatch's principal, whose own 0x0B rows and T1 row on partition 0 it may also write
+    let families = families_of(provider, caller);
+    let scope = match &route {
+        Some(rc) => MetadataScope::for_provider_owned_route_records(
+            grant,
+            commit,
+            checked.consumer,
+            &families,
+            rc.caller.principal,
+        ),
+        None => {
+            MetadataScope::for_provider_owned_records(grant, commit, checked.consumer, &families)
+        }
+    };
+    let scope = match scope {
         Ok(s) => s,
         Err(e) => return problem(conceal(caller, e.code()), id),
     };
-    match deps.block_on(commit_records(deps.authority(), &scope, &checked, now_ns)) {
+    let done = match &route {
+        Some(rc) => {
+            let ids = match route_ids(deps, &live, ns, commit, id) {
+                Ok(i) => i,
+                Err(code) => return problem(code, id),
+            };
+            deps.block_on(route_audit::commit_route(
+                deps.authority(),
+                &scope,
+                &checked,
+                rc,
+                &ids,
+            ))
+        }
+        None => deps.block_on(commit_records(deps.authority(), &scope, &checked, now_ns)),
+    };
+    match done {
         Ok(a) => {
             // SEAM-18 INV-TEL-07: (nv-stx's SEAM-17 condition 2, SEAM-25 ruling B6) the nested write's actor and its
             // request, no key or value
@@ -1671,6 +1725,8 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
                 provider,
                 request_id = %hex(id),
                 written = a.written,
+                audited = a.audit_ref.is_some(),
+                replayed = a.replayed_resource.is_some(),
                 "provider records: committed"
             );
             if ack_only {
@@ -1693,6 +1749,53 @@ pub(crate) fn answer_commit<D: ProviderOpsDeps>(
             problem(code, id)
         }
     }
+}
+
+/// (S4.20 P3) A ROUTE commit's T1 event identity: the kernel-minted AuditEventId (0x00A3) and OutboxEventId (0x0022),
+/// this node and boot, the namespace's policy generation from the live view the grant was minted under, the dispatch's
+/// request ID and the time.
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` with no live audit boot or no live namespace; `ERR_INTERNAL` when entropy fails.
+fn route_ids<D: ProviderOpsDeps>(
+    deps: &D,
+    live: &D::Live,
+    ns: NamespaceScope,
+    commit: CommitId,
+    id: &[u8; 16],
+) -> Result<route_audit::EventIds, ErrorCode> {
+    let boot_epoch = deps.boot_epoch().ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    let policy_generation = live
+        .namespace(&ns)
+        .map(|n| n.policy_generation.get())
+        .ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    // SEAM-02 INV-DM-24: the storage kernel's to mint, random; an entropy failure is an error, never a substitute
+    let mut entropy = crate::exec::entropy::OsEntropy::new();
+    let event = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::AuditEventKind,
+    >(&mut entropy);
+    let outbox = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::OutboxEventKind,
+    >(&mut entropy);
+    let (Ok(event), Ok(outbox_event_id)) = (event, outbox) else {
+        tracing::error!(
+            "provider records: no AuditEventId or OutboxEventId drawn; nothing commits"
+        );
+        return Err(err::ERR_INTERNAL);
+    };
+    Ok(route_audit::EventIds {
+        event_id: *event.as_bytes(),
+        outbox_event_id,
+        commit,
+        policy_generation,
+        node: *deps.local().issuer.node.as_bytes(),
+        boot_epoch,
+        scope: ns,
+        request_id: *id,
+        occurred_unix_ns: crate::exec::audit_s1::wall_ns(),
+    })
 }
 
 /// The checked `outbox.consumer_namespaces` body: the consumer row, the exclusive cursor and the limit.
@@ -2141,6 +2244,8 @@ async fn read_family<T: GuardedTxn, const F: u8, const S: u16>(
     Ok(RecordsReadAnswer {
         rows: page.rows,
         next,
+        // set by the dispatch arm for a ROUTE read, from the sample it took before this read opened
+        read_time: None,
     })
 }
 
@@ -2274,8 +2379,16 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
         Ok(s) => s,
         Err(e) => return problem(conceal(caller, e.code()), id),
     };
+    // SEAM-06 INV-LK-51: (S4.20 P3) a ROUTE read carries storage's own trusted time, sampled BEFORE the read's snapshot
+    // opens, as a consumer read does (the invoice finalization's time); never the wall clock, never on a tick read
+    let read_time = (caller == Caller::Route)
+        .then(|| read_time_of(deps.trusted_now(), deps.development()))
+        .flatten();
     match deps.block_on(read_records(deps.authority(), &scope, &checked)) {
-        Ok(a) => ok_json(&a, id),
+        Ok(mut a) => {
+            a.read_time = read_time;
+            ok_json(&a, id)
+        }
         Err(Failure::Refused(r)) => refuse_read(provider, caller, r, id),
         Err(Failure::Store(e)) => {
             let code = conceal(caller, e.code());
@@ -2284,6 +2397,9 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
         }
     }
 }
+
+// (S4.20 P3) a ROUTE commit's audit and idempotency rows
+mod route_audit;
 
 #[cfg(test)]
 mod tests;

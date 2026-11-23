@@ -1159,10 +1159,15 @@ pub fn family_admitted(
             // `ScopeGate::put` narrows the family, the key and the write kind
             DomainClass::Administrative => op == Put,
             // SEAM-03 INV-MD-30: (nv-stx5's A2) its own consumer's cursor rows (get, compare-and-set forward) and the
-            // partition heads it reads the last committed order from
+            // partition heads it reads the last committed order from; (S4.20 P3) a ROUTE scope's (one with an actor)
+            // own actor's Idempotency 0x0B rows (get, insert-if-absent), and its T1 audit row on partition 0 (the event
+            // inserted, the head moved by compare-and-set): `ScopeGate::route_audit_key` and `put` pin each
             DomainClass::Namespace => matches!(
                 (family, op),
-                (FAMILY_OUTBOX_CONSUMER, Get | Put) | (FAMILY_OUTBOX_PARTITION_HEAD, Get)
+                (FAMILY_OUTBOX_CONSUMER, Get | Put)
+                    | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                    | (FAMILY_IDEMPOTENCY, Get | Put)
+                    | (FAMILY_OUTBOX_EVENT, Put)
             ),
             _ => false,
         };
@@ -1979,6 +1984,8 @@ impl ScopeGate {
                             | ScopePurpose::ImportAdmit
                             // (S4.10b2-1b) a key-domain registration's actor too
                             | ScopePurpose::SecurityDomainRegistrationAdmin
+                            // (S4.20 P3) a provider ROUTE commit's actor (a tick scope has none)
+                            | ScopePurpose::ProviderOwnedRecords
                     ))
                     && !header.is_empty() =>
             {
@@ -3616,6 +3623,11 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::ProviderOwnedRead {
             return self.owned_admin_key(R::FAMILY, key);
         }
+        // SEAM-03 INV-MD-02: (S4.20 P3) a provider commit reads its own actor's 0x0B rows only (a ROUTE scope's)
+        if self.purpose == ScopePurpose::ProviderOwnedRecords && R::DOMAIN == DomainClass::Namespace
+        {
+            self.route_audit_key(R::FAMILY, key, false)?;
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -3805,6 +3817,32 @@ impl ScopeGate {
 
     /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
     /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
+    /// (S4.20 P3) Under `ProviderOwnedRecords`, a namespace key of the families a ROUTE commit audits with: an
+    /// Idempotency `0x0B` key is one of the scope's own actor's (`profile_idem`, set for a ROUTE scope only); a write
+    /// (`put`) of partition 0's head and any of its events needs a ROUTE scope; every key sits under the scope's own
+    /// namespace header and names its family. Cursor rows and head reads keep their own rules (`Ok`).
+    fn route_audit_key(&self, family: u8, key: &[u8], put: bool) -> Result<(), MdError> {
+        let route = self.profile_idem.is_some();
+        let under = !self.header.is_empty()
+            && key.starts_with(self.header.as_slice())
+            && key.get(self.header.len()) == Some(&family);
+        let ok = match family {
+            FAMILY_IDEMPOTENCY => {
+                under
+                    && self
+                        .profile_idem
+                        .as_ref()
+                        .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice()))
+            }
+            FAMILY_OUTBOX_PARTITION_HEAD if put => {
+                route && under && self.partition_zero(family, key)
+            }
+            FAMILY_OUTBOX_EVENT => route && under && self.partition_zero(family, key),
+            _ => true,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
     fn partition_zero(&self, family: u8, key: &[u8]) -> bool {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
@@ -4502,6 +4540,30 @@ impl ScopeGate {
             self.owned_admin_key(R::FAMILY, key)?;
             // SEAM-03 INV-MD-16: (nv-stx5's B2) insert-if-absent or compare-and-set at a revision; a plain put never
             if expected.is_none() {
+                return Err(violation());
+            }
+            self.wrote = true;
+            return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (S4.20 P3) a ROUTE commit's own audit and idempotency rows: its actor's 0x0B inserted (never
+        // overwritten), its T1 `audit.required` event on partition 0 inserted, partition 0's head moved by
+        // compare-and-set at the revision read (INV-MD-31); a tick scope (no actor) writes none of them
+        if self.purpose == ScopePurpose::ProviderOwnedRecords
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY != FAMILY_OUTBOX_CONSUMER
+        {
+            self.route_audit_key(R::FAMILY, key, true)?;
+            let ok = match R::FAMILY {
+                FAMILY_IDEMPOTENCY => expected == Some(None),
+                FAMILY_OUTBOX_EVENT => {
+                    expected == Some(None)
+                        && outbox_type_of(v).as_deref()
+                            == Some(event_type(EventClass::AuditRequired).as_str())
+                }
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => false,
+            };
+            if !ok {
                 return Err(violation());
             }
             self.wrote = true;
