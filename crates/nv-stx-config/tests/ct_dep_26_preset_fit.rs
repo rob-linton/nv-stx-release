@@ -283,6 +283,294 @@ fn shipped_8_core_preset_fits_fsp01(id: &str) {
     }
 }
 
+// ------------------------------------------------------------------------- S4.27 PR-1: dev-combined-kms @4
+
+const AT4: &str = "dev-combined-bf3-b3220@4";
+const KMS: &str = "nv-stx-kms.service";
+const CP006: &str = "nv-stx-provider@cp-006.service";
+
+/// Every hosted provider `dev-combined-bf3-b3220@4` budgets: the two `dev-combined` requires and CP-006.
+const AT4_HOSTED: [&str; 3] = ["cp-023", "cp-020", "cp-006"];
+
+/// The `memlock_bytes` of `name` in the plain-JSON preset `v`.
+fn memlock_of(v: &Value, name: &str) -> u64 {
+    let mut v = v.clone();
+    unit(&mut v, name)["memlock_bytes"].as_u64().unwrap()
+}
+
+/// ALLOW (S4.27 PR-1, SEAM-19 §3.8, INV-DEP-27): the shipped `dev-combined-bf3-b3220@4` is a budgeted, `proposed`
+/// `dev-combined-kms` preset whose card totals are the r3 BOM's (plain JSON, the independent oracle) and that fits
+/// fsp01 as the agent sees it under `nr_cpus=8` (32 GB, 8 online cores), hosting CP-020, CP-023 and CP-006. Its
+/// memlock total is exactly §3.8's 580 MiB: storage 320 + lb 196 + development KMS 64. The sums are by hand: units
+/// 16 GiB + KMS 512 MiB + CP-006 256 MiB, + workers 2 GiB + baseline 4 GiB + reserves 6.5 GiB = 29.25 GiB of 31,989 MiB;
+/// lb + storage registered pools 448 MiB within the 512 MiB hard cap; CPU quota 6 cores on CPUs 2-7, full, so the two
+/// new rows carry no `cpu_quota_milli`.
+#[test]
+fn s427_the_at4_preset_fits_fsp01_bom_r3_with_a_580_mib_memlock_total() {
+    let v = shipped_dev_combined(AT4);
+    let bom = r3();
+    assert_eq!(v["id"], AT4);
+    assert_eq!(v["bom"], bom["bom_digest"]);
+    assert_eq!(v["status"], "proposed", "never presented as measured");
+    assert_eq!(v["profile"], "dev-combined-kms");
+    let card = &v["card"];
+    assert_eq!(
+        card["ram_bytes"].as_u64(),
+        Some(bom["card"]["usable_ram_mib"].as_u64().unwrap() * MIB)
+    );
+    assert_eq!(
+        card["os_memlock_limit_bytes"].as_u64(),
+        Some(bom["os"]["memlock_login_shell_kib"].as_u64().unwrap() * 1024)
+    );
+    assert_eq!(card["hugepages_2m"], bom["os"]["hugepages_total"]);
+    // the memlock total, from the plain JSON, unit by unit (the §3.8 split) and in all
+    assert_eq!(memlock_of(&v, "nv-stx-storage.service"), 320 * MIB);
+    assert_eq!(memlock_of(&v, "nv-stx-lb.service"), 196 * MIB);
+    assert_eq!(memlock_of(&v, KMS), 64 * MIB);
+    assert_eq!(memlock_of(&v, KMS), 67_108_864);
+    let total: u64 = v["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["units"].as_array().unwrap())
+        .map(|u| u["memlock_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 580 * MIB);
+    let p = parse(&v).unwrap();
+    assert!(p.is_budgeted());
+    assert_eq!(p.profile, PlacementProfile::DevCombinedKms);
+    let got = fit(&v, Some(&fsp01()), &AT4_HOSTED).unwrap();
+    assert_eq!(
+        got,
+        FitOutcome::Fits(FitSummary {
+            memory_need_bytes: 29 * GIB + 256 * MIB,
+            memory_have_bytes: 31989 * MIB,
+            memlock_bytes: 580 * MIB,
+            registered_pool_bytes: 448 * MIB,
+            cpu_quota_milli: 6000,
+            cpu_capacity_milli: 6000, // CPUs 2-7: fsp01's 0-7 online minus the reserved 0-1
+            hugepages_2m: 0,
+            nic_queues: 0,
+        })
+    );
+    let FitOutcome::Fits(s) = got else {
+        panic!("not a fit");
+    };
+    assert!(s.registered_pool_bytes <= REGISTERED_HARD_CAP_BYTES);
+    assert!(s.memory_need_bytes <= s.memory_have_bytes);
+    // every unit with a CPU set stays on CPUs 2-7, outside the platform's 0-1; the KMS shares CP-020's CPU (§3.8)
+    for u in p.budget.as_ref().unwrap().units() {
+        if let Some(c) = &u.allowed_cpus {
+            assert!(c.cpus().iter().all(|x| (2..8).contains(x)), "{}", u.unit);
+        }
+    }
+    let b = p.budget.as_ref().unwrap();
+    assert_eq!(
+        b.unit(KMS).unwrap().allowed_cpus,
+        b.unit("nv-stx-provider@cp-020.service")
+            .unwrap()
+            .allowed_cpus
+    );
+    assert_eq!(b.unit(KMS).unwrap().cpu_quota_milli, None);
+    assert_eq!(b.unit(CP006).unwrap().cpu_quota_milli, None);
+}
+
+/// ALLOW (S4.27 PR-1, rule 7): the `dev-combined-kms` profile's required processes (`nv-stx-kms` among them) and a
+/// hosted CP-006 all have a budget in `@4`, so rule 7 passes with CP-006 hosted alone and beside CP-020 and CP-023,
+/// with and without the node's facts.
+#[test]
+fn s427_rule_7_passes_for_dev_combined_kms_with_cp006_hosted() {
+    let v = shipped_dev_combined(AT4);
+    for h in [&["cp-006"][..], &AT4_HOSTED[..], &[][..]] {
+        for observed in [None, Some(&fsp01())] {
+            assert!(
+                matches!(fit(&v, observed, h), Ok(FitOutcome::Fits(_))),
+                "hosted {h:?}: {:?}",
+                fit(&v, observed, h)
+            );
+        }
+    }
+}
+
+/// DENY (S4.27 PR-1, rule 7): `@4` without its `nv-stx-kms.service` row is `DEP_PRESET_UNFIT`, because the
+/// `dev-combined-kms` profile requires the KMS (fit.rs `required_units`); the one failure names it.
+#[test]
+fn s427_the_at4_preset_without_the_kms_row_is_unfit() {
+    let mut v = shipped_dev_combined(AT4);
+    remove_unit(&mut v, KMS);
+    let e = unfit(&v, Some(&fsp01()), &AT4_HOSTED);
+    assert_eq!(rules(&e), [FitRule::R7Coverage], "{e}");
+    assert_eq!(e.failures.len(), 1, "{e}");
+    assert_eq!(
+        e.failures[0].subject,
+        "nv-stx-kms.service (profile dev-combined-kms)"
+    );
+}
+
+/// DENY (S4.27 PR-1, rule 7, fit.rs `r7_coverage`): `@4` without its CP-006 row, with CP-006 hosted, is
+/// `DEP_PRESET_UNFIT` naming the provider's unit. PRESERVE: the same preset with CP-006 not hosted still fits.
+#[test]
+fn s427_the_at4_preset_without_the_cp006_row_is_unfit_when_cp006_is_hosted() {
+    let mut v = shipped_dev_combined(AT4);
+    remove_unit(&mut v, CP006);
+    let e = unfit(&v, Some(&fsp01()), &AT4_HOSTED);
+    assert_eq!(rules(&e), [FitRule::R7Coverage], "{e}");
+    assert_eq!(e.failures.len(), 1, "{e}");
+    assert_eq!(e.failures[0].subject, CP006);
+    let e = unfit(&v, None, &["cp-006"]);
+    assert_eq!(e.failures[0].subject, CP006);
+    assert!(matches!(
+        fit(&v, Some(&fsp01()), &["cp-023", "cp-020"]),
+        Ok(FitOutcome::Fits(_))
+    ));
+}
+
+/// S4.27 PR-1: `@4` is shipped (`packaging/core/share/presets/`, listed: the directory xtask's `SHIPPED_PRESETS`
+/// packs from, checked there), validates against `schemas/config/resource-preset.v1.schema.json` and parses, and is
+/// `@3` plus exactly two rows: with its id and profile set back and the KMS and CP-006 rows removed, it equals `@3`
+/// (plain JSON), so no other row moved.
+#[test]
+fn s427_the_at4_preset_is_shipped_schema_valid_and_at3_plus_two_rows() {
+    let shipped = presets_in("packaging/core/share/presets", ".json");
+    assert!(shipped.iter().any(|(id, _)| id == AT4), "{AT4} not shipped");
+    let v = shipped_dev_combined(AT4);
+    assert_eq!(both(&v), (Ok(()), true));
+    let mut back = v.clone();
+    back["id"] = json!("dev-combined-bf3-b3220@3");
+    back["profile"] = json!("dev-combined");
+    remove_unit(&mut back, KMS);
+    remove_unit(&mut back, CP006);
+    assert_eq!(back, shipped_dev_combined("dev-combined-bf3-b3220@3"));
+}
+
+// ---------------------------------------------- XO ruling 23 Nov 2026: lb + storage memlock within 512 MiB (@5)
+
+const AT5: &str = "dev-combined-bf3-b3220@5";
+const LB: &str = "nv-stx-lb.service";
+const STORAGE: &str = "nv-stx-storage.service";
+
+/// SEAM-09 §8's hard cap on what nv-stx-lb and nv-stx-storage register and pin together: 512 MiB. Written here as a
+/// literal, not read from `REGISTERED_HARD_CAP_BYTES`, so a change to the constant cannot move this test with it.
+const LB_STORAGE_MEMLOCK_CAP: u64 = 536_870_912;
+
+/// Shipped budgeted presets exempt from the lb + storage memlock cap, by name: immutable revisions (SEAM-19 §5) that
+/// predate the XO ruling of 23 November 2026, each at 320 + 196 = 516 MiB, superseded by `@5`. They keep shipping so a
+/// card whose `node.toml` names one still starts; nothing on main selects them by default (`empty-core@2`).
+const MEMLOCK_CAP_EXEMPT: [&str; 3] = [
+    "dev-combined-bf3-b3220@2",
+    "dev-combined-bf3-b3220@3",
+    "dev-combined-bf3-b3220@4",
+];
+
+/// The `memlock_bytes` nv-stx-lb and nv-stx-storage declare together in the plain-JSON preset `v`, `None` when the
+/// preset is unbudgeted (no `slices`). A budgeted preset that lacks either row is a failure naming it.
+fn lb_storage_memlock(v: &Value) -> Option<u64> {
+    v["slices"].as_array()?;
+    Some(memlock_of(v, LB) + memlock_of(v, STORAGE))
+}
+
+/// XO ruling (23 November 2026; SEAM-09 §8, "hard cap 512 MiB across nv-stx-lb and nv-stx-storage"): every shipped
+/// budgeted preset (`packaging/core/share/presets/`, listed, so a preset added later is covered without editing this
+/// test; read as shipped, plain JSON) declares at most 512 MiB of memlock for nv-stx-lb plus nv-stx-storage. The
+/// exemptions are by name and each must still exceed the cap (DENY: the check refuses them) and still ship, so the
+/// test never passes vacuously and an exemption cannot outlive its reason; `@5` must be among the checked.
+#[test]
+fn every_shipped_dev_bf3_preset_keeps_lb_plus_storage_memlock_within_512_mib() {
+    let mut checked = Vec::new();
+    let mut exempted = Vec::new();
+    for (id, v) in presets_in("packaging/core/share/presets", ".json") {
+        let Some(sum) = lb_storage_memlock(&v) else {
+            continue; // unbudgeted: no limits
+        };
+        if MEMLOCK_CAP_EXEMPT.contains(&id.as_str()) {
+            assert!(
+                sum > LB_STORAGE_MEMLOCK_CAP,
+                "{id}: exempt but within the cap ({sum}); drop the exemption"
+            );
+            assert_eq!(sum, 516 * MIB, "{id}");
+            exempted.push(id);
+            continue;
+        }
+        assert!(
+            sum <= LB_STORAGE_MEMLOCK_CAP,
+            "{id}: nv-stx-lb + nv-stx-storage memlock_bytes {sum} exceeds the SEAM-09 §8 hard cap \
+             {LB_STORAGE_MEMLOCK_CAP}"
+        );
+        checked.push(id);
+    }
+    assert!(checked.iter().any(|id| id == AT5), "{AT5} in {checked:?}");
+    assert_eq!(
+        exempted, MEMLOCK_CAP_EXEMPT,
+        "every exemption names a shipped budgeted preset"
+    );
+}
+
+/// ALLOW (XO ruling, 23 November 2026): `@5` fits fsp01 BOM r3 as `@4` does, hosting CP-020, CP-023 and CP-006, with
+/// nv-stx-lb at 192 MiB of memlock (registered pool 188 MiB + secret arena 4 MiB) and storage unchanged at 320 MiB, so
+/// lb + storage is exactly the 512 MiB hard cap. By hand: memlock 320 + 192 + KMS 64 = 576 MiB; registered pools 256 +
+/// 188 = 444 MiB; lb's pool still holds its 32 × 4 MiB = 128 MiB of relay windows (rule 2); memory and CPU as `@4`.
+#[test]
+fn the_at5_preset_fits_fsp01_with_lb_plus_storage_memlock_at_512_mib() {
+    let v = shipped_dev_combined(AT5);
+    let bom = r3();
+    assert_eq!(v["id"], AT5);
+    assert_eq!(v["bom"], bom["bom_digest"]);
+    assert_eq!(v["status"], "proposed", "never presented as measured");
+    assert_eq!(v["profile"], "dev-combined-kms");
+    assert_eq!(memlock_of(&v, STORAGE), 320 * MIB);
+    assert_eq!(memlock_of(&v, LB), 192 * MIB);
+    assert_eq!(memlock_of(&v, LB), 201_326_592);
+    assert_eq!(lb_storage_memlock(&v), Some(LB_STORAGE_MEMLOCK_CAP));
+    let mut w = v.clone();
+    let lb = unit(&mut w, LB);
+    assert_eq!(lb["registered"]["pool_bytes"].as_u64(), Some(188 * MIB));
+    assert_eq!(
+        lb["registered"]["secret_arena_bytes"].as_u64(),
+        Some(4 * MIB)
+    );
+    let windows = lb["registered"]["concurrent_windows"].as_u64().unwrap()
+        * lb["registered"]["bytes_per_window"].as_u64().unwrap();
+    assert_eq!(windows, 128 * MIB);
+    assert!(windows <= 188 * MIB);
+    assert_eq!(
+        fit(&v, Some(&fsp01()), &AT4_HOSTED).unwrap(),
+        FitOutcome::Fits(FitSummary {
+            memory_need_bytes: 29 * GIB + 256 * MIB,
+            memory_have_bytes: 31989 * MIB,
+            memlock_bytes: 576 * MIB,
+            registered_pool_bytes: 444 * MIB,
+            cpu_quota_milli: 6000,
+            cpu_capacity_milli: 6000,
+            hugepages_2m: 0,
+            nic_queues: 0,
+        })
+    );
+    // DENY (rule 2): lowering lb's memlock to 192 MiB without trimming its pool is refused (memlock must equal pool +
+    // arena), which is why the pool moved by the same 4 MiB
+    let mut bad = v.clone();
+    unit(&mut bad, LB)["registered"]["pool_bytes"] = json!(192 * MIB);
+    let e = unfit(&bad, Some(&fsp01()), &AT4_HOSTED);
+    assert_eq!(rules(&e), [FitRule::R2Memlock], "{e}");
+}
+
+/// XO ruling (23 November 2026): `@5` is shipped, schema-valid and `@4` with exactly two values moved: nv-stx-lb's
+/// `memlock_bytes` (196 → 192 MiB) and its registered `pool_bytes` (192 → 188 MiB). With its id and those two set
+/// back it equals `@4` (plain JSON), so no other row moved; `@4` keeps shipping byte-identical (SEAM-19 §5).
+#[test]
+fn the_at5_preset_is_at4_with_only_the_lb_pool_and_memlock_trimmed() {
+    let shipped = presets_in("packaging/core/share/presets", ".json");
+    assert!(shipped.iter().any(|(id, _)| id == AT5), "{AT5} not shipped");
+    assert!(shipped.iter().any(|(id, _)| id == AT4), "{AT4} not shipped");
+    let v = shipped_dev_combined(AT5);
+    assert_eq!(both(&v), (Ok(()), true));
+    let mut back = v.clone();
+    back["id"] = json!(AT4);
+    let lb = unit(&mut back, LB);
+    lb["memlock_bytes"] = json!(196 * MIB);
+    lb["registered"]["pool_bytes"] = json!(192 * MIB);
+    assert_eq!(back, shipped_dev_combined(AT4));
+}
+
 /// S5.6-3a-R1: storage's derived open-file need, `nv_stx_storage::nofile::NEED` (65,536 request path + 2 × 56 lb
 /// sessions + 16 C4 peer sessions + 1,024 reserve). A mirror: this crate cannot see the storage service (layering), so
 /// storage's own test `nofile::tests::s56_3ar1_the_preset_fit_mirror_equals_need` reads this line and asserts it equals
@@ -965,6 +1253,8 @@ fn ct_dep_26_schema_and_parser_accept_the_same_presets() {
         "packaging/core/share/presets/empty-core@2.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@2.json",
         "packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
+        "packaging/core/share/presets/dev-combined-bf3-b3220@4.json",
+        "packaging/core/share/presets/dev-combined-bf3-b3220@5.json",
         "evidence/bom/generic-x86_64-c7i.16xlarge-dev/dev-generic-c7i-16xlarge@1.json.raw",
         GENERIC_AT3,
         GENERIC_AT4,

@@ -657,6 +657,15 @@ pub mod audit_details {
         /// 0x000A000A `dep.upgrade.started` (SEAM-19).
         #[prost(message, tag = "655370")]
         DepUpgradeStarted(super::DepUpgradeStarted),
+        /// 0x000A000D `dep.upgrade.settled` (SEAM-19).
+        #[prost(message, tag = "655373")]
+        DepUpgradeSettled(super::DepUpgradeSettled),
+        /// 0x000A000E `dep.storage.webhook_file_installed` (SEAM-19; CP-001 / S4.23 T2 (b) P1).
+        #[prost(message, tag = "655374")]
+        DepStorageWebhookFileInstalled(super::DepStorageWebhookFileInstalled),
+        /// 0x000A000F `dep.storage.relaunched` (SEAM-19; CP-001 / S4.23 T2 (b) P2).
+        #[prost(message, tag = "655375")]
+        DepStorageRelaunched(super::DepStorageRelaunched),
         /// 0x000A000C `dev.os_action.reconciled` (SEAM-17 §3.18.7; S2.12).
         #[prost(message, tag = "655372")]
         DevOsActionReconciled(super::DevOsActionReconciled),
@@ -726,12 +735,24 @@ pub mod audit_details {
         /// 0x0009000A `bak.export.started` (SEAM-24; S4.18 T5-1).
         #[prost(message, tag = "589834")]
         BakExportStarted(super::BakExportStarted),
+        /// 0x0009000B `bak.import.admitted` (SEAM-24; S4.18 T5-2).
+        #[prost(message, tag = "589835")]
+        BakImportAdmitted(super::BakImportAdmitted),
+        /// 0x0009000C `bak.import.refused` (SEAM-24; S4.18 T5-2).
+        #[prost(message, tag = "589836")]
+        BakImportRefused(super::BakImportRefused),
         /// 0x0009000D `bak.restore.validated` (SEAM-24; S4.18 T4-2).
         #[prost(message, tag = "589837")]
         BakRestoreValidated(super::BakRestoreValidated),
         /// 0x0009000E `bak.restore.started` (SEAM-24; S4.18 T4-2).
         #[prost(message, tag = "589838")]
         BakRestoreStarted(super::BakRestoreStarted),
+        /// 0x0009000F `bak.restore.staged` (SEAM-24; S4.18 T4-3a).
+        #[prost(message, tag = "589839")]
+        BakRestoreStaged(super::BakRestoreStaged),
+        /// 0x00090010 `bak.restore.verified` (SEAM-24; S4.18 T4-3b).
+        #[prost(message, tag = "589840")]
+        BakRestoreVerified(super::BakRestoreVerified),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -846,6 +867,9 @@ pub mod audit_details {
         /// 0x000B0022 `con.dev_session.fault` (SEAM-23; S2.13).
         #[prost(message, tag = "720930")]
         ConDevSessionFault(super::ConDevSessionFault),
+        /// 0x000B0024 `con.enrollment.key_conflict` (SEAM-23; S5.16).
+        #[prost(message, tag = "720932")]
+        ConEnrollmentKeyConflict(super::ConEnrollmentKeyConflict),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -984,6 +1008,75 @@ pub struct DepUpgradeStarted {
     /// The plan's drain is `required`.
     #[prost(bool, tag = "5")]
     pub drain_required: bool,
+}
+
+/// `DepUpgradeSettled` (SEAM-19 §3.18.1, operator rule q134): the agent settled the upgrade's `0x8041` record by itself
+/// after the unsafe boundary, in the batch of the settling record. Identifiers, digests and the settled state only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradeSettled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: as [`DepUpgradePlanned::from_digest`] (all zero = the bootstrap's unknown core).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+    /// The `0x8041` state code it settled into: 7 completed, 12 reverted_uncommitted, 13 superseded_by_loaded.
+    #[prost(uint32, tag = "5")]
+    pub state: u32,
+    /// 32 bytes: the loaded core's `ArtifactDigest` (`0x8041` key 11). Empty only in state 12 with an all-zero
+    /// `from_digest`: settled by the `0x0044` from fingerprint, key 11 absent.
+    #[prost(bytes = "vec", tag = "6")]
+    pub loaded_digest: Vec<u8>,
+}
+
+/// `DepStorageWebhookFileInstalled` (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered, in
+/// the batch of its host-journal type `0x0045` record. The name, kind, SHA-256 and length only, never the content.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageWebhookFileInstalled {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1-64 bytes, `[a-z0-9][a-z0-9._-]{0,63}`: the destination name.
+    #[prost(string, tag = "2")]
+    pub name: String,
+    /// 1 key, 2 trust_anchor.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
+    /// 32 bytes: the content's SHA-256.
+    #[prost(bytes = "vec", tag = "4")]
+    pub sha256: Vec<u8>,
+    /// 1-65,536: the content's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub content_len: u64,
+}
+
+/// `DepStorageRelaunched` (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage because an applied desired
+/// configuration changed storage's values. The reason, the effective generations and the new values' digest only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepStorageRelaunched {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 config_applied, 2 launch_failing (outcome failed with the DEP code).
+    #[prost(uint32, tag = "2")]
+    pub reason: u32,
+    /// The effective generation storage ran before; 0 when none was installed (reason 2: the one `current.json`
+    /// names).
+    #[prost(uint64, tag = "3")]
+    pub from_generation: u64,
+    /// The effective generation the relaunch installed; never below `from_generation` (reason 2: equal).
+    #[prost(uint64, tag = "4")]
+    pub to_generation: u64,
+    /// 32 bytes: SHA-256 of the new storage values' canonical bytes; empty when they could not be read back, and
+    /// always for reason 2.
+    #[prost(bytes = "vec", tag = "5")]
+    pub values_sha256: Vec<u8>,
 }
 
 /// `DevOsActionReconciled` (SEAM-17 §3.18.7; S2.12): one SSH/OS evidence item imported after a core outage. The body is
@@ -1368,6 +1461,51 @@ pub struct BakExportStarted {
     pub key_fingerprint: Vec<u8>,
 }
 
+/// `BakImportAdmitted` (SEAM-24 §3.16, INV-BAK-10; S4.18 T5-2): the destination kernel admitted an operator-directed
+/// namespace import after `ImportAdmission` I1-I5 passed, written with the import record. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakImportAdmitted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `ImportId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub import_id: Vec<u8>,
+    /// 16 B `ExportId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub export_id: Vec<u8>,
+    /// The verified manifest's object count (may be 0).
+    #[prost(uint64, tag = "4")]
+    pub objects_total: u64,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakImportRefused` (SEAM-24 §3.16, INV-BAK-10; S4.18 T5-2): `ImportAdmission` refused an operator-directed
+/// namespace import at its first failed check. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakImportRefused {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `ImportId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub import_id: Vec<u8>,
+    /// 16 B `ExportId`, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub export_id: Vec<u8>,
+    /// 1..=5 = I1..I5, the first failed `ImportAdmission` check.
+    #[prost(uint32, tag = "4")]
+    pub check: u32,
+    /// A SEAM-20 code name, `[A-Z][A-Z0-9_]{0,63}`.
+    #[prost(string, tag = "5")]
+    pub code: ::prost::alloc::string::String,
+    /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `BakRestoreValidated` (SEAM-24 §3.14.2, §3.14.3, §3.19; S4.18 T4-2): the namespace owner's
 /// `POST N/restores/{id}/validate` passed V1-V6 over the plan's three repository objects, and the record was written
 /// Validated in the validate's own transaction (T1). Identifiers and numbers only.
@@ -1428,6 +1566,65 @@ pub struct BakRestoreStarted {
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "7")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreStaged` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3a): CP-019 moved a restore Staging to Staged under its
+/// RestoreStage scope, in the completion's own transaction (T1), once the staging writer's report equalled the record's
+/// stage cursor. A system action, no management actor. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStaged {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation staging completed at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches staged, ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub staged_batches: u32,
+    /// Rows staged into `0x31`.
+    #[prost(uint64, tag = "5")]
+    pub staged_rows: u64,
+    /// 32 B: the cursor's chain digest over every batch digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub stage_chain: Vec<u8>,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "7")]
+    pub plan_digest: Vec<u8>,
+}
+
+/// `BakRestoreVerified` (SEAM-24 §3.14.2, §3.14.3, §3.19; S4.18 T4-3b): CP-019 moved a restore Staged to Verified under
+/// its RestoreStage scope, in the verification's own transaction (T1), after a bounded snapshot scan of its `0x31` rows.
+/// A system action, no management actor. Identifiers and numbers only (the per-bucket levels stay in the record).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreVerified {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation the restore was staged at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "4")]
+    pub plan_digest: Vec<u8>,
+    /// Staged rows verified, ≥ 1.
+    #[prost(uint64, tag = "5")]
+    pub rows: u64,
+    /// Restored buckets, ≤ 1,024.
+    #[prost(uint32, tag = "6")]
+    pub buckets: u32,
+    /// Restored ObjectVersion rows, delete markers included.
+    #[prost(uint64, tag = "7")]
+    pub versions: u64,
+    /// Σ `logical_length` of the restored Object versions.
+    #[prost(uint64, tag = "8")]
+    pub logical_total_bytes: u64,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
@@ -2359,6 +2556,22 @@ pub struct ConDevSessionFault {
     /// 16 bytes, the target card's `NodeId`.
     #[prost(bytes = "vec", tag = "5")]
     pub node_id: Vec<u8>,
+}
+
+/// `ConEnrollmentKeyConflict` (SEAM-23 §3.4.6; S5.16, nv-stx3's grant, 23 November 2026): a pre-authentication create
+/// refused because its (node, source) already holds 3 pending requests under other keys. A digest of the key, never
+/// the key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentKeyConflict {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// 32 bytes, SHA-256 of the refused request's SubjectPublicKeyInfo DER.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_spki_sha256: Vec<u8>,
+    /// The create's source key: `[4, IPv4]` (5 bytes) or `[6, the IPv6 /64]` (9 bytes); IPv4-mapped IPv6 is IPv4.
+    #[prost(bytes = "vec", tag = "3")]
+    pub source_key: Vec<u8>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

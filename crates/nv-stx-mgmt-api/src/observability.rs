@@ -28,6 +28,7 @@
 //! S4.22 S6 lists the built-in alerts: `GET /v1/system/observability/alerts` (`system.observability.alerts.list`)
 //! answers [`AlertsView`]. `AuditReserveLow` is evaluated from the host journal's audit-share tier; `AuditExportLag`
 //! and `TelemetryCoverageIncomplete` are `not_evaluated`, never `ok`. No rule configuration and no delivery (ruling Q7).
+//! q134 adds `CoreUpgradeArtifactMissing`, evaluated from the host journal's core-upgrade records.
 
 use serde::{Deserialize, Serialize};
 
@@ -182,11 +183,16 @@ pub const AUDIT_RESERVE_LOW: &str = "AuditReserveLow";
 pub const AUDIT_EXPORT_LAG: &str = "AuditExportLag";
 /// The built-in alert on telemetry coverage (SEAM-18 §3.29); not evaluated before coverage is reported.
 pub const TELEMETRY_COVERAGE_INCOMPLETE: &str = "TelemetryCoverageIncomplete";
-/// The built-in alerts this node lists, in this order (S6-min).
-pub const BUILTIN_ALERTS: [&str; 3] = [
+/// The built-in alert on a core upgrade whose `from_digest` artifact is missing (q134, XO 22 November 2026: settled
+/// by the product, no operator step): firing while the newest core upgrade settled `superseded_by_loaded`, or while an
+/// `activation_uncertain` or `failed_after_boundary` upgrade cannot be reverted; the detail names the digest only.
+pub const CORE_UPGRADE_ARTIFACT_MISSING: &str = "CoreUpgradeArtifactMissing";
+/// The built-in alerts this node lists, in this order (S6-min, then q134's).
+pub const BUILTIN_ALERTS: [&str; 4] = [
     AUDIT_RESERVE_LOW,
     AUDIT_EXPORT_LAG,
     TELEMETRY_COVERAGE_INCOMPLETE,
+    CORE_UPGRADE_ARTIFACT_MISSING,
 ];
 
 /// An alert's state. `not_evaluated` is a rule this node does not evaluate yet: it is never reported as `ok`, so a
@@ -257,7 +263,8 @@ mod tests {
             [
                 "AuditReserveLow",
                 "AuditExportLag",
-                "TelemetryCoverageIncomplete"
+                "TelemetryCoverageIncomplete",
+                "CoreUpgradeArtifactMissing"
             ]
         );
         let v = AlertsView {

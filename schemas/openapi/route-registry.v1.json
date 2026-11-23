@@ -26,9 +26,11 @@
     "checkpoint_id": { "type": "string", "pattern": "^ck_[0-9a-hjkmnp-tv-z]{26}$" },
     "restore_id": { "type": "string", "pattern": "^rd_[0-9a-hjkmnp-tv-z]{26}$" },
     "export_id": { "type": "string", "pattern": "^xp_[0-9a-hjkmnp-tv-z]{26}$" },
+    "import_id": { "type": "string", "pattern": "^im_[0-9a-hjkmnp-tv-z]{26}$" },
     "user_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
-    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" }
+    "key_id": { "type": "string", "pattern": "^ky_[0-9a-hjkmnp-tv-z]{26}$" },
+    "webhook_file_name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" }
   },
   "routes": [
     {
@@ -414,6 +416,32 @@
         "summary": "Validate a candidate desired configuration document for this node, with no side effects (SEAM-17 §3.22; S1.6 task 5): nothing is journalled, audited or written, and If-Match and Idempotency-Key are not read. The candidate is the body POST /v1/system/config/apply takes, checked by apply's own document check. Guard order: an unrestricted node.admin session (401, 403), no query (422), the body at most 61440 bytes (413), the applied document (503 when its 0x8081 history is unreadable), then the document: an invalid one is exactly apply's answer for it (a §3.22 section other than services is 501 ERR_FEATURE_PLANNED naming it; an ill-formed or secret-looking field is 422 MGT_FIELD_INVALID naming its fixed path, never its value; canonical bytes over 61440 are ERR_LIMIT_EXCEEDED). A valid one answers the current desired generation (\"0\" before the first apply) and its redacted diff against the applied document: each changed field's dotted path (services.<role>.values[.<key>...]) and whether it is added, removed or changed, sorted by path, at most 256 entries (truncated true past that), never a value",
         "success": { "status": 200, "description": "The candidate is valid: the current generation and its redacted diff against the applied document" },
         "problems": [401, 403, 413, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.config.webhook_files.put",
+      "method": "PUT",
+      "path_template": "/v1/system/config/webhook-files/{webhook_file_name}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.webhook_files.put" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 98304 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 162,
+      "request_schema": "WebhookFilePut",
+      "response_schema": "WebhookFileDelivered",
+      "openapi": {
+        "summary": "Deliver one of the storage service's webhook files (CP-001 / S4.23 T2 (b) P1): a destination's signing key (kind key, written as <name>.key) or its trust anchors (kind trust_anchor, <name>-ca.pem), directly in /var/lib/nv-stx/services/storage/webhook, mode 0600, owned by the storage service account; the caller never names a path. Guard order: an unrestricted node.admin session (401, 403) before the body is read, Idempotency-Key (400), no query (422), the name ([a-z0-9][a-z0-9._-]{0,63}, else 422 MGT_FIELD_INVALID on name), the body at most 98304 bytes (413), a replay of the same principal and key (the first answer; another body is 409), the body (kind and content_b64 only: padded standard base64; a key 24-64 bytes; trust anchors at most 65536 bytes of PEM certificates a TLS client accepts as anchors; else 422 MGT_FIELD_INVALID on kind or content_b64, never the value), then one fdatasynced host-journal batch of the 0x0045 WebhookFileDelivery record and its J1 dep.storage.webhook_file_installed audit record (action 162; name, kind, SHA-256 and length, never the content), then the helper's install_webhook_file bound to that record (temp file, fsync, rename, directory fsync). The content is never logged, audited or answered",
+        "success": { "status": 200, "description": "Written: the name, kind, path, SHA-256 and length (or the replay of the same key and body, with Idempotent-Replayed: true)" },
+        "problems": [400, 401, 403, 409, 413, 422, 500, 503]
       }
     },
     {
@@ -957,7 +985,7 @@
       "audit_code": null,
       "response_schema": "ObservabilityAlertsView",
       "openapi": {
-        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the three rules AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
+        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the four rules AuditReserveLow, AuditExportLag, TelemetryCoverageIncomplete and CoreUpgradeArtifactMissing, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. CoreUpgradeArtifactMissing (q134) is evaluated at request time from the host journal's core-upgrade records: firing, naming the missing core artifact's digest only, while the newest core upgrade settled superseded_by_loaded or an activation_uncertain or failed_after_boundary upgrade cannot be reverted, ok otherwise. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
         "success": { "status": 200, "description": "The three built-in alerts" },
         "problems": [401, 403, 422, 500, 503]
       }
@@ -2378,7 +2406,7 @@
       "request_schema": "NamespaceSecurityProfileUpdate",
       "response_schema": "NamespaceSecurityProfileView",
       "openapi": {
-        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected is refused 501 until a later slice. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
+        "summary": "Set a namespace's default encryption (KMS 2e (ii-a2); SEAM-02 NamespaceSecurityProfile; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). On agent.mgmt.cluster, which has no session verifier yet, every request fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE before routing (OD-MGT-27: no route answers before authentication); once a verifier exists the row answers 501 ERR_FEATURE_PLANNED until the agent's dispatch to CP-023 ships (INV-MGT-34). encryption_default selected (S4.10b) takes the release of CP-011 the host links statically only; any other provider is refused EXT_PROVIDER_MISSING. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key",
         "success": { "status": 200, "description": "The namespace's security profile as recorded, with its new revision" },
         "problems": [400, 401, 403, 404, 409, 412, 413, 421, 422, 428, 500, 501, 503]
       }
@@ -2898,6 +2926,63 @@
       "openapi": {
         "summary": "One export of the namespace as the kernel holds it (S4.18 T5-1; SEAM-24 §3.16; SEAM-17 §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.backup.export_get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Owner only: a caller that is not the tenant's active root, an export of another namespace or checkpoint and an unknown export are the same 404. Read-only, not audited. state is open, completed (with the manifest digest and the object and byte counts) or failed (with the code that ended it)",
         "success": { "status": 200, "description": "The export's state, provenance checkpoint, snapshot timestamp and package root" },
+        "problems": [400, 401, 403, 404, 421, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.imports.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/imports",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.imports.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-C11",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 152,
+      "request_schema": "ImportCreate",
+      "response_schema": "ImportView",
+      "openapi": {
+        "summary": "Import an export package into this namespace, the destination (S4.18 T5-2; SEAM-24 §3.16 ImportAdmission, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005). The package is read only through a Destination record this namespace holds itself (source.destination_id), at its bucket/prefix + nvstx-exp/v1/{export_id}/; a destination of another namespace and an unknown one are the same 404, and nothing is read. The destination kernel admits it (I1 destination Active and never the source namespace, I2 the export manifest's signature under the operator-supplied source_anchor_spki, I3 baseline to baseline only, I4 this action, I5 bucket_mapping covers every package bucket once onto existing buckets), writes the import record with its T1 audit row (bak.import.admitted or bak.import.refused), then publishes every object through IO PublishImport (the PUT publication: new IDs and generations, the destination's policies, quota reserved) on CP-005's recovery session without waiting. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Idempotency-Key is required; a replay answers the first 202",
+        "success": {
+          "status": 202,
+          "description": "The import is admitted and its publication started: its ID, the export ID and state admitted (or the replay of the same key and body)",
+          "headers": [
+            { "name": "Location", "description": "the import's URL, `/v1/namespaces/{namespace_id}/imports/{import_id}`" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.imports.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/imports/{import_id}",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.imports.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-C11",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ImportView",
+      "openapi": {
+        "summary": "One import into this namespace as the kernel holds it (S4.18 T5-2; SEAM-24 §3.16, §3.18; SEAM-17 §3.20, §3.2 ProductDispatch(Backup), CP-005 forwarding metadata.import.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). An import of another namespace and an unknown import are the same 404. Read-only, not audited. state is admitted, publishing, completed or failed (the last with the code that ended it), with the counts of published and package objects",
+        "success": { "status": 200, "description": "The import's state and counts" },
         "problems": [400, 401, 403, 404, 421, 500, 501, 503]
       }
     },

@@ -312,8 +312,12 @@ message AuditDetails {
     BakRestoreAborted bak_restore_aborted = 589832;                   // 0x00090008, SEAM-24 (S4.18 T4-1c)
     BakRestoreFailed bak_restore_failed = 589833;                     // 0x00090009, SEAM-24 (S4.18 T4-1c)
     BakExportStarted bak_export_started = 589834;                     // 0x0009000A, SEAM-24 (S4.18 T5-1)
+    BakImportAdmitted bak_import_admitted = 589835;                   // 0x0009000B, SEAM-24 (S4.18 T5-2)
+    BakImportRefused bak_import_refused = 589836;                     // 0x0009000C, SEAM-24 (S4.18 T5-2)
     BakRestoreValidated bak_restore_validated = 589837;               // 0x0009000D, SEAM-24 (S4.18 T4-2)
     BakRestoreStarted bak_restore_started = 589838;                   // 0x0009000E, SEAM-24 (S4.18 T4-2)
+    BakRestoreStaged bak_restore_staged = 589839;                     // 0x0009000F, SEAM-24 (S4.18 T4-3a)
+    BakRestoreVerified bak_restore_verified = 589840;                 // 0x00090010, SEAM-24 (S4.18 T4-3b)
     MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     MgtDevFault mgt_dev_fault = 458774;                               // 0x00070016, SEAM-17 (S2.13 PR-3)
     MgtBucketIntegrityUpdated mgt_bucket_integrity_updated = 458775;  // 0x00070017, SEAM-17 (q143 PR 3)
@@ -360,6 +364,9 @@ message AuditDetails {
     ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
+    DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
+    DepStorageWebhookFileInstalled dep_storage_webhook_file_installed = 655374; // 0x000A000E, SEAM-19 (CP-001 P1)
+    DepStorageRelaunched dep_storage_relaunched = 655375;             // 0x000A000F, SEAM-19 (CP-001 P2)
     DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -382,6 +389,7 @@ message AuditDetails {
     ConEnrollmentMismatch con_enrollment_mismatch = 720928;           // 0x000B0020, SEAM-23
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
     ConDevSessionFault con_dev_session_fault = 720930;                // 0x000B0022, SEAM-23 (S2.13)
+    ConEnrollmentKeyConflict con_enrollment_key_conflict = 720932;    // 0x000B0024, SEAM-23 (S5.16)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
@@ -622,6 +630,27 @@ message BakExportStarted {
   bytes key_fingerprint = 8;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
 }
 
+// bak.import.admitted (S4.18 T5-2; SEAM-24 §3.16, INV-BAK-10): the destination kernel admitted an operator-directed
+// namespace import after ImportAdmission I1-I5 passed, written with the import record. Identifiers and numbers only.
+message BakImportAdmitted {
+  MgtCommon common = 1;                         // required
+  bytes import_id = 2;                          // 16 B ImportId, never all zero
+  bytes export_id = 3;                          // 16 B ExportId, never all zero
+  uint64 objects_total = 4;                     // the verified manifest's object count (may be 0)
+  bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.import.refused (S4.18 T5-2; SEAM-24 §3.16, INV-BAK-10): ImportAdmission refused an operator-directed namespace
+// import at its first failed check. Identifiers and numbers only.
+message BakImportRefused {
+  MgtCommon common = 1;                         // required
+  bytes import_id = 2;                          // 16 B ImportId, never all zero
+  bytes export_id = 3;                          // 16 B ExportId, never all zero
+  uint32 check = 4;                             // 1..5 = I1..I5, the first failed ImportAdmission check; 0 invalid
+  string code = 5;                              // a SEAM-20 code name [A-Z][A-Z0-9_]{0,63}
+  bytes key_fingerprint = 6;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
 // bak.restore.validated (S4.18 T4-2; SEAM-24 §3.14.2, §3.14.3, §3.19): the namespace owner's
 // POST N/restores/{restore_id}/validate re-read the plan's three repository objects, the kernel passed V1-V6 and the
 // record was written Validated in the validate's own transaction (T1). Identifiers and numbers only.
@@ -648,6 +677,33 @@ message BakRestoreStarted {
   uint64 stage_generation = 5;                  // the generation written, >= 1
   bytes plan_digest = 6;                        // 32 B: the plan staging is bound to
   bytes key_fingerprint = 7;                    // 8 B: the SEAM-20 key fingerprint, never the Idempotency-Key
+}
+
+// bak.restore.staged (S4.18 T4-3a; SEAM-24 §3.14.2, §3.19): CP-019 moved a restore Staging to Staged under its
+// RestoreStage scope, in the completion's own transaction (T1), once the staging writer's report equalled the record's
+// stage cursor. A system action: no management actor. Identifiers and numbers only.
+message BakRestoreStaged {
+  bytes restore_id = 1;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 stage_generation = 3;                  // the generation staging completed at, >= 1
+  uint32 staged_batches = 4;                    // batches staged, >= 1
+  uint64 staged_rows = 5;                       // rows staged into 0x31
+  bytes stage_chain = 6;                        // 32 B: the cursor's chain digest over every batch digest
+  bytes plan_digest = 7;                        // 32 B: the plan staging is bound to
+}
+
+// bak.restore.verified (S4.18 T4-3b; SEAM-24 §3.14.2, §3.14.3, §3.19): CP-019 moved a restore Staged to Verified under
+// its RestoreStage scope, in the verification's own transaction (T1), after a bounded snapshot scan of its 0x31 rows. A
+// system action: no management actor. Identifiers and numbers only (the per-bucket levels stay in the RestoreRecord).
+message BakRestoreVerified {
+  bytes restore_id = 1;                         // 16 B RestoreId, never all zero
+  bytes policy_id = 2;                          // 16 B BackupPolicyId, never all zero
+  uint64 stage_generation = 3;                  // the generation the restore was staged at, >= 1
+  bytes plan_digest = 4;                        // 32 B: the plan staging is bound to
+  uint64 rows = 5;                              // staged rows verified, >= 1
+  uint32 buckets = 6;                           // restored buckets, <= 1024
+  uint64 versions = 7;                          // restored ObjectVersion rows, delete markers included
+  uint64 logical_total_bytes = 8;               // Σ logical_length of the restored Object versions
 }
 
 // mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
@@ -928,6 +984,50 @@ message DepUpgradeStarted {
   bool drain_required = 5;                      // the plan's drain is `required` (0x8041 key 9)
 }
 
+// dep.upgrade.settled: the agent settled the upgrade's 0x8041 record by itself after the unsafe boundary (operator
+// rule q134): activation_uncertain or failed_after_boundary moved to completed, reverted_uncommitted or
+// superseded_by_loaded, in the same batch as the settling 0x8041 record. Identifiers, digests and the state only.
+message DepUpgradeSettled {
+  MgtCommon common = 1;                         // required
+  bytes upgrade_id = 2;                         // 16 B, the upgrade's OperationId (op), 0x8041 key 1
+  bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest (0x8041 key 3; all zero =
+                                                // the bootstrap's unknown core)
+  bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
+  uint32 state = 5;                             // the 0x8041 state code it settled into: 7 completed,
+                                                // 12 reverted_uncommitted, 13 superseded_by_loaded
+  bytes loaded_digest = 6;                      // 32 B, the loaded core's ArtifactDigest (0x8041 key 11); empty
+                                                // only in state 12 with an all-zero from_digest (settled by the
+                                                // 0x0044 from fingerprint, key 11 absent)
+}
+
+// dep.storage.webhook_file_installed (CP-001 / S4.23 T2 (b) P1): one of the storage service's webhook files delivered
+// through PUT /v1/system/config/webhook-files/{webhook_file_name}, in the batch of its host-journal type 0x0045 record.
+// The name, the kind, the SHA-256 and the length only: never the content, its base64 or a path.
+message DepStorageWebhookFileInstalled {
+  MgtCommon common = 1;                         // required
+  string name = 2;                              // 1-64 B, [a-z0-9][a-z0-9._-]{0,63}
+  uint32 kind = 3;                              // 1 key, 2 trust_anchor
+  bytes sha256 = 4;                             // 32 B, SHA-256 of the content
+  uint64 content_len = 5;                       // 1-65,536, the content's length in bytes
+}
+
+// dep.storage.relaunched (CP-001 / S4.23 T2 (b) P2): the agent relaunched nv-stx-storage by itself because an applied
+// desired configuration changed storage's values (relaunch on apply, q134), outcome succeeded; or (reason 2, outcome
+// failed with the DEP code) storage's launch failed the agent's bound of consecutive times and the agent keeps
+// retrying at its backoff cap (q134 self-recovery). The reason, the effective generations and the new values' digest
+// only: never a value, a path or the instance token.
+message DepStorageRelaunched {
+  MgtCommon common = 1;                         // required
+  uint32 reason = 2;                            // 1 config_applied, 2 launch_failing
+  uint64 from_generation = 3;                   // the effective generation (services/storage/effective-<g>.json)
+                                                // storage ran before; 0 when none was installed (reason 2: the
+                                                // one current.json names)
+  uint64 to_generation = 4;                     // the effective generation the relaunch installed (>= from, 0 when
+                                                // none ever was; reason 2: == from)
+  bytes values_sha256 = 5;                      // 32 B, SHA-256 of the new storage values' canonical bytes; empty
+                                                // when they could not be read back, and always for reason 2
+}
+
 // dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
 // after a core outage (SEAM-17 §3.18.7). The envelope's source is Reconciled{original_source, original_unix_ns,
 // importer}; the evidence body is the 0x0043 ExternalEvidence record in the same batch, named here by its SHA-256 and
@@ -1161,6 +1261,16 @@ message ConDevSessionFault {
   uint64 seq = 3;                               // >= 1, the fault's seq in the session
   string failpoint = 4;                         // 1-128 B, <domain>.<step>.<point>
   bytes node_id = 5;                            // 16 B, the target card
+}
+
+// con.enrollment.key_conflict: a pre-authentication device-authorization create refused 429
+// CON_ENROLLMENT_BUDGET_EXHAUSTED because its (node_id, source key) already holds 3 pending requests under other keys
+// (§3.4.6; S5.16). At most one record per (node_id, source) per 10-minute window. A digest of the key, never the key.
+message ConEnrollmentKeyConflict {
+  bytes node_id = 1;                            // 16 B NodeId
+  bytes key_spki_sha256 = 2;                    // 32 B, SHA-256 of the refused request's SubjectPublicKeyInfo DER
+  bytes source_key = 3;                         // the create's source: [4, IPv4] (5 B) or [6, the IPv6 /64] (9 B);
+                                                // an IPv4-mapped IPv6 address is IPv4
 }
 
 // --- SEAM-06 members ---

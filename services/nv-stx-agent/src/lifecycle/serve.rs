@@ -617,6 +617,20 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_resource_policy(Some(resources))
         // the log directory the sink writes (attached above), served read-only at GET /v1/system/logs
         .with_log_dir(Some(root.join(crate::log_sink::LOG_SUBDIR)))
+        // CP-001 / S4.23 T2 (b) P1: PUT /v1/system/config/webhook-files/{name}, staged in the agent's state area
+        // (STAGED_DIR on a card) and written by the helper's install_webhook_file; without the packages store (no
+        // helper queue) the route answers ERR_DEPENDENCY_UNAVAILABLE and journals nothing
+        .with_webhook_files(packages.as_ref().map(|p| {
+            std::sync::Arc::new(mgmt::webhook_files::WebhookFiles::new(
+                node.journal.clone(),
+                root.join(nv_stx_config::webhook_file::STAGED_LEAF),
+                PathBuf::from(nv_stx_config::webhook_file::WEBHOOK_DIR),
+                std::sync::Arc::new(mgmt::webhook_files::HelperInstall::new(
+                    std::sync::Arc::clone(p),
+                )),
+                now.saturating_mul(1000),
+            ))
+        }))
         .with_packages(packages.clone())
         .with_footprint(footprint)
         // S4.22 step 2: the agent's own rss/pss, read at request time, served at GET /v1/system/metrics
@@ -834,7 +848,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     let unit_control = mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id)
-            .with_dropins(preset_dropins),
+            .with_dropins(std::sync::Arc::clone(&preset_dropins)),
         unit_plan,
         &*node.journal,
         devmode.as_deref(),
@@ -1104,6 +1118,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.27 PR-2: kms's preset row's drop-in before each launch
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
         }
     });
     // Storage launch token (SEAM-19 §3.6, §3.7; storage an activated role since PR1 of the XO's q134): on a storage
@@ -1154,6 +1170,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     node: node.node_id,
                 }),
             }),
+            // CP-001 P2 (S4.27 PR-2's step for storage): storage's preset row's drop-in before each launch, then the
+            // release's worker plumbing units
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
+            worker_units: &nv_stx_config::helper::STORAGE_WORKER_UNITS,
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });
@@ -1207,6 +1227,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.27 PR-2: the lb's preset row's drop-in before each launch
+            dropins: Some(std::sync::Arc::clone(&preset_dropins)),
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });

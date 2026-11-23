@@ -170,6 +170,8 @@ fn storage_with(
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
         native: None,
+        dropins: None,
+        worker_units: &[],
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
     if attach {
@@ -740,6 +742,7 @@ fn lb(h: &Arc<ClaimHost>, d: &Path) -> Lb {
         node: node(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        dropins: None,
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
     p.set_lb_launcher(launcher);

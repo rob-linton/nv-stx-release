@@ -207,7 +207,10 @@ fn id16(v: &[u8]) -> [u8; 16] {
 pub(in crate::exec) struct Fixture {
     scope: NamespaceScope,
     pub(in crate::exec) bep: BucketEncryptionProfileId,
-    other_bep: BucketEncryptionProfileId,
+    /// Namespace B's BEP: a BEP the bed's namespace does not hold, so the KMS refuses `IssueDekBatch` for it.
+    pub(in crate::exec) other_bep: BucketEncryptionProfileId,
+    /// (S4.10d) The namespace's second BEP (a `second-bep` bed only).
+    pub(in crate::exec) second_bep: Option<BucketEncryptionProfileId>,
     pub(in crate::exec) security_domain: SecurityDomainId,
     pub(in crate::exec) keys: KeyProviderHandle,
     /// S4.12b C2b-2: the manifest-auth working key's lineage (a `manifest-auth` bed only).
@@ -216,7 +219,7 @@ pub(in crate::exec) struct Fixture {
 
 /// Starts the bed under a scratch directory named by `tag` (one per test, as tests of one binary share its pid).
 fn start_bed(tag: &str) -> (Bed, Fixture) {
-    start_bed_tagged(tag, None, None)
+    start_bed_tagged(tag, &[], None)
 }
 
 /// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`) and, with
@@ -225,19 +228,25 @@ pub(in crate::exec) fn start_bed_with(
     option: Option<&str>,
     pin: Option<NamespaceScope>,
 ) -> (Bed, Fixture) {
-    start_bed_tagged("", option, pin)
+    start_bed_tagged("", option.as_slice(), pin)
 }
 
-fn start_bed_tagged(
+/// The bed under a scratch directory named by `tag` with the genesis `options` (each at most once: `manifest-auth`
+/// or `manifest-auth-revoked`, and (S4.10d) `second-bep`) and, with `pin`, the domain's namespace pinned to it.
+pub(in crate::exec) fn start_bed_tagged(
     tag: &str,
-    option: Option<&str>,
+    options: &[&str],
     pin: Option<NamespaceScope>,
 ) -> (Bed, Fixture) {
     let (serve, example) = build_kms();
+    let named = if options.is_empty() {
+        "pool".to_owned()
+    } else {
+        options.join("-")
+    };
     let out = std::env::temp_dir().join(format!(
-        "nvstx-cp011-bed-{tag}-{}-{}{}",
+        "nvstx-cp011-bed-{tag}-{}-{named}{}",
         std::process::id(),
-        option.unwrap_or("pool"),
         if pin.is_some() { "-scoped" } else { "" }
     ));
     let _ = std::fs::remove_dir_all(&out);
@@ -254,7 +263,7 @@ fn start_bed_tagged(
     let mut child = Command::new(&example)
         .arg(&serve)
         .arg(&out)
-        .args(option)
+        .args(options)
         .args(scope_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -299,6 +308,11 @@ fn start_bed_tagged(
         scope,
         bep: BucketEncryptionProfileId::from_bytes(id16(&get("bep"))).unwrap(),
         other_bep: BucketEncryptionProfileId::from_bytes(id16(&get("other_bep"))).unwrap(),
+        second_bep: text
+            .lines()
+            .find_map(|l| l.strip_prefix("second_bep="))
+            .filter(|h| !h.is_empty())
+            .map(|h| BucketEncryptionProfileId::from_bytes(id16(&unhex(h))).unwrap()),
         security_domain: SecurityDomainId::from_bytes(id16(&get("security_domain"))).unwrap(),
         keys,
         working_id: text
@@ -655,8 +669,10 @@ async fn drain(
 /// zero bytes delivered; a ciphertext byte flipped on disk (CRCs not rewritten) ends it at the CRC check, zero bytes. The
 /// same object's GET with no opener is refused as an unsupported representation before any read. And a record read
 /// back from the store does not open, leaving zeros, when one input of its open changes: a namespace AAD field,
-/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. PRESERVE: the untouched record
-/// opens to its plaintext.
+/// KEY_CONTEXT, WRAPPED_DEK, the tag, a ciphertext byte, or a bucket naming another BEP. S4.10e DENY: under another
+/// tenant's namespace, A's key domain is refused by the KMS on the GET's unwrap and the PUT's IssueDekBatch as
+/// `ERR_CONCEALED_DENIED` (retry `no`, S3 AccessDenied 403), with no byte released and nothing sealed. PRESERVE: the
+/// untouched record opens to its plaintext.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
     const RECORD: u64 = 256 << 10;
@@ -942,7 +958,89 @@ async fn cp011_e2e_sealed_put_and_get_against_a_real_kms() {
             "{name}: bytes survived a failed open"
         );
     }
-    // PRESERVE: the untouched record opens to its plaintext
+    // S4.10e DENY (nv-stx7's ruling of 22 November 2026): the namespace's admitted session asks the real KMS for a key
+    // domain its key policy does not cover (the bucket's BEP under another security domain). The KMS refuses the whole
+    // request by policy (DENIED_ROLE, SEAM-22 decide_lease's no-policy row), and both doors answer the concealed,
+    // non-retryable deny (S3 AccessDenied 403), never a retryable 503: the GET's UnwrapDeks releases no byte (the buffer
+    // is zeroed), and the PUT's IssueDekBatch seals nothing (buffer and header untouched)
+    let other_sd = SecurityDomainId::from_bytes([0xD7; 16]).unwrap();
+    assert_ne!(other_sd, f.security_domain, "harness: another key domain");
+    let other_domain_ctx = ctx_for(
+        f.scope,
+        BucketEncryptionSummary {
+            id: f.bep,
+            mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+            security_domain: other_sd,
+        },
+    );
+    let concealed = |e: &nv_stx_errors::NvStxError, what: &str| {
+        assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}: {e:?}");
+        assert_eq!(
+            e.retry(),
+            nv_stx_errors::RetryClass::No,
+            "{what}: not retryable"
+        );
+        let s3 = nv_stx_errors::map::s3::to_s3(e, nv_stx_errors::map::s3::S3Resource::Object);
+        assert_eq!((s3.code, s3.http), ("AccessDenied", 403), "{what}");
+    };
+    // the record claims the other domain, so the opener's own domain check passes and the KMS decides
+    let mut other_domain_header = header.clone();
+    other_domain_header.security_domain = *other_sd.as_bytes();
+    let mut buf = stored.clone();
+    match opener.open(&other_domain_ctx, &other_domain_header, None, &mut buf) {
+        Err(OpenError::Key(e)) => concealed(&e, "UnwrapDeks under an uncovered key domain"),
+        other => panic!("UnwrapDeks under an uncovered key domain: {other:?}"),
+    }
+    assert!(
+        buf.iter().all(|b| *b == 0),
+        "a denied unwrap leaves zeros, no byte"
+    );
+    // PRESERVE: the scrub's door keeps the same KMS deny unverifiable (ERR_DEPENDENCY_UNAVAILABLE), never the
+    // ERR_CONCEALED_DENIED its scrub reads as the opener's context-guard trip (an integrity finding)
+    let scrub_open = crate::exec::audit_sealer::run_tests::scrub_open_ctx_of(
+        &other_domain_ctx,
+        f.scope,
+        other_domain_ctx.bucket().unwrap(),
+    );
+    let mut buf = stored.clone();
+    match opener.open_for_scrub(&scrub_open, &other_domain_header, None, &mut buf) {
+        Err(OpenError::Key(e)) => assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}"),
+        other => panic!("a scrub-open under an uncovered key domain: {other:?}"),
+    }
+    assert!(buf.iter().all(|b| *b == 0), "no byte");
+    let mut denied_sealer = Cp011Sealer::new(f.keys.clone(), &other_domain_ctx, 1).unwrap();
+    let mut h = header.clone();
+    h.tlvs
+        .retain(|t| ![TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK].contains(&t.typ));
+    h.encryption_code = nv_stx_types::repr::ENCRYPTION_NONE;
+    let (before, mut buf) = (h.clone(), plain.to_vec());
+    let e = denied_sealer.seal(&mut h, &mut buf).unwrap_err();
+    concealed(&e, "IssueDekBatch under an uncovered key domain");
+    assert!(buf == plain, "a denied IssueDekBatch sealed nothing");
+    assert!(h == before, "and left the header raw");
+    // S4.10e PRESERVE (the brief's rule): another namespace's session is not admitted at HELLO (DENIED_ADMISSION, the
+    // bed admits its own namespace only), which stays the key authority unavailable with backoff, and no byte
+    let foreign_ctx = ctx_for(
+        NamespaceScope {
+            tenant: f.scope.tenant,
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([0xB2; 16]).unwrap(),
+        },
+        BucketEncryptionSummary {
+            id: f.bep,
+            mode: EncryptionSummary::encrypted(crate::cp011::SUITE).unwrap(),
+            security_domain: f.security_domain,
+        },
+    );
+    let mut buf = stored.clone();
+    match opener.open(&foreign_ctx, &header, None, &mut buf) {
+        Err(OpenError::Key(e)) => {
+            assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+            assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+        }
+        other => panic!("a session not admitted: {other:?}"),
+    }
+    assert!(buf.iter().all(|b| *b == 0), "no byte");
+    // ALLOW (S4.10e) and PRESERVE: the own namespace's unwrap of the same untouched record opens to its plaintext
     let mut buf = stored.clone();
     opener.open(&ctx, &header, None, &mut buf).unwrap();
     assert!(buf == plain, "the record opens to its plaintext");
@@ -1195,6 +1293,210 @@ async fn cp011_e2e_rewrap_then_retire_keeps_the_object_readable_and_the_segment_
     drop(bed);
 }
 
+/// The BEP each of `receipts`' records names in its KEY_CONTEXT, read back from the store (after asserting the record
+/// is sealed with this build's suite).
+async fn record_beps(
+    set: &Arc<DriveSet<XfsStore>>,
+    rscope: &nv_stx_encoded_store::store::StoreScope,
+    receipts: &[nv_stx_encoded_store::receipt::DurabilityReceipt],
+) -> Vec<BucketEncryptionProfileId> {
+    let mut beps = Vec::new();
+    for rc in receipts {
+        assert_eq!(rc.representation.encryption, crate::cp011::SUITE);
+        let mut raw = vec![0u8; rc.stored_length as usize];
+        let rec = set
+            .read_record(
+                rscope,
+                ReadRequest {
+                    record_id: rc.record_id,
+                    security_domain: rc.security_domain,
+                    locator: rc.locator,
+                    range: None,
+                },
+                &mut raw,
+            )
+            .await
+            .unwrap();
+        let kc = rec
+            .header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == TLV_KEY_CONTEXT)
+            .expect("a sealed record carries KEY_CONTEXT");
+        beps.push(
+            nv_stx_kms_proto::envelope::KeyContext::from_bytes(&kc.value)
+                .unwrap()
+                .bep,
+        );
+    }
+    beps
+}
+
+/// S4.10d (SEAM-05 INV-IO-09, INV-IO-13, INV-IO-15; SEAM-15 INV-KEY-03; nv-stx5's SEAM-05 ruling of 22 November 2026),
+/// the storage half of a CopyObject between two encrypted buckets of one namespace under different BEPs, against the
+/// real KMS (a `second-bep` bed) over a real CP-014 pool. The copy is a GET of the source and a plain PUT of the
+/// destination (the lb's `copy_write`): here the source's GET through the engine with storage's opener under the
+/// source bucket's context, then a PUT of exactly the bytes it returned under the destination bucket's context, sealed
+/// by `cp011::sealer_for` (the branch `route_put` takes). The two bucket contexts differ in their BEP, the only bucket
+/// input the sealer reads besides the namespace and security domain (`cp011::bucket_keys`).
+/// ALLOW: the destination's GET returns the source's bytes; every destination record is sealed with the suite and its
+/// KEY_CONTEXT names the destination BEP, never the source's, while every source record still names the source BEP (no
+/// record shared or rewrapped); no 64-byte window of the plaintext is in any pool file.
+/// DENY: a destination whose KMS refuses `IssueDekBatch` (a bucket naming namespace B's BEP, which this namespace does
+/// not hold) fails its first record with the explicit, non-retryable `ERR_CONCEALED_DENIED` (S4.10e, #3956), and not one
+/// byte under the pool root changes (no sealed record, no raw one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp011_e2e_s410d_a_copy_reseals_under_its_bep_and_a_refused_batch_writes_nothing() {
+    const RECORD: u64 = 64 << 10;
+    let (bed, f) = start_bed_tagged("s410d", &["second-bep"], None);
+    let second = f
+        .second_bep
+        .expect("harness: a second-bep bed names its second BEP");
+    assert_ne!(second, f.bep, "harness: two BEPs");
+    let src_ctx = encrypted_ctx(&f, f.bep);
+    let dst_ctx = encrypted_ctx(&f, second);
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let (pool_id, alloc) = ([0x96; 16], [0xA6; 16]);
+    let (root, store, allocation) = sealed_pool(&f.scope, pool_id, alloc, &ids, "s410d");
+    let set = Arc::new(DriveSet::new(vec![store], DriveConfig::GENERIC).unwrap());
+    let pools = vec![PoolData {
+        id: pool_id,
+        allocations: vec![allocation],
+        placement: None,
+    }];
+    set.bind_allocation(alloc, pool_id).unwrap();
+    let home = write_scopes(&pools, &dst_ctx, CAP).unwrap()[0].1.clone();
+    let limits = EngineLimits {
+        record_size: RECORD,
+        ..EngineLimits::DEFAULT
+    };
+    let len = (2 * RECORD + 777) as usize;
+    let body: Vec<u8> = (0..len)
+        .map(|i| (i % 239) as u8 ^ (i >> 10) as u8)
+        .collect();
+    // the branch `route_put` takes for an encrypted bucket's PUT
+    let sealer = |ctx: &Arc<RequestContext>| -> Box<dyn RecordSealer> {
+        Box::new(
+            crate::cp011::sealer_for(&f.keys, ctx, false, len as u64, RECORD)
+                .unwrap()
+                .expect("an encrypted bucket's PUT gets a sealer"),
+        )
+    };
+    let get_key = |key: &[u8]| GetRequest {
+        bucket: super::bucket(),
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(key).unwrap(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    let md = Mem::default();
+    let src = put_publish(
+        &set,
+        home.clone(),
+        &src_ctx,
+        &md,
+        b"src",
+        &body,
+        &limits,
+        sealer(&src_ctx),
+        0,
+    )
+    .await;
+    assert_eq!(src.len(), 3);
+    // the copy's read: the source's GET under the source bucket's context
+    let (copied, e) = drain(
+        &opening_engine(&md, &set, &f.keys),
+        &src_ctx,
+        &get_key(b"src"),
+        read_scopes(&pools, &src_ctx, CAP).unwrap(),
+    )
+    .await;
+    assert!(e.is_none(), "{e:?}");
+    assert!(
+        copied == body,
+        "{} bytes read from the source",
+        copied.len()
+    );
+    // the copy's write: a PUT of exactly those bytes into the destination bucket
+    let dst = put_publish(
+        &set,
+        home.clone(),
+        &dst_ctx,
+        &md,
+        b"dst",
+        &copied,
+        &limits,
+        sealer(&dst_ctx),
+        1,
+    )
+    .await;
+    assert_eq!(dst.len(), 3);
+    // ALLOW: the destination reads back the bytes under its own bucket context
+    let (got, e) = drain(
+        &opening_engine(&md, &set, &f.keys),
+        &dst_ctx,
+        &get_key(b"dst"),
+        read_scopes(&pools, &dst_ctx, CAP).unwrap(),
+    )
+    .await;
+    assert!(e.is_none(), "{e:?}");
+    assert!(got == body, "{} bytes read from the destination", got.len());
+    // ALLOW: sealed under the destination BEP, never the source's; the source's records keep the source BEP
+    let rscope = super::store_scope_only(&pools[0], &dst_ctx);
+    assert_eq!(record_beps(&set, &rscope, &dst).await, vec![second; 3]);
+    assert_eq!(record_beps(&set, &rscope, &src).await, vec![f.bep; 3]);
+    let src_ids: Vec<_> = src.iter().map(|r| r.record_id).collect();
+    assert!(
+        dst.iter().all(|r| !src_ids.contains(&r.record_id)),
+        "no record shared"
+    );
+    // ALLOW: no plaintext on the pool
+    let disk = all_bytes(&root.0);
+    for at in [0, 4096, RECORD as usize + 17, 2 * RECORD as usize + 700] {
+        assert!(
+            !contains(&disk, &body[at..at + 64]),
+            "plaintext at {at} is on disk"
+        );
+    }
+    // DENY: the destination KMS refuses IssueDekBatch; explicit, and nothing reaches the pool
+    let refused_ctx = encrypted_ctx(&f, f.other_bep);
+    let before = pool_sha256(&root.0);
+    let mut req = put_req(len as u64, b"refused");
+    req.generation = nv_stx_types::id::InternalGenerationId::from_bytes([0x1F; 16]).unwrap();
+    let mut s = PutSession::begin_sealed(
+        &refused_ctx,
+        &*set,
+        home.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x4F; 16]).unwrap(),
+        sealer(&refused_ctx),
+    )
+    .unwrap();
+    let mut rids = Ids(0xE1, 0);
+    let mut failed = None;
+    for w in copied.chunks(100_000) {
+        if let Err(e) = s.write(w, &mut rids).await {
+            failed = Some(e);
+            break;
+        }
+    }
+    let e = match failed {
+        Some(e) => e,
+        None => s
+            .finish()
+            .map(|_| ())
+            .expect_err("a refused batch never finishes the PUT"),
+    };
+    assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{e:?}");
+    assert_eq!(
+        e.retry(),
+        nv_stx_errors::RetryClass::No,
+        "a policy deny is never retried"
+    );
+    assert_eq!(pool_sha256(&root.0), before, "a byte reached the pool");
+    drop(bed);
+}
+
 /// A 2+1 stripe descriptor of the bed's namespace in security domain `sd` (S4.12b C2b-2).
 fn descriptor_of(f: &Fixture, sd: [u8; 16]) -> nv_stx_format::stripe::StripeDescriptorV1 {
     use nv_stx_format::stripe::{
@@ -1293,6 +1595,38 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
         encode_descriptor(&other, true, Some(&auth)).is_err(),
         "no manifest-auth key for the domain: the write is refused"
     );
+    // S4.10e (the review's MED on the sibling path): the KMS's policy deny of that lease is the concealed,
+    // non-retryable deny on the PUT's tag and on the GET's check, never a retryable 503
+    {
+        use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth as _;
+        let denied = |e: nv_stx_errors::NvStxError, what: &str| {
+            assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{what}: {e:?}");
+            assert_eq!(e.retry(), nv_stx_errors::RetryClass::No, "{what}");
+        };
+        denied(
+            auth.signing_key(&other).unwrap_err(),
+            "the PUT's signing key",
+        );
+        let key = StripeAuthKey {
+            key_id: working,
+            key_version: 1,
+        };
+        denied(
+            auth.verify(&other, &key, b"descriptor", &[0; STRIPE_AUTH_TAG_LEN])
+                .unwrap_err(),
+            "the GET's tag check",
+        );
+        // PRESERVE: the key authority unreachable is still unavailable, with backoff
+        let KeyProviderHandle::Present(p) = crate::cp011::tests::unreachable_keys("s410e-desc")
+        else {
+            unreachable!()
+        };
+        let e = crate::stripe_auth::KmsDescriptorAuth::new(p)
+            .signing_key(&d)
+            .unwrap_err();
+        assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+        assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+    }
     drop(bed);
 
     let (bed, f) = start_bed_with(Some("manifest-auth-revoked"), None);

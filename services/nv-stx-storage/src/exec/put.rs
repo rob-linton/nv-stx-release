@@ -200,6 +200,18 @@ pub(crate) trait Publish {
         let _ = (ctx, bucket);
         Err(code(err::ERR_UNSUPPORTED))
     }
+    /// (S4.10b2-2; nv-stx7's SEAM-15 ruling Q2 (c)) The revision of `ctx`'s namespace's SecurityDomainRegistration
+    /// `0xC3` row for `security_domain`, `None` when there is none (`crate::cp011::registration_revision`): read only
+    /// after a PUT's `IssueDekBatch` was refused. A port without a metadata store has none.
+    #[cfg(feature = "provider-cp-011")]
+    async fn registration_revision(
+        &self,
+        ctx: &RequestContext,
+        security_domain: nv_stx_types::id::SecurityDomainId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let _ = (ctx, security_domain);
+        Ok(None)
+    }
     /// Option (A): [`Publish::publish`] within `deadline` instead of `req.ctx`'s (spent once the PUT has answered); the
     /// background publication gives each attempt a fresh one. A port without it publishes within `req.ctx`'s.
     #[cfg(feature = "data-path")]
@@ -1872,7 +1884,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let (scope, bucket) = self.read_scope();
         // a chunked PUT stages its chunks in transactions of their own before the version transaction's first attempt,
         // so its re-run stays before publication (nothing written before a refusal; SEAM-05 owner ruling (b))
-        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        // SEAM-05 INV-IO-04: (S6.29) the records the publication will have, a held record `flush_deferred` turns into a
+        // receipt counted, never the receipts so far (16 + a held 17th is chunked: a fold would be refused)
+        let records = self.publish_records();
         if self.part.is_none() && chunk_count(records) == 0 {
             let folded = super::bed_authority::FoldedView::new(
                 reads,
@@ -2255,6 +2269,26 @@ impl PublishGate for RerunGate<'_> {
 }
 
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// S6.29: the records this PUT's synchronous publication has: its receipts, plus the held record when one is still
+    /// to be written and `flush_deferred` will add its receipt, i.e. unless the body is inline (its record is only the
+    /// commit mark, never a receipt of the body; `flush_deferred`'s own `inline` condition). Before and after that
+    /// flush the answer is the same, so the D36 fold choice and the chunk plan both read it. Built in every feature
+    /// set: its callers are (the zero-provider `--no-default-features` build, CT-WS-60).
+    fn publish_records(&self) -> usize {
+        let receipts = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        let inline = self.ready.as_ref().is_some_and(|r| r.inline().is_some());
+        receipts.saturating_add(usize::from(self.holds_deferred() && !inline))
+    }
+
+    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise, and always
+    /// `false` without `data-path`, which has no held record).
+    fn holds_deferred(&self) -> bool {
+        #[cfg(feature = "data-path")]
+        return self.deferred.is_some();
+        #[cfg(not(feature = "data-path"))]
+        false
+    }
+
     /// S6.23 A2: whether this PUT's commit time is a raw TSO stamp: exactly when option (A) is configured, whose route
     /// takes every commit time from `route_put::ordered_at_ns` (a one-sync PUT's view TSO, a two-sync PUT's fresh one).
     fn tso_ordered(&self) -> bool {
@@ -2294,6 +2328,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // a part's re-run runs in `prepare` (a part commit has no publication attempt to fold it into): a folded part
         // would commit without it, so it is a wiring fault, refused with nothing published
         if fold.is_some() && self.part.is_some() {
+            let r = internal(PutCheck::Order);
+            return PutAnswer::Refused(self.abandon(r));
+        }
+        // SEAM-05 INV-IO-04: (S6.29) a fold is one page's publication; one whose records (a held record counted) need
+        // chunks is a wiring fault, refused here, before the held record is written, never at object-io's guard
+        if fold.is_some() && chunk_count(self.publish_records()) != 0 {
+            tracing::error!(
+                records = self.publish_records(),
+                "exec put: a folded publication would be chunked"
+            );
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
         }
@@ -2380,7 +2424,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         }
         // a whole PUT of more than one page's records is published in chunks, each with its own kernel-minted commit
         // and manifest (SEAM-02 INV-DM-32: object-io mints nothing)
-        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        // SEAM-05 INV-IO-04: (S6.29) the count the fold choice used (`permit_over_reads`), so the two cannot disagree
+        let records = self.publish_records();
         let mut chunks = Vec::new();
         // q79 C4: a chained body's link records name the identities minted at admit: it publishes under those
         if self.part.is_none() && !self.chain_ids.is_empty() {
@@ -2582,6 +2627,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let gate = match fold {
             None => None,
             Some(fold) => {
+                // SEAM-05 INV-IO-04: (S6.29) the planned chunks, after the held record was written: a gate with chunks
+                // is never sent to the publication (object-io refuses the pair as a wiring fault)
+                if !chunks.is_empty() {
+                    tracing::error!(
+                        chunks = chunks.len(),
+                        "exec put: a folded publication was planned chunked"
+                    );
+                    let r = internal(PutCheck::Order);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
                 let Some(pass) = self.pass.as_ref() else {
                     return PutAnswer::Refused(self.abandon(capability_invalid()));
                 };
@@ -3262,14 +3317,6 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     #[cfg(feature = "data-path")]
     fn chained(&self) -> bool {
         !self.chain_ids.is_empty() && self.deferred.as_ref().is_some_and(|d| d.chain().is_some())
-    }
-
-    /// Whether a held record is still to be written (BENCH ARM (A) 1-sync only; always `false` otherwise).
-    fn holds_deferred(&self) -> bool {
-        #[cfg(feature = "data-path")]
-        return self.deferred.is_some();
-        #[cfg(not(feature = "data-path"))]
-        false
     }
 
     /// Option (A) 1-sync: writes the held record, with `meta` as its OBJECT_META (the early path) or plain
