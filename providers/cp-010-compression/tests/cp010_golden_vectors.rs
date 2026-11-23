@@ -371,7 +371,8 @@ fn cp010_agrees_with_the_seam_02_lz4_registry() {
 // encoder's records of the named form to the same plaintext; CP-010 encoder output need not be byte-identical. The
 // suite runs over every decoder `select_decoder` accepts in this build, through the engine-agnostic `Decoder` API, so
 // a decoder added later runs the same assertions. Off card that set is the software decoder alone; the DOCA half is
-// NOT_AVAILABLE (no DOCA decoder yet, card down) and is never simulated. The CT row naming this suite is a SEAM-16
+// NOT_AVAILABLE (the DOCA decoder needs a device CP-015 lends, so `select_decoder` refuses it; its verifier is tested
+// with a fake device in `cp010_device_verify.rs`) and is never simulated. The CT row naming this suite is a SEAM-16
 // contract follow-up.
 
 /// Every `DecoderChoice`. The match stops compiling when a choice is added, so the suite is extended with it.
@@ -404,7 +405,7 @@ fn selectable() -> Vec<Decoder> {
 #[test]
 fn interchange_selection_is_explicit_and_fails_closed() {
     let sel: Vec<DecoderChoice> = selectable().iter().map(Decoder::choice).collect();
-    // this build: the software decoder only; the DOCA decoder joins when it exists, and this line changes with it
+    // every build: the software decoder only, since no device is lent here (`select_decoder_with_device` takes one)
     assert_eq!(sel, [DecoderChoice::Software]);
     for c in every_choice() {
         if !sel.contains(&c) {

@@ -2234,6 +2234,8 @@ dependencies = [
  "lz4_flex",
  "nv-stx-nvidia",
  "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
