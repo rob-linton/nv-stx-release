@@ -38,7 +38,10 @@ use nv_stx_format::crc32c::crc32c;
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kernel::resources::admission::QuotaMode;
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::MetadataAuthority;
+use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose};
+use nv_stx_object_io::pipeline::dedup::{
+    self, Fingerprint, MdReuse, RecordFingerprinter, ReuseLookup,
+};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
@@ -54,7 +57,7 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
-use nv_stx_types::id::{BucketId, CommitId, IdEntropy, StagingLeaseId};
+use nv_stx_types::id::{BucketId, CommitId, IdEntropy, RecordId, StagingLeaseId};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
@@ -576,6 +579,43 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         self.2.map_or(PhaseSet::EMPTY, |f| f.phases(key))
     }
 
+    fn reuse_lookup<'a, St: EncodedStore>(
+        &'a self,
+        ctx: &RequestContext,
+        store: &'a St,
+        read: Vec<StoreScope>,
+        now_ns: i64,
+    ) -> Result<Option<Box<dyn ReuseLookup + 'a>>, NvStxError> {
+        // SEAM-03 INV-MD-01: the lookup's scope is the verified context's, never one the PUT names
+        let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+        Ok(Some(Box::new(MdReuse::new(
+            self.0,
+            scope,
+            store,
+            read,
+            now_ns,
+            Box::new(mint_commit),
+        ))))
+    }
+
+    async fn index_fresh(&self, ctx: &RequestContext, fresh: &[(RecordId, Fingerprint)]) -> usize {
+        let (Ok(scope), Some(bucket)) = (
+            MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+            ctx.bucket(),
+        ) else {
+            return 0;
+        };
+        dedup::index_fresh(
+            self.0,
+            &scope,
+            bucket.bucket,
+            bucket.encryption.security_domain,
+            fresh,
+            &mint_commit,
+        )
+        .await
+    }
+
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
         let t = super::spans::Timer::start();
         let out = multipart::commit_part(self.0, req).await;
@@ -962,6 +1002,129 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// S6.27 (`put_zero_copy`, off by default): the body's windows are received as `Bytes` slices of their frames and
     /// handed to the record write as they are ([`ingest_body`]); off, each window is copied into its records as before.
     pub(crate) put_zero_copy: bool,
+    /// S4.32 S5: where the W1 pin reads the cluster's bound view (`super::cross_server::W1Source`); `None`, or a source
+    /// with no view, takes main's path (as case U and `local-dev` do).
+    pub(crate) cross_server: Option<&'a dyn super::cross_server::W1Source>,
+    /// S4.9 slice 1: what a dedup bucket's PUT fingerprints and reads candidates with ([`DedupArgs`]); the default holds
+    /// nothing, and a dedup PUT is then refused before any byte.
+    pub(crate) dedup: DedupArgs,
+}
+
+/// S4.9 slice 1: a dedup bucket's PUT inputs from the host: the node's keyed fingerprinter (`None` without a data-KMS
+/// or without CP-009 linked) and the node's READ scopes of the namespace, through which reuse reads a candidate's bytes
+/// (empty for a PUT into any other bucket: nothing is read).
+#[derive(Clone, Default)]
+pub(crate) struct DedupArgs {
+    pub(crate) fingerprinter: Option<Arc<dyn RecordFingerprinter>>,
+    pub(crate) read: Vec<StoreScope>,
+}
+
+impl core::fmt::Debug for DedupArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DedupArgs")
+            .field("fingerprinter", &self.fingerprinter.is_some())
+            .field("read", &self.read.len())
+            .finish()
+    }
+}
+
+/// S4.9 slice 1: a fresh CommitId for a reuse pin's or an index append's standalone marker (the kernel's mint over the
+/// OS CSPRNG, as every storage CommitId).
+fn mint_commit() -> Result<CommitId, NvStxError> {
+    ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new())
+        .map_err(NvStxError::from)
+}
+
+/// S4.9 slice 1: whether `ctx`'s bucket selects deduplication.
+pub(crate) fn selects_dedup(ctx: &RequestContext) -> bool {
+    ctx.bucket()
+        .is_some_and(|b| !matches!(b.deduplication, nv_stx_types::profile::Selection::None))
+}
+
+/// S4.9 slice 1 (SEAM-05 INV-IO-09; SEAM-16 INV-EXT-39): whether a PUT into `ctx`'s bucket deduplicates. `Ok(false)`
+/// for a bucket that selects no dedup (no fingerprint, no key call). With CP-009 linked, `Ok(true)` for a whole,
+/// unencrypted, uncompressed PUT on a node with no EC layout into a bucket selecting the built-in CP-009 release and
+/// chunking, with a fingerprinter (`keyed`); another selection, with encryption or compression, a `part` or an
+/// `ec_layout` refused `ERR_UNSUPPORTED`; no fingerprinter (no data-KMS) refused `ERR_FEATURE_NOT_INSTALLED`. A build
+/// without CP-009 refuses every dedup PUT `ERR_FEATURE_NOT_INSTALLED`. Every refusal comes before any key call or
+/// byte: never written without its fingerprint.
+///
+/// # Errors
+/// The refusal's code.
+fn dedup_applies(
+    ctx: &RequestContext,
+    part: bool,
+    ec_layout: bool,
+    keyed: bool,
+) -> Result<bool, ErrorCode> {
+    if !selects_dedup(ctx) {
+        return Ok(false);
+    }
+    #[cfg(feature = "provider-cp-009")]
+    {
+        use nv_stx_types::profile::{BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, Selection};
+        let Some(bucket) = ctx.bucket() else {
+            return Err(err::ERR_CONCEALED_NOT_FOUND);
+        };
+        let Selection::Selected(sel) = &bucket.deduplication else {
+            return Ok(false);
+        };
+        // SEAM-16 INV-EXT-39: only the linked release and chunking dedup; another is refused, never substituted
+        if sel.provider() != &BUILTIN_CP009_PROVIDER || sel.chunking() != BUILTIN_CP009_CHUNKING {
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        // S4.9 slice 1 scope: dedup with encryption or compression, multipart parts and EC layouts are not served
+        if !matches!(bucket.encryption.mode, EncryptionSummary::None)
+            || !matches!(bucket.compression, Selection::None)
+            || part
+            || ec_layout
+        {
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        // SEAM-15 INV-KEY-03: no fingerprint key provider is an explicit refusal, never an unkeyed fingerprint
+        if !keyed {
+            return Err(err::ERR_FEATURE_NOT_INSTALLED);
+        }
+        Ok(true)
+    }
+    #[cfg(not(feature = "provider-cp-009"))]
+    {
+        let _ = (part, ec_layout, keyed);
+        Err(err::ERR_FEATURE_NOT_INSTALLED)
+    }
+}
+
+/// S4.9 slice 1: the dedup session inputs of a PUT into `ctx`'s bucket ([`dedup_applies`]): `None` without dedup;
+/// the fingerprinter and the reuse lookup over `publisher`'s metadata store, `store` and the node's READ scopes, or a
+/// port with no metadata store refused `ERR_FEATURE_NOT_INSTALLED`.
+///
+/// # Errors
+/// The refusal's code.
+fn dedup_session<'a, St: EncodedStore, Pb: Publish>(
+    ctx: &RequestContext,
+    part: bool,
+    ec_layout: bool,
+    args: &DedupArgs,
+    publisher: &'a Pb,
+    store: &'a St,
+) -> Result<Option<super::put::DedupBegin<'a>>, ErrorCode> {
+    if !dedup_applies(ctx, part, ec_layout, args.fingerprinter.is_some())? {
+        return Ok(None);
+    }
+    let Some(fingerprinter) = args.fingerprinter.clone() else {
+        return Err(err::ERR_FEATURE_NOT_INSTALLED);
+    };
+    // the Staging pin's created and expiry stamps: the host's wall clock, informational in slice 1 (no sweeper reads
+    // them; slice 2's sweeper takes SEAM-06 trusted time)
+    let now_ns = super::audit_s1::wall_ns();
+    let lookup = publisher
+        .reuse_lookup(ctx, store, args.read.clone(), now_ns)
+        .map_err(|e| e.code())?
+        .ok_or(err::ERR_FEATURE_NOT_INSTALLED)?;
+    Ok(Some(super::put::DedupBegin {
+        fingerprinter,
+        lookup,
+    }))
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -1036,6 +1199,17 @@ where
         a.ec.is_some(),
     )
     .map_err(|c| failure(RpcStatus::Failed, c))?;
+    // S4.9 slice 1 (SEAM-05 INV-IO-09): a dedup bucket's PUT fingerprints its records and reuses identical pinned ones;
+    // every case it does not serve is refused here, before any key call or byte ([`dedup_session`])
+    let dedup = dedup_session(
+        &a.admitted.ctx,
+        matches!(&a.admitted.target, super::AdmittedTarget::Part { .. }),
+        a.ec.is_some(),
+        &a.dedup,
+        a.publisher,
+        a.store,
+    )
+    .map_err(|c| failure(RpcStatus::Failed, c))?;
     // SEAM-15 INV-KEY-01: a raw bucket makes no key call; a bucket whose profile selects encryption is refused here,
     // before any byte, when no key provider is present: an explicit failure, never a raw write
     let selected = a
@@ -1087,6 +1261,11 @@ where
     let descriptor_auth = a.ec.as_ref().and_then(|w| w.auth);
     let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let ec_layout = ec_choice.copies.is_some();
+    // S4.32 S5 part 2: a bound copies PUT's cross-server copies (its peer drives), declared before the PUT session that
+    // borrows them; the W1 pin below sets it
+    let cross: Option<super::copier::Prepared<'_>>;
+    let put_ctx = Arc::clone(&a.admitted.ctx);
+    let placement_generation = a.admitted.placement;
     let mut put = PutExec::accept_with(
         a.session,
         a.admitted,
@@ -1102,10 +1281,96 @@ where
         #[cfg(not(feature = "provider-cp-011"))]
         None,
         codec,
+        dedup,
     )?;
     // S5.9 task 7: the SEAM-05 §3.29 write-phase failpoints the bed armed for this key (none on a product host)
     let points = a.publisher.phase_points(put.object_key());
     put.set_phase_points(points);
+    // S4.32 S5 (DESIGN §3.6 R1): the W1 pin's cross-server placement, before the W1 reservation, `Accepted` and any byte.
+    // A lone server (fewer than 2 eligible bound servers) refuses the PUT: FAILED `IO_ADMISSION_REJECTED` (503 SlowDown)
+    // with `retry_after_ms`; writes resume by themselves once a second server is eligible again. No bound view, U and
+    // local-dev take main's path unchanged
+    let mut copier: Option<(Arc<super::copier::Copier>, super::cross_server::W1View)> = None;
+    let placement = match a.cross_server.and_then(|s| s.view()) {
+        None => None,
+        Some(v) => {
+            let r = v.resolve(put.commit_id());
+            super::cross_server::report_level(&r);
+            match r {
+                // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy: (S4.32 S5 part 2)
+                // it is written through the cross-server copier when the source supplies one; without one it is
+                // refused retryable, as R is, never acked on one server
+                Ok(p) if p.bound_copies() => match a
+                    .cross_server
+                    .and_then(|s| s.copier())
+                    .filter(|_| super::cross_server::COPIER_ACKS)
+                {
+                    Some(c) => {
+                        copier = Some((c, v));
+                        Some(p)
+                    }
+                    None => {
+                        super::cross_server::copier_missing(&p);
+                        return Err(cross_refused());
+                    }
+                },
+                Ok(p) => Some(p),
+                Err(refused) => {
+                    // SEAM-05 INV-IO-17: never acked on fewer than two servers, never a silent reduction
+                    return Err(PutFailure {
+                        status: RpcStatus::Failed,
+                        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
+                            .retry_after(refused.retry_after_ms())
+                            .build(),
+                    });
+                }
+            }
+        }
+    };
+    // S4.32 S5 part 3 (item 1): a bound write re-reads its bucket's versioning at commit time
+    #[cfg(feature = "data-path")]
+    put.set_bound_copies(placement.as_ref().is_some_and(|p| p.bound_copies()));
+    // S4.32 S5 part 2 (DESIGN §3.5): the copier's slots, each peer slot's node reachable now or re-placed once, before
+    // any byte; a slot with no node, a node-local EC layout (never combined with cross-server copies in this slice) or a
+    // node without its drives is refused retryable, as a missing copier is
+    cross = match (&placement, copier) {
+        (Some(p), Some((c, view))) => {
+            let Some(stripe) = a
+                .stripe
+                .as_ref()
+                .filter(|_| !ec_layout && ec_choice.coded.is_none())
+            else {
+                tracing::error!(
+                    case = p.case().as_str(),
+                    "S4.32 S5: a bound copies PUT on a node without its drive plan, or under a node-local EC layout, \
+                     is refused retryable"
+                );
+                return Err(cross_refused());
+            };
+            match super::copier::prepare(
+                &c,
+                p,
+                &view,
+                &put_ctx,
+                put.commit_id(),
+                placement_generation,
+                stripe.drives,
+                &stripe.scopes,
+                stripe.start,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(e) => {
+                    tracing::warn!(
+                        case = p.case().as_str(),
+                        reason = e.as_str(),
+                        "S4.32 S5: a bound copies PUT has no slot set; refused retryable before any byte"
+                    );
+                    return Err(cross_refused());
+                }
+            }
+        }
+        _ => None,
+    };
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
     let w1_timer = super::spans::Timer::start();
@@ -1130,11 +1395,28 @@ where
     // the cluster's protection.ack_mode is read here, at the W1 pin of every PUT; under one-sync-holders a PUT over
     // bound copies with the S6.26 cross-server gate closed holds nothing, so it takes two-sync (an EC one is two-sync
     // under every mode; a single-node or case U PUT keeps q90 one-sync)
+    // S4.32 S5: a PUT whose W1 placement is resolved reads its own facts (bound copies, below policy), the facts S6.23
+    // slice G reads; the S9 hook for writes over bound copies. S6.23 slice G: past an open gate the placement's holder
+    // count and the bucket's versioning (as this process already holds it, no metadata read) decide
+    let ack_two_sync = |b: &super::bench_ack::BenchPut| {
+        let versioned = b.ack.bucket_versioned(put.read_scope().1);
+        match &placement {
+            Some(p) => b.ack.ack_mode_two_sync_at(
+                ec_layout || p.is_ec(),
+                p.bound_copies(),
+                p.below_policy(),
+                p.one_sync_holders(),
+                versioned,
+            ),
+            None => b.ack.ack_mode_two_sync(ec_layout, versioned),
+        }
+    };
+    // S6.23 slice G decides (and counts) for every W1-admitted PUT, a copied one too
+    let g_two_sync = w1.is_ok() && a.bench.as_ref().is_some_and(ack_two_sync);
+    // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()
-        && !a
-            .bench
-            .as_ref()
-            .is_some_and(|b| b.ack.ack_mode_two_sync(ec_layout))
+        && cross.is_none()
+        && !g_two_sync
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(
@@ -1202,9 +1484,45 @@ where
         }
         Some(super::ec::Copies::TooFewPools) => (false, None),
     };
+    // S4.32 S5 part 2: a bound copies PUT is written as copies on its slots' pools (Rob q125's write path): slot 0 the
+    // home pool, a coordinator D2 slot its own named pool, each peer slot the copier's pool for that peer. A body that
+    // writes no record (inline or empty) has nothing to copy. The ack waits for every slot (a copied PUT is never
+    // answered early), and the W6 re-check holds before the publication
+    let (cross_copied, ec_refused) = match cross.as_ref() {
+        Some(c) if w1.is_ok() && ec_refused.is_none() => {
+            match put.set_copies(nv_stx_object_io::pipeline::ec::CopyPlan {
+                drives: &c.drives,
+                pools: c.pools.clone(),
+            }) {
+                Ok(on) => {
+                    if on {
+                        copy_pools.extend(c.local_extra.iter().cloned().map(|s| (s, None)));
+                        let peer = Arc::clone(c.drives.put());
+                        let source = a.cross_server;
+                        put.set_copies_check(Box::new(move |receipts, copies| {
+                            // SEAM-05 INV-IO-17: the copies held, against a snapshot read again; none refuses
+                            match peer.w6(source.and_then(|s| s.view()), receipts, copies) {
+                                Ok(()) => true,
+                                Err(r) => {
+                                    tracing::warn!(
+                                        reason = r.as_str(),
+                                        "S4.32 S5: the W6 re-check refused a copied PUT's copies; nothing is published"
+                                    );
+                                    false
+                                }
+                            }
+                        }));
+                    }
+                    (on, None)
+                }
+                Err(e) => (false, Some(ec_refusal(&e))),
+            }
+        }
+        _ => (false, ec_refused),
+    };
     if let Some(plan) = a
         .stripe
-        .filter(|_| !coded && !copied && ec_refused.is_none())
+        .filter(|_| !coded && !copied && !cross_copied && ec_refused.is_none())
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1230,11 +1548,27 @@ where
         early: a.early_windows,
         put_zero_copy: a.put_zero_copy,
     };
-    let out = match (w1, ec_refused) {
+    let mut out = match (w1, ec_refused) {
         (Ok(()), None) => serve_put(&mut put, &drive, io),
         (Ok(()), Some(f)) => Err(f),
         (Err(r), _) => Err(r.into()),
     };
+    // S4.32 S5 part 2: a copied PUT that did not commit abandons every peer stage it holds (never one whose publication's
+    // outcome is still open), and a peer copy's failure is answered retryable, never acked with fewer copies
+    if let Some(c) = cross.as_ref() {
+        let peer = c.drives.put();
+        if let Err(f) = &mut out
+            && put.outcome() != Outcome::Publishing
+            && f.status != RpcStatus::OutcomeUnknown
+            && f.error.code() != nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+        {
+            peer.abandon_all();
+            // SEAM-05 INV-IO-17: the PUT is refused retryable with Retry-After
+            if peer.failed() {
+                *f = cross_refused();
+            }
+        }
+    }
     // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
     // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
     if let Err(f) = &out
@@ -1266,6 +1600,18 @@ where
         }
     }
     out
+}
+
+/// S4.32 S5 (DESIGN §3.6 R1, §3.5): a bound copies PUT that cannot be written with all its cross-server copies is
+/// FAILED `IO_ADMISSION_REJECTED` (the lb's 503 SlowDown) with `retry_after_ms` = `protection.refuse_retry_after_s` ×
+/// 1000, never acked with fewer copies.
+fn cross_refused() -> PutFailure {
+    PutFailure {
+        status: RpcStatus::Failed,
+        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
+            .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
+            .build(),
+    }
 }
 
 /// S4.12b C3: the stripe-descriptor authenticator a PUT session takes: the host's (`auth`, borrowed from
@@ -1805,6 +2151,13 @@ where
             Early::Versioned => {
                 drop(slot);
                 bench.ack.versioned_two_sync();
+            }
+            // S4.32 S5 part 3 (item 1): a bound write read a versioned bucket at commit time; the slot is dropped
+            // (nothing published, its place released), and the PUT is a key writer on the normal path below, answered
+            // only after its publication, never one-sync
+            Early::BoundVersioned => {
+                drop(slot);
+                bench.ack.bound_versioned_at_commit();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
@@ -2581,6 +2934,147 @@ mod compression_tests {
         for (part, ec) in [(false, false), (true, false), (false, true)] {
             assert_eq!(
                 compression_codec(&compressed(), part, ec).err(),
+                Some(err::ERR_FEATURE_NOT_INSTALLED)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::dedup_applies;
+    use crate::exec::audit_sealer::run_tests::{ctx, ctx_for_dedup, tid};
+    use nv_stx_errors::err;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    use nv_stx_types::profile::{
+        BUILTIN_CP009_CHUNKING, BUILTIN_CP009_PROVIDER, CodecSelection, DedupSelection, Selection,
+    };
+    use nv_stx_types::scope::NamespaceScope;
+
+    fn ns() -> NamespaceScope {
+        NamespaceScope {
+            tenant: tid(0x01),
+            namespace: tid(0x02),
+        }
+    }
+
+    fn plain() -> BucketEncryptionSummary {
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        }
+    }
+
+    fn builtin() -> Selection<DedupSelection> {
+        Selection::Selected(
+            DedupSelection::new(BUILTIN_CP009_PROVIDER, BUILTIN_CP009_CHUNKING).unwrap(),
+        )
+    }
+
+    fn deduped(
+        compression: Selection<CodecSelection>,
+    ) -> std::sync::Arc<nv_stx_types::context::RequestContext> {
+        ctx_for_dedup(ns(), tid(0x0D), plain(), compression, builtin())
+    }
+
+    /// PRESERVE (default off, every build): a bucket that selects no dedup never deduplicates, whatever the PUT and
+    /// with or without a fingerprinter.
+    #[test]
+    fn s49_a_bucket_without_dedup_never_deduplicates() {
+        for (part, ec, keyed) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            assert!(!dedup_applies(&ctx(), part, ec, keyed).unwrap());
+        }
+    }
+
+    /// ALLOW (a `provider-cp-009` build): a whole, raw PUT into a bucket selecting the built-in CP-009 deduplicates.
+    /// DENY: a part, an EC layout, compression, another chunking are `ERR_UNSUPPORTED`; no fingerprinter (no
+    /// data-KMS) is `ERR_FEATURE_NOT_INSTALLED`; each before any key call or byte.
+    #[cfg(feature = "provider-cp-009")]
+    #[test]
+    fn s49_a_cp009_build_deduplicates_a_whole_raw_put_only() {
+        assert!(dedup_applies(&deduped(Selection::None), false, false, true).unwrap());
+        for (part, ec) in [(true, false), (false, true)] {
+            assert_eq!(
+                dedup_applies(&deduped(Selection::None), part, ec, true).err(),
+                Some(err::ERR_UNSUPPORTED)
+            );
+        }
+        use nv_stx_types::profile::{BUILTIN_CP010_CODEC, BUILTIN_CP010_PROVIDER};
+        let lz4 = Selection::Selected(
+            CodecSelection::new(BUILTIN_CP010_PROVIDER, BUILTIN_CP010_CODEC).unwrap(),
+        );
+        assert_eq!(
+            dedup_applies(&deduped(lz4), false, false, true).err(),
+            Some(err::ERR_UNSUPPORTED),
+            "dedup with compression"
+        );
+        let sealed = BucketEncryptionSummary {
+            mode: EncryptionSummary::encrypted(nv_stx_types::repr::ReprTag {
+                code: nv_stx_types::repr::ENCRYPTION_AES_256_GCM,
+                version: 1,
+            })
+            .unwrap(),
+            ..plain()
+        };
+        assert_eq!(
+            dedup_applies(
+                &ctx_for_dedup(ns(), tid(0x0D), sealed, Selection::None, builtin()),
+                false,
+                false,
+                true
+            )
+            .err(),
+            Some(err::ERR_UNSUPPORTED),
+            "dedup with encryption"
+        );
+        let other = Selection::Selected(
+            DedupSelection::new(
+                BUILTIN_CP009_PROVIDER,
+                nv_stx_types::repr::ReprTag {
+                    version: BUILTIN_CP009_CHUNKING.version + 1,
+                    ..BUILTIN_CP009_CHUNKING
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            dedup_applies(
+                &ctx_for_dedup(ns(), tid(0x0D), plain(), Selection::None, other),
+                false,
+                false,
+                true
+            )
+            .err(),
+            Some(err::ERR_UNSUPPORTED),
+            "another chunking"
+        );
+        assert_eq!(
+            dedup_applies(&deduped(Selection::None), false, false, false).err(),
+            Some(err::ERR_FEATURE_NOT_INSTALLED),
+            "no fingerprint key provider"
+        );
+    }
+
+    /// DENY (a build without `provider-cp-009`): a dedup bucket's PUT is refused `ERR_FEATURE_NOT_INSTALLED` before
+    /// any byte, never written without its fingerprint.
+    #[cfg(not(feature = "provider-cp-009"))]
+    #[test]
+    fn s49_a_build_without_cp009_refuses_a_dedup_put() {
+        for (part, ec, keyed) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                dedup_applies(&deduped(Selection::None), part, ec, keyed).err(),
                 Some(err::ERR_FEATURE_NOT_INSTALLED)
             );
         }

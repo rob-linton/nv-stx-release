@@ -604,7 +604,67 @@ pub struct Opts {
     pub launcher_dist: Option<PathBuf>,
     /// (S4.23 T2 P3) The `xtask dist --bin <helper>` output of the role's worker control helper ([`Role::worker_ctl`]).
     pub worker_ctl_dist: Option<PathBuf>,
+    /// (CP-012 PR 3a) The native-dependency `.nvx` the storage release pins (`--pin-native`): the CP-012 EC library
+    /// nv-stx-agent renders into storage's configuration from this pin (the SEAM-19 owner's ruling P1, 23 November 2026).
+    pub pin_native: Option<PathBuf>,
     pub nvx: NvxOpts,
+}
+
+/// The native-dependencies a storage release may pin (`--pin-native`): the CP-012 EC library.
+pub const PINNABLE_NATIVE: [&str; 1] = ["cp-012-ec"];
+
+/// Every reason `pin` cannot be the native-dependency `r`'s release built from `d` pins (empty when it can): the
+/// storage role only, a native-dependency named in [`PINNABLE_NATIVE`], built for the same triple and profile.
+pub fn check_pin(r: &Role, d: &DistOutput, pin: &crate::profile_nvx::Pin) -> Findings {
+    let mut f = Findings::default();
+    let m = &pin.manifest;
+    let shown = pin.path.display();
+    if r.name != "storage" {
+        f.err(format!(
+            "{shown}: a {} release pins no native-dependency; --pin-native is for storage only",
+            r.name
+        ));
+    }
+    if m.artifact_kind != nv_stx_package::manifest::ArtifactKind::NativeDependency
+        || !PINNABLE_NATIVE.contains(&m.name.as_str())
+    {
+        f.err(format!(
+            "{shown}: is a {} named {}, not a native-dependency storage may pin (one of {PINNABLE_NATIVE:?})",
+            m.artifact_kind.as_str(),
+            m.name
+        ));
+    }
+    if m.target.triple != d.record.target {
+        f.err(format!(
+            "{shown}: built for {}, not the release's {}",
+            m.target.triple, d.record.target
+        ));
+    }
+    let profile = d
+        .record
+        .deployment_profile
+        .as_deref()
+        .unwrap_or("bluefield");
+    if m.target.deployment_profile.unwrap_or_default().as_str() != profile {
+        f.err(format!(
+            "{shown}: deployment profile {}, not the release's {profile}",
+            m.target.deployment_profile.unwrap_or_default().as_str()
+        ));
+    }
+    f
+}
+
+/// `template` pinning `pin` by its artifact (manifest) digest: SEAM-19's `dependencies[]` entry `{name, artifact_kind,
+/// artifact_digest}`, the identity the helper verifies at activation and nv-stx-agent resolves at launch (the ruling's
+/// condition 3: the pin is the native-dependency's artifact digest, never its library's file digest).
+pub fn pinning(
+    template: ArtifactManifest,
+    pin: &crate::profile_nvx::Pin,
+) -> Result<ArtifactManifest> {
+    let mut v = serde_json::to_value(&template).context("storage manifest")?;
+    v["dependencies"] = json!([{"name": pin.manifest.name, "artifact_kind": "native-dependency",
+                                "artifact_digest": pin.digest.to_string()}]);
+    serde_json::from_value(v).context("storage manifest with its native-dependency pin")
 }
 
 /// Entry point of `package-service`.
@@ -651,11 +711,22 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     } else {
         f.extend(check_worker_ctl(&d, worker_ctl.as_ref(), r));
     }
+    let pin = match &o.pin_native {
+        Some(p) => Some(crate::profile_nvx::read_pin(p)?),
+        None => None,
+    };
+    if let Some(p) = &pin {
+        f.extend(check_pin(r, &d, p));
+    }
     if !f.ok() {
         return Ok(f.report("package-service"));
     }
     let ids = crate::core_nvx::load_identities(&o.nvx.trust_policy)?;
-    let (template, files) = assemble(r, &d, launcher.as_ref(), worker_ctl.as_ref(), &ids, &o.nvx)?;
+    let (mut template, files) =
+        assemble(r, &d, launcher.as_ref(), worker_ctl.as_ref(), &ids, &o.nvx)?;
+    if let Some(p) = &pin {
+        template = pinning(template, p)?;
+    }
     let name = file_name(&template)?;
     std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
     crate::core_nvx::write_unsigned(&o.out, &name, template, &files, &ids, "package-service")?;

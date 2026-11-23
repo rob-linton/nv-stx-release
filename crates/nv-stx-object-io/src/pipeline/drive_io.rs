@@ -86,6 +86,15 @@ pub trait DynDriveIo: Send + Sync {
     /// [`DriveIo::write`], boxed. As there, the job is enqueued on `pool`'s workers when the future is first polled
     /// and runs whether or not the future is polled again; its answer waits in the future.
     fn write_job(&self, pool: DriveId, job: WriteJob) -> DriveFuture<'_>;
+
+    /// (S4.32 S5 part 3) Whether a job on `pool` is written where its TARGET chooses (a peer storage node staging the
+    /// records into its own current allocation, SEAM-08's target-chosen marker): its receipts then name the target's
+    /// pool and allocation, never `pool` and the job's scope, and are held to one location for the whole job instead.
+    /// `false` (the default, every local drive): the receipts must name `pool` and the job's allocation.
+    fn target_chosen(&self, pool: DriveId) -> bool {
+        let _ = pool;
+        false
+    }
 }
 
 impl<T: DriveIo> DynDriveIo for T {

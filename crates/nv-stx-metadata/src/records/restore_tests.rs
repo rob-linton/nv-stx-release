@@ -49,6 +49,8 @@ fn planned() -> RestoreRecord {
         last_batch_digest: Vec::new(),
         discard_pending: false,
         restored_levels: Vec::new(),
+        reservation_id: Vec::new(),
+        reserve_estimate: None,
     }
 }
 
@@ -720,4 +722,134 @@ fn t42_stage_generation_and_planned_fields_are_enforced() {
     for (what, r) in cases {
         assert!(encode_body(&r).is_err(), "{what}");
     }
+}
+
+/// S4.18 T4-3e ALLOW: field 30 round-trips on every state from Staging on (held, or kept after a fail or abort), and its
+/// absence still decodes (a restore that reserved nothing, or one written before field 30).
+#[test]
+fn t43e_reservation_id_stored_from_staging_on() {
+    let held = |r: RestoreRecord| RestoreRecord {
+        reservation_id: vec![0x12; 16],
+        ..r
+    };
+    round_trip(&held(staging_with(0)));
+    round_trip(&held(staged_with(1)));
+    round_trip(&held(verified_with(vec![level(1, 5, 1)])));
+    round_trip(&held(RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        ..staging_with(0)
+    }));
+    round_trip(&staging_with(0));
+    // a v1 body with no field 30 decodes as empty: the field is additive (the wire tag 30 is simply absent)
+    let mut body = Vec::new();
+    staging_with(0).encode_body(&mut body).unwrap();
+    assert!(!body.windows(2).any(|w| w == [0xF2, 0x01]), "no tag 30");
+    assert!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reservation_id
+            .is_empty()
+    );
+}
+
+/// S4.18 T4-3e DENY: field 30 before Staging, short, long or all zero is refused.
+#[test]
+fn t43e_reservation_id_rules_refused() {
+    let validated = RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    let cases: Vec<(&str, RestoreRecord)> = vec![
+        (
+            "planned",
+            RestoreRecord {
+                reservation_id: vec![0x12; 16],
+                ..planned()
+            },
+        ),
+        (
+            "validated",
+            RestoreRecord {
+                reservation_id: vec![0x12; 16],
+                ..validated
+            },
+        ),
+        (
+            "short",
+            RestoreRecord {
+                reservation_id: vec![0x12; 15],
+                ..staging_with(0)
+            },
+        ),
+        (
+            "long",
+            RestoreRecord {
+                reservation_id: vec![0x12; 17],
+                ..staging_with(0)
+            },
+        ),
+        (
+            "all zero",
+            RestoreRecord {
+                reservation_id: vec![0; 16],
+                ..staging_with(0)
+            },
+        ),
+    ];
+    for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
+/// S4.18 T4-3f ALLOW: field 31 round-trips with the plan on every planned state, an explicit 0 (a plan whose inventory
+/// lists no records) stays present, and a body written before field 31 decodes as absent (its start is refused).
+#[test]
+fn t43f_reserve_estimate_stored() {
+    let with = |e: u64, r: RestoreRecord| RestoreRecord {
+        reserve_estimate: Some(e),
+        ..r
+    };
+    round_trip(&with(4096, planned()));
+    round_trip(&with(
+        4096,
+        RestoreRecord {
+            state: RestoreRecordState::Validated as i32,
+            ..planned()
+        },
+    ));
+    round_trip(&with(60, staging_with(0)));
+    round_trip(&with(60, staged_with(1)));
+    round_trip(&with(60, verified_with(vec![level(1, 5, 1)])));
+    // an explicit 0 is kept present, distinct from absent (the empty restore vs the old shape)
+    let zero = with(0, planned());
+    round_trip(&zero);
+    let mut body = Vec::new();
+    zero.encode_body(&mut body).unwrap();
+    assert_eq!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        Some(0)
+    );
+    // a v1 body with no field 31 decodes as absent: the field is additive
+    let mut old = Vec::new();
+    planned().encode_body(&mut old).unwrap();
+    assert!(!old.windows(2).any(|w| w == [0xF8, 0x01]), "no tag 31");
+    assert_eq!(
+        RestoreRecord::decode_body(&old, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .reserve_estimate,
+        None
+    );
+}
+
+/// S4.18 T4-3f DENY: field 31 on a record that recorded no plan (a planning failure) is refused.
+#[test]
+fn t43f_reserve_estimate_without_a_plan_refused() {
+    let r = RestoreRecord {
+        reserve_estimate: Some(0),
+        ..failed()
+    };
+    assert!(encode_body(&r).is_err());
+    assert!(encode_body(&failed()).is_ok());
 }

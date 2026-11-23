@@ -273,6 +273,10 @@ message BucketTarget {
   // configuration in the create transaction. Set on any other op it is refused (PROTOCOL_VIOLATION). Sent only on a
   // session that negotiated feature bit 23 exec.object-lock-config.
   bool object_lock_enabled = 8;
+  // S4.25 (pilot; append-only; the SEAM-08 §3.10 row is owed in the daily docs PR): CREATE_GRANT only, S3
+  // x-nv-stx-grant-actions: mutation.delete. The grant also names nvstx:mutation.delete beside nvstx:derived.create.
+  // Set on any other op it is refused (PROTOCOL_VIOLATION); false otherwise.
+  bool grant_delete = 9;
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot

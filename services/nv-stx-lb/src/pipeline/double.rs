@@ -269,6 +269,8 @@ pub(crate) struct Double {
     pub(crate) no_put_pin: bool,
     /// (S3 If-None-Match) Storage offers no bit 26 `exec.put-if-none-match` (a storage before the PUT condition).
     pub(crate) no_put_inm: bool,
+    /// (S4.32 S5) The `retry_after_ms` the scripted storage's PutObject refusals carry (`put_script`); 0 carries none.
+    pub(crate) put_retry_after_ms: u32,
     /// (S4.7 task 3, the lineage pin) Heads of other keys, as they stand when their policy is read: (namespace, bucket
     /// name, key, the generation the head selects, its writer). A policy read of such a key with no version ID, or
     /// `null`, compares the caller with that writer and answers that generation in field 13 (a lineage source written
@@ -710,6 +712,7 @@ impl Double {
             no_resolve_pin: false,
             no_put_pin: false,
             no_put_inm: false,
+            put_retry_after_ms: 0,
             key_heads: Vec::new(),
             omit_evaluated: false,
             head_marker: false,

@@ -78,6 +78,7 @@ fn request_as(home: &[u8], key: &str, body: &str) -> DispatchRequest {
         principal_state_generation: 7,
         query: Vec::new(),
         kms_admin: None,
+        lent_ids: Vec::new(),
     }
 }
 
@@ -258,6 +259,7 @@ fn s43_rewrap_allow_the_inner_request_carries_exactly_the_key_and_version() {
             principal_state_generation: 7,
             query: Vec::new(),
             kms_admin: None,
+            lent_ids: Vec::new(),
         }
     );
 }
