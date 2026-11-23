@@ -37,7 +37,9 @@ use crate::recovery_host::PlannedMethods;
 
 const TENANT: [u8; 16] = [0x11; 16];
 const NS: [u8; 16] = [0x22; 16];
-const REPO: [u8; 16] = [0x33; 16];
+/// The tenant, namespace and repository are CP-019's backup-read world's (`test_doubles::backup_read`: `TENANT`,
+/// `ns_a`, `REPOSITORY`), so the product read path's tests (`product`) read this repository.
+const REPO: [u8; 16] = [0xB2; 16];
 const CK: [u8; 16] = [0xC9; 16];
 const RD: [u8; 16] = [0xD1; 16];
 const SEQ: u64 = 9;
@@ -62,6 +64,34 @@ fn home() -> NamespaceScope {
 
 fn rd() -> RestoreId {
     RestoreId::from_bytes(RD).unwrap()
+}
+
+/// The restore start's verified caller `who` (a local user of the home tenant, cluster authority) at state generation
+/// `generation`.
+fn requester_of(who: u8, generation: u64) -> StageRequester {
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::id::{CredentialId, PrincipalId};
+    use nv_stx_types::principal::{
+        AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+    };
+    StageRequester {
+        principal: PrincipalContext {
+            principal: PrincipalId::from_bytes([who; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap()),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([0x6C; 16]).unwrap(),
+                generation: CredentialGeneration::new(3).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes(CLUSTER).unwrap()),
+        },
+        state_generation: generation,
+    }
+}
+
+/// The scripted port's requester (the scripted read path does not authorize).
+fn requester() -> StageRequester {
+    requester_of(0x50, 7)
 }
 
 fn ck() -> CheckpointId {
@@ -287,6 +317,10 @@ impl StagePort for Arc<Script> {
         self.reads.lock().unwrap().push(key.to_owned());
         Ok(self.objects.lock().unwrap().get(key).cloned())
     }
+    fn requester_current(&self, _: &StageLease, _: &RestoreRecord) -> Result<(), ErrorCode> {
+        // the scripted read path authorizes nothing; the product's re-check is `product`'s
+        Ok(())
+    }
     fn stage(
         &self,
         _: &StageLease,
@@ -410,7 +444,7 @@ fn env(rows: &[usize]) -> Env {
     });
     let clock = Arc::new(TestClock(Mutex::new(Some((LOWER, LOWER + WIDTH)))));
     let stages = Arc::new(OpenStages::default());
-    stages.kernel_started(home(), rd(), NonZeroU64::new(1).unwrap());
+    stages.kernel_started(home(), rd(), NonZeroU64::new(1).unwrap(), requester());
     Env {
         methods: StageMethods {
             port: Arc::clone(&script),
@@ -765,7 +799,7 @@ fn ct_bak_20_t43d_deny_a_stale_generation_before_cp019_and_allow_g2_at_the_curso
     );
     e.methods
         .stages
-        .kernel_started(home(), rd(), NonZeroU64::new(2).unwrap());
+        .kernel_started(home(), rd(), NonZeroU64::new(2).unwrap(), requester());
     // BeginStage of generation 1 is a conflict with the generation-2 lease
     assert_eq!(begin_g(&e, &e.adm, 1), Err(bak::BAK_RESTORE_STATE_CONFLICT));
     let t2 = begin_g(&e, &e.adm, 2).unwrap();
@@ -874,3 +908,7 @@ fn ct_bak_20_t43d_deny_a_report_other_than_the_cursor_fails_the_staging() {
         RestoreRecordState::Failed
     );
 }
+
+// S4.18 T4-3d d1b: the product restore read path (the backup read mint is a backup-loopback build's only)
+#[cfg(feature = "backup-loopback")]
+mod product;
