@@ -115,6 +115,36 @@ pub(crate) async fn read_page<M: MetadataAuthority>(
     Ok((ts, page(rows, exhausted, resume)))
 }
 
+/// (S4.25 task 2) The current version of `key` in `bucket` at `at` under `scope` (as [`read_page`]'s, C3): its
+/// generation and whether it is the key's null version, or `None` when the key has no current object there (no head, a
+/// delete marker or a cleared head, which a page passes over too).
+pub(crate) async fn read_current_at<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    at: ReadTs,
+    key: &[u8],
+) -> Result<Option<([u8; 16], bool)>, CatalogReadError> {
+    let key = ObjectKey::from_wire_bytes(key).map_err(|_| CatalogReadError::Refused)?;
+    let mut snap = md
+        .read_snapshot(scope, Some(at))
+        .await
+        .map_err(snapshot_failure)?;
+    let got = snap
+        .get::<ObjectHead>(&ObjectHeadKey { bucket, key })
+        .await
+        .map_err(snapshot_failure)?;
+    let Some(head) = got.map(|v| v.record) else {
+        return Ok(None);
+    };
+    if head.current.is_empty() || head.current_kind != EntryKind::Object as i32 {
+        return Ok(None);
+    }
+    let generation =
+        <[u8; 16]>::try_from(head.current.as_slice()).map_err(|_| CatalogReadError::Refused)?;
+    Ok(Some((generation, head.null_version == head.current)))
+}
+
 fn page(rows: Vec<CatalogRow>, done: bool, resume: Option<Vec<u8>>) -> CatalogPage {
     CatalogPage { rows, done, resume }
 }
@@ -203,7 +233,64 @@ impl ExecCatalogRead {
     }
 }
 
+impl ExecCatalogRead {
+    /// (S4.25 task 2) [`read_current_at`] under the job's own context for `bucket`, minted as a page's is (C3), with a
+    /// deadline of [`CURRENT_AT_DEADLINE`]; the store still refuses a timestamp past its hold.
+    async fn current_one(
+        &self,
+        source: Option<&RequestContext>,
+        bucket: BucketId,
+        at: ReadTs,
+        key: &[u8],
+    ) -> Result<Option<([u8; 16], bool)>, CatalogReadError> {
+        let Some(source) = source else {
+            return Err(CatalogReadError::Retry);
+        };
+        if self.data.get().is_none() {
+            return Err(CatalogReadError::Retry);
+        }
+        let deadline =
+            nv_stx_errors::Deadline::after(std::time::Instant::now(), CURRENT_AT_DEADLINE);
+        // SEAM-02 INV-DM-09: the job's own context, kernel-minted for the event's bucket, with the key provider's admit
+        let ctx = job_read_context_until(
+            &self.reads,
+            &self.service,
+            &self.ext,
+            &self.keys,
+            source,
+            bucket,
+            deadline,
+        )
+        .await
+        .map_err(|f| match f {
+            PublishFailure::Retry(_) => CatalogReadError::Retry,
+            PublishFailure::Refused(_) | PublishFailure::Fenced => CatalogReadError::Refused,
+        })?;
+        let scope = job_scope(&ctx, bucket)?;
+        read_current_at(self.meta.authority(), &scope, bucket, at, key).await
+    }
+}
+
+/// (S4.25 task 2) How long a proposal's read of its version at the snapshot may take.
+const CURRENT_AT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl CatalogRead for ExecCatalogRead {
+    fn current_at<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        bucket: BucketId,
+        at: ReadTs,
+        key: &'a [u8],
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = Result<Option<([u8; 16], bool)>, CatalogReadError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(self.current_one(source, bucket, at, key))
+    }
+
     fn page<'a>(
         &'a self,
         source: Option<&'a RequestContext>,

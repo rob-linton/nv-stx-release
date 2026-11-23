@@ -342,10 +342,10 @@ fn s423_p3_deny_a_missing_role_file_writes_nothing() {
     assert_eq!(s.calls, [Call::DaemonReload]);
 }
 
-/// A kms-service release and an lb data-service release install as before and write none of the seven destinations,
-/// even carrying the same `role-files/` bytes, and nothing runs (no `daemon-reload`). PRESERVE (an older storage
-/// release still installs): a storage release listing no role file installs inertly, writes none of them and runs
-/// nothing.
+/// A kms-service release installs as before and writes none of the seven destinations, even carrying the same
+/// `role-files/` bytes, and nothing runs (no `daemon-reload`); (S5.8) so does an lb data-service release listing no
+/// role file (an lb release carrying storage's is refused: `s58_deny_...` below). PRESERVE (an older storage release
+/// still installs): a storage release listing no role file installs inertly, writes none of them and runs nothing.
 #[test]
 fn s423_p3_kms_lb_and_an_older_storage_release_write_no_role_file() {
     let b = bed();
@@ -362,7 +362,7 @@ fn s423_p3_kms_lb_and_an_older_storage_release_write_no_role_file() {
         ("data-service", "data-service"),
         "nv-stx-lb",
         "nv-stx-lb.service",
-        role_files(),
+        Vec::new(),
     );
     let older = stage_storage(&b, Vec::new());
     for (n, (what, d)) in (1u32..).zip([("kms", kms), ("lb", lb), ("older storage", older)]) {
@@ -372,4 +372,298 @@ fn s423_p3_kms_lb_and_an_older_storage_release_write_no_role_file() {
         assert!(s.calls.is_empty(), "{what}: {:?}", s.calls);
     }
     assert!(!b.dir.join("usr").exists());
+}
+
+// ---- S5.8 (the XO's G1: no product path installed nv-stx-lb.service): the lb's role unit and worker-unit plumbing ----
+
+/// The lb's role files, written out (not read from `role_files::LB_ROLE_FILES`): (path in the release, `packaging/`
+/// file, absolute destination, release mode, destination mode). The generator is the one source in
+/// `packaging/storage/libexec/`, installed below the lb's own libexec (`packaging/README.md` `lb/`).
+const LB_FILES: [(&str, &str, &str, &str, u32); 8] = [
+    (
+        "role-files/nv-stx-lb.service",
+        "lb/systemd/nv-stx-lb.service",
+        "/usr/local/lib/systemd/system/nv-stx-lb.service",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nv-stx-lbworker-slots.service",
+        "lb/systemd/nv-stx-lbworker-slots.service",
+        "/usr/local/lib/systemd/system/nv-stx-lbworker-slots.service",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-lb.socket",
+        "lb/systemd/nv-stx-worker-ctl-lb.socket",
+        "/usr/local/lib/systemd/system/nv-stx-worker-ctl-lb.socket",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nv-stx-worker-ctl-lb+.service",
+        "lb/systemd/nv-stx-worker-ctl-lb@.service",
+        "/usr/local/lib/systemd/system/nv-stx-worker-ctl-lb@.service",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nvstx-lbworker+.service",
+        "lb/systemd/nvstx-lbworker@.service",
+        "/usr/local/lib/systemd/system/nvstx-lbworker@.service",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nvstx-data-workers-lb.slice",
+        "lb/systemd/nvstx-data-workers-lb.slice",
+        "/usr/local/lib/systemd/system/nvstx-data-workers-lb.slice",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/51-nv-stx-lbworker.rules",
+        "lb/polkit-1/rules.d/51-nv-stx-lbworker.rules",
+        "/usr/share/polkit-1/rules.d/51-nv-stx-lbworker.rules",
+        "0444",
+        0o444,
+    ),
+    (
+        "role-files/nv-stx-worker-slots-userdb",
+        "storage/libexec/nv-stx-worker-slots-userdb",
+        "/usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb",
+        "0555",
+        0o755,
+    ),
+];
+
+/// The directories the lb's destinations sit in, created root 0755 on a fresh root.
+const LB_DEST_DIRS: [&str; 3] = [
+    "/usr/local/lib/systemd/system",
+    "/usr/share/polkit-1/rules.d",
+    "/usr/lib/nv-stx/lb/libexec",
+];
+
+/// No destination of an lb role file exists beneath the bed's root.
+fn no_lb_destination(b: &Bed, why: &str) {
+    for (_, _, dest, _, _) in LB_FILES {
+        assert!(!at(b, dest).exists(), "{why}: {dest} was written");
+    }
+}
+
+/// The lb's role files as staged files: each `packaging/` file at its release mode.
+fn lb_role_files() -> Vec<F> {
+    LB_FILES
+        .iter()
+        .map(|(path, src, _, mode, _)| (*path, packaging(src), *mode))
+        .collect()
+}
+
+/// An lb data-service release carrying `role` as its role files.
+fn stage_lb(b: &Bed, role: Vec<F>) -> ArtifactDigest {
+    stage_unit(
+        b,
+        ("data-service", "data-service"),
+        "nv-stx-lb",
+        "nv-stx-lb.service",
+        role,
+    )
+}
+
+/// S5.8 ALLOW: on a fresh node InstallRelease of the lb release carrying its role files leaves `nv-stx-lb.service`
+/// byte for byte `packaging/lb/systemd/nv-stx-lb.service` at `/usr/local/lib/systemd/system/`, and the other seven lb
+/// files byte for byte their `packaging/` files: units, slice and polkit rule root 0444, the generator root 0755, their
+/// missing parents root 0755. systemd is reloaded exactly once and nothing is enabled or started (the only call is
+/// `daemon-reload`, and no `.wants/` link exists); none of storage's destinations is written. The installed unit's
+/// `ReadWritePaths=` still names the lb's catalog floor directory `/var/lib/nv-stx/lb`. Re-installing is idempotent
+/// and restores a tampered destination, again with exactly one `daemon-reload`.
+#[test]
+fn s58_a_fresh_nodes_lb_install_writes_the_lb_role_files_and_reloads_once() {
+    let b = bed();
+    assert!(!b.dir.join("usr").exists());
+    let mut s = Recorder::default();
+    let d = stage_lb(&b, lb_role_files());
+    executed(&b, &op(1), run_rec(&b, &op(1), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::DaemonReload]);
+    let unit = at(&b, "/usr/local/lib/systemd/system/nv-stx-lb.service");
+    assert_eq!(
+        std::fs::read(&unit).unwrap(),
+        packaging("lb/systemd/nv-stx-lb.service")
+    );
+    for (_, src, dest, _, want) in LB_FILES {
+        let p = at(&b, dest);
+        assert_eq!(std::fs::read(&p).unwrap(), packaging(src), "{dest}");
+        assert_eq!(perm(&p), want, "{dest}");
+        let md = std::fs::symlink_metadata(&p).unwrap();
+        assert!(md.file_type().is_file(), "{dest}");
+        assert_eq!((md.uid(), md.gid()), (b.uid, b.gid), "{dest} is not root's");
+    }
+    for dir in LB_DEST_DIRS {
+        assert_eq!(perm(&at(&b, dir)), 0o755, "{dir}");
+        for e in std::fs::read_dir(at(&b, dir)).unwrap() {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            assert!(!n.starts_with('.'), "{dir}/{n} was left");
+            assert!(!n.ends_with(".wants"), "{dir}/{n}: a unit was enabled");
+        }
+    }
+    assert!(!b.dir.join("etc/systemd").exists(), "a unit was enabled");
+    no_destination(&b, "an lb install");
+    let text = String::from_utf8(std::fs::read(&unit).unwrap()).unwrap();
+    assert!(
+        text.lines()
+            .filter_map(|l| l.strip_prefix("ReadWritePaths="))
+            .any(|l| l.split_whitespace().any(|p| p == "/var/lib/nv-stx/lb")),
+        "the installed lb unit no longer lets the lb write its catalog floor directory"
+    );
+    for (path, src, _, _, _) in LB_FILES {
+        assert_eq!(
+            std::fs::read(release(&b, &d).join(path)).unwrap(),
+            packaging(src)
+        );
+    }
+    mode(&unit, 0o644);
+    std::fs::write(&unit, b"[Install]\nWantedBy=multi-user.target\n").unwrap();
+    executed(&b, &op(2), run_rec(&b, &op(2), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::DaemonReload, Call::DaemonReload]);
+    for (_, src, dest, _, want) in LB_FILES {
+        let p = at(&b, dest);
+        assert_eq!(std::fs::read(&p).unwrap(), packaging(src), "{dest}");
+        assert_eq!(perm(&p), want, "{dest}");
+    }
+}
+
+/// `r` is a refusal, recorded, whose detail names `cause`, whatever its code.
+fn refused_any(b: &Bed, id: &str, r: Result<Done, Refusal>, cause: &str) {
+    let e = r.unwrap_err();
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert_eq!(result(b, id)["outcome"], "refused");
+}
+
+/// S5.8 DENY: each refuses the whole install before anything is written (no release tree, none of the lb's or storage's
+/// destinations, no systemctl call): one byte changed in each of the eight lb files (the helper holds the release to
+/// its own compiled bytes); the generator listed 0444; a storage row (`nv-stx-storage.service`) beside the lb's rows,
+/// and storage's whole set on an lb release; a file nested below the prefix; a path escaping it (`..`, refused by the
+/// manifest's path rule); each lb row missing in turn; a file the staged tree carries under the prefix unlisted; the
+/// lb's set on a storage release. PRESERVE: the intact lb release then installs on the same bed with one reload.
+#[test]
+fn s58_deny_an_lb_release_with_a_changed_foreign_or_escaping_role_file_writes_nothing() {
+    let b = bed();
+    let mut s = Recorder::default();
+    let mut n = 1u32;
+    let check = |b: &Bed, d: &ArtifactDigest, why: &str| {
+        no_release(b, d);
+        no_lb_destination(b, why);
+        no_destination(b, why);
+    };
+    // one byte changed, each file
+    for i in 0..LB_FILES.len() {
+        let mut role = lb_role_files();
+        role[i].1[0] ^= 0x01;
+        let d = stage_lb(&b, role);
+        let r = run_rec(&b, &op(n), &install(&d), &mut s);
+        let cause = format!("{} is not lb's compiled role file", LB_FILES[i].0);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", &cause);
+        check(&b, &d, LB_FILES[i].0);
+        n += 1;
+    }
+    // the generator at the wrong mode
+    let mut role = lb_role_files();
+    role[7].2 = "0444";
+    let d = stage_lb(&b, role);
+    let r = run_rec(&b, &op(n), &install(&d), &mut s);
+    refused(
+        &b,
+        &op(n),
+        r,
+        "DEP_HELPER_REFUSED",
+        "its mode, size or SHA-256",
+    );
+    check(&b, &d, "the generator listed 0444");
+    n += 1;
+    // another role's row, and another role's whole set
+    let mut role = lb_role_files();
+    role.push((
+        "role-files/nv-stx-storage.service",
+        packaging("storage/systemd/nv-stx-storage.service"),
+        "0444",
+    ));
+    for (what, role) in [("a storage row", role), ("storage's set", role_files())] {
+        let d = stage_lb(&b, role);
+        let r = run_rec(&b, &op(n), &install(&d), &mut s);
+        let cause = "role-files/nv-stx-storage.service is under role-files/ but is not one of lb's \
+                     compiled role files";
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", cause);
+        check(&b, &d, what);
+        n += 1;
+    }
+    // nested below the prefix: not a row
+    let mut role = lb_role_files();
+    role.push((
+        "role-files/nested/nv-stx-lb.service",
+        packaging("lb/systemd/nv-stx-lb.service"),
+        "0444",
+    ));
+    let d = stage_lb(&b, role);
+    let r = run_rec(&b, &op(n), &install(&d), &mut s);
+    let cause = "role-files/nested/nv-stx-lb.service is under role-files/ but is not one of lb's";
+    refused(&b, &op(n), r, "DEP_HELPER_REFUSED", cause);
+    check(&b, &d, "nested");
+    n += 1;
+    // a path escaping the prefix
+    let mut role = lb_role_files();
+    role.push((
+        "role-files/../nv-stx-lb.service",
+        packaging("lb/systemd/nv-stx-lb.service"),
+        "0444",
+    ));
+    let d = stage_lb(&b, role);
+    let r = run_rec(&b, &op(n), &install(&d), &mut s);
+    refused_any(&b, &op(n), r, "files[].path");
+    check(&b, &d, "an escaping path");
+    n += 1;
+    // each row missing
+    for (i, file) in LB_FILES.iter().enumerate() {
+        let mut role = lb_role_files();
+        role.remove(i);
+        let d = stage_lb(&b, role);
+        let r = run_rec(&b, &op(n), &install(&d), &mut s);
+        let cause = format!("the release lists role files but not {}", file.0);
+        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", &cause);
+        check(&b, &d, file.0);
+        n += 1;
+    }
+    // staged beside the rows, unlisted
+    let d = stage_lb(&b, lb_role_files());
+    let extra = b.state.join(format!(
+        "packages/staged/{d}/role-files/nv-stx-extra.service"
+    ));
+    std::fs::write(&extra, b"[Unit]\n").unwrap();
+    mode(&extra, 0o640);
+    let r = run_rec(&b, &op(n), &install(&d), &mut s);
+    let cause = "role-files/nv-stx-extra.service is not one of lb's compiled role files";
+    refused(&b, &op(n), r, "DEP_HELPER_REFUSED", cause);
+    check(&b, &d, "staged, unlisted");
+    std::fs::remove_file(&extra).unwrap();
+    n += 1;
+    // the lb's set on a storage release
+    let d = stage_storage(&b, lb_role_files());
+    let r = run_rec(&b, &op(n), &install(&d), &mut s);
+    let cause = "role-files/nv-stx-lb.service is under role-files/ but is not one of storage's";
+    refused(&b, &op(n), r, "DEP_HELPER_REFUSED", cause);
+    check(&b, &d, "the lb's set on storage");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+    assert!(!b.dir.join("usr").exists());
+    // PRESERVE
+    let d = stage_lb(&b, lb_role_files());
+    executed(&b, &op(90), run_rec(&b, &op(90), &install(&d), &mut s));
+    assert_eq!(s.calls, [Call::DaemonReload]);
+    assert_eq!(
+        std::fs::read(at(&b, LB_FILES[0].2)).unwrap(),
+        packaging(LB_FILES[0].1)
+    );
 }

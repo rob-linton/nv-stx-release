@@ -864,6 +864,9 @@ pub mod audit_details {
         /// 0x000B0022 `con.dev_session.fault` (SEAM-23; S2.13).
         #[prost(message, tag = "720930")]
         ConDevSessionFault(super::ConDevSessionFault),
+        /// 0x000B0024 `con.enrollment.key_conflict` (SEAM-23; S5.16).
+        #[prost(message, tag = "720932")]
+        ConEnrollmentKeyConflict(super::ConEnrollmentKeyConflict),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -2527,6 +2530,22 @@ pub struct ConDevSessionFault {
     /// 16 bytes, the target card's `NodeId`.
     #[prost(bytes = "vec", tag = "5")]
     pub node_id: Vec<u8>,
+}
+
+/// `ConEnrollmentKeyConflict` (SEAM-23 §3.4.6; S5.16, nv-stx3's grant, 23 November 2026): a pre-authentication create
+/// refused because its (node, source) already holds 3 pending requests under other keys. A digest of the key, never
+/// the key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentKeyConflict {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// 32 bytes, SHA-256 of the refused request's SubjectPublicKeyInfo DER.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key_spki_sha256: Vec<u8>,
+    /// The create's source key: `[4, IPv4]` (5 bytes) or `[6, the IPv6 /64]` (9 bytes); IPv4-mapped IPv6 is IPv4.
+    #[prost(bytes = "vec", tag = "3")]
+    pub source_key: Vec<u8>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

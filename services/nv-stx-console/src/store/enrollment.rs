@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::budget::{self, BudgetCounter};
 use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
 use super::import_op::{self, ImportOperation};
 use super::sources::{self, PackageSource};
 use super::{
-    REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
-    REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT, REC_DEV_RUN, REC_DEV_SESSION,
+    REC_AUDIT, REC_BUDGET_COUNTER, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB,
+    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_FAULT, REC_DEV_RUN, REC_DEV_SESSION,
     REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT,
     REC_IMPORT_OPERATION, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE,
     REC_PROFILE_DEPLOYMENT, REC_REGISTERED_DEVICE,
@@ -97,6 +98,11 @@ pub(crate) struct DeviceAuthorization {
     /// the JSON while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) approved_as_recovery: bool,
+    /// The create's source key (SEAM-23 §3.4.6: `[4, IPv4]` or `[6, the IPv6 /64]`), lowercase hex (S5.16): what the
+    /// node-scoped budgets and the per-node bound's victim choice key on. Absent in records written before it (one
+    /// unknown source of their own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_key_hex: Option<String>,
 }
 
 /// One registered device.
@@ -935,6 +941,8 @@ pub(crate) enum Rec {
     ImportOp(ImportOperation),
     /// A profile deployment (`0xC01A`).
     Profile(ProfileDeployment),
+    /// A pre-authentication budget counter (`0xC01B`, [`budget`]).
+    Budget(BudgetCounter),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -1024,6 +1032,7 @@ impl Rec {
             Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
             Self::ImportOp(x) => Some((REC_IMPORT_OPERATION, serde_json::to_vec(x).ok()?)),
             Self::Profile(x) => Some((REC_PROFILE_DEPLOYMENT, serde_json::to_vec(x).ok()?)),
+            Self::Budget(x) => Some((REC_BUDGET_COUNTER, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -1064,6 +1073,7 @@ impl Rec {
                 .filter(ImportOperation::valid)
                 .map(Self::ImportOp),
             REC_PROFILE_DEPLOYMENT => serde_json::from_slice(payload).ok().map(Self::Profile),
+            REC_BUDGET_COUNTER => serde_json::from_slice(payload).ok().map(Self::Budget),
             _ => None,
         }
     }
@@ -1413,6 +1423,8 @@ pub(crate) struct Enrollment {
     pub(crate) import_operations: Vec<ImportOperation>,
     /// The profile deployments, in creation order.
     pub(crate) profiles: Vec<ProfileDeployment>,
+    /// The live §3.4.6 pre-authentication budget counters ([`budget`]).
+    pub(crate) budget: budget::Budgets,
 }
 
 impl Enrollment {
@@ -1588,6 +1600,7 @@ impl Enrollment {
                     self.profiles.push(x);
                 }
             }
+            Rec::Budget(x) => budget::apply(&mut self.budget, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

@@ -242,6 +242,7 @@ fn card_on(
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        dropins: None,
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     };
     Card {
@@ -382,6 +383,109 @@ fn lb_launch_allow_an_activated_lb_starts_bound_to_its_active_record() {
         records(&c.journal),
         [(2, lrec(ActivationState::Active, A, 1))]
     );
+}
+
+/// S4.27 PR-2: the shipped `dev-combined-bf3-b3220@3` preset's drop-ins, read from `packaging/`.
+fn s427_p2_shipped_at_3() -> crate::mgmt::unit_requests::PresetDropins {
+    let p = format!(
+        "{}/../../packaging/core/share/presets/dev-combined-bf3-b3220@3.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("harness: {p} is not readable (NO DATA): {e}"));
+    Arc::new(
+        nv_stx_config::preset::ResourcePreset::from_json(&text)
+            .unwrap()
+            .dropins(),
+    )
+}
+
+/// The `install_unit` requests of nv-stx-lb.service: (journal_seq, `MemoryMax`, `LimitMEMLOCK`).
+fn s427_p2_installs(reqs: &[HelperRequest]) -> Vec<(u64, u64, u64)> {
+    reqs.iter()
+        .filter_map(|r| match &r.action {
+            HelperAction::InstallUnit { unit, dropin } if unit.as_str() == "nv-stx-lb.service" => {
+                Some((r.journal_seq, dropin.memory_max_bytes, dropin.memlock_bytes))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// S4.27 PR-2 ALLOW: with the shipped `@3` admitted, the start asks the helper for exactly `[install_unit
+/// nv-stx-lb.service, restart nv-stx-lb.service]`, the drop-in carrying the `@3` lb row (`MemoryMax` 2 GiB,
+/// `LimitMEMLOCK` 205520896, from the preset JSON) and both bound to the `active` record, then holds the token.
+#[test]
+fn s427_p2_allow_lb_launch_installs_the_preset_drop_in_before_the_restart() {
+    let mut c = card_with(Ok(A), Ok(()), Ok((Some(A), 1)));
+    let dropins = s427_p2_shipped_at_3();
+    c.launcher.dropins = Some(Arc::clone(&dropins));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+    let reqs = c.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    let HelperAction::InstallUnit { dropin, .. } = &reqs[0].action else {
+        panic!("the first request is not the drop-in: {:?}", reqs[0]);
+    };
+    assert_eq!(Some(dropin), dropins.get("nv-stx-lb.service"));
+    assert_eq!(s427_p2_installs(&reqs), [(2, 2_147_483_648, 205_520_896)]);
+    assert_eq!(launches(&reqs[1..]), [(UnitOp::Restart, 2, A)]);
+    assert!(c.scc.holds_launch());
+}
+
+/// S4.27 PR-2 DENY: a refused `install_unit` sends no restart (it is retried whole, drop-in first, as a refused
+/// launch is); one with no result sends no restart, holds no token and is owed to the relaunch ticker, whose look
+/// installs the drop-in again before the restart; a preset with no lb row (`DEP_PRESET_UNFIT`) queues nothing.
+#[test]
+fn s427_p2_deny_lb_failed_drop_in_sends_no_restart() {
+    // refused, then refused again on the retry: nothing restarted
+    let mut c = card_with(Ok(A), Ok(()), Ok((Some(A), 1)));
+    c.launcher.dropins = Some(s427_p2_shipped_at_3());
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    *c.helper.answers.lock().unwrap() = VecDeque::from([
+        Answered::Refused(None, "busy".into()),
+        Answered::Refused(None, "busy".into()),
+    ]);
+    assert!(matches!(
+        c.launcher.start(),
+        AtStart::Launch(Launched::NotHeld(_))
+    ));
+    assert_eq!(s427_p2_installs(&c.requests()).len(), 2);
+    assert!(unit_ops(&c.requests()).is_empty());
+    assert!(!c.scc.holds_launch());
+    // no result: nothing restarted, the launch owed; the ticker's look sends the drop-in, then the restart
+    let mut c = card_with(Ok(A), Ok(()), Ok((Some(A), 1)));
+    c.launcher.dropins = Some(s427_p2_shipped_at_3());
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    *c.helper.answers.lock().unwrap() = VecDeque::from([Answered::NoResult("no result".into())]);
+    assert!(matches!(
+        c.launcher.start(),
+        AtStart::Launch(Launched::NotHeld(_))
+    ));
+    assert_eq!(c.requests().len(), 1);
+    assert!(unit_ops(&c.requests()).is_empty());
+    assert!(c.launcher.launch_is_owed());
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Launch(Launched::Held))
+    );
+    let reqs = c.requests();
+    assert_eq!(s427_p2_installs(&reqs).len(), 2);
+    assert!(matches!(reqs[1].action, HelperAction::InstallUnit { .. }));
+    assert_eq!(launches(&reqs[2..]), [(UnitOp::Restart, 2, A)]);
+    // no lb row in the admitted preset: nothing queued, nothing held
+    let mut c = card_with(Ok(A), Ok(()), Ok((Some(A), 1)));
+    let mut only_storage = (*s427_p2_shipped_at_3()).clone();
+    only_storage.remove("nv-stx-lb.service");
+    c.launcher.dropins = Some(Arc::new(only_storage));
+    journal_records(&c.journal, &[lrec(ActivationState::Active, A, 1)]);
+    let AtStart::Launch(Launched::NotHeld(why)) = c.launcher.start() else {
+        panic!("launched without an lb row");
+    };
+    assert!(why.contains("DEP_PRESET_UNFIT"), "{why}");
+    assert!(c.requests().is_empty());
+    assert!(!c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
 }
 
 /// DENY (a non-activated lb never starts): no lb record and no link; no lb record and no record but a `failed` one; an

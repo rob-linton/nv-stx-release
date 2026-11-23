@@ -473,6 +473,28 @@ pub(crate) trait CatalogRead: Send + Sync {
                 + 'a,
         >,
     >;
+
+    /// (S4.25 task 2) The current version of `key` in `bucket` at the snapshot timestamp `at`, under the same job
+    /// context and scope a page reads under: its generation and whether it is the key's null version, or `None` when
+    /// the key has no current object there (no head, a delete marker, a cleared head). The default reads nothing and
+    /// refuses.
+    #[allow(clippy::type_complexity)]
+    fn current_at<'a>(
+        &'a self,
+        source: Option<&'a RequestContext>,
+        bucket: BucketId,
+        at: nv_stx_metadata::authority::ReadTs,
+        key: &'a [u8],
+    ) -> core::pin::Pin<
+        Box<
+            dyn core::future::Future<Output = Result<Option<([u8; 16], bool)>, CatalogReadError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let _ = (source, bucket, at, key);
+        Box::pin(async { Err(CatalogReadError::Refused) })
+    }
 }
 
 /// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
@@ -496,6 +518,8 @@ enum LeaseStep {
     },
     /// (S4.24 slice 1) The catalog snapshot's close ([`JobLease::catalog_close`]).
     CatalogClose,
+    /// (S4.25 task 2) A delete proposal against the open snapshot ([`JobLease::propose_delete`]).
+    ProposeDelete(Vec<u8>),
 }
 
 /// (S3.4) What a lease step answers: a lease step nothing, the grant read its record, a source read its bytes.
@@ -507,6 +531,8 @@ enum StepAnswer {
     Ttl(std::time::Duration),
     /// (S4.24 slice 1) A catalog page.
     Page(CatalogPage),
+    /// (S4.25 task 2) A decided proposal.
+    Proposal(nv_stx_extension::broker::job::ProposalAnswer),
 }
 
 /// (S3.4) A step and where its answer goes.
@@ -574,6 +600,16 @@ impl JobLease for ChannelLease {
 
     fn catalog_close(&self) {
         let _ = self.ask(LeaseStep::CatalogClose);
+    }
+
+    fn propose_delete(
+        &self,
+        key: &[u8],
+    ) -> Result<nv_stx_extension::broker::job::ProposalAnswer, ExtError> {
+        match self.ask(LeaseStep::ProposeDelete(key.to_vec()))? {
+            StepAnswer::Proposal(a) => Ok(a),
+            _ => Err(ExtError::DependencyUnavailable),
+        }
     }
 }
 
@@ -1510,6 +1546,10 @@ impl CommittedFeed {
                             snapshot = None;
                             Ok(StepAnswer::Done)
                         }
+                        // S4.25 task 2: a delete proposal, resolved at the open snapshot and rechecked by the sink
+                        LeaseStep::ProposeDelete(key) => {
+                            self.propose_delete(&job, ev, snapshot.as_ref(), key).await
+                        }
                         LeaseStep::Read { offset, len } => match self.source.as_ref() {
                             None => Err(ExtError::Unsupported),
                             Some(source) => match source.read(job.ctx, ev, offset, len).await {
@@ -1543,6 +1583,100 @@ impl CommittedFeed {
                     }
                     let _ = reply.send(r);
                 }
+            }
+        }
+    }
+
+    /// (S4.25 task 2; SEAM-16 §3.12.4 0x000E, §3.15 `MutationProposal::Delete`) A job's proposal to delete `key` of its
+    /// own bucket as its open catalog snapshot sees it. The snapshot must have read a page and be within its lease
+    /// (else `ERR_SNAPSHOT_EXPIRED`), and the job's lease is checked (and renewed) through the coordinator first. The
+    /// version is the key's current one at the snapshot's timestamp (none: absent); the sink rechecks and applies the
+    /// delete of exactly that version. A refusal is answered to the worker; a deferral (the sink's `Retry`, or no
+    /// source context to apply under) is `EXT_DEPENDENCY_UNAVAILABLE`, nothing deleted; no catalog or no sink:
+    /// `EXT_UNSUPPORTED`.
+    async fn propose_delete<M: MetadataAuthority>(
+        &self,
+        job: &JobStep<'_, M>,
+        ev: &CommittedEvent,
+        snapshot: Option<&Snapshot>,
+        key: Vec<u8>,
+    ) -> Result<StepAnswer, ExtError> {
+        use nv_stx_extension::broker::job::ProposalAnswer;
+        use nv_stx_extension_api::publication::{
+            MutationOutcome, MutationProposal, MutationRequest,
+        };
+        let (true, Some(sink)) = (self.catalog.is_some(), self.sink.as_ref()) else {
+            return Err(ExtError::Unsupported);
+        };
+        let Some(snap) = snapshot else {
+            return Err(ExtError::HandleInvalid);
+        };
+        if snap.at.is_none() {
+            return Err(ExtError::SnapshotExpired);
+        }
+        if std::time::Instant::now() >= snap.expires {
+            return Err(ExtError::SnapshotExpired);
+        }
+        // as publish_output: a namespace delivered under an outbox grant has no source context to apply under
+        let Some(ctx) = job.ctx else {
+            tracing::warn!(
+                "object.committed feed: a delete proposal under an outbox grant (no source context); deferred"
+            );
+            return Err(ExtError::DependencyUnavailable);
+        };
+        if let Err(e) = job
+            .jobs
+            .heartbeat(job.md, job.scope, job.bucket, job.lease)
+            .await
+        {
+            return Err(step_refused(&e));
+        }
+        // HARD RULE (XO, 23 Nov 2026): the target is the event's own version, fixed across redeliveries, never one
+        // resolved afresh at a redelivery's snapshot (that would find a client's later write, or the next version). Only
+        // the event's key; any other key of the snapshot has no such generation yet, so it is refused, nothing deleted
+        if key != ev.key {
+            tracing::info!(
+                "object.committed feed: a job's delete proposal names another key than its event's; refused (EXT_UNSUPPORTED)"
+            );
+            return Ok(StepAnswer::Proposal(ProposalAnswer::Refused(code_name(
+                nv_stx_errors::ext::EXT_UNSUPPORTED,
+            ))));
+        }
+        // the version row was absent when the event was read: nothing of it to delete
+        if ev.version_kind == 0 {
+            return Ok(StepAnswer::Proposal(ProposalAnswer::Absent));
+        }
+        let (generation, null_version) = (ev.generation, ev.version_kind == 1);
+        let req = MutationRequest {
+            proposal: MutationProposal::Delete {
+                bucket: ev.bucket_id,
+                key,
+                generation,
+                null_version,
+            },
+            job: JobFence {
+                job: *job.lease.job.as_bytes(),
+                fence: job.lease.fence,
+            },
+            invoker: ev.invoker,
+            grant: output_grant(ev.binding.as_deref()),
+        };
+        match sink.apply_mutation(ctx, &req).await {
+            Ok(MutationOutcome::Applied) => {
+                tracing::info!("object.committed feed: a job's delete proposal applied");
+                Ok(StepAnswer::Proposal(ProposalAnswer::Applied))
+            }
+            Ok(MutationOutcome::Absent) => Ok(StepAnswer::Proposal(ProposalAnswer::Absent)),
+            Err(PublishFailure::Fenced) => Err(ExtError::LeaseFenced),
+            Err(PublishFailure::Refused(code)) => {
+                tracing::info!(code = %code, "object.committed feed: a job's delete proposal refused; nothing deleted");
+                Ok(StepAnswer::Proposal(ProposalAnswer::Refused(code_name(
+                    code,
+                ))))
+            }
+            Err(PublishFailure::Retry(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: a job's delete proposal deferred; nothing deleted");
+                Err(ExtError::DependencyUnavailable)
             }
         }
     }

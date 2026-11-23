@@ -60,7 +60,7 @@ pub struct Role {
     pub worker_ctl: Option<&'static str>,
     /// (S4.23 T2 P3) The role's closed list of base-system files ([`RoleFile`]), each byte for byte its `packaging/`
     /// file, packed under [`ROLE_FILES_DIR`]: `nv-stx-helper`'s InstallRelease holds each to its own compiled row and
-    /// writes its own bytes to the row's destination. Empty for every role but storage.
+    /// writes its own bytes to the row's destination. Empty for every role but storage and (S5.8) the lb.
     pub role_files: &'static [RoleFile],
     /// The role's `sysusers.d` fragment, byte for byte the shipped `packaging/<role>/sysusers.d/` file, packed as
     /// `core_layout::RELEASE_ROLE_SYSUSERS` 0444: the role account `nv-stx-helper`'s InstallRelease checks against its
@@ -137,6 +137,54 @@ pub const STORAGE_ROLE_FILES: [RoleFile; 7] = [
     },
 ];
 
+/// (S5.8; the XO's G1: no product path installed `nv-stx-lb.service`) the lb's twins of [`STORAGE_ROLE_FILES`]
+/// (`packaging/README.md` `lb/`): the role unit, the lb slots' userdb unit, the lb worker control socket and its
+/// per-connection service, the lb worker template, the polkit rule and the one userdb generator source, plus the lb
+/// workers' nested slice, which for storage the core package ships and for the lb only its release.
+/// `nv-stx-helper`'s `role_files::LB_ROLE_FILES` holds the same eight files.
+pub const LB_ROLE_FILES: [RoleFile; 8] = [
+    RoleFile {
+        path: "role-files/nv-stx-lb.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-lbworker-slots.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-lbworker-slots.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-lb.socket",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-worker-ctl-lb.socket"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-lb+.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-worker-ctl-lb@.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nvstx-lbworker+.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nvstx-lbworker@.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nvstx-data-workers-lb.slice",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nvstx-data-workers-lb.slice"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/51-nv-stx-lbworker.rules",
+        bytes: include_bytes!("../../../packaging/lb/polkit-1/rules.d/51-nv-stx-lbworker.rules"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-slots-userdb",
+        bytes: include_bytes!("../../../packaging/storage/libexec/nv-stx-worker-slots-userdb"),
+        mode: FileMode::Executable,
+    },
+];
+
 /// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
 /// role `nv-stx-helper` installs (InstallRelease takes kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026)
 /// and activates (`Activation::Required`); its row, storage's and the lb's match the helper's `ROLE_UNITS`. storage
@@ -147,8 +195,9 @@ pub const STORAGE_ROLE_FILES: [RoleFile; 7] = [
 /// release also carries its worker-unit plumbing ([`STORAGE_ROLE_FILES`]: the role unit, the worker slots' userdb unit,
 /// the worker control socket and service, the worker template, the polkit rule and the userdb generator, under
 /// [`ROLE_FILES_DIR`]) and its worker control helper `bin/nv-stx-worker-ctl` ([`Role::worker_ctl`]), which the helper's
-/// InstallRelease installs; the lb is a data-service release with its role unit only (its worker plumbing is a later
-/// row), verifier and console management-service releases (SEAM-19 §3.14 OD-DEP-09). (S5.4 P2) The verifier's release
+/// InstallRelease installs; the lb is a data-service release whose release (S5.8) likewise carries its role unit and
+/// worker-unit plumbing ([`LB_ROLE_FILES`]; its launcher and worker control bins are a later row), verifier and
+/// console management-service releases (SEAM-19 §3.14 OD-DEP-09). (S5.4 P2) The verifier's release
 /// carries `nv-stx-verifier.service` (SEAM-19 §3.2), shipped in `packaging/verifier/`.
 pub const ROLES: [Role; 5] = [
     Role {
@@ -199,7 +248,8 @@ pub const ROLES: [Role; 5] = [
         )),
         launcher: None,
         worker_ctl: None,
-        role_files: &[],
+        // SEAM-19 OD-DEP-06: (§3.5) the lb's role unit and worker-unit plumbing, which the helper installs
+        role_files: &LB_ROLE_FILES,
         sysusers: Some(include_bytes!(
             "../../../packaging/lb/sysusers.d/nv-stx-lb.conf"
         )),

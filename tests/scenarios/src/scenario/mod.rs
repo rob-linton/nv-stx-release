@@ -49,6 +49,9 @@
 //!              falsified_by = "known-invalid" }   # or "deliberate-omission"; the pair is an earlier positive step's id
 //! ```
 //!
+//! `pairing` may also be `"expired-or-revoked-vs-valid"` (S3.11): the request under an expired, revoked or fenced
+//! session or grant, paired with the same request under a valid one.
+//!
 //! With actors declared, an object's bytes are a function of `seed`, actor and key ([`object_index_for`]): the same key
 //! put by two actors has different bytes, and `same-as-put` names the latest earlier put of that key by the same actor.
 //!
@@ -67,6 +70,10 @@
 //! expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
 //! save            = { installation = "/id" }   # the answer's value at that JSON Pointer becomes `{installation}`
 //! ```
+//!
+//! A `mgmt` path is a `/v1/...` route or, in the development class only, a `/dev/v1/...` route of the PDK console's
+//! development API ([`DEV_API_PREFIX`]; S3.11, the agent-loop guard variants): the run binds that actor's management
+//! endpoint to the console, never to a card. Tier B refuses `/dev/` paths ([`tier_b_path_refusal`]).
 //!
 //! A `mgmt` step names `method`, `path` and `expect.status` (there is no default status), and never `key`, `size`,
 //! `via` or `body = "same-as-put"`; the mgmt fields are refused on an S3 step. A placeholder is `{name}`, `name` 1-64
@@ -90,6 +97,12 @@
 //! `absent` are 1-[`MAX_REASON_BYTES`] printable ASCII bytes, taken as written (no placeholders). A value that is not
 //! the required one ends the run as `HarnessFailure` with `reason`; a pointer that is absent (or not a string, number or
 //! boolean) ends it with `absent`, else `reason`. An absent pointer never counts as the required value. See [`run`].
+//!
+//! `precondition.missing = { status = 503, detail_code = "EXT_PROVIDER_MISSING" }`, optional (S3.11): the refusal a
+//! route answers when the fixture is not there at all, so the step never reaches its `expect`. It is judged first: an
+//! answer with exactly that status and that problem `detail_code` ends the run as `HarnessFailure` with `reason`;
+//! any other answer is judged as before, so another refusal at the same status stays a product failure. `status` is
+//! a 4xx or 5xx other than `expect.status`; `detail_code` is 1-64 of `[A-Za-z0-9_]`.
 //!
 //! Writer-lock and wait steps, optional and additive (S5.12; SEAM-06 §3.7, the S3 extension operations 58-62):
 //!
@@ -319,6 +332,9 @@ pub const SCENARIO_V1: &str = "nv-stx.scenario.v1";
 pub const MAX_KEY_BYTES: usize = 1024;
 /// The largest single PUT a step may ask for (5 GiB, the S3 single-PUT limit).
 pub const MAX_PUT_BYTES: u64 = 5 << 30;
+/// The PDK console's development API (`/dev/v1`, SEAM-17 §3.18.5): a development-class `mgmt` step may name a route
+/// under it (S3.11, the agent-loop guard variants); tier B refuses it ([`tier_b_path_refusal`]).
+pub const DEV_API_PREFIX: &str = "/dev/v1/";
 
 /// A parsed, checked scenario.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -867,6 +883,17 @@ pub struct Precondition {
     /// The `harness_failure` when a pointer is absent; `None` uses `reason`.
     #[serde(default)]
     pub absent: Option<String>,
+    /// S3.11: the refusal that says the fixture is missing, judged before `expect` (module docs).
+    #[serde(default)]
+    pub missing: Option<MissingAnswer>,
+}
+
+/// A `precondition.missing` refusal (S3.11): the answer's status and the problem document's `detail_code`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingAnswer {
+    pub status: u16,
+    pub detail_code: String,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -887,6 +914,9 @@ pub struct Negative {
 #[serde(rename_all = "kebab-case")]
 pub enum NegativePairing {
     DeniedVsPermittedSameFixture,
+    /// S3.11: a request under an expired, revoked or fenced session or grant, paired with the same request under a
+    /// valid one (the testkit's `ExpiredOrRevokedVsValid`).
+    ExpiredOrRevokedVsValid,
 }
 
 /// How a negative step is shown able to fail (never by disabling production security).
@@ -1735,6 +1765,19 @@ fn precondition_errors(n: usize, s: &Step, p: &Precondition, e: &mut Vec<String>
             ));
         }
     }
+    if let Some(m) = &p.missing {
+        let expected = s.expect.as_ref().and_then(|x| x.status);
+        if !(400..=599).contains(&m.status) || expected == Some(m.status) {
+            e.push(format!(
+                "step {n}: precondition.missing.status is not a 4xx or 5xx other than expect.status"
+            ));
+        }
+        if !valid_code(&m.detail_code) {
+            e.push(format!(
+                "step {n}: precondition.missing.detail_code is not 1-64 of [A-Za-z0-9_]"
+            ));
+        }
+    }
 }
 
 /// The rules of a put's `meta` (step `n`, 1-based) as written: each key ([`valid_meta_key`]), each value's placeholder
@@ -2218,10 +2261,14 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     }
     match &s.path {
         None => e.push(format!("step {n}: a mgmt step needs `path`")),
-        Some(p) if !p.starts_with("/v1/") || !p.bytes().all(|b| (0x21..=0x7e).contains(&b)) => e
-            .push(format!(
-                "step {n}: path `{p}` is not a `/v1/` route of visible ASCII"
-            )),
+        Some(p)
+            if !(p.starts_with("/v1/") || p.starts_with(DEV_API_PREFIX))
+                || !p.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            e.push(format!(
+                "step {n}: path `{p}` is not a `/v1/` route of visible ASCII nor a `{DEV_API_PREFIX}` one"
+            ))
+        }
         Some(p) => template("path", p, e),
     }
     match &s.body {
@@ -2951,6 +2998,52 @@ size = 1
         );
         assert_eq!(p.absent.as_deref(), Some("no state"));
         assert_eq!(sc.steps[1].precondition.as_ref().unwrap().absent, None);
+        assert_eq!(p.missing, None);
+    }
+
+    /// S3.11 ALLOW: `precondition.missing` parses with a 4xx or 5xx other than `expect.status` and a code. DENY: a
+    /// 2xx, `expect.status` itself, a status out of range, a malformed code and an unknown member are refused.
+    #[test]
+    fn a_precondition_missing_refusal_parses_and_is_bounded() {
+        let pre = |m: &str| {
+            format!(
+                "{BIND}precondition = {{ json = {{ \"/s\" = \"active\" }}, missing = {m}, reason = \"r\" }}\n"
+            )
+        };
+        let sc = parse(&pre(
+            "{ status = 503, detail_code = \"EXT_PROVIDER_MISSING\" }",
+        ))
+        .unwrap();
+        assert_eq!(
+            sc.steps[0].precondition.as_ref().unwrap().missing,
+            Some(MissingAnswer {
+                status: 503,
+                detail_code: "EXT_PROVIDER_MISSING".to_owned(),
+            })
+        );
+        for m in [
+            "{ status = 201, detail_code = \"X\" }",
+            "{ status = 204, detail_code = \"X\" }",
+            "{ status = 600, detail_code = \"X\" }",
+        ] {
+            refused(
+                &pre(m),
+                "step 1: precondition.missing.status is not a 4xx or 5xx other than expect.status",
+            );
+        }
+        for m in [
+            "{ status = 503, detail_code = \"\" }",
+            "{ status = 503, detail_code = \"EXT-MISSING\" }",
+        ] {
+            refused(
+                &pre(m),
+                "step 1: precondition.missing.detail_code is not 1-64 of [A-Za-z0-9_]",
+            );
+        }
+        refused(
+            &pre("{ status = 503, detail_code = \"X\", code = \"plugin_missing\" }"),
+            "unknown field `code`",
+        );
     }
 
     /// DENY: a `precondition` on a put (and every other non-mgmt op) or on a negative mgmt step, an empty or missing

@@ -1613,6 +1613,9 @@ struct MgmtFaults {
     /// S3.3's bind answers `"effective_state": <this>` (nv-stx's effective_state PR); `None` answers #2581's body
     /// without it.
     effective_state: Option<&'static str>,
+    /// S3.11: the bind is refused 503 `plugin_missing` with this `detail_code` (storage's answer when the release is
+    /// neither staged nor installed: `EXT_PROVIDER_MISSING`).
+    bind_refused: Option<&'static str>,
 }
 
 /// One request the stub served.
@@ -1676,6 +1679,13 @@ fn mgmt_route(d: &MgmtStub, q: &MgmtReq, bearer_ok: bool) -> (u16, Option<serde_
         let mut created = json!({ "binding_id": "pb_1", "generation": "1" });
         if let Some(st) = d.faults.effective_state {
             created["effective_state"] = json!(st);
+        }
+        if let (Some(dc), "POST") = (d.faults.bind_refused, q.method.as_str()) {
+            let (status, mut p) = problem(503, "plugin_missing", None);
+            if let Some(p) = p.as_mut() {
+                p["detail_code"] = json!(dc);
+            }
+            return (status, p);
         }
         return match q.method.as_str() {
             "POST" if q.if_match.is_some() => problem(412, "ERR_REVISION_CONFLICT", None),
@@ -2058,6 +2068,56 @@ fn a_mgmt_negative_passes_refused_by_its_code_and_fails_when_accepted() {
     no_mgmt_secret_or_value(&o);
     let (_, verdict) = validated(&o, "mgmt-neg-accepted");
     assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+}
+
+/// S3.11: a negative step paired `expired-or-revoked-vs-valid` is recorded with the testkit's `ExpiredOrRevokedVsValid`
+/// pairing and validates; ALLOW: refused by its guard it passes; DENY: accepted it fails as a product failure.
+#[test]
+fn an_expired_or_revoked_pairing_is_recorded_as_the_testkits() {
+    let from = "pairing = \"denied-vs-permitted-same-fixture\", guard = \"permission_denied\"";
+    assert!(MGMT_SCENARIO.contains(from), "fixture drift");
+    let sc = Scenario::parse(&MGMT_SCENARIO.replacen(
+        from,
+        "pairing = \"expired-or-revoked-vs-valid\", guard = \"permission_denied\"",
+        1,
+    ))
+    .unwrap();
+    for (foreign_allowed, outcome, passed) in [
+        (false, Outcome::Pass, true),
+        (true, Outcome::ProductFailure, false),
+    ] {
+        let b = bed(Faults::default());
+        let (_, _, binding, _) = mgmt_stub(
+            &b,
+            MgmtFaults {
+                foreign_allowed,
+                ..MgmtFaults::default()
+            },
+        );
+        let o =
+            b.rt.block_on(run::run(&sc, &b.ep, &mgmt_opts(&binding, &MGMT_VARS)));
+        assert_eq!(o.record.outcome, outcome);
+        let neg = o
+            .record
+            .assertions
+            .iter()
+            .find(|a| a.id == "foreign")
+            .unwrap();
+        assert_eq!(
+            neg.pairing,
+            Some(evidence::Pairing::ExpiredOrRevokedVsValid)
+        );
+        assert_eq!(neg.paired_positive.as_deref(), Some("own"));
+        assert_eq!(neg.passed, passed);
+        validated(
+            &o,
+            if passed {
+                "mgmt-neg-expired-refused"
+            } else {
+                "mgmt-neg-expired-accepted"
+            },
+        );
+    }
 }
 
 #[test]
@@ -4646,4 +4706,90 @@ fn ctl_s3_command_failures_map_to_outcomes() {
         assert!(nv.log().is_empty(), "{tag}: nothing ran");
         validated(&o, &format!("s15-{tag}"));
     }
+}
+
+// S3.11, the agent-loop set's `missing-fixture` variant: the shipped `ext/dev2-agent-loop` on a node where CP-007's
+// release is neither staged nor installed, whose bind storage refuses 503 EXT_PROVIDER_MISSING
+// (services/nv-stx-storage/src/scc_metadata/plugin_binding.rs, step 2).
+
+const AGENT_LOOP: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/ext/dev2-agent-loop/scenario.toml"
+);
+
+/// The shipped agent-loop scenario against a management stub whose bind is refused 503 `plugin_missing` with
+/// `detail_code`, its actors `src` and `dst` on the two-host bed.
+fn agent_loop_bind_refused(detail_code: &'static str) -> (RunOutput, usize) {
+    let sc = Scenario::load(Path::new(AGENT_LOOP)).unwrap();
+    let (b, actors) = bed2(Faults::default());
+    let actors: Vec<ActorEndpoint> = actors
+        .into_iter()
+        .zip(["src", "dst"])
+        .map(|(a, n)| ActorEndpoint {
+            name: n.to_owned(),
+            ..a
+        })
+        .collect();
+    let (_, _, binding, _) = mgmt_stub(
+        &b,
+        MgmtFaults {
+            bind_refused: Some(detail_code),
+            ..MgmtFaults::default()
+        },
+    );
+    let binding = run::MgmtBinding {
+        actor: Some("src".to_owned()),
+        ..binding
+    };
+    let vars = [
+        ("tenant_id", "t1"),
+        ("namespace_id", "ns_01h00000000000000000000035"),
+        ("bucket_id", "bk_01h00000000000000000000035"),
+        ("cp007_release", RELEASE),
+        ("cp008_release", RELEASE),
+        ("destination_grant", "00112233445566778899aabbccddeeff"),
+    ];
+    let o =
+        b.rt.block_on(run::run_actors(&sc, &actors, &mgmt_opts(&binding, &vars)))
+            .unwrap();
+    let s3 = b.double.log.lock().unwrap().len();
+    (o, s3)
+}
+
+/// The missing-fixture classification. DENY of a product verdict: the bind refused 503 EXT_PROVIDER_MISSING (the
+/// release missing on the node) stops the run as HarnessFailure at the bind (`precondition.missing`, judged before
+/// `expect`), naming the step and the reason, with no S3 request sent; a scenario whose bind only had `json` (judged
+/// after a matched 201) would be ProductFailure here. ALLOW of a product verdict: the same 503 with another
+/// detail_code stays ProductFailure, so `missing` hides no other refusal.
+#[test]
+fn a_bind_refused_provider_missing_is_a_harness_failure_never_a_product_failure() {
+    let (o, s3) = agent_loop_bind_refused("EXT_PROVIDER_MISSING");
+    assert_eq!(o.record.outcome, Outcome::HarnessFailure, "{:#?}", o.steps);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.result, d.observed_status),
+        (
+            Some("bind-cp007"),
+            StepResult::PreconditionFailed,
+            Some(503)
+        )
+    );
+    assert!(results(&o)[2..].iter().all(|r| *r == StepResult::NotRun));
+    assert_eq!(
+        s3, 0,
+        "an S3 request was sent after the precondition failed"
+    );
+    let why = o.record.harness_failure.clone().unwrap();
+    assert!(
+        why.contains("fixture missing: CP-007") && why.contains("precondition.missing"),
+        "{why}"
+    );
+    let (o, s3) = agent_loop_bind_refused("ERR_DEPENDENCY_UNAVAILABLE");
+    assert_eq!(o.record.outcome, Outcome::ProductFailure, "{:#?}", o.steps);
+    let d = o.deciding_step().unwrap();
+    assert_eq!(
+        (d.id.as_deref(), d.observed_status),
+        (Some("bind-cp007"), Some(503))
+    );
+    assert_eq!(s3, 0);
 }

@@ -57,6 +57,11 @@ struct DelegationCard {
 
 impl DelegationCard {
     fn new(tag: &str) -> Self {
+        Self::with_credential(tag, 1, None)
+    }
+
+    /// The same card at credential generation `credential_generation` with the revoked floor (key 21) `revoked_floor`.
+    fn with_credential(tag: &str, credential_generation: u64, revoked_floor: Option<u64>) -> Self {
         let d = tmp(tag);
         let store_j = Store::open_settled(&jdir(&d.0), *node(LAST).as_bytes()).unwrap();
         let journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(store_j));
@@ -76,7 +81,7 @@ impl DelegationCard {
             binding_generation: 1,
             established: Some(Established {
                 console_id: ConsoleId::from_bytes(CONSOLE).unwrap(),
-                credential_generation: 1,
+                credential_generation,
                 key_epoch: KEY_EPOCH,
                 credential_chain: pki.issue("ca1", &mk, IDENTITY, &node(LAST), 1, at),
                 credential_not_after: at + MGMT_CREDENTIAL_TTL_S,
@@ -90,7 +95,7 @@ impl DelegationCard {
             state: BindingState::Active,
             channel_enabled: true,
             last_desired_revision: None,
-            revoked_credential_floor: None,
+            revoked_credential_floor: revoked_floor,
             reservation: None,
         };
         journal
@@ -323,6 +328,44 @@ fn the_section_3_12_checks_refuse_each_case_and_serve_the_paired_one() {
     assert_eq!(p.seq(&update_req(2, 1)), Ok(()));
     assert_eq!(p.seq(&update_req(2, 1)), Err(err::ERR_MALFORMED_MESSAGE));
     assert_eq!(p.seq(&update_req(1, 1)), Err(err::ERR_MALFORMED_MESSAGE));
+}
+
+/// CT-CON-16 (SEAM-23 INV-CON-16, §3.12 check 3), the card half: a console request bound to a revoked credential
+/// generation is refused on the card without the console, and the re-authorized generation is served.
+///
+/// - DENY: an active binding at credential generation 1 whose revoked floor (`0x8021` key 21) is 1 refuses a request
+///   at generation 1 with `CON_CREDENTIAL_REVOKED`, and one naming generation 2 with `CON_BINDING_STALE` (this session
+///   is not that credential's). After the re-authorization, a request still bound to generation 1 is
+///   `CON_BINDING_STALE`.
+/// - ALLOW: the binding as the re-authorization's redeem leaves it (`ConsoleHost::activate_reauth`: credential
+///   generation 2, the revoked floor kept at 1) serves a request at generation 2.
+///
+/// The console half (revoke, the reconnect refused, a re-authorized generation's HELLO accepted) is `nv-stx-console`'s
+/// `ct_con_16_a_revoked_credential_never_reconnects_and_a_reauthorized_generation_does` in `tests/channel.rs`.
+#[test]
+fn ct_con_16_a_request_under_a_revoked_credential_is_refused_and_the_reauthorized_one_is_served() {
+    let at = |id: u8, cg: u64| {
+        let mut r = update_req(id, 1);
+        r.credential_generation = NonZeroU64::new(cg).unwrap();
+        r
+    };
+    // DENY: the revoked generation, on the card alone
+    let revoked = DelegationCard::with_credential("deleg-ct-con-16-revoked", 1, Some(1));
+    let mut a = revoked.auth();
+    let before = revoked.frames();
+    assert_eq!(check(&mut a, &at(1, 1)), Err(con::CON_CREDENTIAL_REVOKED));
+    assert_eq!(check(&mut a, &at(2, 2)), Err(con::CON_BINDING_STALE));
+    assert_eq!(revoked.frames(), before, "a refusal journals nothing");
+
+    // ALLOW: the re-authorized generation 2 above the kept floor is served ...
+    let reauthorized = DelegationCard::with_credential("deleg-ct-con-16-reauth", 2, Some(1));
+    let mut a = reauthorized.auth();
+    assert!(matches!(
+        check(&mut a, &at(1, 2)),
+        Ok(ConsoleOp::DelegationUpdate(_))
+    ));
+    // ... and a request still bound to the revoked generation 1 is not
+    assert_eq!(check(&mut a, &at(2, 1)), Err(con::CON_BINDING_STALE));
 }
 
 /// The channel glue for a `con.delegation.update` request (`console_channel`'s request arm): the §3.12 checks of `r`,
@@ -1745,6 +1788,64 @@ fn without_dev_failpoints_arm_and_disarm_are_unsupported() {
     );
     assert_eq!(card.armed(at), 0);
     assert_eq!(card.written(), before);
+}
+
+/// `con.channel.drop_mid_op` with `drop_connection` (S3.11), on this card's agent.
+fn drop_mid_op_fault(seq: u32) -> nv_stx_console_proto::envelope::DevFaultArm {
+    let mut f = fault(node(LAST), seq);
+    f.failpoint = "con.channel.drop_mid_op".to_owned();
+    f.action = nv_stx_console_proto::envelope::FaultAction::DropConnection;
+    f
+}
+
+/// S3.11 DENY, a build without `dev-failpoints` (the release core build): the release build does not contain
+/// `con.channel.drop_mid_op`, so its arm, with the one action it takes, answers `ERR_UNSUPPORTED` (kind
+/// `unsupported_feature`) and nothing is armed or written.
+#[cfg(not(feature = "dev-failpoints"))]
+#[test]
+fn without_dev_failpoints_con_channel_drop_mid_op_is_unsupported() {
+    let card = FaultsCard::new("drop-mid-op-default");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let before = card.written();
+    let at = Instant::now();
+    assert_valid_arm_answer(&card.run(&mut a, &arm_req(1, &drop_mid_op_fault(1)), at));
+    assert_eq!(card.armed(at), 0);
+    assert_eq!(card.written(), before);
+}
+
+/// S3.11 ALLOW, `dev-failpoints` build: `con.channel.drop_mid_op` is registered and arms with `drop_connection`
+/// (200 `armed`, one entry); DENY: every action its site does not apply is `ERR_UNSUPPORTED` with nothing armed.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn with_dev_failpoints_con_channel_drop_mid_op_arms_with_drop_connection_only() {
+    use nv_stx_console_proto::envelope::FaultAction;
+    let card = FaultsCard::new("drop-mid-op-armed");
+    let mut a = card.deleg.dev_auth(ConsoleRole::Pdk, true);
+    let at = Instant::now();
+    for (i, action) in [
+        FaultAction::Delay { ms: 5 },
+        FaultAction::Error {
+            code: "IO_COMMIT_AMBIGUOUS".to_owned(),
+        },
+        FaultAction::Crash,
+        FaultAction::KillProcess,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut f = drop_mid_op_fault(1);
+        f.action = action.clone();
+        let id = u8::try_from(i + 1).unwrap();
+        assert_eq!(
+            code_of(&card.run(&mut a, &arm_req(id, &f), at)),
+            Some(err::ERR_UNSUPPORTED),
+            "{action:?}"
+        );
+    }
+    assert_eq!(card.armed(at), 0, "nothing armed");
+    let resp = card.run(&mut a, &arm_req(10, &drop_mid_op_fault(1)), at);
+    assert_eq!((resp.http_status, resp.error.as_ref()), (200, None));
+    assert_eq!(card.armed(at), 1);
 }
 
 /// S2.13 DENY, `dev-failpoints` build: at the arming step, a failpoint the build does not compile, each action the
