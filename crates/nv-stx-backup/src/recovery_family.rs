@@ -113,7 +113,8 @@ mod tests {
         assert_eq!(EXPORT >> 8, 0x02);
         assert_eq!(STAGE_RESTORE >> 8, 0x02);
         assert_ne!(EXPORT, BUILD_CHECKPOINT);
-        assert!(STAGE_RESTORE != EXPORT && STAGE_RESTORE != BUILD_CHECKPOINT);
+        assert_ne!(STAGE_RESTORE, EXPORT);
+        assert_ne!(STAGE_RESTORE, BUILD_CHECKPOINT);
         // S4.18 T4-3d (nv-stx6): 17 host methods, the three stage methods last
         assert_eq!(HOST_METHODS.len(), 17);
         assert_eq!(
