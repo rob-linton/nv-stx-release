@@ -6080,3 +6080,190 @@ async fn red_an_assembly_gets_round_trips_before_its_first_byte_do_not_grow_with
         "metadata round trips before the first byte grow with the part count: {small:?} vs {large:?} (parts, trips)"
     );
 }
+
+// ---- S4.9 slice 1: a version reading records another key of its bucket owns (CP-009 dedup, single node)
+
+/// The stored record at `k`, decoded (the harness's read of what was seeded).
+fn stored<R: SnapshotRecord>(w: &World, scope: &MetadataScope, k: &R::Key) -> Option<R> {
+    let key = snapshot_key::<R>(scope, k, Instant::now()).unwrap();
+    w.meta
+        .0
+        .cells
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|(v, body)| R::decode_body(body, *v).unwrap())
+}
+
+/// Moves the directory entries of `wr`'s `records` from `wr`'s object to `(owner_bucket, owner_key)` and writes each
+/// record's RecordOwner `0x2B` row naming that object, as a dedup PUT of `wr`'s key that reused records the owner
+/// wrote leaves them; with `pin_holder`, also the version pin `(record, Version, pin_holder)` on each.
+fn owned_elsewhere(
+    w: &World,
+    wr: &Written,
+    records: &[[u8; 16]],
+    (owner_bucket, owner_key): (u8, &[u8]),
+    pin_holder: Option<InternalGenerationId>,
+) {
+    for &r in records {
+        let entry = stored::<RecordDirectoryEntry>(w, &wr.scope, &wr.dir(r)).unwrap();
+        w.meta.remove::<RecordDirectoryEntry>(&wr.scope, &wr.dir(r));
+        w.meta
+            .put(&wr.scope, &dir_key(owner_bucket, owner_key, r), &entry);
+        let record = RecordId::from_bytes(r).unwrap();
+        w.meta.put(
+            &wr.scope,
+            &RecordOwnerKey { record },
+            &RecordOwner {
+                record_id: r.to_vec(),
+                bucket_id: bucket_id(owner_bucket).as_bytes().to_vec(),
+                key: owner_key.to_vec(),
+                generation: fresh().to_vec(),
+                staging_lease: fresh().to_vec(),
+            },
+        );
+        if let Some(holder) = pin_holder {
+            w.meta.put(
+                &wr.scope,
+                &RecordPinKey {
+                    record,
+                    kind: PinKind::Version,
+                    holder: *holder.as_bytes(),
+                },
+                &RecordPin {
+                    live_generation_at_pin: 1,
+                    created_ns: 1,
+                    expires_ns: None,
+                },
+            );
+        }
+    }
+}
+
+/// S4.9 slice 1 ALLOW: a version whose records another key of its bucket owns (their entries under the owner's object,
+/// found through their RecordOwner rows) and that holds its version pin on each reads back whole, and a range across
+/// two of them, byte-exact. PRESERVE: the extra reads run only on a directory miss (three batch reads in the GET's
+/// snapshot: owner rows, the owner's entries, the pins); a version with every entry under its own object makes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allow_s49_a_version_reading_another_keys_records_with_its_pins_reads_byte_exact() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 41);
+    let plain = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"plain",
+        &data(25_000, 42),
+        &Opts::default(),
+    );
+    let before = w.meta.trips();
+    let d = drain(&mut open(&w, &ctx, &whole(b"plain")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    let plain_trips = w.meta.trips() - before;
+    assert_eq!(plain.records.len(), 3);
+    let wr = put(&w, &ctx, BUCKET, b"reuser", &bytes, &Opts::default());
+    // two of the three records are the owner's; the third is the reuser's own
+    owned_elsewhere(
+        &w,
+        &wr,
+        &wr.records[..2],
+        (BUCKET, b"owner"),
+        Some(wr.generation),
+    );
+    let before = w.meta.trips();
+    let d = drain(&mut open(&w, &ctx, &whole(b"reuser")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes, "the reused records read byte-exact");
+    assert_eq!(
+        w.meta.trips() - before,
+        plain_trips + 3,
+        "a miss costs three batch reads; a version with no miss none"
+    );
+    let d = drain(
+        &mut open(
+            &w,
+            &ctx,
+            &get_req(
+                BUCKET,
+                b"reuser",
+                VersionSelector::Current,
+                range(9_000, 21_000),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(
+        d.bytes,
+        bytes[9_000..21_000],
+        "a range across two reused records"
+    );
+}
+
+/// S4.9 slice 1 DENY (SEAM-05 owner nv-stx's binding deny test): a version that does not hold its version pin on a
+/// record another key of its bucket owns (no pin, or only another version's pin) gets the normal directory-miss
+/// answer, never bytes, and nothing is read from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_s49_a_version_without_its_pin_on_another_keys_record_gets_the_directory_miss() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 43);
+    let wr = put(&w, &ctx, BUCKET, b"reuser", &bytes, &Opts::default());
+    let other_version = InternalGenerationId::from_bytes(fresh()).unwrap();
+    for (what, holder) in [
+        ("no pin", None),
+        ("another version's pin", Some(other_version)),
+    ] {
+        owned_elsewhere(&w, &wr, &wr.records[1..2], (BUCKET, b"owner"), holder);
+        let reads = w.store.reads().len();
+        let e = open(&w, &ctx, &whole(b"reuser")).await.unwrap_err();
+        assert!(
+            matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
+            "{what}: {e:?}"
+        );
+        assert_eq!(e.into_error().code(), io::IO_INTEGRITY_FAILURE, "{what}");
+        assert_eq!(w.store.reads().len(), reads, "{what}: no record read");
+        // the entry back under the reuser's object, for the next case
+        let entry = stored::<RecordDirectoryEntry>(
+            &w,
+            &wr.scope,
+            &dir_key(BUCKET, b"owner", wr.records[1]),
+        )
+        .unwrap();
+        w.meta
+            .remove::<RecordDirectoryEntry>(&wr.scope, &dir_key(BUCKET, b"owner", wr.records[1]));
+        w.meta.put(&wr.scope, &wr.dir(wr.records[1]), &entry);
+    }
+    // PRESERVE: with the entry back under its own object the version reads
+    let d = drain(&mut open(&w, &ctx, &whole(b"reuser")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// S4.9 slice 1 DENY (SEAM-05 INV-IO-14; slice 1 reuses within one bucket): a RecordOwner row naming an object in
+/// another bucket of the namespace is never followed, even with this version's pin: the normal directory miss, and
+/// nothing read from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_s49_an_owner_in_another_bucket_is_a_directory_miss() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 44);
+    let wr = put(&w, &ctx, BUCKET, b"reuser", &bytes, &Opts::default());
+    owned_elsewhere(
+        &w,
+        &wr,
+        &wr.records[..1],
+        (OTHER_BUCKET, b"owner"),
+        Some(wr.generation),
+    );
+    let reads = w.store.reads().len();
+    let e = open(&w, &ctx, &whole(b"reuser")).await.unwrap_err();
+    assert!(
+        matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
+        "{e:?}"
+    );
+    assert_eq!(w.store.reads().len(), reads, "no record read");
+}
