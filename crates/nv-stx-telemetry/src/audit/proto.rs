@@ -741,6 +741,9 @@ pub mod audit_details {
         /// 0x0009000E `bak.restore.started` (SEAM-24; S4.18 T4-2).
         #[prost(message, tag = "589838")]
         BakRestoreStarted(super::BakRestoreStarted),
+        /// 0x0009000F `bak.restore.staged` (SEAM-24; S4.18 T4-3a).
+        #[prost(message, tag = "589839")]
+        BakRestoreStaged(super::BakRestoreStaged),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -1507,6 +1510,34 @@ pub struct BakRestoreStarted {
     /// 8 B: the SEAM-20 key fingerprint, never the `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "7")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakRestoreStaged` (SEAM-24 §3.14.2, §3.19; S4.18 T4-3a): CP-019 moved a restore Staging to Staged under its
+/// RestoreStage scope, in the completion's own transaction (T1), once the staging writer's report equalled the record's
+/// stage cursor. A system action, no management actor. Identifiers and numbers only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakRestoreStaged {
+    /// 16 B `RestoreId`, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub restore_id: Vec<u8>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// The stage generation staging completed at, ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub stage_generation: u64,
+    /// Batches staged, ≥ 1.
+    #[prost(uint32, tag = "4")]
+    pub staged_batches: u32,
+    /// Rows staged into `0x31`.
+    #[prost(uint64, tag = "5")]
+    pub staged_rows: u64,
+    /// 32 B: the cursor's chain digest over every batch digest.
+    #[prost(bytes = "vec", tag = "6")]
+    pub stage_chain: Vec<u8>,
+    /// 32 B: the plan staging is bound to.
+    #[prost(bytes = "vec", tag = "7")]
+    pub plan_digest: Vec<u8>,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
