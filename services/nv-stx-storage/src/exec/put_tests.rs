@@ -334,6 +334,8 @@ struct Seen {
     /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
     tso_ordered: bool,
     unconditional: bool,
+    /// S6.21 gap 3e: the publication carried the request's `If-None-Match: *` (G3 `IfNoneMatchAny`).
+    if_none_match: bool,
     /// S4.7 folder ACL slice B: the G3 `HeadIs` pin the publication was asked to hold.
     expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
 }
@@ -541,6 +543,10 @@ impl Publish for Pub {
             unconditional: matches!(
                 req.put.conditional,
                 nv_stx_object_io::pipeline::engine::PutCondition::None
+            ),
+            if_none_match: matches!(
+                req.put.conditional,
+                nv_stx_object_io::pipeline::engine::PutCondition::IfNoneMatchAny
             ),
             expected_head: req.put.expected_head,
         });
@@ -3827,6 +3833,8 @@ mod bed_rerun {
                 inlined: Mutex<Vec<bool>>,
                 /// q143 = B: each background publication's verdict digest (field 21's source; `None` writes it empty).
                 digests: Mutex<Vec<Option<[u8; 32]>>>,
+                /// S6.21 gap 3e: each background publication's guard (`put.conditional`).
+                conditions: Mutex<Vec<PutCondition>>,
             }
 
             impl Held {
@@ -3862,6 +3870,10 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push(req.verdict.digest().copied());
+                    self.conditions
+                        .lock()
+                        .unwrap()
+                        .push(req.put.conditional.clone());
                     self.seen.lock().unwrap().push((
                         req.commit_id,
                         req.put.generation,
@@ -12993,6 +13005,120 @@ mod bed_rerun {
                 );
             }
 
+            /// S6.21 gap 3e, the SEAM-05 owner's condition 3 (the live guard is a backstop that alarms). A conditional
+            /// PUT answered one-sync (key ON, single holder, absent key) whose background publication finds a current
+            /// object of its key (a writer that skipped the fence: the HIGH's shape) is never published over it:
+            /// - on its thread (a port answering what G3 answers, `IO_SELECTION_MOVED`): `Ok` (not lost, no stop) and
+            ///   the process-wide `conditional_publications_refused` count rises;
+            /// - over the REAL publication (object-io's `publish` over the in-memory store, the writer C committed
+            ///   first at a LATER time, so the order guard alone would call it superseded): one ERROR naming
+            ///   `IO_INTEGRITY_FAILURE` and the S6.21 3e alarm, the count rises, its marker stays absent (nothing
+            ///   published, nothing withdrawn).
+            ///
+            /// PRESERVE: the same job over a store with no head commits, with no alarm.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_a_conditional_answer_whose_head_moved_raises_the_alarm_and_never_publishes()
+            {
+                use crate::exec::bench_ack::{
+                    CONDITIONAL_PUBLICATIONS_REFUSED, publish_answered, publish_job,
+                };
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                use std::sync::atomic::Ordering as O;
+                /// A background port that records the request and answers what G3 answers over a moved head.
+                #[derive(Default)]
+                struct Moved(Mutex<Vec<Entered>>);
+                impl Publish for Moved {
+                    async fn publish(
+                        &self,
+                        req: &PublishRequest<'_>,
+                    ) -> Result<PublishOutcome, NvStxError> {
+                        self.0.lock().unwrap().push(Entered::of(req));
+                        Err(NvStxError::builder(io::IO_SELECTION_MOVED).build())
+                    }
+                    async fn reconcile(
+                        &self,
+                        _: &RequestContext,
+                        _: &PutRequest,
+                        _: CommitId,
+                    ) -> Result<Reconciled, NvStxError> {
+                        panic!("the settling arm never reconciles");
+                    }
+                }
+                let rt = runtime();
+                let port = Arc::new(Moved::default());
+                let ack = conditional_ack(true, 1);
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let before = CONDITIONAL_PUBLICATIONS_REFUSED.load(O::Relaxed);
+                serve_bench_target(
+                    &mut s,
+                    &sync,
+                    Some(b),
+                    &rt,
+                    RECORD_PATH,
+                    &MemStore::default(),
+                    |t| t.if_none_match_any = true,
+                )
+                .expect("answered early");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(sync.count(), 0, "answered one-sync");
+                assert!(
+                    CONDITIONAL_PUBLICATIONS_REFUSED.load(O::Relaxed) > before,
+                    "the background thread's alarm counted"
+                );
+                let a = port.0.lock().unwrap()[0].clone();
+                assert!(matches!(
+                    a.put.conditional,
+                    PutCondition::IfNoneMatchAnyOlderThan(at) if at == a.committed_at_ns
+                ));
+                // over the REAL publication, on this thread (a log subscriber is per thread)
+                let mrt = timed_runtime();
+                let md = Outbox::default();
+                let later = crate::exec::route_put::COMMIT_CLOCK.issue(a.committed_at_ns);
+                publish_job(&md, mrt.handle(), &a.writer_job(0x62, later))
+                    .expect("C commits first, unfenced");
+                let mut job = a.own_job();
+                job.put.conditional = PutCondition::IfNoneMatchAny;
+                let counted = CONDITIONAL_PUBLICATIONS_REFUSED.load(O::Relaxed);
+                let (out, log) = captured_log(|| publish_answered(&md, mrt.handle(), &job, &ack));
+                out.expect("Ok: the client already has its answer");
+                assert!(
+                    log.contains("ERROR")
+                        && log.contains("IO_INTEGRITY_FAILURE")
+                        && log.contains("S6.21 3e INTEGRITY ALARM"),
+                    "the alarm: {log}"
+                );
+                assert!(CONDITIONAL_PUBLICATIONS_REFUSED.load(O::Relaxed) > counted);
+                assert_eq!(
+                    md.marker_on(mrt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Absent,
+                    "nothing published, nothing withdrawn"
+                );
+                // PRESERVE: no head, the same conditional job commits without an alarm
+                let fresh = Outbox::default();
+                let (out, log) =
+                    captured_log(|| publish_answered(&fresh, mrt.handle(), &job, &ack));
+                out.unwrap();
+                assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+                assert_eq!(
+                    fresh
+                        .marker_on(mrt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+            }
+
             /// S6.24 slice 1 (c), live path, over the REAL publication. An answered PUT whose publication meets a newer
             /// head (a newer version of the key committed first, without the fence; G3 refuses it):
             /// - DENY of a drop: answered under a versioned disposition, it is kept (never dropped): `Ok` on its thread,
@@ -16353,6 +16479,390 @@ mod bed_rerun {
                 assert_eq!(held.seen().len(), 1, "the next PUT is one-sync");
                 assert_eq!(sync.count(), 1);
                 assert_eq!(ack.pre_tso_count(), 1, "two-sync once");
+            }
+
+            /// S6.21 gap 3e: a one-sync start with `object_meta_one_sync_conditional` set to `on`, whose fallback found
+            /// `holders` storage nodes (1: a single-holder start).
+            #[cfg(feature = "data-path")]
+            fn conditional_ack(on: bool, holders: usize) -> Arc<BenchAck> {
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_conditional(on);
+                crate::exec::bench_ack::OneSyncFallback::of_membership(holders).apply(&ack);
+                ack
+            }
+
+            /// S6.21 gap 3e: the policy-state store `base` with a head row for (`BUCKET`, `KEY`) in namespace `A`: a
+            /// TSO-ordered current object (`kind` Object) or delete marker, stamped `at`.
+            #[cfg(feature = "data-path")]
+            fn s621_3e_with_head(
+                mut base: nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+                kind: nv_stx_metadata::records::publication::EntryKind,
+                at: i64,
+            ) -> nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{NamespaceKey as _, ObjectHeadKey};
+                use nv_stx_metadata::records::publication::{HeadSummary, ObjectHead};
+                let head_key = ObjectHeadKey {
+                    bucket: tid(BUCKET),
+                    key: nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+                }
+                .encode_in(&ns(A))
+                .unwrap();
+                let head = ObjectHead {
+                    current: raw(0x71).to_vec(),
+                    current_kind: kind as i32,
+                    last_version_seq: 1,
+                    summary: Some(HeadSummary {
+                        logical_length: 3,
+                        etag: b"\"e\"".to_vec(),
+                        last_modified_ns: at,
+                        storage_class: 0,
+                        tso_ordered: true,
+                    }),
+                    head_revision: 1,
+                    last_commit_id: vec![0x99; 16],
+                    // an inline object (no manifest); a delete marker has neither
+                    payload_inline: kind
+                        == nv_stx_metadata::records::publication::EntryKind::Object,
+                    ..Default::default()
+                };
+                base.insert(
+                    head_key.clone(),
+                    encode_owned(&ns(A), &head_key, &head).unwrap(),
+                );
+                base
+            }
+
+            /// One three-byte PUT of (`BUCKET`, `KEY`) over `policy`, with `If-None-Match: *` when `inm`, under `ack`;
+            /// `held` is the background port, `sync` the normal one, `store` the records written.
+            #[cfg(feature = "data-path")]
+            #[allow(clippy::too_many_arguments, reason = "the harness's inputs, one each")]
+            fn s621_3e_put(
+                ack: &Arc<BenchAck>,
+                held: &Arc<Held>,
+                sync: &Pub,
+                store: &MemStore,
+                policy: nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+                inm: bool,
+                rt: &tokio::runtime::Runtime,
+            ) -> Result<px::Completed, PutFailure> {
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                serve_bench_policy(
+                    &mut s,
+                    sync,
+                    Some(bench(ack, held, None, rt)),
+                    rt,
+                    RECORD_PATH,
+                    store,
+                    policy,
+                    |t| t.if_none_match_any = inm,
+                )
+            }
+
+            /// S6.21 gap 3e, the SEAM-05 owner's condition 1 (PRESERVE: the default). With
+            /// `object_meta_one_sync_conditional` OFF (its default) on a single-holder one-sync start, a PutObject with
+            /// `If-None-Match: *` of an absent key is held by nothing: it writes its record plainly (no OBJECT_META),
+            /// publishes two-sync before its answer with G3 `IfNoneMatchAny`, as on main; its unconditional twin on the
+            /// same start is still answered one-sync.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_with_the_key_off_a_conditional_put_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = conditional_ack(false, 1);
+                assert!(!ack.conditional_one_sync());
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                s621_3e_put(
+                    &ack,
+                    &held,
+                    &sync,
+                    &store,
+                    bed_view::store(BucketState::Active),
+                    true,
+                    &rt,
+                )
+                .unwrap_or_else(|f| panic!("refused {f:?}"));
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!((held.seen().len(), sync.count()), (0, 1), "two-sync");
+                assert!(sync.seen.borrow()[0].if_none_match, "G3 If-None-Match");
+                assert!(store.metas.lock().unwrap().is_empty(), "no carrier");
+                assert_eq!(ack.counts(), (0, 0));
+                // PRESERVE: the unconditional twin stays one-sync
+                let store = MemStore::default();
+                s621_3e_put(
+                    &ack,
+                    &held,
+                    &sync,
+                    &store,
+                    bed_view::store(BucketState::Active),
+                    false,
+                    &rt,
+                )
+                .unwrap();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!((held.seen().len(), sync.count()), (1, 1), "one-sync");
+            }
+
+            /// S6.21 gap 3e, the SEAM-05 owner's condition 1 (cluster). With the key ON, a start whose fallback found
+            /// more than one storage node (`single_holder` false: its fence sees only this process's answered writes)
+            /// keeps every conditional PUT two-sync (no carrier, published before its answer under G3 If-None-Match);
+            /// its unconditional PUTs stay one-sync (PRESERVE). The same holds after a membership change demotes a
+            /// single-holder start ([`BenchAck::demote_lifted`]).
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_on_a_cluster_start_a_conditional_put_is_two_sync() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let cluster = conditional_ack(true, 2);
+                let demoted = conditional_ack(true, 1);
+                assert!(demoted.conditional_one_sync(), "harness: single holder");
+                demoted.demote_lifted("a second member joined");
+                for ack in [cluster, demoted] {
+                    assert!(ack.conditional() && !ack.conditional_one_sync());
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let before = held.seen().len();
+                    s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &store,
+                        bed_view::store(BucketState::Active),
+                        true,
+                        &rt,
+                    )
+                    .unwrap_or_else(|f| panic!("refused {f:?}"));
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(
+                        (held.seen().len() - before, sync.count()),
+                        (0, 1),
+                        "two-sync"
+                    );
+                    assert!(sync.seen.borrow()[0].if_none_match);
+                    assert!(store.metas.lock().unwrap().is_empty(), "no carrier");
+                    // PRESERVE
+                    s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &MemStore::default(),
+                        bed_view::store(BucketState::Active),
+                        false,
+                        &rt,
+                    )
+                    .unwrap();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(
+                        (held.seen().len() - before, sync.count()),
+                        (1, 1),
+                        "the unconditional PUT one-sync"
+                    );
+                }
+            }
+
+            /// S6.21 gap 3e ALLOW (the SEAM-05 owner's conditions 2 and 4). With the key ON on a single-holder start, a
+            /// PutObject with `If-None-Match: *` of a key with no head row (Unversioned and Enabled buckets) is answered
+            /// one-sync: one record carrying its OBJECT_META with the condition section (`ExpectAbsent`), written before
+            /// the answer, and a background publication guarded by `IfNoneMatchAnyOlderThan(T)` (the condition AND the
+            /// order guard). PRESERVE: an unconditional PUT on the same start carries no condition and publishes under
+            /// `HeadOlderThan(T)`, as before.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_allow_a_conditional_put_of_an_absent_key_is_one_sync_under_its_condition() {
+                use nv_stx_format::object_meta::{MetaCondition, ObjectMetaV1};
+                use nv_stx_metadata::records::policy_state::Versioning;
+                for v in [Versioning::Unversioned, Versioning::Enabled] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let ack = conditional_ack(true, 1);
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let c = s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &store,
+                        bed_view::store_versioned(BucketState::Active, v as i32),
+                        true,
+                        &rt,
+                    )
+                    .unwrap_or_else(|f| panic!("{v:?}: refused {f:?}"));
+                    assert!(
+                        held.seen().is_empty(),
+                        "{v:?}: answered before its publication"
+                    );
+                    let metas = store.metas.lock().unwrap().clone();
+                    assert_eq!(metas.len(), 1, "{v:?}: held and marked");
+                    let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                    assert_eq!(m.condition, Some(MetaCondition::ExpectAbsent), "{v:?}");
+                    if v == Versioning::Enabled {
+                        assert!(
+                            !committed_put(&c).public_version_id.is_empty(),
+                            "{v:?}: its own version ID"
+                        );
+                    }
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!((held.seen().len(), sync.count()), (1, 0), "{v:?}");
+                    assert!(
+                        matches!(
+                            held.conditions.lock().unwrap()[0],
+                            PutCondition::IfNoneMatchAnyOlderThan(at) if at == m.committed_at_ns
+                        ),
+                        "{v:?}: {:?}",
+                        held.conditions.lock().unwrap()
+                    );
+                    // PRESERVE: unconditional
+                    let store = MemStore::default();
+                    s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &store,
+                        bed_view::store_versioned(BucketState::Active, v as i32),
+                        false,
+                        &rt,
+                    )
+                    .unwrap();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let m = ObjectMetaV1::decode(&store.metas.lock().unwrap()[0].1).unwrap();
+                    assert_eq!(m.condition, None, "{v:?}");
+                    assert!(
+                        matches!(
+                            held.conditions.lock().unwrap()[1],
+                            PutCondition::HeadOlderThan(at) if at == m.committed_at_ns
+                        ),
+                        "{v:?}"
+                    );
+                }
+            }
+
+            /// S6.21 gap 3e DENY (the SEAM-05 owner's conditions 2 and 5). With the key ON on a single-holder start, a
+            /// PutObject with `If-None-Match: *` whose permit view (read under the key writer's fence) holds a current
+            /// object of the key, in an Unversioned and in an Enabled bucket, is never answered early: nothing is
+            /// marked (no carrier), nothing is published in the background, and it takes the two-sync path, whose
+            /// publication carries G3 If-None-Match and answers it 412 (`IO_PRECONDITION_FAILED`, the port standing
+            /// for G3 over the current object). PRESERVE: over a delete marker it also takes two-sync (a head row),
+            /// whose publication succeeds.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_deny_a_conditional_put_over_a_current_object_is_two_sync_and_412() {
+                use nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso;
+                use nv_stx_metadata::records::policy_state::Versioning;
+                use nv_stx_metadata::records::publication::EntryKind;
+                let at = super::route_put::tso_ns(mem_tso());
+                for v in [Versioning::Unversioned, Versioning::Enabled] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = conditional_ack(true, 1);
+                    let sync = Pub::new(Then::Fail(io::IO_PRECONDITION_FAILED));
+                    let store = MemStore::default();
+                    let f = s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &store,
+                        s621_3e_with_head(
+                            bed_view::store_versioned(BucketState::Active, v as i32),
+                            EntryKind::Object,
+                            at,
+                        ),
+                        true,
+                        &rt,
+                    )
+                    .expect_err("412");
+                    assert_eq!(f.error.code(), io::IO_PRECONDITION_FAILED, "{v:?}");
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert!(held.seen().is_empty(), "{v:?}: nothing in the background");
+                    assert_eq!(sync.count(), 1, "{v:?}: the two-sync publication");
+                    assert!(sync.seen.borrow()[0].if_none_match, "{v:?}: under G3");
+                    assert!(store.metas.lock().unwrap().is_empty(), "{v:?}: no carrier");
+                    assert_eq!(ack.counts(), (0, 0), "{v:?}");
+                    // PRESERVE: a delete marker is a head row: two-sync, which publishes
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    s621_3e_put(
+                        &ack,
+                        &held,
+                        &sync,
+                        &store,
+                        s621_3e_with_head(
+                            bed_view::store_versioned(BucketState::Active, v as i32),
+                            EntryKind::DeleteMarker,
+                            at,
+                        ),
+                        true,
+                        &rt,
+                    )
+                    .unwrap_or_else(|f| panic!("{v:?}: refused {f:?}"));
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert!(held.seen().is_empty(), "{v:?}");
+                    assert_eq!(sync.count(), 1, "{v:?}: two-sync over the marker");
+                    assert!(store.metas.lock().unwrap().is_empty(), "{v:?}: no carrier");
+                }
+            }
+
+            /// S6.21 gap 3e, the fit (the SEAM-05 owner's condition 4: a conditional carrier fits MAX_OBJECT_META_LEN or
+            /// the PUT is not held). The condition section adds one byte (`ExpectAbsent`), so E3's boundary moves down by
+            /// one for a conditional PUT: the term `max - 1` is held and marked with its condition, `max` never fits and
+            /// takes two-sync (no carrier), still answered with success.
+            #[cfg(feature = "data-path")]
+            #[test]
+            fn s621_3e_a_conditional_carrier_past_the_bound_falls_back_to_two_sync() {
+                use nv_stx_format::object_meta::{
+                    FIXED, MAX_OBJECT_META_LEN, MAX_PRINCIPAL, MetaCondition, ObjectMetaV1,
+                };
+                let content_type = vec![b'x'; 1024];
+                let max = MAX_OBJECT_META_LEN
+                    - FIXED
+                    - MAX_PRINCIPAL
+                    - 64
+                    - KEY.len()
+                    - content_type.len();
+                for (t, one_sync) in [(max - 2, true), (max - 1, true), (max, false)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = conditional_ack(true, 1);
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let md = metadata_of_fit_term(t);
+                    let ct = content_type.clone();
+                    serve_bench_target(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                        move |p| {
+                            p.content_type = ct;
+                            p.user_metadata = md;
+                            p.if_none_match_any = true;
+                        },
+                    )
+                    .unwrap_or_else(|f| panic!("term {t}: refused {f:?}"));
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let metas = store.metas.lock().unwrap().clone();
+                    if one_sync {
+                        assert_eq!(metas.len(), 1, "term {t}: held and marked");
+                        let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                        assert_eq!(m.condition, Some(MetaCondition::ExpectAbsent));
+                        assert!(metas[0].1.len() <= MAX_OBJECT_META_LEN);
+                        assert_eq!((held.seen().len(), sync.count()), (1, 0), "term {t}");
+                    } else {
+                        assert!(metas.is_empty(), "term {t}: no mark");
+                        assert_eq!((held.seen().len(), sync.count()), (0, 1), "term {t}");
+                        assert!(sync.seen.borrow()[0].if_none_match);
+                    }
+                }
             }
 
             /// S6.25: the WriterLock `0x12` key of (`BUCKET`, `KEY`) in namespace `A`.

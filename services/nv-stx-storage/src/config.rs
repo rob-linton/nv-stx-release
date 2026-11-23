@@ -264,6 +264,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_multipart_parts_default")]
     object_meta_one_sync_multipart_parts: bool,
+    /// S6.21 gap 3e ([`OBJECT_META_ONE_SYNC_CONDITIONAL_KEY`]; SEAM-05 owner conditions of 24 November 2026): a whole
+    /// PutObject with `If-None-Match: *` is answered one-sync on a single node, decided at its answer under the key
+    /// writer's fence against the published head and the key's answered-but-unpublished writes. OFF when absent; a
+    /// product key (every `data-path` build), `true` turns it on. Without one-sync it does nothing; a multi-record or
+    /// chained body needs those keys too; a cluster keeps every conditional PUT two-sync.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "object_meta_one_sync_conditional_default")]
+    object_meta_one_sync_conditional: bool,
     /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
     /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
     /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
@@ -906,6 +914,12 @@ fn object_meta_one_sync_multipart_parts_default() -> bool {
     false
 }
 
+/// S6.21 gap 3e (SEAM-05 owner condition 1): conditional one-sync is off unless the values say `true`.
+#[cfg(feature = "data-path")]
+fn object_meta_one_sync_conditional_default() -> bool {
+    false
+}
+
 /// S6.27 (XO, 12 November 2026): the per-drive writer path is on unless the values say `false`, after the i4i re-run
 /// showed a win at four drives and no loss at one.
 #[cfg(feature = "data-path")]
@@ -1158,6 +1172,11 @@ pub(crate) const OBJECT_META_ONE_SYNC_CHAINED_KEY: &str = "object_meta_one_sync_
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY: &str =
     "object_meta_one_sync_multipart_parts";
+
+/// The key of S6.21 gap 3e (a whole PutObject with `If-None-Match: *` answered one-sync on a single node): off unless
+/// the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_ONE_SYNC_CONDITIONAL_KEY: &str = "object_meta_one_sync_conditional";
 
 /// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
 /// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
@@ -2613,6 +2632,10 @@ pub(crate) struct StorageConfig {
     /// default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_multipart_parts: bool,
+    /// S6.21 gap 3e: conditional (`If-None-Match: *`) one-sync PutObject on a single node
+    /// ([`OBJECT_META_ONE_SYNC_CONDITIONAL_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_one_sync_conditional: bool,
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
@@ -3402,6 +3425,8 @@ fn parse_inner(
         object_meta_one_sync_chained: v.object_meta_one_sync_chained,
         #[cfg(feature = "data-path")]
         object_meta_one_sync_multipart_parts: v.object_meta_one_sync_multipart_parts,
+        #[cfg(feature = "data-path")]
+        object_meta_one_sync_conditional: v.object_meta_one_sync_conditional,
         #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "data-path")]

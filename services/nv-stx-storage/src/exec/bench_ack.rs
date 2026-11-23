@@ -149,6 +149,13 @@ struct State {
     /// E3b-2 HIGH fix: the key writers ([`fence_key_writer`]) in flight, per key; while a key has one, a PUT of it takes
     /// no early place ([`BenchAck::admit`] answers `None`), as E1's [`DeleteFence`] does for a bucket.
     writers: HashMap<KeyRef, usize>,
+    /// S6.21 gap 3e: the key writers of [`Self::writers`] whose wait has passed ([`fence_writer`]) and whose commit has
+    /// not ended, per key. A conditional PUT decides only once none is left ([`fence_conditional`]).
+    granted: HashMap<KeyRef, usize>,
+    /// S6.21 gap 3e: the keys a conditional PUT is deciding ([`ConditionalFence`], from its grant until its early place
+    /// and commit time are taken, or it gives up). While a key is here no other key writer's wait passes, so nothing
+    /// changes the key's head between the decision's view and its place.
+    deciding: HashSet<KeyRef>,
     /// S6.24 slice 3 (XO MAJOR ruling on #3253): the keys whose versioned answered PUT a writer lock refused and
     /// [`settle_in_order`] is retrying, per key. Lock operations of such a key pass [`fence_lock_op`] (the lock holder's
     /// heartbeat and release must never wait behind a retry that waits on that lock); every other key writer still waits.
@@ -400,6 +407,9 @@ pub(crate) struct BenchAck {
     /// S6.21 gap 3d': whether an UploadPart of 2..=16 records is held one-sync too (`object_meta_one_sync_multipart_parts`,
     /// set at start; off by default).
     multipart_parts: std::sync::atomic::AtomicBool,
+    /// S6.21 gap 3e: whether a whole PutObject with `If-None-Match: *` is answered one-sync on a single node
+    /// (`object_meta_one_sync_conditional`, set at start; off by default).
+    conditional: std::sync::atomic::AtomicBool,
     /// S4.32 S9: the cluster's `protection.ack_mode` (0 `two-sync`, the default; 1 `one-sync-holders`), set by the
     /// start from the bed source or the signed catalog ([`Self::set_ack_mode`]) and read by every PUT at its W1 pin
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
@@ -571,6 +581,8 @@ impl Grouper {
             && job.complete.is_none()
             // q79 C4: a chunked job stages its chunks in transactions of their own: never in a group
             && job.chunks.is_empty()
+            // S6.21 gap 3e: a conditional job publishes alone, so its guard's refusal reaches its own settle
+            && !job.conditional()
     }
 
     /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
@@ -652,14 +664,14 @@ impl Grouper {
         rt: &tokio::runtime::Handle,
         group: &[(u64, Arc<Job>)],
     ) -> Vec<bool> {
-        use nv_stx_object_io::pipeline::engine::PutCondition;
         use nv_stx_object_io::pipeline::publication::GroupOutcome;
         let mut results = vec![false; group.len()];
-        // last writer wins, as `settle_with` publishes each answered PUT: G3 on the locked head
+        // last writer wins, as `settle_with` publishes each answered PUT: G3 on the locked head (a conditional job is
+        // never grouped, `Self::eligible`; were one here it would carry its own guard)
         let guarded: Vec<PutRequest> = group
             .iter()
             .map(|(_, j)| PutRequest {
-                conditional: PutCondition::HeadOlderThan(j.committed_at_ns),
+                conditional: answered_guard(j),
                 ..j.put.clone()
             })
             .collect();
@@ -915,6 +927,35 @@ impl BenchAck {
     /// one-sync).
     pub(crate) fn multipart_parts(&self) -> bool {
         self.multi_record() && self.multipart_parts.load(Ordering::Relaxed)
+    }
+
+    /// S6.21 gap 3e: turns conditional one-sync on or off (`object_meta_one_sync_conditional`, read at start; off by
+    /// default); one WARN when on.
+    pub(crate) fn set_conditional(&self, on: bool) {
+        self.conditional.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_CONDITIONAL_KEY,
+                "S6.21 gap 3e: a whole PutObject with If-None-Match: * is answered one-sync on a single node, decided \
+                 under the key writer's fence against the published head and the key's pending answered writes; its \
+                 carrier records the condition and its publication and replay are guarded by it. A cluster keeps every \
+                 conditional PUT two-sync"
+            );
+        }
+    }
+
+    /// S6.21 gap 3e (SEAM-05 owner condition 1): whether the start turned conditional one-sync on (with one-sync).
+    pub(crate) fn conditional(&self) -> bool {
+        self.one_sync() && self.conditional.load(Ordering::Relaxed)
+    }
+
+    /// S6.21 gap 3e (SEAM-05 owner condition 1, design §10: "decided at T against the head and the local window"): a
+    /// conditional PUT may be answered one-sync only with [`Self::conditional`] on a single-holder start
+    /// ([`OneSyncFallback::apply`]: one storage node in `holders[]` or the membership, no process fallback; cleared by
+    /// [`Self::demote_lifted`]). Every other node keeps every conditional PUT two-sync: its fence sees only this process's
+    /// answered writes.
+    pub(crate) fn conditional_one_sync(&self) -> bool {
+        self.conditional() && self.single_holder.load(Ordering::Acquire)
     }
 }
 
@@ -1429,6 +1470,23 @@ impl BenchAck {
     /// S6.23 C1 (check 1 of 2): on a cluster, a node that does not hold its writer lease takes no place (checked
     /// before the lock): the PUT takes two-sync, counted ([`Self::no_lease_two_sync`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+        self.admit_as(bucket, key, false)
+    }
+
+    /// S6.21 gap 3e: [`Self::admit`] for the holder of `(bucket, key)`'s [`ConditionalFence`]: the one place taken for the
+    /// key while that fence lives (its own writer mark does not refuse it; every other refusal of [`Self::admit`]
+    /// stands). `None` when `fence` is not this process's fence of this key.
+    pub(crate) fn admit_fenced(&self, fence: &ConditionalFence) -> Option<Ticket> {
+        let (bucket, key) = &fence.key;
+        if !core::ptr::eq(Arc::as_ptr(&fence.ack), self)
+            || !self.lock().deciding.contains(&fence.key)
+        {
+            return None;
+        }
+        self.admit_as(*bucket, key, true)
+    }
+
+    fn admit_as(&self, bucket: BucketId, key: &[u8], fenced: bool) -> Option<Ticket> {
         // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease; S6.23 M9-2b: nor once
         // this node's own membership entry is Draining (two-sync, counted with the no-lease PUTs)
         if !self.lease_held() || self.draining() {
@@ -1443,7 +1501,7 @@ impl BenchAck {
             self.no_lease_two_sync();
             return None;
         }
-        let mut ticket = self.place(&mut s, bucket, key)?;
+        let mut ticket = self.place_as(&mut s, bucket, key, fenced)?;
         drop(s);
         // SEAM-05 INV-IO-01: (q162 C2, the SEAM-05 owner's conditions 1, 3 and 5) a windowless process lists the bucket on
         // its own membership entry before any one-sync ack in it, AFTER its place is taken (the post-reconcile shrink waits
@@ -1612,11 +1670,20 @@ impl BenchAck {
         stamp
     }
 
-    fn place(&self, s: &mut State, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+    /// The next place in `(bucket, key)`'s order ([`Self::admit`]'s refusals); `fenced`: the caller holds the key's
+    /// [`ConditionalFence`] (checked by [`Self::admit_fenced`]), so the key's writer mark, that fence's own, does not
+    /// refuse it.
+    fn place_as(
+        &self,
+        s: &mut State,
+        bucket: BucketId,
+        key: &[u8],
+        fenced: bool,
+    ) -> Option<Ticket> {
         let k = (bucket, key.to_vec());
         if s.total >= MAX_PENDING
             || s.deleting.contains_key(&bucket)
-            || s.writers.contains_key(&k)
+            || (s.writers.contains_key(&k) && !fenced)
             || self.process_two_sync.load(Ordering::Acquire)
             || s.two_sync_buckets.contains(&bucket)
         {
@@ -2260,6 +2327,8 @@ impl BenchAck {
             versioned_two_sync = self.versioned_two_sync.load(Ordering::Relaxed),
             answered_versioned_kept = self.answered_versioned_kept.load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
+            conditional_publications_refused =
+                CONDITIONAL_PUBLICATIONS_REFUSED.load(Ordering::Relaxed),
             no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             unlisted_two_sync = self.unlisted_two_sync.load(Ordering::Relaxed),
             ack_mode_two_sync = self.ack_mode_two_sync_count(),
@@ -2324,6 +2393,35 @@ impl BenchAck {
     /// Option (A): whether the start chose the 1-sync form.
     pub(crate) fn one_sync(&self) -> bool {
         self.object_meta.load(Ordering::Relaxed) == 2
+    }
+
+    /// S6.21 gap 3e: [`Self::wait_until`], then `claim` under the same lock hold that saw `ready` (so nothing changes the
+    /// state between the check and the claim); whether it held (nothing is claimed when it did not).
+    fn wait_claim(
+        &self,
+        bound: Duration,
+        ready: impl Fn(&State) -> bool,
+        claim: impl FnOnce(&mut State),
+    ) -> bool {
+        let deadline = Instant::now().checked_add(bound);
+        let mut s = self.lock();
+        loop {
+            if ready(&s) {
+                claim(&mut s);
+                return true;
+            }
+            let left = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => bound,
+            };
+            if left.is_zero() {
+                return false;
+            }
+            s = match self.changed.wait_timeout(s, left) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
     }
 
     /// Blocks until `ready` holds over the state, at most `bound`; whether it held.
@@ -2862,6 +2960,8 @@ pub(crate) fn delete_bucket_gate(
 pub(crate) struct KeyWriterFence {
     ack: Arc<BenchAck>,
     key: KeyRef,
+    /// S6.21 gap 3e: its wait passed, so it is counted in [`State::granted`] until it drops.
+    granted: bool,
 }
 
 /// Where a key writer's commit time comes from: the caller says so, because a raw TSO stamp and a wall-clock time are
@@ -2935,7 +3035,105 @@ impl Drop for KeyWriterFence {
         if gone {
             s.writers.remove(&self.key);
         }
+        if self.granted {
+            release_count(&mut s.granted, &self.key);
+        }
+        drop(s);
+        // S6.21 gap 3e: a conditional PUT waiting for the key's granted writers wakes
+        self.ack.changed.notify_all();
     }
+}
+
+/// One count of `key` released in `counts`, the entry removed at zero.
+fn release_count(counts: &mut HashMap<KeyRef, usize>, key: &KeyRef) {
+    let gone = counts.get_mut(key).is_some_and(|n| {
+        *n = n.saturating_sub(1);
+        *n == 0
+    });
+    if gone {
+        counts.remove(key);
+    }
+}
+
+/// S6.21 gap 3e (SEAM-05 owner conditions 2 and 3a): a conditional PUT's hold on `(bucket, key)` while it decides, from
+/// [`fence_conditional`] until it drops (after the PUT's early place and commit time were taken, or it gave up).
+/// While it lives no PUT of the key takes an early place except through it ([`BenchAck::admit_fenced`]), and no other
+/// key writer's wait passes ([`State::deciding`]); it was granted only after the key's earlier places settled and no
+/// other granted key writer was left, so the view the PUT reads under it holds every write of the key ordered before
+/// it, and every later writer of the key waits for the place it takes.
+#[derive(Debug)]
+pub(crate) struct ConditionalFence {
+    ack: Arc<BenchAck>,
+    key: KeyRef,
+}
+
+impl Drop for ConditionalFence {
+    fn drop(&mut self) {
+        let mut s = self.ack.lock();
+        s.deciding.remove(&self.key);
+        release_count(&mut s.writers, &self.key);
+        drop(s);
+        self.ack.changed.notify_all();
+    }
+}
+
+/// S6.21 gap 3e: the key writer's fence for a conditional (`If-None-Match: *`) PUT that would be answered one-sync, in
+/// order:
+/// 1. under the state lock, once no other conditional PUT of the key is deciding, the key is marked deciding and as a
+///    key writer (from now on no early place is taken for it except through the returned fence, and no other key
+///    writer's wait passes, [`fence_writer`]);
+/// 2. the PUT waits until every place the key holds has settled (pending answered writes count as the head: once
+///    published they are in the view it reads next) and every key writer granted before step 1 has ended its commit.
+///
+/// Then the PUT takes its early place through the fence ([`BenchPut::start_fenced`]), reads its permit view, decides
+/// (`PutExec::permit_early_with`: only a key with no head row is answered one-sync) and issues its commit time; the
+/// caller drops the fence after that. Every later writer of the key (PUT, DELETE, Complete, a writer-lock change, a
+/// derived output) fences and waits for the place to settle. Both waits together take at most `min(READ_BARRIER, the
+/// request's remaining deadline)`.
+///
+/// `None`: the wait ran out (the PUT takes the two-sync path, which fences again); every mark was cleared.
+pub(crate) fn fence_conditional(
+    ack: &Arc<BenchAck>,
+    bucket: BucketId,
+    key: &[u8],
+    deadline: nv_stx_errors::Deadline,
+) -> Option<ConditionalFence> {
+    let bound = deadline
+        .remaining(Instant::now())
+        .map_or(Duration::ZERO, |left| left.min(READ_BARRIER));
+    let until = Instant::now().checked_add(bound);
+    let k: KeyRef = (bucket, key.to_vec());
+    let claimed = ack.wait_claim(
+        bound,
+        |s| !s.deciding.contains(&k),
+        |s| {
+            s.deciding.insert(k.clone());
+            let n = s.writers.entry(k.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+        },
+    );
+    if !claimed {
+        return None;
+    }
+    // from here the Drop guard clears both marks on every exit, the timeout below included
+    let fence = ConditionalFence {
+        ack: Arc::clone(ack),
+        key: k,
+    };
+    let left = until.map_or(Duration::ZERO, |u| {
+        u.saturating_duration_since(Instant::now())
+    });
+    // SEAM-05 INV-IO-45: decided only after every earlier place of the key settled and every earlier key writer ended
+    if ack.wait_until(left, |s| {
+        !s.keys.contains_key(&fence.key) && !s.granted.contains_key(&fence.key)
+    }) {
+        return Some(fence);
+    }
+    tracing::warn!(
+        bound_ms = bound.as_millis(),
+        "S6.21 gap 3e: a conditional PUT waited out the key's earlier writes; it takes the two-sync path"
+    );
+    None
 }
 
 /// E3b-2 HIGH fix (option (b)): the one gate every writer of an object key calls before it takes a commit time.
@@ -3024,14 +3222,30 @@ fn fence_writer(
         *n = n.saturating_add(1);
     }
     // from here the Drop guard clears the mark on every exit, the timeout below included
-    let fence = KeyWriterFence {
+    let mut fence = KeyWriterFence {
         ack: Arc::clone(ack),
         key: k,
+        granted: false,
     };
     // SEAM-05 INV-IO-45: the writer's commit time is taken only after every answered PUT of the key settled
-    if ack.wait_until(bound, |s| {
-        !s.keys.contains_key(&fence.key) || (lock_op && s.parked.contains_key(&fence.key))
-    }) {
+    // SEAM-05 INV-IO-45: S6.21 gap 3e (owner condition 3a), and never while a conditional PUT of the key is deciding:
+    // it passes only after that PUT's place was taken (then waited for, above) or the PUT gave up; a writer that passes
+    // is counted granted until its commit ended, so a conditional PUT never decides beside it. A lock operation passing
+    // a parked retry passes a deciding PUT too: that PUT cannot decide before the parked place settles, and then waits
+    // for this granted writer
+    let key = fence.key.clone();
+    if ack.wait_claim(
+        bound,
+        |s| {
+            let parked = lock_op && s.parked.contains_key(&key);
+            (!s.keys.contains_key(&key) || parked) && (!s.deciding.contains(&key) || parked)
+        },
+        |s| {
+            let n = s.granted.entry(key.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+        },
+    ) {
+        fence.granted = true;
         return Ok(Some(fence));
     }
     tracing::warn!(
@@ -3356,6 +3570,15 @@ impl Job {
     /// newer head never makes it superseded: S3 versioning keeps it as a version ([`publish_answered`]).
     pub(crate) fn versioned(&self) -> bool {
         self.disposition.is_some_and(|d| d != UNVERSIONED_PUBLISH)
+    }
+
+    /// S6.21 gap 3e: the job is a conditional PUT's (`If-None-Match: *`, decided absent at its answer, or a replayed
+    /// carrier recording `ExpectAbsent`): it publishes under that condition too ([`answered_guard`]).
+    pub(crate) fn conditional(&self) -> bool {
+        matches!(
+            self.put.conditional,
+            nv_stx_object_io::pipeline::engine::PutCondition::IfNoneMatchAny
+        )
     }
 }
 
@@ -3820,6 +4043,7 @@ pub(crate) fn publish_replayed(
         Settled::Committed => Ok(Published::Committed),
         Settled::Superseded => Ok(Published::Superseded),
         Settled::Unordered => Ok(Published::Unordered),
+        Settled::ConditionRefused => Ok(Published::ConditionRefused),
         Settled::LockRefused(code) => Err(NvStxError::builder(code).build()),
     }
 }
@@ -3835,6 +4059,11 @@ pub(crate) enum Published {
     /// (an older binary's DELETE): it cannot be ordered against that DELETE, so nothing was written and its record is
     /// kept (`held_unresolved`).
     Unordered,
+    /// S6.21 gap 3e: a conditional answered PUT (`If-None-Match: *`, decided absent at its answer) met a current object
+    /// version (G3 `IfNoneMatchAnyOlderThan` refused it `IO_SELECTION_MOVED`): the key's head changed between its answer
+    /// and its publication, a fence hole. Nothing was written and it is never published; the caller alarms
+    /// ([`condition_refused_alarm`]) and gives it up.
+    ConditionRefused,
 }
 
 /// How [`settle_with`] settled a job.
@@ -3846,6 +4075,8 @@ pub(crate) enum Settled {
     Superseded,
     /// S6.23 (XO design B): [`Published::Unordered`], nothing written (a replayed release-era job only).
     Unordered,
+    /// S6.21 gap 3e: [`Published::ConditionRefused`], nothing written (a conditional job only).
+    ConditionRefused,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): a writer lock on the key refused the publication (its code) and the
     /// marker, read only, is absent. The job is dropped for this process: nothing was written (the marker stays absent,
     /// never CASed), the head is untouched, and the next start's replay retries it: S6.23, the live arm keeps its
@@ -4028,6 +4259,8 @@ fn settle_held(
         _ => None,
     };
     let ordered = absent_after.is_some();
+    // S6.21 gap 3e: a conditional job publishes under the guard its condition names AND the order guard
+    let conditional = job.conditional();
     let guarded = PutRequest {
         conditional: match absent_after {
             Some((absent_after, mark_window)) => PutCondition::HeadOrderedBefore {
@@ -4035,7 +4268,7 @@ fn settle_held(
                 absent_after,
                 mark_window,
             },
-            None => PutCondition::HeadOlderThan(job.committed_at_ns),
+            None => answered_guard(job),
         },
         ..job.put.clone()
     };
@@ -4095,6 +4328,13 @@ fn settle_held(
                     );
                     settled(stalled, attempt);
                     return Ok(Settled::Superseded);
+                }
+                // SEAM-05 INV-IO-07: S6.21 gap 3e (owner condition 3), a conditional job's head moved since its answer (a
+                // current object version where it was decided absent): a fence hole. Never published, never retried,
+                // nothing written; the caller alarms and gives it up
+                Err(e) if conditional && e.code() == io::IO_SELECTION_MOVED => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::ConditionRefused);
                 }
                 // S6.23 (XO design B): a held write over an emptied head with no DELETE stamp: never published, never
                 // retried (the head stays unorderable), the record kept by the replay
@@ -4268,6 +4508,14 @@ pub(crate) fn publish_answered_within(
             }
             // S6.23 (XO design B): only a replayed release-era job is ordered strictly, never a live one; were one to
             // reach here it is kept as a refused one is (never published over an unorderable DELETE, never dropped)
+            // SEAM-05 INV-IO-07: S6.21 gap 3e, a conditional answered PUT whose head moved since its answer: the fence
+            // hole alarm; given up as a lock-refused one is (marker absent, never published here, its key's DELETE on
+            // this node withdraws it), never published over the head it was not decided against
+            Settled::ConditionRefused => {
+                condition_refused_alarm(job, "live");
+                ack.hold_lock_refused(job);
+                Ok(())
+            }
             Settled::Unordered => {
                 tracing::error!(
                     commit_id = ?job.commit_id,
@@ -4350,6 +4598,45 @@ fn versioned_kept_alarm(ack: &BenchAck, job: &Job) {
          unpublished (marker absent, never dropped), its namespace's segments off the replay floor, so the next start \
          reads it again"
     );
+}
+
+/// S6.21 gap 3e: conditional answered PUTs whose publication (live or replayed) found their key's head moved since the
+/// answer ([`Settled::ConditionRefused`]), process-wide. Each is a fence hole: on one node every writer of the key fences
+/// it or waits for its place, so this stays 0; non-zero is an integrity alarm (logged with the counts).
+pub(crate) static CONDITIONAL_PUBLICATIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// S6.21 gap 3e (SEAM-05 owner condition 3, the replay guard as backstop): one ERROR naming the job's bucket, key (in
+/// its redacted form, SEAM-18 INV-TEL-10), generation and condition, and a count ([`CONDITIONAL_PUBLICATIONS_REFUSED`]).
+/// `arm` is `live` or `replay`.
+pub(crate) fn condition_refused_alarm(job: &Job, arm: &'static str) {
+    let n = CONDITIONAL_PUBLICATIONS_REFUSED
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    tracing::error!(
+        code = %io::IO_INTEGRITY_FAILURE,
+        arm,
+        bucket = ?job.put.bucket,
+        key = %redacted_key(job.put.key.as_bytes()),
+        generation = ?job.put.generation,
+        commit_id = ?job.commit_id,
+        committed_at_ns = job.committed_at_ns,
+        condition = "if-none-match",
+        conditional_publications_refused = n,
+        "S6.21 3e INTEGRITY ALARM: a conditional PUT answered one-sync found its key's head changed since its answer (a \
+         fence hole); not published, given up (marker absent, its key's DELETE withdraws it)"
+    );
+}
+
+/// S6.21 gap 3e: the guard an answered job's background publication or replay holds on the head it locks: the order
+/// guard (`HeadOlderThan(committed_at_ns)`: last writer wins), AND for a conditional job (`If-None-Match: *`, decided
+/// absent at its answer) the condition it was decided under (`IfNoneMatchAnyOlderThan`).
+pub(crate) fn answered_guard(job: &Job) -> nv_stx_object_io::pipeline::engine::PutCondition {
+    use nv_stx_object_io::pipeline::engine::PutCondition;
+    if job.conditional() {
+        PutCondition::IfNoneMatchAnyOlderThan(job.committed_at_ns)
+    } else {
+        PutCondition::HeadOlderThan(job.committed_at_ns)
+    }
 }
 
 /// An object key in the S3-class redacted form a system log may carry (SEAM-18 INV-TEL-10: no key bytes).
@@ -4709,6 +4996,29 @@ impl BenchPut {
         lease: StagingLeaseId,
     ) -> Option<Slot> {
         let ticket = self.ack.admit(bucket, key)?;
+        self.start_ticket(scope, bucket, ticket, lease)
+    }
+
+    /// S6.21 gap 3e: [`Self::start`] for a conditional PUT holding its key's [`ConditionalFence`]: its place is the one
+    /// the fence admits ([`BenchAck::admit_fenced`]), taken while the fence lives, before the PUT reads the permit view
+    /// it decides on. `None` as [`Self::start`].
+    pub(crate) fn start_fenced(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        fence: &ConditionalFence,
+        lease: StagingLeaseId,
+    ) -> Option<Slot> {
+        let ticket = self.ack.admit_fenced(fence)?;
+        self.start_ticket(scope, fence.key.0, ticket, lease)
+    }
+
+    fn start_ticket(
+        &self,
+        scope: &nv_stx_types::NamespaceScope,
+        bucket: BucketId,
+        ticket: Ticket,
+        lease: StagingLeaseId,
+    ) -> Option<Slot> {
         let place = Pending {
             ack: Arc::clone(&self.ack),
             ticket,

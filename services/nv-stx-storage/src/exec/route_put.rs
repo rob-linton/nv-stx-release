@@ -1430,6 +1430,13 @@ where
         // q79 slice 3: a body of 2..=16 records holds its last record only with `object_meta_one_sync_multi_record`
         // q79 C4: a body of more than 16 records holds as a chain only with `object_meta_one_sync_chained`
         // S6.21 gap 3d': an UploadPart of 2..=16 records also needs `object_meta_one_sync_multipart_parts` (off by default)
+        // S6.21 gap 3e: a whole PutObject with If-None-Match is held only with `object_meta_one_sync_conditional` on a
+        // single-holder start (off by default)
+        put.set_conditional_one_sync(
+            a.bench
+                .as_ref()
+                .is_some_and(|b| b.ack.conditional_one_sync()),
+        );
         put.defer_for_bench(
             a.bench.as_ref().is_some_and(|b| b.ack.multi_record()),
             a.bench.as_ref().is_some_and(|b| b.ack.chained()),
@@ -1983,6 +1990,8 @@ where
     // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
+    // S6.21 gap 3e: a conditional PUT's fence, held from before its place until its commit time is issued (below)
+    let mut cond_fence: Option<super::bench_ack::ConditionalFence> = None;
     let slot = if early_slot.is_some() {
         early_slot
     } else if put.early_eligible() {
@@ -2009,7 +2018,27 @@ where
             }
             Some(super::audit_reserve::Verdict::Below(_)) | None => {
                 put.set_reserve_check(reserve);
-                let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
+                let slot = if put.decides_condition() {
+                    // SEAM-05 INV-IO-45: S6.21 gap 3e (owner conditions 2 and 3a), a conditional PUT fences its key first
+                    // (every pending answered write of it published, no other key writer granted), then takes its place
+                    // through that fence, then reads the view it decides on (`permit_early_with`)
+                    cond_fence = super::bench_ack::fence_conditional(
+                        &bench.ack,
+                        bucket,
+                        put.key_bytes(),
+                        put.deadline(),
+                    );
+                    let slot = cond_fence
+                        .as_ref()
+                        .and_then(|f| bench.start_fenced(&scope, f, put.staging_lease()));
+                    if slot.is_none() {
+                        // released before the normal path fences the key itself
+                        drop(cond_fence.take());
+                    }
+                    slot
+                } else {
+                    bench.start(&scope, bucket, put.key_bytes(), put.staging_lease())
+                };
                 if slot.is_none() {
                     // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
                     bench.ack.fell_back();
@@ -2040,6 +2069,9 @@ where
             |order_ts| slot.issue(order_ts),
         ));
         drop(waiting);
+        // S6.21 gap 3e: decided, and (when answered) its commit time issued under the fence: every later writer of the
+        // key now waits for this place (an exit without an answer releases the place when the slot drops)
+        drop(cond_fence.take());
         match early {
             Early::Acked(c, job) => {
                 // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
@@ -2160,6 +2192,12 @@ where
             Early::BoundVersioned => {
                 drop(slot);
                 bench.ack.bound_versioned_at_commit();
+            }
+            // SEAM-05 INV-IO-07: S6.21 gap 3e, a conditional PUT that found a head row under its fence; the slot is
+            // dropped (nothing published, its place released), and the PUT is a key writer on the normal path below,
+            // whose publication's G3 answers it (412 over a current object) before any answer is sent
+            Early::HeadPresent => {
+                drop(slot);
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),

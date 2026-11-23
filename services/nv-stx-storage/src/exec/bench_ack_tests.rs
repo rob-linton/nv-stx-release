@@ -2413,3 +2413,288 @@ fn logged_all<T>(f: impl FnOnce() -> T) -> (T, String) {
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     (out, text)
 }
+
+/// S6.21 gap 3e, the SEAM-05 owner's condition 1: `object_meta_one_sync_conditional` is AND-ed with one-sync and with a
+/// single-holder start. DENY: the key on with one-sync off; one-sync on before any fallback applied (fail-safe: not
+/// single-holder); a cluster start (two holders); a single-holder start demoted by a membership change. ALLOW: the key
+/// on, one-sync on, a single-holder start. PRESERVE: the key is off by default.
+#[test]
+fn s621_3e_the_conditional_key_is_anded_with_one_sync_and_a_single_holder_start() {
+    let no_one_sync = BenchAck::default();
+    no_one_sync.set_conditional(true);
+    assert!(!no_one_sync.conditional() && !no_one_sync.conditional_one_sync());
+    let ack = object_meta_gate(None, true).expect("on");
+    assert!(!ack.conditional(), "off by default");
+    ack.set_conditional(true);
+    assert!(ack.conditional());
+    assert!(
+        !ack.conditional_one_sync(),
+        "no fallback applied: not single-holder"
+    );
+    OneSyncFallback::of_membership(1).apply(&ack);
+    assert!(ack.conditional_one_sync(), "ALLOW");
+    ack.demote_lifted("a second member");
+    assert!(!ack.conditional_one_sync(), "demoted");
+    let cluster = object_meta_gate(None, true).expect("on");
+    cluster.set_conditional(true);
+    OneSyncFallback::of_membership(2).apply(&cluster);
+    assert!(!cluster.conditional_one_sync(), "a cluster start");
+    let off = object_meta_gate(None, true).expect("on");
+    OneSyncFallback::of_membership(1).apply(&off);
+    assert!(!off.conditional_one_sync(), "the key off");
+}
+
+/// S6.21 gap 3e, the SEAM-05 owner's condition 2 (pending counts as head). DENY: a conditional PUT's fence
+/// (`fence_conditional`) is not granted while its key holds an answered PUT whose publication has not settled, so the
+/// view it decides on is read only after that write is published; meanwhile the key takes no other early place.
+/// ALLOW: once it settled the fence is granted at once (within READ_BARRIER), and the one place taken for the key while it
+/// lives is the fence's own (`admit_fenced`); a fence of another process's `BenchAck` admits nothing here. A wait past
+/// the request's deadline is `None` (the PUT takes two-sync) with every mark cleared. PRESERVE: another key keeps its
+/// early places throughout, and the key's own come back once the fence is dropped.
+#[test]
+fn s621_3e_a_conditional_put_decides_only_after_its_keys_pending_answered_write_settled() {
+    use super::bench_ack::fence_conditional;
+    let ack = Arc::new(BenchAck::default());
+    let answered = ack
+        .admit(bucket(1), b"k")
+        .expect("an answered PUT, unpublished");
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            fence_conditional(&ack, bucket(1), b"k", deadline_in(Duration::from_secs(60)))
+        });
+        // the key is marked once the conditional PUT claimed it (a place taken before that is finished here)
+        let set_by = Instant::now() + READ_BARRIER;
+        while let Some(t) = ack.admit(bucket(1), b"k") {
+            ack.finish(&t);
+            assert!(
+                Instant::now() < set_by,
+                "harness: the conditional PUT never marked the key"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(STILL);
+        assert!(
+            !h.is_finished(),
+            "DENY: decided beside the key's pending answered write"
+        );
+        let o = ack
+            .admit(bucket(1), b"other")
+            .expect("PRESERVE: another key's place");
+        ack.finish(&o);
+        let settled_at = Instant::now();
+        ack.finish(&answered);
+        let fence = h.join().unwrap().expect("granted once it settled");
+        assert!(settled_at.elapsed() < READ_BARRIER);
+        assert!(
+            ack.admit(bucket(1), b"k").is_none(),
+            "no other place while it decides"
+        );
+        let own = ack.admit_fenced(&fence).expect("its own place");
+        let elsewhere = Arc::new(BenchAck::default());
+        let foreign = fence_conditional(
+            &elsewhere,
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_secs(1)),
+        )
+        .expect("nothing pending there");
+        assert!(
+            ack.admit_fenced(&foreign).is_none(),
+            "another BenchAck's fence"
+        );
+        drop(fence);
+        ack.finish(&own);
+    });
+    let again = ack.admit(bucket(1), b"k").expect("open again");
+    ack.finish(&again);
+    // DENY (bounded): behind a place that never settles, `None` after the request's deadline, marks cleared
+    let stuck = ack.admit(bucket(1), b"k").expect("a place");
+    let t0 = Instant::now();
+    assert!(
+        fence_conditional(
+            &ack,
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_millis(150))
+        )
+        .is_none()
+    );
+    let waited = t0.elapsed();
+    assert!(
+        waited >= Duration::from_millis(140) && waited < READ_BARRIER,
+        "bounded by its deadline ({waited:?})"
+    );
+    let placed = ack.admit(bucket(1), b"k").expect("its marks cleared");
+    ack.finish(&placed);
+    ack.finish(&stuck);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}
+
+/// S6.21 gap 3e, the SEAM-05 owner's condition 3 (every mutation goes through the fence or waits for the pending
+/// write). DENY, for each writer of the key: the key writer's fence (`fence_key_writer`: a DELETE, both exec arms in
+/// `serve.rs`; a CompleteMultipartUpload, `complete_commit_time`; an unconditional or conditional PUT on the normal path,
+/// `route_put::bench_permit`; a derived output, a repository write and an export package since 3e) and a writer-lock
+/// transaction's (`fence_lock_op`) never pass while a conditional PUT of the key decides, and after it took its place
+/// and dropped its fence they still wait for that place to settle; then they are granted. PRESERVE: a writer of
+/// another key passes at once.
+#[test]
+fn s621_3e_every_key_writer_waits_for_a_deciding_conditional_put_and_then_its_place() {
+    use super::bench_ack::{fence_conditional, fence_key_writer, fence_lock_op};
+    for lock_op in [false, true] {
+        let ack = Arc::new(BenchAck::default());
+        let fence = fence_conditional(&ack, bucket(1), b"k", deadline_in(Duration::from_secs(5)))
+            .expect("nothing pending: at once");
+        let passed = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                let d = deadline_in(Duration::from_secs(60));
+                let f = if lock_op {
+                    fence_lock_op(Some(&ack), bucket(1), b"k", d)
+                } else {
+                    fence_key_writer(Some(&ack), bucket(1), b"k", d)
+                };
+                passed.store(true, Ordering::SeqCst);
+                f
+            });
+            std::thread::sleep(STILL);
+            assert!(
+                !passed.load(Ordering::SeqCst),
+                "lock_op {lock_op}: passed a deciding conditional PUT"
+            );
+            // PRESERVE: another key's writer
+            let other =
+                fence_key_writer(Some(&ack), bucket(1), b"other", deadline_in(Duration::ZERO))
+                    .unwrap()
+                    .expect("another key: at once");
+            drop(other);
+            // the conditional PUT took its place, decided and issued: it drops its fence
+            let place = ack.admit_fenced(&fence).expect("its place");
+            drop(fence);
+            std::thread::sleep(STILL);
+            assert!(
+                !passed.load(Ordering::SeqCst),
+                "lock_op {lock_op}: passed the conditional PUT's unsettled place"
+            );
+            ack.finish(&place);
+            let granted = w.join().unwrap().expect("granted").expect("a fence");
+            drop(granted);
+        });
+    }
+}
+
+/// S6.21 gap 3e fence audit, the three HIGH fixes (the SEAM-05 owner's condition 3: every mutation goes through the
+/// fence). A derived output (`DerivedSink::publish`), a repository object (`repository_write`) and an export package
+/// object (`export::product`) each write the head of an object key; each now takes `fence_key_writer` for its bucket and
+/// key, binds it to a named guard (`let _fence`: `let _ =` would drop it at once) held to the end of the function that
+/// publishes, and takes it BEFORE its commit time (`let ordered`, the TSO read) and its publication. The behaviour of
+/// that fence (it waits for a deciding conditional PUT and then its place) is the test above; this pins that each writer
+/// calls it in that order. PRESERVE: the client PUT's normal path still fences before its commit time.
+#[test]
+fn s621_3e_the_derived_repository_and_export_writers_fence_their_key_before_their_commit_time() {
+    for (file, src) in [
+        ("exec/derived.rs", include_str!("derived.rs")),
+        (
+            "exec/repository_write.rs",
+            include_str!("repository_write.rs"),
+        ),
+        (
+            "recovery_methods/export/product.rs",
+            include_str!("../recovery_methods/export/product.rs"),
+        ),
+    ] {
+        let at = src
+            .find("(S6.21 gap 3e fence audit, HIGH)")
+            .unwrap_or_else(|| panic!("{file}: the fence's comment"));
+        let rest = &src[at..];
+        let fence = rest
+            .find("let _fence = ")
+            .unwrap_or_else(|| panic!("{file}: the fence bound to a named guard"));
+        let call = rest[fence..]
+            .find("bench_ack::fence_key_writer(")
+            .unwrap_or_else(|| panic!("{file}: fence_key_writer"));
+        assert!(call < 40, "{file}: the guard is the fence's own");
+        let refused = rest[fence..]
+            .find(")?;")
+            .unwrap_or_else(|| panic!("{file}: a refused fence ends the write"));
+        let ordered = rest
+            .find("let ordered = ")
+            .unwrap_or_else(|| panic!("{file}: the commit time"));
+        let publish = [rest.find(".publish(&req)"), rest.find("publish_object(")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or_else(|| panic!("{file}: the publication"));
+        assert!(
+            fence + refused < ordered && ordered < publish,
+            "{file}: fence, then commit time, then publication"
+        );
+        // no function ends between the fence and the publication (the guard is held through it)
+        assert!(
+            !rest[fence..publish].contains("\n    }\n"),
+            "{file}: the fence is held through the publication"
+        );
+    }
+    let route = include_str!("route_put.rs");
+    assert!(route.contains("super::bench_ack::fence_key_writer("));
+}
+
+/// S6.21 gap 3e, the SEAM-05 owner's conditions 2 and 3: a conditional PUT never decides beside a granted key writer
+/// (whose commit may not be visible yet) nor beside another conditional PUT of the key. DENY: behind a granted writer
+/// it is not granted within its deadline (`None`, its marks cleared: the writer's own mark stays); ALLOW: it is granted
+/// once the writer's fence is dropped. DENY: a second conditional PUT of the key is not granted while the first decides,
+/// and its giving up leaves the first's fence intact. PRESERVE: every mark is gone at the end.
+#[test]
+fn s621_3e_a_conditional_put_never_decides_beside_a_granted_writer_or_another_conditional_put() {
+    use super::bench_ack::{fence_conditional, fence_key_writer};
+    let ack = Arc::new(BenchAck::default());
+    let writer = fence_key_writer(
+        Some(&ack),
+        bucket(1),
+        b"k",
+        deadline_in(Duration::from_secs(5)),
+    )
+    .unwrap()
+    .expect("granted");
+    assert!(
+        fence_conditional(
+            &ack,
+            bucket(1),
+            b"k",
+            deadline_in(Duration::from_millis(150))
+        )
+        .is_none(),
+        "DENY: beside a granted writer"
+    );
+    assert!(
+        ack.admit(bucket(1), b"k").is_none(),
+        "the writer's own mark stays"
+    );
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            fence_conditional(&ack, bucket(1), b"k", deadline_in(Duration::from_secs(60)))
+        });
+        std::thread::sleep(STILL);
+        assert!(!h.is_finished(), "DENY: decided beside a granted writer");
+        drop(writer);
+        let first = h
+            .join()
+            .unwrap()
+            .expect("ALLOW: granted once the writer ended");
+        assert!(
+            fence_conditional(
+                &ack,
+                bucket(1),
+                b"k",
+                deadline_in(Duration::from_millis(150))
+            )
+            .is_none(),
+            "DENY: a second conditional PUT beside the first"
+        );
+        let own = ack.admit_fenced(&first).expect("the first's fence intact");
+        drop(first);
+        ack.finish(&own);
+    });
+    let placed = ack.admit(bucket(1), b"k").expect("every mark cleared");
+    ack.finish(&placed);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}

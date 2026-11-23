@@ -303,6 +303,8 @@ struct Md {
     seen: RefCell<Vec<(BucketId, Vec<u8>)>>,
     /// S6.24 slice 1 (d): every bucket the replay noted as left unpublished for a later start.
     left: RefCell<Vec<BucketId>>,
+    /// S6.21 gap 3e: the publications asked under a carrier's condition (`Job::conditional`).
+    conditional_jobs: Cell<u32>,
 }
 
 /// A v6 carrier's walked chain, as `walk_chain` returns it.
@@ -450,9 +452,23 @@ impl ReplayPort for Md {
             return Err(NvStxError::builder(nv_stx_errors::lk::LK_LOCK_HELD).build());
         }
         // the marker is written expected absent: an existing one refuses the publication
-        if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
+        if self.markers.borrow().contains(job.commit_id.as_bytes()) {
             return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
         }
+        // S6.21 gap 3e: a conditional job's guard (`IfNoneMatchAnyOlderThan`, object-io's `g3_moved`) over a head of
+        // another generation: refused `IO_SELECTION_MOVED`, which `settle_held` answers `ConditionRefused`
+        if job.conditional() {
+            self.conditional_jobs.set(self.conditional_jobs.get() + 1);
+            let moved = self
+                .heads
+                .borrow()
+                .get(&(job.put.bucket, job.put.key.as_bytes().to_vec()))
+                .is_some_and(|h| h.generation != *job.put.generation.as_bytes());
+            if moved {
+                return Ok(crate::exec::bench_ack::Published::ConditionRefused);
+            }
+        }
+        self.markers.borrow_mut().insert(*job.commit_id.as_bytes());
         self.heads.borrow_mut().insert(
             (job.put.bucket, job.put.key.as_bytes().to_vec()),
             Head {
@@ -887,6 +903,98 @@ fn t3_an_older_put_never_replaces_a_newer_version() {
         md.heads.borrow()[&(tid(BUCKET), b"j".to_vec())].generation,
         gen_id(3)
     );
+}
+
+/// S6.21 gap 3e: `meta` with the condition section `ExpectAbsent` (a conditional PUT's carrier).
+fn conditional_meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+    let (mut m, r) = meta(bucket, key, g, at);
+    m.condition = Some(nv_stx_format::object_meta::MetaCondition::ExpectAbsent);
+    (m, r)
+}
+
+/// S6.21 gap 3e, the SEAM-05 owner's conditions 3 and 4 (the replay guard is a backstop that alarms). ALLOW: a
+/// conditional carrier of a key with no head is published under its condition (its job asks `IfNoneMatchAny`, which
+/// the publication turns into `IfNoneMatchAnyOlderThan`). DENY: a conditional carrier whose key now holds a current
+/// object of another generation (newer than its answer, which alone would call it superseded) is never published:
+/// one ERROR naming `IO_INTEGRITY_FAILURE` and the S6.21 3e alarm, counted (`condition_refused`, `refused`), its
+/// bucket left unpublished (its segments off the floor), the head untouched. PRESERVE: an unconditional carrier under
+/// the same newer head is superseded with no alarm, and a conditional carrier whose own marker is Committed (it was
+/// published, then a later PUT replaced it) is settled with no alarm.
+#[test]
+fn s621_3e_the_replay_guard_refuses_a_conditional_carrier_over_a_moved_head_with_the_alarm() {
+    // ALLOW
+    let md = Md::default();
+    let n = run(&md, vec![conditional_meta(BUCKET, b"k", 1, 100)]).unwrap();
+    assert_eq!((n.published, n.condition_refused), (1, 0));
+    assert_eq!(
+        md.conditional_jobs.get(),
+        1,
+        "published under its condition"
+    );
+    // DENY
+    let md = Md::default();
+    let newer = Head {
+        generation: gen_id(9),
+        committed_at_ns: Some(200),
+    };
+    md.heads
+        .borrow_mut()
+        .insert((tid(BUCKET), b"k".to_vec()), newer);
+    let (n, log) = logged(|| run(&md, vec![conditional_meta(BUCKET, b"k", 1, 100)]));
+    let n = n.unwrap();
+    assert_eq!(
+        (n.published, n.superseded, n.condition_refused, n.refused),
+        (0, 0, 1, 1)
+    );
+    assert!(md.published.borrow().is_empty(), "never published");
+    assert_eq!(md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())], newer);
+    assert_eq!(*md.left.borrow(), vec![tid(BUCKET)], "left unpublished");
+    assert!(
+        log.contains("ERROR")
+            && log.contains("IO_INTEGRITY_FAILURE")
+            && log.contains("S6.21 3e INTEGRITY ALARM"),
+        "the alarm: {log}"
+    );
+    // PRESERVE: unconditional, superseded, no alarm
+    let md = Md::default();
+    md.heads
+        .borrow_mut()
+        .insert((tid(BUCKET), b"k".to_vec()), newer);
+    let (n, log) = logged(|| run(&md, vec![meta(BUCKET, b"k", 1, 100)]));
+    let n = n.unwrap();
+    assert_eq!((n.superseded, n.condition_refused), (1, 0));
+    assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+    // PRESERVE: a conditional carrier already published (its marker Committed), then replaced: settled
+    let md = Md::default();
+    md.heads
+        .borrow_mut()
+        .insert((tid(BUCKET), b"k".to_vec()), newer);
+    let (m, r) = conditional_meta(BUCKET, b"k", 1, 100);
+    md.markers.borrow_mut().insert(m.commit_id);
+    let (n, log) = logged(|| run(&md, vec![(m, r)]));
+    let n = n.unwrap();
+    assert_eq!((n.settled, n.condition_refused, n.published), (1, 0, 0));
+    assert!(!log.contains("INTEGRITY ALARM"), "{log}");
+}
+
+/// S6.21 gap 3e, the SEAM-05 owner's condition 4: a carrier recording a condition this binary has no guard for (an
+/// expected ETag, `If-Match`, which no 3e writer records) is refused by the replay, never published without its
+/// condition; the start fails closed on it as on any unreplayable meta. PRESERVE: an expect-absent carrier of another
+/// key replays.
+#[test]
+fn s621_3e_a_carrier_recording_an_if_match_condition_is_never_replayed_unguarded() {
+    let md = Md::default();
+    let (mut m, r) = meta(BUCKET, b"a", 1, 100);
+    m.condition = Some(nv_stx_format::object_meta::MetaCondition::ExpectEtag(
+        b"\"e\"".to_vec(),
+    ));
+    assert_eq!(
+        run(&md, vec![(m, r)]).unwrap_err().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    assert!(md.published.borrow().is_empty());
+    let n = run(&md, vec![conditional_meta(BUCKET, b"b", 2, 100)]).unwrap();
+    assert_eq!(n.published, 1);
 }
 
 /// T5 (R5): DENY, a meta naming a bucket its namespace does not own is refused by the kernel and never published;
