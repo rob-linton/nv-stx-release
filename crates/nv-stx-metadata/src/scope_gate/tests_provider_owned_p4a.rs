@@ -56,9 +56,10 @@ fn tick() -> MetadataScope {
     .unwrap()
 }
 
-fn doc_row(scope: AdminScope, kind: u8, id: u8) -> Vec<u8> {
+/// (S4.20 P4b1) A document key per invoice: `doc_kind ‖ invoice_id ‖ doc_id` (the invoice 0x95).
+pub(super) fn doc_row(scope: AdminScope, kind: u8, id: u8) -> Vec<u8> {
     let mut k = KeyBuf::administrative(scope, 0x1E).unwrap();
-    k.u8(kind).id(&[id; 16]).unwrap();
+    k.u8(kind).id(&[0x95; 16]).unwrap().id(&[id; 16]).unwrap();
     k.finish().unwrap()
 }
 

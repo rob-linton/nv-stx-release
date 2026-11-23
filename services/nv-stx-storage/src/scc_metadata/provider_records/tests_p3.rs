@@ -142,6 +142,8 @@ pub(super) fn finalized_with(
             idempotency_key: b.key_hex(),
             actor: PRINCIPAL.to_vec(),
             operation: vec![0x0E; 16],
+            // (S4.20 P4b1) a finalization without input pages (the P3 shape; route_audit's page bound: none written)
+            input_pages: 0,
         }),
         ..draft_of(tenant, id)
     }

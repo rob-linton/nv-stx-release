@@ -6,8 +6,13 @@
 //! (`bil.credit_note.issued`, `bil.payment.recorded`).
 //!
 //! - **Documents.** A credit note is a BillingDocument `0x1E` of `doc_kind` 2, a payment record one of `doc_kind` 3,
-//!   keyed `tenant ‖ 0x1E ‖ doc_kind ‖ doc_id`, inserted once and never changed (INV-BIL-10). The `doc_id` is the ID
-//!   the agent lent this dispatch (field 16: a CreditNoteId 0x0097 or a PaymentRecordId 0x0098); CP-023 never mints.
+//!   keyed (S4.20 P4b1) `tenant ‖ 0x1E ‖ doc_kind ‖ invoice_id ‖ doc_id`, inserted once and never changed
+//!   (INV-BIL-10). The `doc_id` is the ID the agent lent this dispatch (field 16: a CreditNoteId 0x0097 or a
+//!   PaymentRecordId 0x0098); CP-023 never mints.
+//! - **The scan** (S4.20 P4b1) of an invoice's documents reads only its own two prefixes `doc_kind ‖ invoice_id`
+//!   (credit notes, then payment records), so the tenant's other invoices never count: at most
+//!   [`MAX_INVOICE_DOCUMENTS`] (16 × 256) rows together are read whole; one more is `ERR_LIMIT_EXCEEDED`, nothing
+//!   written.
 //! - **Replay first.** A create first sends a commit of no writes (storage's replay probe): when the actor's record
 //!   under the key names a document, that document is read back and answered with the original `AuditRef`, so a
 //!   same-key replay never meets a refusal the first request's own write would now cause (the credit limit, a double
@@ -15,9 +20,8 @@
 //! - **Credit note.** The invoice (concealed when absent or of another namespace) must be Finalized
 //!   (`ERR_FAILED_PREREQUISITE`) in the body's currency (`BIL_CURRENCY_MISMATCH`), and every line must name one of
 //!   its lines (`MGT_FIELD_INVALID`). Then, in this order, the tenant's credit-note counter (BillingSystem `0x1F` kind
-//!   1, key `tenant ‖ "INV-CN"`) is read with its revision, and the tenant's documents are scanned (at most
-//!   [`MAX_DOC_PAGES`] pages of 256: past that `ERR_LIMIT_EXCEEDED`, nothing written) for the invoice's earlier credit
-//!   notes; a note whose |total| exceeds the invoice total less them is `BIL_CREDIT_EXCEEDS_INVOICE`. The note takes
+//!   1, key `tenant ‖ "INV-CN"`) is read with its revision, and the invoice's documents are scanned (the bounded scan
+//!   above) for its earlier credit notes; a note whose |total| exceeds the invoice total less them is `BIL_CREDIT_EXCEEDS_INVOICE`. The note takes
 //!   the next number `INV-CN-<yyyy>-<seq:06>` (`yyyy` the UTC year of storage's read time, which is also
 //!   `issued_at_ms`), and ONE commit inserts it and moves the counter (insert at 1, or compare-and-set at the revision
 //!   read). Two concurrent issues move the same counter, so one of them is `MD_CONFLICT` with nothing applied: it is
@@ -33,8 +37,9 @@
 //!   BillingSystem kind-1 row keyed `tenant ‖ "INV-RV" ‖ reverses` at 1 (storage refuses a reversal without it), so a
 //!   concurrent second reversal of the same payment is `MD_CONFLICT`; the loser reads again (no further write) and is
 //!   `ERR_FAILED_PREREQUISITE` once the stored reversal is seen.
-//! - **Get** (200, no ETag: a document has no revision). The document by key; one of another tenant or namespace, or
-//!   none, is the concealed not-found.
+//! - **Get** (200, no ETag: a document has no revision). The document by key, (S4.20 P4b1) its invoice the required
+//!   query word `invoice_id` (field 7); one of another tenant, namespace or invoice, or none, is the concealed
+//!   not-found. A discarded invoice is never credited or paid (Finalized only, `ERR_FAILED_PREREQUISITE`).
 //! - **Settlement.** [`settlement_of`] gives the invoice get's `amount_due` and `payment_status` from the same scan.
 
 use nv_stx_billing::records::{
@@ -76,8 +81,14 @@ pub const PAYMENT_GET: &str = "tenants.billing.payment_records.get";
 pub const PARAM_CREDIT_NOTE_ID: &str = "credit_note_id";
 /// The payment-record get's path parameter (the agent's `PARAM_PAYMENT_RECORD_ID`).
 pub const PARAM_PAYMENT_RECORD_ID: &str = "payment_record_id";
-/// Most pages (of 256 rows) one scan of the tenant's documents reads; past them the call is `ERR_LIMIT_EXCEEDED`.
+/// Most pages (of 256 rows) of one invoice's documents one scan reads; (S4.20 P4b1) the scan is the invoice's own two
+/// prefixes, so the bound is per invoice: [`MAX_INVOICE_DOCUMENTS`].
 pub const MAX_DOC_PAGES: usize = 16;
+/// (S4.20 P4b1) Most documents (credit notes and payment records together) one invoice has that a scan decides on:
+/// `MAX_DOC_PAGES × 256`. Exactly this many is read whole; one more is `ERR_LIMIT_EXCEEDED`, nothing written.
+pub const MAX_INVOICE_DOCUMENTS: usize = MAX_DOC_PAGES * 256;
+/// (S4.20 P4b1) The document gets' query word naming the document's invoice (field 7; the agent's `PARAM_INVOICE_ID`).
+pub const QUERY_INVOICE_ID: &str = "invoice_id";
 /// Most issue attempts on `MD_CONFLICT` (a concurrent issue moved the counter), bounded by the lent IDs too.
 pub const MAX_ISSUE_ATTEMPTS: usize = 3;
 const FAMILY_DOCUMENT: u8 = 0x1E;
@@ -299,11 +310,19 @@ fn decode(value: &str) -> Result<BillingDocument, Stop> {
     records::decode_billing_document(&body).map_err(|_| broken("a BillingDocument body"))
 }
 
-/// The tenant's document `kind ‖ id` (any namespace: the caller checks); `None` when there is none.
-fn document(run: &Run<'_>, kind: u32, id: &[u8; 16]) -> Result<Option<BillingDocument>, Stop> {
+/// The tenant's document `kind ‖ invoice ‖ id` (any namespace: the caller checks); `None` when there is none.
+fn document(
+    run: &Run<'_>,
+    kind: u32,
+    invoice: &[u8; 16],
+    id: &[u8; 16],
+) -> Result<Option<BillingDocument>, Stop> {
     let k = kind_byte(kind)?;
     let (header, whole) = run.key(AdminScope::Tenant(run.tenant), FAMILY_DOCUMENT, |b| {
-        b.u8(k).id(id).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        b.u8(k)
+            .id(invoice)
+            .and_then(|b| b.id(id))
+            .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         Ok(())
     })?;
     let a = run.read_keys(
@@ -314,47 +333,73 @@ fn document(run: &Run<'_>, kind: u32, id: &[u8; 16]) -> Result<Option<BillingDoc
         return Ok(None);
     };
     let d = decode(&row.value)?;
-    // SEAM-03 INV-MD-05: ownership in key and value: the key's kind and ID, this tenant
-    if d.doc_kind != kind || d.doc_id.as_slice() != id.as_slice() || d.tenant_id != run.tenant {
+    // SEAM-03 INV-MD-05: ownership in key and value: the key's kind, invoice and ID, this tenant
+    if d.doc_kind != kind
+        || d.invoice_id.as_slice() != invoice.as_slice()
+        || d.doc_id.as_slice() != id.as_slice()
+        || d.tenant_id != run.tenant
+    {
         return Err(broken("a BillingDocument of another key"));
     }
     Ok(Some(d))
 }
 
-/// The tenant's documents against `invoice` in this namespace: the bounded scan of the whole of the tenant's family
-/// (module docs), at most [`MAX_DOC_PAGES`] reads.
+/// The tenant's documents against `invoice` in this namespace (module docs): (S4.20 P4b1) the invoice's own two
+/// prefixes `doc_kind ‖ invoice_id` (credit notes, then payment records), never the tenant's other invoices', at most
+/// [`MAX_INVOICE_DOCUMENTS`] rows together.
 fn documents_of(run: &Run<'_>, invoice: &[u8; 16]) -> Result<Vec<BillingDocument>, Stop> {
     let mut out = Vec::new();
-    let mut after: Option<Vec<u8>> = None;
-    for _ in 0..MAX_DOC_PAGES {
-        let a = run.read_prefix(FAMILY_DOCUMENT, &[], after.as_deref())?;
-        for row in &a.rows {
-            let key = unhex(&row.key).ok_or_else(|| broken("a key that is not hex"))?;
-            let k = BillingDocumentKey::from_tuple(&key)
-                .map_err(|_| broken("a BillingDocument key"))?;
-            let d = decode(&row.value)?;
-            // SEAM-03 INV-MD-05: the value names its key and this tenant
-            if d.key().ok() != Some(k) || d.tenant_id != run.tenant {
-                return Err(broken("a BillingDocument of another key"));
+    let mut seen = 0usize;
+    // every read but a prefix's last answers 256 rows, so the cap bounds the reads; this bounds them anyway
+    let mut reads = 2 * (MAX_DOC_PAGES + 1);
+    for kind in [DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD] {
+        let k = kind_byte(kind)?;
+        let prefix = BillingDocumentKey::invoice_prefix(k, invoice);
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            reads = reads.checked_sub(1).ok_or_else(too_many_documents)?;
+            let a = run.read_prefix(FAMILY_DOCUMENT, &prefix, after.as_deref())?;
+            seen = seen.saturating_add(a.rows.len());
+            for row in &a.rows {
+                let key = unhex(&row.key).ok_or_else(|| broken("a key that is not hex"))?;
+                let bk = BillingDocumentKey::from_tuple(&key)
+                    .map_err(|_| broken("a BillingDocument key"))?;
+                let d = decode(&row.value)?;
+                // SEAM-03 INV-MD-05: the value names its key (this prefix's kind and invoice) and this tenant
+                if !key.starts_with(&prefix)
+                    || d.key().ok() != Some(bk)
+                    || d.tenant_id != run.tenant
+                {
+                    return Err(broken("a BillingDocument of another key"));
+                }
+                if d.namespace_id == run.namespace {
+                    out.push(d);
+                }
             }
-            if d.invoice_id.as_slice() == invoice.as_slice() && d.namespace_id == run.namespace {
-                out.push(d);
+            // more documents than one decision reads: never decide a limit or a status on a partial list
+            if seen > MAX_INVOICE_DOCUMENTS {
+                return Err(too_many_documents());
             }
-        }
-        match a.next {
-            Some(n) => {
-                after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
+            match a.next {
+                Some(n) if seen < MAX_INVOICE_DOCUMENTS => {
+                    after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
+                }
+                // a resume past the cap: at least one more row
+                Some(_) => return Err(too_many_documents()),
+                None => break,
             }
-            None => return Ok(out),
         }
     }
-    // more documents than the scan reaches: never decide a limit or a status on a partial list
+    Ok(out)
+}
+
+fn too_many_documents() -> Stop {
     tracing::warn!(
         provider = "cp-023",
-        pages = MAX_DOC_PAGES,
-        "document route: the tenant's documents exceed the scan; refused, nothing written"
+        cap = MAX_INVOICE_DOCUMENTS,
+        "document route: the invoice's documents exceed the scan; refused, nothing written"
     );
-    Err(Stop::Code(err::ERR_LIMIT_EXCEEDED))
+    Stop::Code(err::ERR_LIMIT_EXCEEDED)
 }
 
 /// The settlement entries of `docs`, each in `currency`.
@@ -378,19 +423,20 @@ fn entries(docs: &[BillingDocument], currency: Currency) -> Result<Vec<Entry>, S
 }
 
 /// SEAM-25 INV-BIL-14: the finalized `invoice`'s `amount_due` (its canonical wire amount) and `payment_status`, derived
-/// on this read from its documents and never stored.
+/// on this read from its documents and never stored, and (S4.20 P4b1) how many documents it was derived from (the
+/// invoice get folds it into its ETag).
 ///
 /// # Errors
 /// The scan's `ERR_LIMIT_EXCEEDED`; a stored row that does not decode; an overflow.
 pub(super) fn settlement_of(
     run: &Run<'_>,
     invoice: &Invoice,
-) -> Result<(String, &'static str), Stop> {
+) -> Result<(String, &'static str, usize), Stop> {
     let docs = documents_of(run, invoice.id.as_bytes())?;
     let s = documents::settle(invoice.total.minor(), &entries(&docs, invoice.currency)?)
         .map_err(doc_stop)?;
     let due = Money::from_minor(invoice.currency, s.amount_due).map_err(bil_stop)?;
-    Ok((due.amount(), s.status().as_str()))
+    Ok((due.amount(), s.status().as_str(), docs.len()))
 }
 
 /// The finalized invoice `id` of this namespace in `currency` with storage's read time (Unix ms) (module docs).
@@ -472,9 +518,14 @@ fn document_write(run: &Run<'_>, d: &BillingDocument) -> Result<RecordWrite, Sto
         Stop::Code(err::ERR_INTERNAL)
     })?;
     let k = kind_byte(d.doc_kind)?;
+    let invoice = id16(&d.invoice_id)?;
     let id = id16(&d.doc_id)?;
+    // (S4.20 P4b1) keyed per invoice: `doc_kind ‖ invoice_id ‖ doc_id`
     let (_, key) = run.key(AdminScope::Tenant(run.tenant), FAMILY_DOCUMENT, |b| {
-        b.u8(k).id(&id).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+        b.u8(k)
+            .id(&invoice)
+            .and_then(|b| b.id(&id))
+            .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
         Ok(())
     })?;
     inv::write(
@@ -558,15 +609,18 @@ fn counter_write(
     inv::write(&key, BILLING_SYSTEM_SCHEMA_ID, &body, kind, revision)
 }
 
-/// The document of `kind` a commit answer names as replayed, read back (this namespace's), or `None`.
+/// The document of `kind` against `invoice` a commit answer names as replayed, read back (this namespace's), or
+/// `None`. (S4.20 P4b1) The invoice is the request body's: a same-key replay carries the same body (storage's binding
+/// digest), so the same invoice.
 fn replayed_document(
     run: &Run<'_>,
     kind: u32,
+    invoice: &[u8; 16],
     a: &CommitAnswer,
 ) -> Result<Option<BillingDocument>, Stop> {
     match replayed_id(a)? {
         None => Ok(None),
-        Some(first) => document(run, kind, &first)?
+        Some(first) => document(run, kind, invoice, &first)?
             .filter(|d| d.namespace_id == run.namespace)
             .map(Some)
             .ok_or_else(|| broken("a replayed document not found")),
@@ -575,9 +629,9 @@ fn replayed_document(
 
 /// SEAM-20 INV-ERR-24: the replay probe (a commit of no writes): the stored outcome of the actor's key, answered, or
 /// `None` when there is none.
-fn replay(run: &Run<'_>, kind: u32) -> Result<Option<DispatchResponse>, Stop> {
+fn replay(run: &Run<'_>, kind: u32, invoice: &[u8; 16]) -> Result<Option<DispatchResponse>, Stop> {
     let a = run.commit(Vec::new())?;
-    match replayed_document(run, kind, &a)? {
+    match replayed_document(run, kind, invoice, &a)? {
         Some(d) => {
             tracing::info!(
                 provider = "cp-023",
@@ -596,7 +650,8 @@ fn committed(
     d: BillingDocument,
 ) -> Result<DispatchResponse, Stop> {
     let audit_ref = audit_bytes(a)?;
-    let d = replayed_document(run, d.doc_kind, a)?.unwrap_or(d);
+    let invoice = id16(&d.invoice_id)?;
+    let d = replayed_document(run, d.doc_kind, &invoice, a)?.unwrap_or(d);
     answered(&d, 201, audit_ref)
 }
 
@@ -712,7 +767,7 @@ fn issue(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let issue = parse_issue(run, &body)?;
     let (actor, key) = caller(run.request)?;
     let ids = lent(run.request, <CreditNoteKind as IdKind>::KIND_CODE)?;
-    if let Some(r) = replay(run, DOC_KIND_CREDIT_NOTE)? {
+    if let Some(r) = replay(run, DOC_KIND_CREDIT_NOTE, &issue.invoice)? {
         return Ok(r);
     }
     let mut last = None;
@@ -844,7 +899,7 @@ fn record(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let (actor, key) = caller(run.request)?;
     let ids = lent(run.request, <PaymentRecordKind as IdKind>::KIND_CODE)?;
     let id = ids.first().ok_or(Stop::Code(err::ERR_INTERNAL))?;
-    if let Some(r) = replay(run, DOC_KIND_PAYMENT_RECORD)? {
+    if let Some(r) = replay(run, DOC_KIND_PAYMENT_RECORD, &invoice)? {
         return Ok(r);
     }
     let (_, now_ms) = finalized_invoice(run, &invoice, currency)?;
@@ -907,7 +962,7 @@ fn reversible(
     target: &[u8; 16],
     amount: i128,
 ) -> Result<(), Stop> {
-    let t = document(run, DOC_KIND_PAYMENT_RECORD, target)?
+    let t = document(run, DOC_KIND_PAYMENT_RECORD, invoice, target)?
         .filter(|d| {
             d.namespace_id == run.namespace && d.invoice_id.as_slice() == invoice.as_slice()
         })
@@ -954,10 +1009,23 @@ fn doc_param(request: &DispatchRequest, kind: u32) -> Result<[u8; 16], Stop> {
     }
 }
 
+/// (S4.20 P4b1) The get's `invoice_id` query word (field 7), the document's invoice: required (the agent always sends
+/// it), exactly once and nothing else; a text that is no InvoiceId is the concealed not-found.
+fn invoice_query(request: &DispatchRequest) -> Result<[u8; 16], Stop> {
+    match request.query.as_slice() {
+        [q] if q.name == QUERY_INVOICE_ID => InvoiceId::parse_text(&q.value)
+            .map(|i| *i.as_bytes())
+            .map_err(|_| concealed()),
+        _ => Err(malformed()),
+    }
+}
+
 fn get(run: &Run<'_>, kind: u32) -> Result<DispatchResponse, Stop> {
     let id = doc_param(run.request, kind)?;
-    // SEAM-25 INV-BIL-17: another namespace's document, or none, behaves as not found
-    let d = document(run, kind, &id)?
+    let invoice = invoice_query(run.request)?;
+    // SEAM-25 INV-BIL-17: another namespace's document, or none, or one of another invoice (another key), behaves as
+    // not found
+    let d = document(run, kind, &invoice, &id)?
         .filter(|d| d.namespace_id == run.namespace)
         .ok_or_else(concealed)?;
     answered(&d, 200, Vec::new())

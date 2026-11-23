@@ -170,7 +170,8 @@ pub const FAMILIES_V1: &[Family] = &[
         0x1E,
         "BillingDocument",
         Tenant,
-        &[("doc_kind", U8), ("doc_id", Id128)],
+        // (S4.20 P4b1) per invoice: one invoice's documents of a kind are one contiguous range
+        &[("doc_kind", U8), ("invoice_id", Id128), ("doc_id", Id128)],
     ),
     f(0x1F, "BillingSystem", System, &[("kind", U8), ("key", Esc)]),
 ];

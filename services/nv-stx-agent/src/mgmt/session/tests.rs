@@ -1241,6 +1241,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/billing/credit-notes",
         // S4.20 P3: a namespace's invoice draft and finalize (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/billing/invoices",
+        // S4.20 P4b1: a draft's discard (ProductAdmin)
+        "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard",
         "POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/finalize",
         // S4.20 P4a: a payment record (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/billing/payment-records",

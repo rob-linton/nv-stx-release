@@ -6,10 +6,17 @@
 //! base units, a unit price as its normalised value and scale), so a replay or a GET answers the stored record byte
 //! for byte. A body that breaks a rule here (an unknown code, a non-canonical number, an ID of the wrong length) is
 //! refused, never repaired: the caller fails the read (INV-BIL-04).
+//!
+//! (S4.20 P4b1) Field 22 `line_count` and the finalization's field 10 `input_pages` bind too. The route stores
+//! [`stored_form`] (the inline lines, the watermark without its intervals) and writes the rest as the finalization's
+//! `0x1D` pages ([`pages_of`]).
+
+use std::collections::BTreeMap;
 
 use nv_stx_billing::records::{
     self, InvoiceFinalization, InvoiceGapRef, InvoiceIntervalRef, InvoiceLineRecord,
-    InvoiceNamespaceWatermark, InvoiceRateVersion, InvoiceSourceRef, invoice_source,
+    InvoiceNamespaceWatermark, InvoiceRateVersion, InvoiceSourceRef, MAX_INPUT_PAGE_BYTES,
+    invoice_source,
 };
 use nv_stx_billing::{Currency, MeterId, Money, RatingEngineVersion, UnitPrice};
 use nv_stx_locks::time::TimeQuality;
@@ -17,14 +24,15 @@ use nv_stx_types::id::{
     AdjustmentId, BillingAccountId, GapRecordId, InvoiceId, NamespaceId, OperationId, PrincipalId,
     RatePlanVersionId, TenantId, UsageCorrectionId,
 };
+use prost::Message;
 
 use crate::billing::model::invoice::{
     FinalizationRecord, GapRef, IntervalRef, Invoice, InvoiceLabels, InvoicePrefix, InvoiceState,
-    MeteringWatermark, NamespaceWatermark, RateVersionPin,
+    MAX_INLINE_LINES, MeteringWatermark, NamespaceWatermark, RateVersionPin,
 };
 use crate::billing::model::pricing::RateVersionState;
 use crate::billing::model::rating::interface::{
-    BillingPeriod, IntervalState, InvoiceLine, LineKind, SourceRef,
+    BillingPeriod, IntervalState, InvoiceLine, LineKind, SourceRef, UsageRollup,
 };
 
 /// Why a stored body does not bind to the model.
@@ -91,9 +99,137 @@ pub fn to_record(inv: &Invoice, namespace: &[u8; 16]) -> records::Invoice {
             idempotency_key: f.idempotency_key.clone(),
             actor: f.actor.as_bytes().to_vec(),
             operation: f.operation.as_bytes().to_vec(),
+            input_pages: f.input_pages,
         }),
         namespace_id: namespace.to_vec(),
+        line_count: inv.line_count,
     }
+}
+
+/// (S4.20 P4b1) The form of `inv` its `0x1C` row stores: the first [`MAX_INLINE_LINES`] lines (the rest are the
+/// finalization's pages, [`pages_of`]) and each namespace's watermark without its intervals (their row digests are a
+/// page's, and a draft's are read again at finalize and checked against `intervals_digest`); `line_count`, the totals,
+/// the digests and the gaps unchanged.
+#[must_use]
+pub fn stored_form(inv: &Invoice) -> Invoice {
+    let mut out = inv.clone();
+    out.lines.truncate(MAX_INLINE_LINES);
+    for n in &mut out.watermark.namespaces {
+        n.intervals.clear();
+    }
+    out
+}
+
+/// (S4.20 P4b1) The `0x1D` InvoiceInputPage bodies of the finalized `inv` (every line, every interval) rated from
+/// `usage`, in `tenant`: its lines past [`MAX_INLINE_LINES`], then one roll-up per (meter, interval, state) summed over
+/// `usage`, then every namespace's intervals, packed in that order into pages of at most [`MAX_INPUT_PAGE_BYTES`]
+/// each. Always at least one page.
+///
+/// # Errors
+/// [`BindError`] when one item alone does not fit a page or a roll-up sum overflows.
+pub fn pages_of(
+    inv: &Invoice,
+    usage: &[UsageRollup],
+    tenant: &[u8; 16],
+) -> Result<Vec<records::InvoiceInputPage>, BindError> {
+    let mut sums: BTreeMap<(u16, i64, u8), i128> = BTreeMap::new();
+    for u in usage {
+        let e = sums
+            .entry((u.meter.0, u.interval_start_ms, u.state as u8))
+            .or_insert(0);
+        *e = e.checked_add(u.quantity.0).ok_or("a roll-up overflows")?;
+    }
+    let mut items = Vec::new();
+    for (k, l) in inv.lines.iter().enumerate().skip(MAX_INLINE_LINES) {
+        items.push(PageItem::Line(
+            u32::try_from(k).map_err(|_| "a line index")?,
+            line_record(l),
+        ));
+    }
+    for ((meter, start, state), q) in sums {
+        items.push(PageItem::Rollup(records::InvoiceRollup {
+            meter_ordinal: u32::from(meter),
+            interval_start_ms: start,
+            quantity: q.to_string(),
+            state: u32::from(state),
+        }));
+    }
+    for n in &inv.watermark.namespaces {
+        for i in &n.intervals {
+            items.push(PageItem::Interval(interval_record(i)));
+        }
+    }
+    let after_lines = inv
+        .line_count
+        .max(u32::try_from(MAX_INLINE_LINES).map_err(|_| "the inline bound")?);
+    let new_page = |page: usize, first_line: u32| -> Result<records::InvoiceInputPage, BindError> {
+        Ok(records::InvoiceInputPage {
+            tenant_id: tenant.to_vec(),
+            invoice_id: inv.id.as_bytes().to_vec(),
+            page: u32::try_from(page).map_err(|_| "a page index")?,
+            first_line,
+            lines: Vec::new(),
+            rollups: Vec::new(),
+            intervals: Vec::new(),
+        })
+    };
+    let first_of = |item: &PageItem| match item {
+        PageItem::Line(k, _) => *k,
+        _ => after_lines,
+    };
+    let mut pages = vec![new_page(0, items.first().map_or(after_lines, first_of))?];
+    for item in items {
+        let last = pages.last_mut().ok_or("no page")?;
+        item.push(last);
+        if last.encoded_len() <= MAX_INPUT_PAGE_BYTES {
+            continue;
+        }
+        // the item does not fit: take it off and start the next page with it
+        item.pop(last);
+        let mut p = new_page(pages.len(), first_of(&item))?;
+        item.push(&mut p);
+        if p.encoded_len() > MAX_INPUT_PAGE_BYTES {
+            return Err("an item larger than a page");
+        }
+        pages.push(p);
+    }
+    Ok(pages)
+}
+
+/// One item of a page (in page order: lines, roll-ups, intervals).
+enum PageItem {
+    Line(u32, InvoiceLineRecord),
+    Rollup(records::InvoiceRollup),
+    Interval(InvoiceIntervalRef),
+}
+
+impl PageItem {
+    fn push(&self, p: &mut records::InvoiceInputPage) {
+        match self {
+            Self::Line(_, l) => p.lines.push(l.clone()),
+            Self::Rollup(r) => p.rollups.push(r.clone()),
+            Self::Interval(i) => p.intervals.push(i.clone()),
+        }
+    }
+
+    fn pop(&self, p: &mut records::InvoiceInputPage) {
+        match self {
+            Self::Line(..) => drop(p.lines.pop()),
+            Self::Rollup(_) => drop(p.rollups.pop()),
+            Self::Interval(_) => drop(p.intervals.pop()),
+        }
+    }
+}
+
+/// (S4.20 P4b1) The lines a page holds, as the model's, with the page's first line index.
+///
+/// # Errors
+/// [`BindError`] naming the first field that does not bind.
+pub fn page_lines(
+    p: &records::InvoiceInputPage,
+    currency: Currency,
+) -> Result<Vec<InvoiceLine>, BindError> {
+    p.lines.iter().map(|l| line_of(l, currency)).collect()
 }
 
 fn line_record(l: &InvoiceLine) -> InvoiceLineRecord {
@@ -174,9 +310,16 @@ pub fn from_record(r: &records::Invoice) -> Result<Invoice, BindError> {
                     .map_err(|_| "finalization actor")?,
                 operation: OperationId::from_bytes(id16(&f.operation, "finalization operation")?)
                     .map_err(|_| "finalization operation")?,
+                input_pages: f.input_pages,
             })
         })
         .transpose()?;
+    // (S4.20 P4b1) 0 in a body from before the field: its lines are all inline
+    let line_count = if r.line_count == 0 {
+        u32::try_from(r.lines.len()).map_err(|_| "line count")?
+    } else {
+        r.line_count
+    };
     Ok(Invoice {
         id: InvoiceId::from_bytes(id16(&r.invoice_id, "invoice id")?).map_err(|_| "invoice id")?,
         tenant: TenantId::from_bytes(id16(&r.tenant_id, "tenant id")?).map_err(|_| "tenant id")?,
@@ -218,6 +361,7 @@ pub fn from_record(r: &records::Invoice) -> Result<Invoice, BindError> {
             .iter()
             .map(|l| line_of(l, currency))
             .collect::<Result<_, _>>()?,
+        line_count,
         subtotal: money(&r.subtotal_minor, "subtotal")?,
         adjustments_total: money(&r.adjustments_total_minor, "adjustments total")?,
         total: money(&r.total_minor, "total")?,

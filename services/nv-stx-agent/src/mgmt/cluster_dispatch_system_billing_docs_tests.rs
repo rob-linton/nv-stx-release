@@ -122,6 +122,20 @@ fn ns_query() -> String {
     format!("namespace_id={}", ns_text())
 }
 
+/// (S4.20 P4b1) The document's invoice (its key is per invoice).
+const INVOICE: [u8; 16] = [0x95; 16];
+
+fn ix_text() -> String {
+    nv_stx_types::id::InvoiceId::from_bytes(INVOICE)
+        .unwrap()
+        .to_text()
+}
+
+/// (S4.20 P4b1) A document get's query: the namespace and the document's invoice.
+fn doc_query() -> String {
+    format!("{}&invoice_id={}", ns_query(), ix_text())
+}
+
 /// One of the two document kinds' rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Doc {
@@ -420,10 +434,12 @@ fn run(
     Run { r, h, s }
 }
 
-/// The whole administrative key of tenant A's BillingDocument `(doc_kind, id)` (family 0x1E), hex.
+/// The whole administrative key of tenant A's BillingDocument `(doc_kind, INVOICE, id)` (family 0x1E; S4.20 P4b1: per
+/// invoice), hex.
 fn doc_key(doc_kind: u8, id: &[u8; 16]) -> String {
     let mut k = KeyBuf::administrative(AdminScope::Tenant(TENANT_A), FAMILY).unwrap();
     k.u8(doc_kind);
+    k.id(&INVOICE).unwrap();
     k.id(id).unwrap();
     hex(&k.finish().unwrap())
 }
@@ -833,7 +849,8 @@ fn s420p4a_relay_refuses_another_dispatchs_lent_id_of_the_other_kind() {
 /// nothing forwarded; a read-shaped commit of no 0x1E insert is the store's to judge and is forwarded, naming the get.
 #[test]
 fn s420p4a_relay_without_a_lend_refuses_a_document_insert() {
-    let q = ns_query();
+    // (S4.20 P4b1) a get names its invoice
+    let q = doc_query();
     for doc in Doc::BOTH {
         let path = doc.get_path(&tn(TENANT_A), &doc.id_text());
         let k = doc.doc_kind();
@@ -868,12 +885,14 @@ fn s420p4a_relay_without_a_lend_refuses_a_document_insert() {
 // ---- the gets ----
 
 /// ALLOW: a get carries `[Tenant(path), Namespace(query)]`, the record's ID as the one path parameter in its canonical
-/// text, no lent IDs, no query and no field 9; storage was asked for the row's own action. DENY (nothing sent, storage
-/// asked nothing): the other document kind's ID text in the path, an unparseable ID, a missing namespace.
+/// text, (S4.20 P4b1) its invoice as the one field-7 word `invoice_id` in canonical text, no lent IDs and no field 9;
+/// storage was asked for the row's own action. DENY (nothing sent, storage asked nothing): the other document kind's ID
+/// text in the path, an unparseable ID, a missing namespace, (S4.20 P4b1) a missing or unparseable `invoice_id`
+/// (AUZ_DENIED), and another or a repeated query word (the query field error).
 #[test]
 fn s420p4a_gets_carry_the_namespace_and_the_id_of_their_own_kind() {
     let a = tn(TENANT_A);
-    let q = ns_query();
+    let q = doc_query();
     for doc in Doc::BOTH {
         let id = doc.id_text();
         let path = doc.get_path(&a, &id);
@@ -894,21 +913,53 @@ fn s420p4a_gets_carry_the_namespace_and_the_id_of_their_own_kind() {
             .collect();
         assert_eq!(params, vec![(doc.param(), id.as_str())]);
         assert!(o.lent_ids.is_empty());
-        assert!(o.query.is_empty());
+        let query: Vec<(&str, &str)> = o
+            .query
+            .iter()
+            .map(|p| (p.name.as_str(), p.value.as_str()))
+            .collect();
+        let ix = ix_text();
+        assert_eq!(query, vec![("invoice_id", ix.as_str())], "field 7");
         assert!(o.idempotency.is_none());
         assert_eq!(r.asked_actions(), vec![format!("mgmt:{}", doc.get_op())]);
         let other = doc.get_path(&a, &doc.other_id_text());
         let garbage = doc.get_path(&a, "cd_not-an-id");
+        let ns_only = ns_query();
+        let bad_ix = format!("{}&invoice_id=ix_not-an-id", ns_query());
+        let cn_as_ix = format!("{}&invoice_id={}", ns_query(), cn_text());
         for (req, why) in [
             (get_req(&other, Some(&q)), "the other kind's ID"),
             (get_req(&garbage, Some(&q)), "an unparseable ID"),
             (get_req(&path, None), "no namespace"),
+            (get_req(&path, Some(&ns_only)), "no invoice_id"),
+            (get_req(&path, Some(&bad_ix)), "an unparseable invoice_id"),
+            (
+                get_req(&path, Some(&cn_as_ix)),
+                "another kind's ID as invoice_id",
+            ),
         ] {
             let r = run(&system_session(), &req, vec![allow()], Vec::new());
             assert_eq!(
                 r.r.as_ref().unwrap_err(),
                 &Refused::Code(auz::AUZ_DENIED),
                 "{doc:?}: {why}"
+            );
+            assert_eq!(r.s.asks(), 0, "{doc:?}: {why}");
+            assert!(r.seen().is_empty(), "{doc:?}: {why}");
+        }
+        let twice = format!("{q}&invoice_id={}", ix_text());
+        let page = format!("{q}&page=1");
+        for (query, why) in [(twice, "a repeated invoice_id"), (page, "another word")] {
+            let r = run(
+                &system_session(),
+                &get_req(&path, Some(&query)),
+                vec![allow()],
+                Vec::new(),
+            );
+            assert!(
+                matches!(r.r.as_ref().unwrap_err(), Refused::Field(_)),
+                "{doc:?}: {why}: {:?}",
+                r.r
             );
             assert_eq!(r.s.asks(), 0, "{doc:?}: {why}");
             assert!(r.seen().is_empty(), "{doc:?}: {why}");
@@ -923,7 +974,8 @@ fn s420p4a_gets_carry_the_namespace_and_the_id_of_their_own_kind() {
 #[test]
 fn s420p4a_deny_a_system_principal_storage_conceals_on_every_document_row() {
     let a = tn(TENANT_A);
-    let q = ns_query();
+    // (S4.20 P4b1) a get names its invoice
+    let q = doc_query();
     let body = create_body();
     for doc in Doc::BOTH {
         let create = doc.create_path(&a);
@@ -956,7 +1008,8 @@ fn s420p4a_deny_a_system_principal_storage_conceals_on_every_document_row() {
 /// and the concealed not-found on tenant B's, on all four rows, storage never asked and nothing sent.
 #[test]
 fn s420p4a_deny_a_tenant_home_principal_own_tenant_denied_other_concealed() {
-    let q = ns_query();
+    // (S4.20 P4b1) a get names its invoice
+    let q = doc_query();
     let body = create_body();
     for (tenant, want) in [
         (TENANT_A, Refused::Code(auz::AUZ_DENIED)),

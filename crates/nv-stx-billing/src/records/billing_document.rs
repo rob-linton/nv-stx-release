@@ -1,6 +1,7 @@
 //! (S4.20 P4a) The `0x1E` BillingDocument body (SEAM-25 §3.18, §3.19, §3.24), hand-written with prost from
 //! `schemas/records/bil/billing-document.v1.proto` (field numbers and types are that file's): a credit note
-//! (`doc_kind` 2) or a payment record (`doc_kind` 3), insert-only.
+//! (`doc_kind` 2) or a payment record (`doc_kind` 3), insert-only. (S4.20 P4b1) Keyed per invoice: `tenant ‖ 0x1E ‖
+//! doc_kind ‖ invoice_id ‖ doc_id` ([`BillingDocumentKey`]); the key's `invoice_id` is the body's.
 
 use prost::Message;
 
@@ -139,25 +140,45 @@ pub struct PaymentRecordBody {
     pub reverses: Vec<u8>,
 }
 
-/// The key tuple of a `0x1E` BillingDocument after the family byte: `doc_kind:u8 ‖ doc_id:id128`.
+/// The key tuple of a `0x1E` BillingDocument after the family byte (S4.20 P4b1, the per-invoice key): `doc_kind:u8 ‖
+/// invoice_id:id128 ‖ doc_id:id128`, so one invoice's credit notes (or payment records) are one contiguous range
+/// [`BillingDocumentKey::invoice_prefix`] under the tenant's header.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct BillingDocumentKey {
     /// [`DOC_KIND_CREDIT_NOTE`] or [`DOC_KIND_PAYMENT_RECORD`].
     pub doc_kind: u8,
+    /// The invoice the document is issued against.
+    pub invoice_id: [u8; 16],
     /// The document's ID.
     pub doc_id: [u8; 16],
 }
 
 impl BillingDocumentKey {
     /// Bytes of the tuple.
-    pub const TUPLE_LEN: usize = 17;
+    pub const TUPLE_LEN: usize = 33;
+    /// Bytes of one invoice's prefix of a kind, `doc_kind ‖ invoice_id`.
+    pub const PREFIX_LEN: usize = 17;
 
     /// The tuple's bytes.
     #[must_use]
     pub fn to_tuple(&self) -> [u8; Self::TUPLE_LEN] {
         let mut t = [self.doc_kind; Self::TUPLE_LEN];
-        for (d, s) in t.iter_mut().skip(1).zip(self.doc_id) {
-            *d = s;
+        for (d, s) in t
+            .iter_mut()
+            .skip(1)
+            .zip(self.invoice_id.iter().chain(self.doc_id.iter()))
+        {
+            *d = *s;
+        }
+        t
+    }
+
+    /// The prefix of every document of `doc_kind` against `invoice_id`: `doc_kind ‖ invoice_id`.
+    #[must_use]
+    pub fn invoice_prefix(doc_kind: u8, invoice_id: &[u8; 16]) -> [u8; Self::PREFIX_LEN] {
+        let mut t = [doc_kind; Self::PREFIX_LEN];
+        for (d, s) in t.iter_mut().skip(1).zip(invoice_id) {
+            *d = *s;
         }
         t
     }
@@ -165,17 +186,20 @@ impl BillingDocumentKey {
     /// Parses [`Self::to_tuple`].
     ///
     /// # Errors
-    /// A wrong length, a kind v1 does not define, or a zero ID.
+    /// A wrong length, a kind v1 does not define, or a zero invoice or document ID.
     pub fn from_tuple(b: &[u8]) -> Result<BillingDocumentKey, RecordError> {
-        let (kind, id) = b
-            .split_first()
-            .ok_or(RecordError("a BillingDocument key tuple is not 17 bytes"))?;
-        let id: [u8; 16] = id
-            .try_into()
-            .map_err(|_| RecordError("a BillingDocument key tuple is not 17 bytes"))?;
+        let short = || RecordError("a BillingDocument key tuple is not 33 bytes");
+        let (kind, rest) = b.split_first().ok_or_else(short)?;
+        if rest.len() != 32 {
+            return Err(short());
+        }
+        let (invoice, id) = rest.split_at(16);
+        let invoice = id16(invoice, "invoice_id is not 16 non-zero bytes")?;
+        let id: [u8; 16] = id.try_into().map_err(|_| short())?;
         check_kind_id(u32::from(*kind), &id)?;
         Ok(BillingDocumentKey {
             doc_kind: *kind,
+            invoice_id: invoice,
             doc_id: id,
         })
     }
@@ -198,10 +222,11 @@ impl BillingDocument {
     /// The row's key tuple, from its body.
     ///
     /// # Errors
-    /// A kind v1 does not define, or a `doc_id` that is not 16 non-zero bytes.
+    /// A kind v1 does not define, or an `invoice_id` or `doc_id` that is not 16 non-zero bytes.
     pub fn key(&self) -> Result<BillingDocumentKey, RecordError> {
         let kind = u8::try_from(self.doc_kind).map_err(|_| RecordError("doc_kind above u8"))?;
         let mut t = vec![kind];
+        t.extend_from_slice(&self.invoice_id);
         t.extend_from_slice(&self.doc_id);
         BillingDocumentKey::from_tuple(&t)
     }
