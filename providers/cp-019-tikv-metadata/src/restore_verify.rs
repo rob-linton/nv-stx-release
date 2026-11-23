@@ -11,7 +11,8 @@
 //!    decode (nv-stx2's conditions (1), (2)) and its body with the MD body codecs, and folded by
 //!    [`nv_stx_backup::restore_verify::VerifyFold`] (owner fields, §3.7.4 coverage, ruling Q10, key order, the record's
 //!    `staged_rows`, the bucket/key/version invariants I1-I4, the per-bucket levels).
-//! 4. **Pass.** The T4-3e hook ([`VerifyTrueUp`], here [`NoTrueUp`]) runs inside the transaction with the levels; the
+//! 4. **Pass.** The caller's T4-3e hook ([`VerifyTrueUp`]: the V7 [`crate::restore_quota::RestoreTrueUp`], or
+//!    [`NoTrueUp`] in tests) runs inside the transaction with the levels; the
 //!    record takes `restored_levels` and moves `Staged → Verified` by compare-and-set at the revision read, with the
 //!    caller's `bak.restore.verified` T1 row in partition 0.
 //! 5. **Refusal.** The record moves `Staged → Failed{code}` by compare-and-set with `discard_pending` (its rows are owed a
@@ -19,6 +20,11 @@
 //!    [`crate::restore_stage::fail_staging`]'s).
 //!
 //! A store, deadline, hook or audit error rolls the transaction back: nothing is written, and the next call retries.
+//! (S4.18 T4-3e, V7) The hook is [`crate::restore_quota::RestoreTrueUp`]; a refusal (5) releases the restore's quota
+//! reservation in its transaction. A hook that refuses with `ADM_QUOTA_EXCEEDED` (the true-up's increase exceeds the
+//! namespace's ceiling) rolls the verification back and then, in ONE fresh transaction fenced on (restore, generation,
+//! `Staged`), writes `Failed{ADM_QUOTA_EXCEEDED}` with `discard_pending`, releases the reservation and emits the failure
+//! row (the SEAM-21 owner's ruling); `Verified` is never written. Any other hook error leaves the restore `Staged`.
 //! Condition (5): verification reads `0x31` only through the gate's own range and answers counts only; no reader serves
 //! a staged row as a live object (only T4-4's promotion moves them).
 
@@ -28,7 +34,7 @@ use core::num::NonZeroU64;
 use nv_stx_backup::restore::StageFence;
 use nv_stx_backup::restore_stage::StageCode;
 use nv_stx_backup::restore_verify::{EntryKind, Fact, RestoredLevel, Verified, VerifyFold};
-use nv_stx_errors::{Deadline, md};
+use nv_stx_errors::{Deadline, adm, md};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, OutboxEventDraft,
     OutboxPosition, RestoreRecordKey, TxnOptions,
@@ -44,6 +50,7 @@ use nv_stx_types::id::{BackupPolicyId, NamespaceId, RestoreId, TenantId};
 
 use crate::count_versions::within;
 use crate::restore::{conflict, emit_one, fenced, free_head, malformed, policy_of};
+use crate::restore_quota::release;
 use crate::restore_stage::{
     StageWritten, StagingFailedAudit, StagingFailedFacts, StagingTxn, check_staged_value,
     stage_scope, written,
@@ -70,20 +77,25 @@ pub trait VerifiedAudit:
 impl<F: FnOnce(&VerifiedFacts) -> Result<OutboxEventDraft, MdError> + Send> VerifiedAudit for F {}
 
 /// The work that runs inside the verifying transaction once the fold passed, before `Verified` is written: T4-3e's V7
-/// true-up of the staging reservation to the levels. An error from it writes nothing.
+/// true-up of the staging reservation to the levels ([`crate::restore_quota::RestoreTrueUp`]). An error from it writes
+/// nothing.
 pub trait VerifyTrueUp: Sync {
-    /// Runs inside `txn` with the verified `facts`.
+    /// Runs inside `txn` with the verified `facts`; `record` (the restore's, as read for update) is written `Verified`
+    /// with whatever reservation ID (field 30) the true-up leaves in it.
     ///
     /// # Errors
-    /// Its refusal: the verifying transaction rolls back.
+    /// Its refusal: the verifying transaction rolls back. `ADM_QUOTA_EXCEEDED` (the increase exceeds the ceiling) then
+    /// fails the restore in a fresh transaction ([`verify_stage`]); any other error leaves it `Staged`.
     fn true_up<T: GuardedTxn + Send>(
         &self,
         txn: &mut T,
         facts: &VerifiedFacts,
+        record: &mut RestoreRecord,
     ) -> impl Future<Output = Result<(), MdError>> + Send;
 }
 
-/// T4-3b's true-up: none (V7 is T4-3e's).
+/// No true-up: a test double. The V7 true-up is [`crate::restore_quota::RestoreTrueUp`]; no storage path calls
+/// [`verify_stage`] yet (T4-3d wires it, with `RestoreTrueUp`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoTrueUp;
 
@@ -92,10 +104,14 @@ impl VerifyTrueUp for NoTrueUp {
         &self,
         _: &mut T,
         _: &VerifiedFacts,
+        _: &mut RestoreRecord,
     ) -> Result<(), MdError> {
         Ok(())
     }
 }
+
+/// The code a restore whose true-up exceeds its namespace's ceiling is written `Failed` with (SEAM-21 §6.1 row 1).
+pub const CODE_QUOTA_EXCEEDED: &str = "ADM_QUOTA_EXCEEDED";
 
 /// What one verification left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +120,8 @@ pub struct VerifyWritten {
     pub written: StageWritten,
     /// The refusal the restore failed with, when it did now.
     pub refused: Option<StageCode>,
+    /// (S4.18 T4-3e) The restore failed now with [`CODE_QUOTA_EXCEEDED`]: its true-up exceeded the namespace's ceiling.
+    pub quota_refused: bool,
     /// The record's `restored_levels` as stored.
     pub levels: Vec<RestoredLevelBody>,
 }
@@ -275,7 +293,9 @@ async fn scan<T: StagingTxn>(
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION`; `BAK_RESTORE_STATE_CONFLICT` for a record that is not `Staged` (or `Verified`) at the fence;
-/// the hook's or an audit closure's refusal; `MD_DEADLINE`; the store's class. Nothing is written on any of them.
+/// the hook's or an audit closure's refusal; `MD_DEADLINE`; the store's class. Nothing is written on any of them. (A hook
+/// refusal of `ADM_QUOTA_EXCEEDED` is not an error: the restore is written `Failed`, [`VerifyWritten::quota_refused`];
+/// the failure transaction's own refusal is the error.)
 pub async fn verify_stage<A, H, F, G>(
     store: &A,
     scope: &MetadataScope,
@@ -296,6 +316,7 @@ where
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    let mut failed_audit = Some(failed_audit);
     let out = stage_verify(
         &mut txn,
         (t, n),
@@ -303,7 +324,7 @@ where
         scope.deadline(),
         true_up,
         audit,
-        failed_audit,
+        &mut failed_audit,
     )
     .await;
     match out {
@@ -318,9 +339,97 @@ where
         Err(e) => {
             tracing::warn!(step = "verify", op = "verify_stage", code = %e.code(), err = ?e, "cp-019: a restore verification failed");
             let _ = txn.rollback().await;
+            // SEAM-21 INV-ADM-03: (T4-3e, nv-stx8's ruling) only the true-up's quota refusal fails the restore, in ONE
+            // fresh transaction fenced on (restore, g, Staged); a transient or any other error leaves it Staged with
+            // nothing released, for a retry
+            match failed_audit {
+                Some(g) if e.code() == adm::ADM_QUOTA_EXCEEDED => {
+                    fail_quota(store, scope, n, fence, g).await
+                }
+                _ => Err(e),
+            }
+        }
+    }
+}
+
+/// The restore of `fence`, `Staged` at its generation, written `Failed{ADM_QUOTA_EXCEEDED}` with `discard_pending` and
+/// its reservation released, in one fresh transaction (the verifying one rolled back).
+async fn fail_quota<A, G>(
+    store: &A,
+    scope: &MetadataScope,
+    n: NamespaceId,
+    fence: &StageFence,
+    failed_audit: G,
+) -> Result<VerifyWritten, MdError>
+where
+    A: MetadataAuthority,
+    G: StagingFailedAudit,
+{
+    within(scope.deadline())?;
+    let mut txn = store
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match stage_quota_failed(&mut txn, n, fence, failed_audit).await {
+        Ok(w) => txn.commit(None).await.map(|_| w).inspect_err(|e| {
+            tracing::warn!(step = "commit", op = "verify_quota_failed", code = %e.code(), err = ?e, "cp-019: a restore's quota failure was not written");
+        }),
+        Err(e) => {
+            tracing::warn!(step = "stage", op = "verify_quota_failed", code = %e.code(), err = ?e, "cp-019: a restore's quota failure was not written");
+            let _ = txn.rollback().await;
             Err(e)
         }
     }
+}
+
+async fn stage_quota_failed<T: GuardedTxn, G: StagingFailedAudit>(
+    txn: &mut T,
+    n: NamespaceId,
+    fence: &StageFence,
+    failed_audit: G,
+) -> Result<VerifyWritten, MdError> {
+    let key = RestoreRecordKey {
+        restore: fence.restore,
+    };
+    let row = txn.get_for_update::<RestoreRecord>(&key).await?;
+    // SEAM-24 INV-BAK-12: only the Staged record of this very fence fails; anything else moved meanwhile
+    let Some(row) = row.filter(|r| fenced(&r.record, fence, RestoreRecordState::Staged)) else {
+        return Err(conflict());
+    };
+    let mut record = row.record;
+    let policy = policy_of(&record)?;
+    tracing::warn!(
+        restore = %fence.restore.to_text(),
+        code = CODE_QUOTA_EXCEEDED,
+        "cp-019: a staged restore failed its quota true-up"
+    );
+    record.state = RestoreRecordState::Failed as i32;
+    CODE_QUOTA_EXCEEDED.clone_into(&mut record.failure_code);
+    // SEAM-24 INV-BAK-12: (ruling Q5) the staged rows are owed a discard; the head stays held until it completes
+    record.discard_pending = record.staged_batches > 0;
+    release(txn, n, fence.restore, &mut record).await?;
+    // SEAM-03 INV-MD-12: by compare-and-set at the revision read
+    txn.put_if_revision(&key, &record, Some(row.revision))?;
+    if !record.discard_pending {
+        free_head(txn, n, fence.restore).await?;
+    }
+    // SEAM-18 INV-TEL-02: the failure's row commits with the Failed record or not at all
+    let at = emit_one(
+        txn,
+        failed_audit(&StagingFailedFacts {
+            restore: fence.restore,
+            policy,
+            stage_generation: fence.generation,
+            code: CODE_QUOTA_EXCEEDED.to_owned(),
+            discard_pending: record.discard_pending,
+        })?,
+    )
+    .await?;
+    Ok(VerifyWritten {
+        written: written(fence.restore, &record, Some(at), false)?,
+        refused: None,
+        quota_refused: true,
+        levels: record.restored_levels,
+    })
 }
 
 fn level_body(l: &RestoredLevel) -> RestoredLevelBody {
@@ -338,7 +447,7 @@ async fn stage_verify<T, H, F, G>(
     deadline: Deadline,
     true_up: &H,
     audit: F,
-    failed_audit: G,
+    failed_audit: &mut Option<G>,
 ) -> Result<VerifyWritten, MdError>
 where
     T: StagingTxn,
@@ -357,6 +466,7 @@ where
         return Ok(VerifyWritten {
             written: written(fence.restore, &r.record, None, true)?,
             refused: None,
+            quota_refused: false,
             levels: r.record.restored_levels.clone(),
         });
     }
@@ -386,7 +496,7 @@ where
                 levels: v.levels,
             };
             // SEAM-24 INV-BAK-12: (T4-3e hook) the V7 true-up commits with Verified or not at all
-            true_up.true_up(txn, &facts).await?;
+            true_up.true_up(txn, &facts, &mut record).await?;
             record.restored_levels = facts.levels.iter().map(level_body).collect();
             record.state = RestoreRecordState::Verified as i32;
             // SEAM-03 INV-MD-12: by compare-and-set at the revision read, the generation unchanged
@@ -405,11 +515,16 @@ where
             code.as_str().clone_into(&mut record.failure_code);
             // SEAM-24 INV-BAK-12: (ruling Q5) the staged rows are owed a discard; the head stays held until it completes
             record.discard_pending = record.staged_batches > 0;
+            // (T4-3e) the restore's reservation is released with its terminal state
+            release(txn, n, fence.restore, &mut record).await?;
             // SEAM-03 INV-MD-12: by compare-and-set at the revision read
             txn.put_if_revision(&key, &record, Some(row.revision))?;
             if !record.discard_pending {
                 free_head(txn, n, fence.restore).await?;
             }
+            let failed_audit = failed_audit
+                .take()
+                .ok_or_else(|| malformed("a verification's failure row was already used"))?;
             // SEAM-18 INV-TEL-02: the failure's row commits with the Failed record or not at all
             at = emit_one(
                 txn,
@@ -428,6 +543,7 @@ where
     Ok(VerifyWritten {
         written: written(fence.restore, &record, Some(at), false)?,
         refused,
+        quota_refused: false,
         levels: record.restored_levels,
     })
 }

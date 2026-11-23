@@ -25,7 +25,8 @@
 //! in partition 0. A replay on `Staged` with an equal report answers and writes nothing.
 //!
 //! **Fail** ([`fail_staging`]): the fence; `Staging → Failed{code}` by compare-and-set with the caller's audit row; a
-//! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it.
+//! restore that staged rows is left `discard_pending` and keeps the head, one that staged none frees it. (S4.18 T4-3e)
+//! Its quota reservation is released in the same transaction ([`crate::restore_quota::release`]).
 //!
 //! **Discard** ([`discard_step`]), idempotent and resumable: on a `Failed` or `Aborted` restore with `discard_pending`,
 //! one transaction deletes up to [`DISCARD_PAGE`] of its `0x31` rows (the gate's one range, never `0x30` or another
@@ -490,6 +491,8 @@ async fn stage_fail<T: GuardedTxn, F: StagingFailedAudit>(
     code.clone_into(&mut record.failure_code);
     // SEAM-24 INV-BAK-12: (ruling Q5) staged rows are owed a discard; the head stays held until it completes
     record.discard_pending = record.staged_batches > 0;
+    // (S4.18 T4-3e) the restore's quota reservation is released with its terminal state
+    crate::restore_quota::release(txn, n, fence.restore, &mut record).await?;
     // SEAM-03 INV-MD-12: by compare-and-set at the revision the fence read
     txn.put_if_revision(
         &RestoreRecordKey {

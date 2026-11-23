@@ -15,7 +15,8 @@
 //! `0x31` rows are not yet deleted. S4.18 T4-3b adds `Verified` (held to `Staged`'s rules) and field 24
 //! `restored_levels`, still `schema_version` 1 (ruling Q3: 24 and its name were T4-1 placeholders that never carried
 //! data): empty unless `Verified`, `Failed` or `Aborted`, non-zero bucket IDs strictly ascending, at most
-//! [`MAX_RESTORED_LEVELS`]. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! [`MAX_RESTORED_LEVELS`]. S4.18 T4-3e adds field 30 `reservation_id` (V7), still `schema_version` 1: empty or a
+//! 16-byte non-zero id, never set before `Staging`. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
 //! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
 //! transactions write either row (`ScopePurpose::RestoreAdmin`), and (S4.18 T4-3a) its staging transactions
 //! (`ScopePurpose::RestoreStage`).
@@ -215,6 +216,12 @@ pub struct RestoreRecord {
     /// (S4.18 T4-3a) `0x31` rows are left to delete; only when `Failed` or `Aborted` (the head is kept until drained).
     #[prost(bool, tag = "29")]
     pub discard_pending: bool,
+    /// (S4.18 T4-3e, V7) The `ReservationId` (16 B, never all zero) of the restore's kind-12 QuotaReservation `0x60`,
+    /// taken at `Validated → Staging` when the namespace has a `Max` grant; empty before `Staging`, when nothing was
+    /// reserved and once it is released. Empty on a `Staging`-or-later restore does NOT mean none: a reader looks the
+    /// reservation up by its anchor (the `restore_id`).
+    #[prost(bytes = "vec", tag = "30")]
+    pub reservation_id: Vec<u8>,
 }
 
 /// RestoreHead v1 (`0x0350`), family `0xB0` kind `0x0D`, keyed `(kind 0x0D, id = the namespace's own NamespaceId)`.
@@ -457,6 +464,19 @@ impl Body for RestoreRecord {
         }
         self.check_cursor(state)?;
         self.check_levels(state)?;
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3e) a restore reserves at Validated -> Staging, never before
+        if !self.reservation_id.is_empty() {
+            id(
+                &self.reservation_id,
+                "restore reservation_id is not a 16-byte non-zero id",
+            )?;
+            if matches!(
+                state,
+                RestoreRecordState::Planned | RestoreRecordState::Validated
+            ) {
+                return Err(bad("restore reservation_id set before Staging"));
+            }
+        }
         let failed = state == RestoreRecordState::Failed;
         if failed != !self.failure_code.is_empty() || (failed && !code_shape(&self.failure_code)) {
             return Err(bad(
