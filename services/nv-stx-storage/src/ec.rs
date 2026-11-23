@@ -14,9 +14,17 @@
 //! interim (b)): the coder is CP-012's library (`libnv_stx_cp_012_ec.so`, built with its `cabi-export` feature), loaded
 //! in-process through the SEAM-16 provider C ABI as the family `nv-stx.ec.v1` ([`cabi`], over
 //! `nv_stx_extension::providers::ec`, which pins that family), from the path and sha256 of `[ec_provider]`.
-//! [`installed_coder`] is the single injection point, and [`at_start`] calls it only when `ec_layout` is set: with the key
-//! off the loader is never called and no library is opened. With `ec_layout` set and no `[ec_provider]`, or a library
-//! the loader refuses (sha256, family, table), the start is refused (exit 78) before the exec server is built.
+//! [`installed_coder`] is the single injection point. [`at_start`] calls it when `ec_layout` is set (the write layout,
+//! [`EcSetup`]); with `ec_layout` set and no `[ec_provider]`, or a library the loader refuses (sha256, family, table),
+//! the start is refused (exit 78) before the exec server is built.
+//!
+//! S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b), 21 November 2026): the 0x8001 decoder is never retired, so the read
+//! and repair path no longer depends on the write layout. With `[ec_provider]` and no `ec_layout`, [`read_coder_at_start`]
+//! loads the same library read/repair-only: PUTs are written as copies exactly as without the key, and the GET engine
+//! and the reclaimer's scrub and repair get the coder ([`decoder`]), so degraded reads and repair of the stripes the
+//! node already holds keep working after a switch back to copies. Without `[ec_provider]` nothing is loaded; a node
+//! that then meets an erasure-coded member says so at ERROR (the GET engine and the reclaimer), and a lost member still
+//! fails its read (never wrong bytes).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +38,8 @@ pub(crate) mod cabi;
 /// The key of the EC layout (S4.12 slice 1); absent is off.
 pub(crate) const EC_LAYOUT_KEY: &str = "ec_layout";
 
-/// The key of the provider library the EC layout codes with (S4.12 slice 2); read only with [`EC_LAYOUT_KEY`] set.
+/// The key of the provider library the EC layout codes with (S4.12 slice 2), and, without [`EC_LAYOUT_KEY`], the
+/// decoder of the stripes the node holds (S4.32 S4e-3, OD-PF-14 (b)).
 pub(crate) const EC_PROVIDER_KEY: &str = "ec_provider";
 
 /// A validated `[ec_provider]`: the CP-012 library and the SHA-256 its bytes must have (SEAM-16 INV-EXT-42: checked on
@@ -119,8 +128,8 @@ pub(crate) fn parse_layout(
 }
 
 /// THE injection point of the parity coder: CP-012's library at `provider`, loaded through the provider C ABI and pinned
-/// by its sha256 and the family `nv-stx.ec.v1` ([`cabi::load`]). Called only by [`at_start`], and only with
-/// `ec_layout` set.
+/// by its sha256 and the family `nv-stx.ec.v1` ([`cabi::load`]). Called by [`at_start`] with `ec_layout` set, and by
+/// [`read_coder_at_start`] with `[ec_provider]` and no `ec_layout`; never without `[ec_provider]`.
 ///
 /// # Errors
 /// The refusal's text: the library cannot be opened, or the loader refused it.
@@ -222,6 +231,65 @@ pub(crate) fn setup(
         coder,
         replicas: Arc::new(UnreadPdReplicas),
     }))
+}
+
+/// S4.32 S4e-3 (SEAM-04 owner ruling OD-PF-14 (b)): whether this node holds or reads EC members, and so keeps the 0x8001
+/// decoder whatever its write layout: `[ec_provider]` names the decoder. No state cheap at start says whether a node
+/// holds a member (no record or index names it: a RecordDirectory or pool scan would be the only source, and a new
+/// field a seam change), so the operator's `[ec_provider]` is the declaration, kept across a switch back to copies.
+/// A node that meets a member without it is never silent: the GET engine (`uncoded_stripe_records`) and the reclaimer
+/// (`uncoded_stripes_seen`) report it at ERROR, and a lost member fails its read (never wrong bytes).
+pub(crate) const fn holds_ec_members(provider: Option<&EcProviderConfig>) -> bool {
+    provider.is_some()
+}
+
+/// S4.32 S4e-3: the start's read/repair-only decoder. `Some` exactly when the node holds EC members
+/// ([`holds_ec_members`]) and `ec_layout` is not set: the library [`installed_coder`] loads, checked to compute 0x8001
+/// v1. With `ec_layout` set the write setup's coder ([`at_start`]) serves reads too, so nothing is loaded twice; without
+/// `[ec_provider]` the loader is never called.
+///
+/// # Errors
+/// The refusal's text (the start answers it as a configuration error, exit 78): a library the loader refuses, or a
+/// coder of another scheme. A named decoder that cannot be loaded is never skipped.
+pub(crate) fn read_coder_at_start(
+    layout: Option<EcLayout>,
+    provider: Option<&EcProviderConfig>,
+) -> Result<Option<Arc<dyn ParityCoder>>, String> {
+    if layout.is_some() || !holds_ec_members(provider) {
+        return Ok(None);
+    }
+    let Some(provider) = provider else {
+        return Ok(None);
+    };
+    let coder = installed_coder(provider)?;
+    // SEAM-04 OD-PF-14: 0x8001 v1 is the registered scheme the node's stripes were written with; any other is refused
+    if coder.scheme()
+        != (
+            CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+            CODING_MATRIX_VERSION_1,
+        )
+    {
+        return Err(format!(
+            "`{EC_PROVIDER_KEY}`: the parity coder computes scheme {:?}, not 0x8001 v1",
+            coder.scheme()
+        ));
+    }
+    tracing::info!(
+        key = EC_PROVIDER_KEY,
+        "ec: the CP-012 decoder is loaded read/repair-only (no ec_layout): PUTs are written as copies; degraded \
+         reads and repair of the erasure-coded stripes this node holds use it (SEAM-04 OD-PF-14 (b))"
+    );
+    Ok(Some(coder))
+}
+
+/// The coder the GET engine and the reclaimer's scrub and repair take: the write setup's when `ec_layout` is set, else
+/// the read/repair-only one ([`read_coder_at_start`]); `None` when the node has neither.
+pub(crate) fn decoder(
+    write: Option<&EcSetup>,
+    read: Option<&Arc<dyn ParityCoder>>,
+) -> Option<Arc<dyn ParityCoder>> {
+    // SEAM-04 OD-PF-14: ruling (b), the read path never depends on the current write layout
+    write.map(|e| &e.coder).or(read).map(Arc::clone)
 }
 
 /// S4.32 S5 (XO ruling, 22 November 2026: a run reads the protection from the product rather than declaring it): the

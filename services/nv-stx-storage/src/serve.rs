@@ -1114,6 +1114,12 @@ pub(crate) async fn product_prestart(
                 .with_ec(
                     crate::ec::at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                         .map_err(StartError::Config)?,
+                )
+                // S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): `[ec_provider]` without `ec_layout` loads the decoder
+                // read/repair-only (writes stay copies); one the loader refuses refuses the start
+                .with_ec_read(
+                    crate::ec::read_coder_at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
+                        .map_err(StartError::Config)?,
                 );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
@@ -1925,6 +1931,12 @@ async fn start_and_serve(
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
                 crate::ec::at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
+                    .map_err(StartError::Config)?,
+            )
+            // S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): `[ec_provider]` without `ec_layout` loads the decoder read/repair-only
+            // (writes stay copies); one the loader refuses refuses the start
+            .with_ec_read(
+                crate::ec::read_coder_at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                     .map_err(StartError::Config)?,
             )
             .with_cluster(ident.cluster())

@@ -582,6 +582,14 @@ fn engine_on(
     snaps: Snaps,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    let engine = engine_uncoded(bed, snaps);
+    assert!(engine.set_parity_coder(coder));
+    engine
+}
+
+/// A GET engine over `snaps` and `bed`'s drives with no parity coder injected (S4.32 S4e-3: a host that loaded no
+/// decoder).
+fn engine_uncoded(bed: &Bed, snaps: Snaps) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -590,7 +598,7 @@ fn engine_on(
         },
     )
     .unwrap();
-    let engine = GetEngine::start(
+    GetEngine::start(
         snaps,
         Arc::clone(&bed.set),
         slots,
@@ -603,9 +611,7 @@ fn engine_on(
             readahead: 2,
             respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
         },
-    );
-    assert!(engine.set_parity_coder(coder));
-    engine
+    )
 }
 
 /// S4.12b C2: a test-only manifest-auth authenticator (this module is `cfg(test)`, never a product build):
@@ -10118,6 +10124,10 @@ async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes
 async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
     d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }
+
+// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): degraded reads and repair of existing stripes with no `ec_layout`
+#[cfg(test)]
+mod s4e3;
 
 // S3.9 slice 3: a job's source read (`serve::source_read::read_pinned`) over real CP-014 pools and real PUTs
 #[cfg(feature = "dev-gate")]

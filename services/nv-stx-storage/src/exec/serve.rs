@@ -877,6 +877,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     span_cap: u64,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the read/repair-only decoder `[ec_provider]` names without `ec_layout`
+    /// ([`Self::with_ec_read`]); the GET engine and the reclaimer take it when `ec` is `None`. Writes never see it.
+    ec_read: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
     /// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS ([`Self::with_keys`] with a
     /// `Present` provider and CP-011 linked); `None` otherwise, so a sealed stripe is refused (never written or read
     /// untagged).
@@ -1310,6 +1313,7 @@ impl<S: ExecSource> ExecHost<S> {
             #[cfg(feature = "bed-config-source")]
             span_cap: super::spans::SPAN_FILE_CAP,
             ec: None,
+            ec_read: None,
             descriptor_auth: None,
             put_zero_copy: false,
             idle: None,
@@ -3100,6 +3104,17 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the read/repair-only decoder ([`crate::ec::read_coder_at_start`]). The GET
+    /// engine rebuilds a lost member and the reclaimer scrubs and repairs the stripes the node holds with it, as with
+    /// `ec_layout`; PUTs are unchanged (copies). `None` changes nothing.
+    pub(crate) fn with_ec_read(
+        mut self,
+        coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    ) -> Self {
+        self.ec_read = coder;
+        self
+    }
+
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
     pub(crate) fn with_whole_digest_on(
         mut self,
@@ -3483,14 +3498,15 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
         spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
-        if let Some(ec) = &self.ec {
-            engine.set_parity_coder(Arc::clone(&ec.coder));
+        // SEAM-04 OD-PF-14: ruling (b), the write layout's coder, or without `ec_layout` the read/repair-only decoder
+        if let Some(coder) = crate::ec::decoder(self.ec.as_ref(), self.ec_read.as_ref()) {
+            engine.set_parity_coder(Arc::clone(&coder));
             // S4.12b R1a: a degraded GET offers a lost data member to the queue the reclaimer's passes repair from
             let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
             engine.set_repair_queue(Arc::clone(&queue));
             self.reclaim.set_repair_queue(queue);
             // S4.12b R1e: the reclaimer's parity scrub re-encodes a lost parity member with the same coder
-            self.reclaim.set_parity_coder(Arc::clone(&ec.coder));
+            self.reclaim.set_parity_coder(coder);
             // S4.12b M3: and scrubs every namespace with pools, noted by a request or not, under the kernel's scrub
             // context (a storage with no admitted cluster mints none: only noted namespaces are scrubbed)
             if let Some(cluster) = self.cluster {
