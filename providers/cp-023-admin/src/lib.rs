@@ -24,6 +24,9 @@ pub mod jobs;
 /// decides and runs it).
 pub mod keys_rewrap;
 // (SEAM-06 §3.15.5) the cluster trusted-time policy read and change
+/// S4.10 P2 (b): `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets`, a one-time credential reset of a
+/// tenant user (storage and CP-019 decide and write it).
+pub mod credential_reset_issue;
 pub mod limits;
 /// S6.23 M9-2: the cluster-membership routes' handlers (`S/membership`, GET and declare).
 pub mod membership;

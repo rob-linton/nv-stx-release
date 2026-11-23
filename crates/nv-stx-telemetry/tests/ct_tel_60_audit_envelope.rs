@@ -1044,6 +1044,16 @@ impl Flat {
                     f.b(&format!("{p}credential_id"), &x.credential_id);
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                 }
+                Some(Details::AuzCredentialResetIssued(x)) => {
+                    let p = f.m("details.auz_credential_reset_issued");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}principal_id"), &x.principal_id);
+                    f.b(&format!("{p}credential_id"), &x.credential_id);
+                    f.u(&format!("{p}expires_at_ms"), x.expires_at_ms);
+                    f.t(&format!("{p}first_credential"), x.first_credential);
+                }
                 Some(Details::AuzS3CredentialRevoked(x)) => {
                     let p = f.m("details.auz_s3_credential_revoked");
                     if let Some(c) = &x.common {

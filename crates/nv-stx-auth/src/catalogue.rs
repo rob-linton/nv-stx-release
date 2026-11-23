@@ -225,6 +225,15 @@ pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE: &str =
 pub const ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE: &str =
     "mgmt:tenants.users.s3_credentials.revoke";
 
+/// (S4.10 P2 (b); the XO's rulings of 23 November 2026, nv-stx7's conditions (a1)-(a3) and M2) A one-time credential
+/// reset of a tenant user, `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets`: `mgmt:` + SEAM-17's
+/// generated `tenants.users.credential_resets.create` (the route registry's row; `tests/auz_catalogue.rs` checks the
+/// spelling against it). Scope System, system-only. Held by the built-in `system.super-admin` alone, through an Active
+/// System-scope binding; a tenant-home principal (its tenant's root included) never holds it (INV-AUZ-17), and the
+/// system-home root's closed implicit set ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
+pub const ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE: &str =
+    "mgmt:tenants.users.credential_resets.create";
+
 /// (S4.20 P3; SEAM-25 §3.17 and §3.25) The draft of one namespace's invoice for a closed billing period, `POST
 /// /v1/tenants/{tenant_id}/billing/invoices`: `mgmt:` + SEAM-17's generated `tenants.billing.invoices.create` (the route
 /// registry's row; `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only, as
@@ -500,6 +509,16 @@ pub static ACTIONS: &[ActionRow] = &[
     // credential
     ActionRow {
         id: ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    // (S4.10 P2 (b)) the reset's fields: the path names its tenant and user, the body an optional login and lifetime
+    ActionRow {
+        id: ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE,
         scope_kind: ScopeKind::System,
         system_only: true,
         requires_reason: false,
@@ -842,6 +861,8 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
             // (S3.6 slice 4) the revoke of one S3 key of a tenant user; the same grants are deferred (SEAM-14:3047)
             ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+            // (S4.10 P2 (b)) a one-time credential reset of a tenant user (a root's first login included)
+            ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE,
             // (S4.20 P3, SEAM-25 §3.25) a namespace's invoice draft, read and finalize; system.billing-admin is later
             ACTION_TENANTS_BILLING_INVOICES_CREATE,
             ACTION_TENANTS_BILLING_INVOICES_GET,

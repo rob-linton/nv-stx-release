@@ -967,6 +967,13 @@ def validate_member(name, m):
         akid = m.get("access_key_id", "")
         need(len(akid) == 20 and akid.startswith("NX")
              and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in akid[2:]), "details.access_key_id")
+    elif name == "auz_credential_reset_issued":
+        # S4.10 P2 (b): the user and the reset's credential by their 16-byte IDs and a non-zero expiry; never the token,
+        # its hash or the login name
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(id16(m.get("credential_id", b"")), "details.credential_id")
+        need(m.get("expires_at_ms", 0) != 0, "details.expires_at_ms")
     elif name == "mgt_system_ingress_group_updated":
         # S5.8 slice 2: the group's 16-byte ID and its record revisions (appended, never skipped; `created` exactly a
         # write from no record); never an address, hostname, alias or SNI
@@ -1698,6 +1705,9 @@ ADDED_CREDENTIAL = bytes.fromhex("736b0000000000000000000000000028")
 # S3.6 slice 4: POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke's T1 record, action
 # 148 (SEAM-17 MGT audit_code)
 K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 148
+# S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets's T2 record, action 166 (SEAM-17 MGT
+# audit_code)
+K_AUZ_CREDENTIAL_RESET_ISSUED, TENANTS_USERS_CREDENTIAL_RESETS_CREATE = 0x0001000A, 166
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -3173,6 +3183,20 @@ def goldens():
             member["already_revoked"] = True
         ev["details"] = {"auz_s3_credential_revoked": member}
         g[name] = ev
+    # S4.10 P2 (b): CP-019 issues a first-credential reset of a tenant user for a super administrator's POST
+    # /v1/tenants/{tenant_id}/users/{user_id}/credential-resets, its T2 record appended in the issue's transaction (the
+    # system's stream, partition 0); actor the issuer, target the user (its tenant scope), action 166, the actor key
+    # digest in field 15; the details name the user, the credential, the expiry and the kind, never the token
+    ev = base(201, K_AUZ_CREDENTIAL_RESET_ISSUED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": {"kind": 3, "tenant_id": TENANT}, "resource_kind": "principal", "resource_id": REQ2},
+              action=TENANTS_USERS_CREDENTIAL_RESETS_CREATE, request_id=REQ, idempotency_digest=IDEM)
+    ev["details"] = {"auz_credential_reset_issued": {
+        "common": common("tenants.users.credential_resets.create", origin=2), "principal_id": REQ2,
+        "credential_id": ADDED_CREDENTIAL, "expires_at_ms": 1793003600000, "first_credential": True}}
+    g["kind-auz-credential-reset-issued"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -3859,6 +3883,12 @@ def refusals(g):
     mutate("refuse-auz-s3-credential-revoked-akid-secret-sized", "kind-auz-s3-credential-revoked-already",
            "Invalid(details.access_key_id)",
            lambda e: e["details"][arv].update(access_key_id="NX" + "A" * 38))
+    # S4.10 P2 (b): a credential-reset record naming no user or no expiry
+    cri = "auz_credential_reset_issued"
+    mutate("refuse-auz-credential-reset-issued-no-principal", "kind-auz-credential-reset-issued",
+           "Invalid(details.principal_id)", lambda e: e["details"][cri].update(principal_id=bytes(16)))
+    mutate("refuse-auz-credential-reset-issued-no-expiry", "kind-auz-credential-reset-issued",
+           "Invalid(details.expires_at_ms)", lambda e: e["details"][cri].update(expires_at_ms=0))
     # S5.8 slice 2: an ingress-group record with no group, a skipped revision, or `created` on a replace
     igu = "mgt_system_ingress_group_updated"
     mutate("refuse-ingress-group-updated-zero-id", "kind-mgt-system-ingress-group-updated",

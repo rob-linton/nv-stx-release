@@ -2623,6 +2623,27 @@
           "state": { "type": "string", "enum": ["revoked"] }
         }
       },
+      "TenantUserCredentialResetCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets (S4.10 P2 (b), API-B03; SEAM-14 §3.4): login_name only for a user with no credential (its first credential's canonical login name, 1-64 bytes), absent to reset the user's one credential; ttl the reset's lifetime in seconds (default 3600, at most 86400). No other field (400 otherwise)",
+        "properties": {
+          "login_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "ttl": { "type": "integer", "minimum": 1, "maximum": 86400 }
+        }
+      },
+      "TenantUserCredentialResetIssued": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The issued credential reset of a tenant user (S4.10 P2 (b), API-B03; SEAM-14 §3.4, INV-AUZ-42). The token is returned exactly once (only its SHA-256 is stored): a replay under the same Idempotency-Key answers the same credential with token null and token_status already_delivered",
+        "required": ["credential_id", "token"],
+        "properties": {
+          "credential_id": { "type": "string", "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "token": { "type": ["string", "null"], "pattern": "^nvx1p_[A-Za-z0-9_-]{107}$" },
+          "expires_at_ms": { "type": "integer", "minimum": 1 },
+          "token_status": { "type": "string", "enum": ["already_delivered"] }
+        }
+      },
       "SystemRoleBindingCreate": {
         "type": "object",
         "additionalProperties": false,

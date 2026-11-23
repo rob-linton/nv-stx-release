@@ -91,6 +91,8 @@ fn role_binding_read_scope(scope: &MetadataScope) -> bool {
         || crate::admin_audit::created_tenant(scope).is_some()
         // SEAM-03 INV-MD-02: (S3.6 slice 1b) and the NamespaceCreate scope, likewise read-only, under the System header
         || crate::admin_audit::created_namespace(scope).is_some()
+        // SEAM-03 INV-MD-02: (S4.10 P2 (b)) and the CredentialResetIssue scope, read-only, under the System header
+        || crate::admin_audit::reset_issuer(scope).is_some()
 }
 
 /// Administrative RoleBinding `0x06` key (§3.4.6) of the System scope: `01 20 00 06 ‖ binding_id`. (S5.8 slice 1;

@@ -206,6 +206,9 @@
         "Tenant user S3 key revoke (S3.6 slice 4): POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials/{credential_id}/revoke revokes one S3 key of an existing user in the namespace the body names, for a system-home super administrator only (the same grants deferred); new SigV4 requests with the key are refused within 5 s;",
         "deny tests: infrastructure administrator, tenant-home principals with the tenant's root, namespace.admin, the system root, an unauthorized caller whether or not the credential exists (the deny, not 404), the wrong namespace, another user's credential, an index naming another credential, an inactive member, a member homed outside the tenant, the add's Idempotency-Key reused;",
         "allow: the super administrator's revoke (active, expired or disabled to revoked), a re-revoke under a new key audited with already_revoked and no credential write, the replay with the original audit reference.",
+        "Tenant user credential resets (S4.10 P2 (b)): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets issues one single-use, expiring reset token of a tenant user (a first credential with a login name, or a reset of its one credential), for a system-home super administrator only; the token once, a replay with token null;",
+        "deny tests: a tenant-home principal, the tenant's root, no super-admin binding, the issue under a redeem scope (purpose 61), a system user or a user of another tenant through this route, a login name for a user with a credential, none for a user without one, the token absent from logs, audit and problem bodies;",
+        "allow: the super administrator's issue, the store's redeem of the returned token, and the replay.",
         "Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
       ],
       "operations": [
@@ -218,6 +221,7 @@
         "system.accounts.disable",
         "system.accounts.list",
         "tenants.users.create",
+        "tenants.users.credential_resets.create",
         "tenants.users.s3_credentials.create",
         "tenants.users.s3_credentials.revoke"
       ],

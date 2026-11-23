@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
         (kinds::AUZ_S3_CREDENTIAL_REVOKED, &MGT_MEMBER),
+        (kinds::AUZ_CREDENTIAL_RESET_ISSUED, &MGT_MEMBER),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -473,6 +474,7 @@ fn member_number(d: &Details) -> u32 {
         Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
         Details::AuzS3CredentialRevoked(_) => kinds::AUZ_S3_CREDENTIAL_REVOKED,
+        Details::AuzCredentialResetIssued(_) => kinds::AUZ_CREDENTIAL_RESET_ISSUED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -1955,6 +1957,14 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 access_key_id_text(&m.access_key_id),
                 "details.access_key_id",
             )
+        }
+        Details::AuzCredentialResetIssued(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: (S4.10 P2 (b)) the user and the reset's credential by their 16-byte IDs and the
+            // expiry; SEAM-14 INV-AUZ-42: never the token, its hash or the login name (no field carries one)
+            ensure(id16(&m.principal_id), "details.principal_id")?;
+            ensure(id16(&m.credential_id), "details.credential_id")?;
+            ensure(m.expires_at_ms != 0, "details.expires_at_ms")
         }
         Details::AuzS3CredentialRevoked(m) => {
             common_ok(m.common.as_ref())?;

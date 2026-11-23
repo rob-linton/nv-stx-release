@@ -5092,6 +5092,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "tenants.users.s3_credentials.revoke",
         "TenantUserS3CredentialRevoked",
     ),
+    (
+        "tenants.users.credential_resets.create",
+        "TenantUserCredentialResetIssued",
+    ),
     ("system.ingress_groups.get", "IngressGroupView"),
     (
         "system.ingress_groups.frontend_config",

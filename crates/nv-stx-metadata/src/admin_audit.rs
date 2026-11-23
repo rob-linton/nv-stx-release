@@ -145,6 +145,24 @@ pub fn created_namespace(scope: &MetadataScope) -> Option<nv_stx_types::scope::N
     })
 }
 
+/// (S4.10 P2 (b)) The issuing actor of a `CredentialResetIssue` scope (purpose 62) of its one exact shape:
+/// Administrative, a tenant, no namespace, a target, an actor and a CommitId named; `None` for every other scope (purpose
+/// 61, the redeem's, included). Such a scope appends the issue's T2 event to the SYSTEM's administrative stream, keeps
+/// its actor's AdminIdempotency rows under the System header and reads the System rows of its decision.
+#[must_use]
+pub fn reset_issuer(scope: &MetadataScope) -> Option<nv_stx_types::id::PrincipalId> {
+    let shape = scope.purpose() == ScopePurpose::CredentialResetIssue
+        && scope.domain() == DomainClass::Administrative
+        && scope.namespace_id().is_none()
+        && scope.tenant_id().is_some()
+        && scope.target_user().is_some()
+        && scope.self_marked_commit().is_some();
+    if !shape {
+        return None;
+    }
+    scope.profile_actor().copied()
+}
+
 /// The Administrative scope of an Administrative audit scope: its tenant's, or the system's when it names no tenant.
 ///
 /// # Errors
@@ -155,7 +173,11 @@ pub fn created_namespace(scope: &MetadataScope) -> Option<nv_stx_types::scope::N
 // scope too, the system's only, though it names its new tenant; (S3.6 slice 1b) a NamespaceCreate scope too, the
 // system's only, though it names a tenant and its new namespace
 pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
-    if created_tenant(scope).is_some() || created_namespace(scope).is_some() {
+    // (S4.10 P2 (b)) and a CredentialResetIssue scope, the system's only, though it names the target's tenant
+    if created_tenant(scope).is_some()
+        || created_namespace(scope).is_some()
+        || reset_issuer(scope).is_some()
+    {
         return Ok(AdminScope::System);
     }
     if !(is_admin_audit(scope.purpose())

@@ -1243,6 +1243,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /v1/tenants/{tenant_id}/plugin-installations/{installation_id}/enable",
         // S3.6 slice 2: the tenant user's create (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users",
+        // S4.10 P2 (b): a tenant user's credential reset (ProductAdmin)
+        "POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets",
         // S3.6 slice 3: a tenant user's added S3 key (ProductAdmin)
         "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials",
         // S3.6 slice 4: a tenant user's S3 key revoke (ProductAdmin)

@@ -1192,6 +1192,8 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
                         | nv_stx_metadata::authority::ScopePurpose::TenantCreate
                         // SEAM-03 INV-MD-05: (S4.10 P2 (a)) a redeem's System 0x05 all-zero, its 0x25 and 0x27 (tenant, 0)
                         | nv_stx_metadata::authority::ScopePurpose::CredentialReset
+                        // SEAM-03 INV-MD-05: (S4.10 P2 (b)) an issue's 0x0B and T2 rows all-zero, its 0x27 (tenant, 0)
+                        | nv_stx_metadata::authority::ScopePurpose::CredentialResetIssue
                 ) =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {

@@ -123,7 +123,8 @@ use nv_stx_auth::catalogue::{
     ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_INVOICES_CREATE,
     ACTION_TENANTS_BILLING_INVOICES_FINALIZE, ACTION_TENANTS_BILLING_INVOICES_GET,
     ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ACTION_TENANTS_USERS_CREATE,
-    ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+    ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
+    ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -207,6 +208,14 @@ pub(crate) const PARAM_USER_ID: &str = "user_id";
 pub(crate) const OP_TENANT_USERS_S3_CREDENTIALS_REVOKE: &str =
     "tenants.users.s3_credentials.revoke";
 
+/// (S4.10 P2 (b)) `POST T/users/{user_id}/credential-resets` (CP-023's `credential_reset_issue::OPERATION`): a one-time
+/// credential reset of a tenant user (a root's first login included), whose ID rides as path parameter
+/// [`PARAM_USER_ID`]. A system principal's tenant row, as the S3 key's: storage evaluates the row's action first, and
+/// CP-019 decides the super administrator again on the System rows it locks in the issue's own transaction. The 201
+/// holds the token: the agent relays it once and never logs a body.
+pub(crate) const OP_TENANT_USERS_CREDENTIAL_RESETS_CREATE: &str =
+    "tenants.users.credential_resets.create";
+
 /// (S3.6 slice 4) The credential row's path parameter below the user (CP-023's
 /// `tenant_user_credential_revoke::PARAM_CREDENTIAL_ID`).
 pub(crate) const PARAM_CREDENTIAL_ID: &str = "credential_id";
@@ -224,6 +233,10 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
         OP_TENANT_USERS_CREATE => Some(ACTION_TENANTS_USERS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_CREATE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE),
         OP_TENANT_USERS_S3_CREDENTIALS_REVOKE => Some(ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE),
+        // SEAM-14 INV-AUZ-17: (S4.10 P2 (b)) a credential reset is a super administrator's only
+        OP_TENANT_USERS_CREDENTIAL_RESETS_CREATE => {
+            Some(ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE)
+        }
         // SEAM-14 INV-AUZ-17: (S4.20 P3, the XO's tenancy ruling of 23 November 2026) a tenant's invoices are a super
         // administrator's only: no tenant-home principal reaches them (`outer_request_acting`), and storage's System
         // evaluate allows these actions to `system.super-admin` alone

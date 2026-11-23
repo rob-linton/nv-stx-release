@@ -260,6 +260,16 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             nv_stx_types::id::CommitId::from_bytes([0xC6; 16]).unwrap(),
         );
     }
+    // (S4.10 P2 (b)) and the issue scope, naming its actor too
+    if purpose == ScopePurpose::CredentialResetIssue {
+        return MetadataScope::for_test_credential_reset_issue(
+            tenant(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            nv_stx_types::id::PrincipalId::from_bytes([0xAD; 16]).unwrap(),
+            nv_stx_types::id::CommitId::from_bytes([0xC6; 16]).unwrap(),
+            deadline(),
+        );
+    }
     // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
     // builds it
     if purpose == ScopePurpose::TenantInventoryRead {
@@ -1780,6 +1790,7 @@ every_purpose! {
     ClusterSessionRead,
     ClusterSessionRevoke,
     CredentialReset,
+    CredentialResetIssue,
     Export,
     FeedDelivery,
     FolderSecurityAdmin,

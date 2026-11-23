@@ -3093,3 +3093,115 @@ fn s36r_deny_a_tenant_principal_an_unbound_system_principal_and_a_malformed_revo
         assert!(h.seen.lock().unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S4.10 P2 (b): a tenant user's credential reset, the same tenant row a system principal acts on, `{user_id}` as path
+// parameter 6. Each DENY sends nothing to CP-023.
+
+const RESET_BODY: &[u8] = br#"{"login_name":"acme.root"}"#;
+
+fn reset_path(tenant: &str, user: &str) -> String {
+    format!("/v1/tenants/{tenant}/users/{user}/credential-resets")
+}
+
+/// One `POST T/users/{user_id}/credential-resets` on `path` with `key` for `session` against storage answering `script`.
+fn reset_run(
+    session: &VerifiedClusterSession,
+    path: &str,
+    key: Option<&str>,
+    script: Vec<SystemAnswer>,
+) -> (Result<Routed, Refused>, Arc<TenantCp023>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    let i = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(key),
+        body: RESET_BODY,
+        query: None,
+    };
+    let h = Arc::new(TenantCp023::default());
+    let s = Arc::new(Storage::new(script));
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(session, never, &i, &rid()), h, s)
+}
+
+/// The agent's names are CP-023's and the registry's; the row is a system principal's tenant row (key required, cluster
+/// authority only). ALLOW: a super administrator (storage's System ALLOW for the row's own action) reaches CP-023 with
+/// the chain `[Tenant(path)]` and the user as path parameter `user_id`. DENY, nothing dispatched: a tenant-home
+/// principal (this tenant's, its root included) before storage is asked; a system principal storage CONCEALs; no key,
+/// an unparseable user.
+#[test]
+fn p2b_only_a_super_administrator_reaches_cp_023_with_the_user_as_a_path_parameter() {
+    assert_eq!(
+        super::OP_TENANT_USERS_CREDENTIAL_RESETS_CREATE,
+        nv_stx_cp_023_admin::credential_reset_issue::OPERATION
+    );
+    let t = TenantId::from_bytes(TENANT).unwrap().to_string();
+    let u = PrincipalId::from_bytes(USER).unwrap().to_text();
+    let path = reset_path(&t, &u);
+    let (row, _) = nv_stx_mgmt_api::route::resolve("POST", &path).unwrap();
+    assert!(super::is_system_tenant_row(row));
+    assert!(!super::is_system_row(row) && !super::is_system_grant_row(row));
+    assert_eq!(
+        row.idempotency,
+        nv_stx_mgmt_api::route::IdempotencyRule::Required
+    );
+    assert!(row.authorities.cluster && !row.authorities.node);
+    let (r, h, s) = reset_run(&system_session(), &path, Some(KEY), vec![allow()]);
+    assert!(matches!(r, Ok(Routed::Ok(200, _, _))), "{r:?}");
+    {
+        let seen = h.seen.lock().unwrap();
+        let [o] = seen.as_slice() else {
+            panic!("{}", seen.len())
+        };
+        assert_eq!(o.operation, super::OP_TENANT_USERS_CREDENTIAL_RESETS_CREATE);
+        assert_eq!(
+            o.target_chain
+                .iter()
+                .map(|c| (c.kind, c.id.as_slice()))
+                .collect::<Vec<_>>(),
+            [(ScopeKind::Tenant as i32, TENANT.as_slice())]
+        );
+        assert_eq!(o.path_param(super::PARAM_USER_ID), Some(u.as_str()));
+        assert_eq!(o.body.as_slice(), RESET_BODY);
+        let asked = s.asked.lock().unwrap();
+        assert_eq!(
+            asked[0].1.action.as_str(),
+            "mgmt:tenants.users.credential_resets.create"
+        );
+    }
+    for home in [TENANT, [0x62; 16]] {
+        let mut tenant = system_session();
+        tenant.principal_home = PrincipalHome::Tenant(TenantId::from_bytes(home).unwrap());
+        let (r, h, s) = reset_run(&tenant, &path, Some(KEY), vec![allow()]);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+        assert_eq!(s.asks(), 0, "storage asked nothing");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+    let (r, h, _) = reset_run(
+        &system_session(),
+        &path,
+        Some(KEY),
+        vec![SystemAnswer::Concealed],
+    );
+    assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED));
+    assert!(h.seen.lock().unwrap().is_empty());
+    let bad_user = reset_path(&t, "pr_not-a-user");
+    for (p, key, want) in [
+        (
+            path.as_str(),
+            None,
+            Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
+        ),
+        (bad_user.as_str(), Some(KEY), Refused::Code(auz::AUZ_DENIED)),
+    ] {
+        let (r, h, _) = reset_run(&system_session(), p, key, vec![allow()]);
+        assert_eq!(r.unwrap_err(), want, "{p} {key:?}");
+        assert!(h.seen.lock().unwrap().is_empty());
+    }
+}

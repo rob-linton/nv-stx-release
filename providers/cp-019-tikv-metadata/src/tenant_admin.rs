@@ -139,7 +139,7 @@ where
 }
 
 /// Whether `v` is an `Active` System `system.super-admin` binding of `actor`.
-fn own_super_admin(v: &RoleBinding, actor: PrincipalId) -> bool {
+pub(crate) fn own_super_admin(v: &RoleBinding, actor: PrincipalId) -> bool {
     matches!(v.subject(), Some(Subject::PrincipalId(p)) if p.as_slice() == actor.as_bytes().as_slice())
         && v.role_id() == CREATOR_ROLE
         && v.binding_state() == Some(RoleBindingState::Active)

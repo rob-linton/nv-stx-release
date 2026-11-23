@@ -570,6 +570,9 @@ pub mod audit_details {
         /// 0x00010009 `auz.s3_credential.revoked` (SEAM-14; S3.6 slice 4).
         #[prost(message, tag = "65545")]
         AuzS3CredentialRevoked(super::AuzS3CredentialRevoked),
+        /// 0x0001000A `auz.credential_reset.issued` (SEAM-14; S4.10 P2 (b)).
+        #[prost(message, tag = "65546")]
+        AuzCredentialResetIssued(super::AuzCredentialResetIssued),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -1756,6 +1759,28 @@ pub struct AuzS3CredentialRevoked {
     /// proto3 default `false`) for the revoke that moved it.
     #[prost(bool, tag = "5")]
     pub already_revoked: bool,
+}
+
+/// `AuzCredentialResetIssued` (S4.10 P2 (b); SEAM-14 §3.4 "Administrative reset"): one single-use, expiring credential
+/// reset of a tenant user, committed by CP-019 in the issue's own transaction (T2, the system's administrative stream).
+/// The IDs, the expiry and the kind only, never the token, its hash or the login name.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzCredentialResetIssued {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the user, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub principal_id: Vec<u8>,
+    /// 16 B: the reset's credential, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub credential_id: Vec<u8>,
+    /// When the reset expires (ms since the epoch), never 0.
+    #[prost(uint64, tag = "4")]
+    pub expires_at_ms: u64,
+    /// `true`: the user had no credential (a login name was named at the issue).
+    #[prost(bool, tag = "5")]
+    pub first_credential: bool,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,

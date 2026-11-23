@@ -4827,6 +4827,27 @@
         "required": ["user_id", "credential_id", "access_key_id", "secret"],
         "type": "object"
       },
+      "TenantUserCredentialResetCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets (S4.10 P2 (b), API-B03; SEAM-14 §3.4): login_name only for a user with no credential (its first credential's canonical login name, 1-64 bytes), absent to reset the user's one credential; ttl the reset's lifetime in seconds (default 3600, at most 86400). No other field (400 otherwise)",
+        "properties": {
+          "login_name": { "maxLength": 64, "minLength": 1, "type": "string" },
+          "ttl": { "maximum": 86400, "minimum": 1, "type": "integer" }
+        },
+        "type": "object"
+      },
+      "TenantUserCredentialResetIssued": {
+        "additionalProperties": false,
+        "description": "The issued credential reset of a tenant user (S4.10 P2 (b), API-B03; SEAM-14 §3.4, INV-AUZ-42). The token is returned exactly once (only its SHA-256 is stored): a replay under the same Idempotency-Key answers the same credential with token null and token_status already_delivered",
+        "properties": {
+          "credential_id": { "pattern": "^cr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "expires_at_ms": { "minimum": 1, "type": "integer" },
+          "token": { "pattern": "^nvx1p_[A-Za-z0-9_-]{107}$", "type": ["string", "null"] },
+          "token_status": { "enum": ["already_delivered"], "type": "string" }
+        },
+        "required": ["credential_id", "token"],
+        "type": "object"
+      },
       "TenantUserS3CredentialCreate": {
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials (S3.6 slice 3, API-B03; SEAM-14 owner ruling Q1 of 20 November 2026): the namespace of the path's tenant the new S3 key is for; the path's user must be an Active member of it. No other field (400 otherwise)",
@@ -12407,6 +12428,69 @@
           "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/users/{user_id}/credential-resets": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "user_id",
+          "required": true,
+          "schema": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.users.credential_resets.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCredentialResetCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TenantUserCredentialResetIssued" } }
+            },
+            "description": "The reset's credential ID, its expiry and, the first time only, the token"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Issue one single-use, expiring credential reset of an existing local user of the path's tenant (S4.10 P2 (b); SEAM-14 §3.4 Administrative reset; the XO's rulings of 23 November 2026 and nv-stx7's conditions (a1)-(a3) and M2; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_user.credential_reset.create). Cluster authority only. A system-home super administrator only (mgmt:tenants.users.credential_resets.create through an Active System system.super-admin binding): any other caller, a tenant-home principal and the tenant's root included, is 403. The body names an optional login_name (for a user with no credential: its first one) and an optional ttl in seconds (default 3600, at most 86400); a login_name for a user that has a credential, none for a user without one, or a login name already taken is 409, and a user absent from the tenant, of the system or not an Active local user is the concealed 404, nothing written. One CP-019 transaction decides the caller on the System rows it locks and writes the reset (only the token's SHA-256), the System T2 audit event (auz.credential_reset.issued) and the actor's idempotency record. The token is returned once and never logged or audited; a replay answers the same credential with token null and token_status already_delivered. The user redeems it at POST /v1/auth/credential-resets/redeem. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.users.credential_resets.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/users/{user_id}/limits": {
       "get": {

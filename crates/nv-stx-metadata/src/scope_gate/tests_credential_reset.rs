@@ -243,3 +243,171 @@ fn p2a_purpose_61_scans_exactly_its_targets_credential_prefix() {
             .is_err()
     );
 }
+
+// (S4.10 P2 (b), purpose 62; nv-stx7's condition M2) the issue scope and the redeem scope never do each other's writes
+
+const ADMIN: [u8; 16] = [0xAD; 16];
+
+fn iscope() -> MetadataScope {
+    MetadataScope::for_test_credential_reset_issue(
+        TenantId::from_bytes(TA).unwrap(),
+        PrincipalId::from_bytes(TARGET).unwrap(),
+        PrincipalId::from_bytes(ADMIN).unwrap(),
+        CommitId::from_bytes([0xC1; 16]).unwrap(),
+        deadline(),
+    )
+}
+fn reset(state: u32) -> CredentialReset {
+    CredentialReset {
+        credential_id: CRED.to_vec(),
+        target_principal_id: TARGET.to_vec(),
+        home_tenant_id: TA.to_vec(),
+        issued_by: ADMIN.to_vec(),
+        issued_at_ms: 1_000,
+        expires_at_ms: 3_601_000,
+        secret_hash: vec![0x77; 32],
+        single_use: true,
+        realm_id: vec![0x71; 16],
+        login_name: String::new(),
+        state,
+        commit_id: vec![0xC1; 16],
+        consumed_commit_id: if state == 2 {
+            vec![0xC2; 16]
+        } else {
+            Vec::new()
+        },
+    }
+}
+fn idem_key(actor: [u8; 16]) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x0B).unwrap();
+    k.id(&actor).unwrap().esc(b"k-0123456789abcdef");
+    k.finish().unwrap()
+}
+
+#[test]
+fn p2b_the_issue_scope_never_redeems_and_the_redeem_scope_never_issues() {
+    use crate::records::credential_reset::{RESET_CONSUMED, RESET_OUTSTANDING};
+    assert_eq!(ScopePurpose::CredentialResetIssue as u8, 62);
+    assert!(restricts(ScopePurpose::CredentialResetIssue));
+    let admin = DomainClass::Administrative;
+    // the tables: 62 writes no credential, login or principal; 61 reaches no decision, idempotency or audit row
+    for (family, op) in [(0x25, Put), (0x05, Put), (0x04, Put), (0x27, Delete)] {
+        assert!(
+            !family_admitted(ScopePurpose::CredentialResetIssue, admin, family, op),
+            "62 {family:#04x} {op:?}"
+        );
+    }
+    for (family, op) in [
+        (0x0B, Put),
+        (0x06, Get),
+        (0x06, Scan),
+        (0x20, Put),
+        (0x21, Get),
+    ] {
+        assert!(
+            !family_admitted(ScopePurpose::CredentialReset, admin, family, op),
+            "61 {family:#04x} {op:?}"
+        );
+    }
+    let r27 = key(Some(TA), 0x27, &[CRED]);
+    // 62: an Outstanding reset inserted or replaced at a revision; never a Consumed one, never a plain put
+    let mut g = ScopeGate::new(&iscope()).unwrap();
+    g.put(&r27, &reset(RESET_OUTSTANDING), Some(None)).unwrap();
+    g.put(&r27, &reset(RESET_OUTSTANDING), Some(Some(3)))
+        .unwrap();
+    scope_violation(
+        g.put(&r27, &reset(RESET_CONSUMED), Some(Some(3))),
+        "62 consumes a reset",
+    );
+    scope_violation(g.put(&r27, &reset(RESET_OUTSTANDING), None), "62 plain put");
+    let body = LocalCredentialBody {
+        credential_id: CRED.to_vec(),
+        principal_id: TARGET.to_vec(),
+        ..LocalCredentialBody::default()
+    };
+    scope_violation(
+        g.put(&key(Some(TA), 0x25, &[TARGET, CRED]), &body, Some(None)),
+        "62 writes a credential",
+    );
+    scope_violation(
+        g.put(&login_key(), &LoginNameEntry::default(), Some(None)),
+        "62 writes a login name",
+    );
+    // 61: only a compare-and-set to Consumed; never an insert, never an Outstanding (re-armed) reset
+    let mut r = ScopeGate::new(&rscope(Some(TA))).unwrap();
+    r.put(&r27, &reset(RESET_CONSUMED), Some(Some(3))).unwrap();
+    for (v, expected, what) in [
+        (RESET_OUTSTANDING, Some(None), "61 issues a reset"),
+        (RESET_OUTSTANDING, Some(Some(3)), "61 re-arms a reset"),
+        (RESET_CONSUMED, Some(None), "61 inserts a consumed reset"),
+        (RESET_CONSUMED, None, "61 plain put"),
+    ] {
+        scope_violation(r.put(&r27, &reset(v), expected), what);
+    }
+    scope_violation(
+        r.put(
+            &idem_key([0xAD; 16]),
+            &crate::authority::AdminIdempotencyRecord(Default::default()),
+            Some(None),
+        ),
+        "61 writes an idempotency record",
+    );
+}
+
+#[test]
+fn p2b_the_issue_scope_reads_its_decision_and_writes_its_own_system_rows_only() {
+    use crate::records::role_binding::RoleBinding;
+    let mut g = ScopeGate::new(&iscope()).unwrap();
+    // ALLOW: the actor's system-home 0x04 and the target's, a System 0x06, its actor's 0x0B under the System header
+    g.get::<PrincipalRecord>(&key(None, 0x04, &[ADMIN]))
+        .unwrap();
+    g.get::<PrincipalRecord>(&key(Some(TA), 0x04, &[TARGET]))
+        .unwrap();
+    g.get::<RoleBinding>(&key(None, 0x06, &[[0xB6; 16]]))
+        .unwrap();
+    let own = idem_key(ADMIN);
+    g.get::<crate::authority::AdminIdempotencyRecord>(&own)
+        .unwrap();
+    let rec = crate::authority::AdminIdempotencyRecord(Default::default());
+    g.put(&own, &rec, Some(None)).unwrap();
+    scope_violation(g.put(&own, &rec, Some(Some(1))), "a 0x0B overwrite");
+    // DENY: another system principal, the target at the system home, a tenant's 0x06, another actor's or the tenant's
+    // 0x0B
+    for (k, what) in [
+        (key(None, 0x04, &[OTHER]), "another system principal"),
+        (key(None, 0x04, &[TARGET]), "the target at the system home"),
+        (key(Some(TA), 0x04, &[ADMIN]), "the actor under the tenant"),
+    ] {
+        scope_violation(g.get::<PrincipalRecord>(&k), what);
+    }
+    scope_violation(
+        g.get::<RoleBinding>(&key(Some(TA), 0x06, &[[0xB6; 16]])),
+        "a tenant's 0x06",
+    );
+    let mut tenant_idem = KeyBuf::administrative(AdminScope::Tenant(TA), 0x0B).unwrap();
+    tenant_idem.id(&ADMIN).unwrap().esc(b"k-0123456789abcdef");
+    for (k, what) in [
+        (idem_key(OTHER), "another actor's 0x0B"),
+        (tenant_idem.finish().unwrap(), "the tenant's 0x0B"),
+    ] {
+        scope_violation(g.get::<crate::authority::AdminIdempotencyRecord>(&k), what);
+    }
+    // the System 0x06 range only, never a tenant's
+    let sys = KeyBuf::administrative(AdminScope::System, 0x06)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let ten = KeyBuf::administrative(AdminScope::Tenant(TA), 0x06)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let r = |p: Vec<u8>| crate::key::KeyRange {
+        end: crate::key::strinc(&p).unwrap(),
+        start: p,
+    };
+    g.scan_range::<RoleBinding>(&r(sys)).unwrap();
+    scope_violation(
+        g.scan_range::<RoleBinding>(&r(ten)),
+        "a tenant's 0x06 range",
+    );
+}

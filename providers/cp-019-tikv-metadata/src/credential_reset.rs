@@ -1,9 +1,15 @@
 //! S4.10 P2 part (a): the store half of SEAM-14 §3.4 "Administrative reset" (the XO's rulings of 23 November 2026 and
 //! nv-stx7's SEAM-14 conditions (a1)-(a3)): [`issue`] writes one single-use, expiring CredentialReset `0x27` for one
 //! tenant principal, and [`redeem`] consumes it and sets that principal's password, the store step behind SEAM-14's
-//! `ChangeProof::Reset`. Both run under a self-marked `CredentialReset` scope (purpose 61) of the target's home tenant,
-//! which names the target; the routes (parts (b) and (c)) build it from a kernel-minted grant. Nothing here knows a
-//! session.
+//! `ChangeProof::Reset`. Each runs under its own self-marked scope of the target's home tenant, which names the target
+//! (P2 (b), nv-stx7's condition M2): [`issue`] only under `CredentialResetIssue` (purpose 62, from the kernel-minted
+//! grant of the super-admin route), [`redeem`] only under `CredentialReset` (purpose 61); each refuses the other's
+//! scope before anything is read, and the gate refuses the other's writes. Nothing here knows a session.
+//!
+//! - **Issue authority** (P2 (b)). The issue decides its actor on the System rows it LOCKS (`decide`, then the grounds
+//!   re-checked on the rows: the actor Active at its session's generation with an Active System `system.super-admin`
+//!   binding of its own), answers a replayed key from its AdminIdempotency `0x0B` record, and commits the `0x27` row with
+//!   that record and its T2 event in the System administrative stream, as `tenant_admin::create_tenant` does.
 //!
 //! - **Token.** Never seen here: the caller passes its SHA-256 ([`TokenHash`]), stored as `secret_hash` and compared in
 //!   constant time ([`TokenHash::ct_eq`]). Neither the hash, the verifier nor the login name is ever logged.
@@ -34,29 +40,36 @@ use core::fmt;
 
 use nv_stx_auth::local::{LoginName, PhcString};
 use nv_stx_auth::token::TokenHash;
-use nv_stx_errors::{NvStxError, md};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, err, md};
+use nv_stx_metadata::admin_audit::{T2_PARTITION, reset_issuer};
 use nv_stx_metadata::authority::{
-    CredentialResetKey, GuardedTxn, LocalCredentialKey, LoginNameKey, MdError, MetadataAuthority,
-    MetadataScope, PrincipalKey, ScopePurpose, ScopedRange, TxnMode, TxnOptions,
+    AdminIdempotencyKey, AdminIdempotencyRecord, CredentialResetKey, GuardedTxn,
+    LocalCredentialKey, LoginNameKey, MdError, MetadataAuthority, MetadataScope, PrincipalKey,
+    ScopePurpose, ScopedRange, TxnMode, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::credential_reset::{
     CredentialReset, MAX_RESET_TTL_MS, RESET_CONSUMED, RESET_OUTSTANDING,
 };
+use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
 use nv_stx_metadata::records::local_account::{
     CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry,
 };
 use nv_stx_metadata::records::tenant_create::ROOT_KIND_LOCAL_USER;
 use nv_stx_types::id::{CommitId, CredentialId, PrincipalId, RealmId, TenantId};
 
+use crate::audit_t2::{AdminAuditDraft, append_admin_audit};
+use crate::bucket_admin::{BucketAdminTxn, integrity, refuse};
 use crate::cluster_issue::{RECORD_FAULTS, concealed};
+use crate::namespace_profile::ProfileIdempotency;
+use crate::scope_limits::{locked_system_facts, system_rows_unread};
+use crate::system_authz::SystemAuthzFacts;
+use crate::tenant_admin::own_super_admin;
 
 /// What one issue writes. The target and its tenant are the scope's.
 pub struct IssueRequest<'a> {
     /// The product realm of the credential and its `0x05` row.
     pub realm: RealmId,
-    /// The issuing principal (recorded for the audit event).
-    pub issued_by: PrincipalId,
     /// A fresh CredentialId (kernel-minted), used only for a first credential.
     pub fresh_credential: CredentialId,
     /// `Some`: a first credential with this canonical login name; `None`: a reset of the existing credential.
@@ -84,13 +97,36 @@ pub enum IssueRefusal {
     LoginTaken,
 }
 
+/// What the audit closure is told of an issue (never the token or its hash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssueAudit {
+    /// The reset's credential.
+    pub credential: CredentialId,
+    /// The target principal.
+    pub target: PrincipalId,
+    /// The issuing actor.
+    pub issued_by: PrincipalId,
+    /// When the reset expires.
+    pub expires_at_ms: u64,
+    /// `true`: a first credential (a login name was named).
+    pub first_credential: bool,
+}
+
 /// What [`issue`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issue {
-    /// Committed: the `0x27` row of `credential`, Outstanding until `expires_at_ms`.
+    /// Committed: the `0x27` row of `credential`, Outstanding until `expires_at_ms`, with its T2 event at `audit_seq`.
     Issued {
         credential: CredentialId,
         expires_at_ms: u64,
+        audit_seq: u64,
+        audit_event_id: [u8; 16],
+    },
+    /// A replay of a committed issue under the same key and digest: nothing written now, and no token (none is stored).
+    Replayed {
+        credential: CredentialId,
+        audit_seq: u64,
+        audit_event_id: [u8; 16],
     },
     /// Refused before anything was written.
     Refused(IssueRefusal),
@@ -138,16 +174,20 @@ fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
 }
 
-/// The scope's tenant, target and CommitId: only a self-marked `CredentialReset` scope of a tenant with a target.
-fn reset_scope(scope: &MetadataScope) -> Result<(TenantId, PrincipalId, CommitId), MdError> {
-    // SEAM-03 INV-MD-02: only the reset scope writes a reset, and its commit is self-marked
+/// The scope's tenant, target and CommitId: only a self-marked scope of `purpose` of a tenant with a target.
+fn reset_scope(
+    scope: &MetadataScope,
+    purpose: ScopePurpose,
+) -> Result<(TenantId, PrincipalId, CommitId), MdError> {
+    // SEAM-03 INV-MD-02: (P2 (b), nv-stx7's condition M2) the issue's scope never redeems and the redeem's never
+    // issues; each commit is self-marked
     match (
         scope.purpose(),
         scope.tenant_id(),
         scope.target_user(),
         scope.self_marked_commit(),
     ) {
-        (ScopePurpose::CredentialReset, Some(t), Some(p), Some(c)) => Ok((t, p, *c)),
+        (p, Some(t), Some(u), Some(c)) if p == purpose => Ok((t, u, *c)),
         _ => Err(violation()),
     }
 }
@@ -217,28 +257,64 @@ async fn login_free<T: GuardedTxn>(
     }
 }
 
-/// Issues one reset for the scope's target (module docs).
+/// Issues one reset for the scope's target (module docs). `decide` is the caller's SEAM-14 decision over the System
+/// facts this transaction read and LOCKED (`Ok(())` to allow, or the code to refuse with); `audit` builds the issue's
+/// T2 event and names its SEAM-18 event ID.
 ///
 /// # Errors
-/// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `CredentialReset` scope, before anything is read.
+/// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `CredentialResetIssue` scope of `idem.actor` (a redeem
+///   scope included), `ERR_MALFORMED_MESSAGE` for a `principal_state_generation` of 0; both before anything is read.
+/// - `AUZ_DENIED` (no system-home `0x04` for the actor, or the grounds are not on the locked rows), `decide`'s code,
+///   `AUZ_DEPENDENCY_UNAVAILABLE` (or `MD_QUORUM_UNAVAILABLE`) when the System rows were not read whole;
+///   `ERR_IDEMPOTENCY_KEY_REUSED`; `TEL_AUDIT_RESERVE_FULL` or the audit closure's refusal. Nothing written.
 /// - `MD_AMBIGUOUS_COMMIT` (settled by re-reading the `0x27` row: its `commit_id` is the scope's), and the store's
-///   failure class: never a refusal.
-pub async fn issue<A: MetadataAuthority>(
+///   failure class.
+pub async fn issue<A, D, F>(
     authority: &A,
     scope: &MetadataScope,
     req: &IssueRequest<'_>,
-) -> Result<Issue, MdError> {
-    let (tenant, target, commit) = reset_scope(scope)?;
+    idem: &ProfileIdempotency,
+    decide: D,
+    audit: F,
+) -> Result<Issue, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    F: FnOnce(&IssueAudit) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
+    let (tenant, target, commit) = reset_scope(scope, ScopePurpose::CredentialResetIssue)?;
+    // SEAM-03 INV-MD-02: the scope's actor is the dispatch's, the one the decision and the 0x0B record name
+    if reset_issuer(scope) != Some(idem.actor) {
+        return Err(violation());
+    }
+    // SEAM-14 INV-AUZ-62: the decision needs the generation the session was verified at; 0 names none
+    if idem.principal_state_generation == 0 {
+        return Err(refuse(err::ERR_MALFORMED_MESSAGE));
+    }
     // a reset expires (SEAM-14 §3.4 "Administrative reset"): default 1 h, at most 24 h
     let expires = req.now_ms.checked_add(req.ttl_ms);
     let Some(expires_at_ms) = expires.filter(|_| (1..=MAX_RESET_TTL_MS).contains(&req.ttl_ms))
     else {
         return Ok(Issue::Refused(IssueRefusal::Lifetime));
     };
-    let mut txn = authority.begin(scope, options(scope, 1)).await?;
-    let staged = stage_issue(&mut txn, req, tenant, target, commit, expires_at_ms).await;
-    let credential = match staged {
-        Ok(Ok(c)) => c,
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let at = IssueAt {
+        tenant,
+        target,
+        commit,
+        expires_at_ms,
+    };
+    let staged = stage_authorised(&mut txn, scope, req, &at, idem, decide, audit).await;
+    let issued = match staged {
+        Ok(Ok(i @ Issue::Issued { .. })) => i,
+        // a replay wrote nothing: the transaction is let go
+        Ok(Ok(other)) => {
+            let _ = txn.rollback().await;
+            return Ok(other);
+        }
         Ok(Err(why)) => {
             let _ = txn.rollback().await;
             return Ok(Issue::Refused(why));
@@ -249,23 +325,143 @@ pub async fn issue<A: MetadataAuthority>(
         }
     };
     match txn.commit(None).await {
-        Ok(_) => Ok(Issue::Issued {
-            credential,
-            expires_at_ms,
-        }),
+        Ok(_) => Ok(issued),
         Err(e) if e.code() == md::MD_CONFLICT => Ok(Issue::Conflict),
         Err(e) => Err(e),
     }
 }
 
-async fn stage_issue<T: GuardedTxn>(
-    txn: &mut T,
-    req: &IssueRequest<'_>,
+/// What one issue writes besides its request: the scope's tenant, target and CommitId, and the reset's expiry.
+#[derive(Clone, Copy)]
+struct IssueAt {
     tenant: TenantId,
     target: PrincipalId,
     commit: CommitId,
     expires_at_ms: u64,
+}
+
+/// The issue's decision, replay check, reset, T2 event and `0x0B` record, staged in `txn` (module docs).
+#[allow(clippy::too_many_arguments)]
+async fn stage_authorised<T, D, F>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    req: &IssueRequest<'_>,
+    at: &IssueAt,
+    idem: &ProfileIdempotency,
+    decide: D,
+    audit: F,
+) -> Result<Result<Issue, IssueRefusal>, MdError>
+where
+    T: BucketAdminTxn,
+    D: FnOnce(&SystemAuthzFacts) -> Result<(), ErrorCode>,
+    F: FnOnce(&IssueAudit) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
+    let actor = idem.actor;
+    // (1) SEAM-14 INV-AUZ-17: the actor's standing first, on the System rows this transaction LOCKS
+    let facts = locked_system_facts(txn, actor)
+        .await
+        .map_err(system_rows_unread)?;
+    let Some(principal) = facts.principal.as_ref() else {
+        tracing::info!("credential reset issue refused: the actor has no system-home principal");
+        return Err(refuse(auz::AUZ_DENIED));
+    };
+    decide(&facts).map_err(|code| {
+        tracing::info!(code = %code, "credential reset issue: the system decision refused the actor");
+        refuse(code)
+    })?;
+    // SEAM-14 INV-AUZ-17: the grounds stand on the locked rows themselves, whatever the decision says
+    let stands = principal.record.state == PRINCIPAL_ACTIVE
+        && principal.record.state_generation == idem.principal_state_generation
+        && facts
+            .bindings
+            .iter()
+            .any(|v| own_super_admin(&v.record, actor));
+    if !stands {
+        tracing::warn!(
+            "credential reset issue refused: the decision's grounds are not on the locked rows"
+        );
+        return Err(refuse(auz::AUZ_DENIED));
+    }
+    // (2) SEAM-20 INV-ERR-24: the key's first outcome, or a changed request refused, before anything is written
+    let idem_key = AdminIdempotencyKey {
+        actor_id: *actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&idem_key).await? {
+        let r = prior.record.0;
+        if r.binding_digest.as_slice() != idem.binding_digest || r.operation != idem.operation {
+            return Err(refuse(err::ERR_IDEMPOTENCY_KEY_REUSED));
+        }
+        let (Ok(credential), Ok(audit_event_id), true) = (
+            <[u8; 16]>::try_from(r.resource_id.as_slice())
+                .map_err(|_| ())
+                .and_then(|b| CredentialId::from_bytes(b).map_err(|_| ())),
+            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+            r.audit_partition == u32::from(T2_PARTITION) && r.audit_commit_order >= 1,
+        ) else {
+            return Err(integrity("idempotency record names no outcome"));
+        };
+        return Ok(Ok(Issue::Replayed {
+            credential,
+            audit_seq: r.audit_commit_order,
+            audit_event_id,
+        }));
+    }
+    // (3) the reset itself: a refusal writes nothing
+    let credential = match stage_issue(txn, req, at, actor).await? {
+        Ok(c) => c,
+        Err(why) => return Ok(Err(why)),
+    };
+    // (4) SEAM-18 INV-TEL-02: the issue's T2 event commits with it or not at all (SEAM-17 INV-MGT-12)
+    let (draft, audit_event_id) = audit(&IssueAudit {
+        credential,
+        target: at.target,
+        issued_by: actor,
+        expires_at_ms: at.expires_at_ms,
+        first_credential: req.login.is_some(),
+    })?;
+    let pos = append_admin_audit(txn, scope, draft).await?;
+    // SEAM-20 INV-ERR-24: the outcome's record, inserted if absent in the same transaction; it names the credential,
+    // never the token (SEAM-14 INV-AUZ-42: none is stored for a replay)
+    txn.put_if_revision(
+        &idem_key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 201,
+            etag_revision: None,
+            commit_id: at.commit.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: u32::from(pos.partition),
+            audit_commit_order: pos.seq,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: credential.as_bytes().to_vec(),
+            answer: Vec::new(),
+        }),
+        None,
+    )?;
+    Ok(Ok(Issue::Issued {
+        credential,
+        expires_at_ms: at.expires_at_ms,
+        audit_seq: pos.seq,
+        audit_event_id,
+    }))
+}
+
+async fn stage_issue<T: GuardedTxn>(
+    txn: &mut T,
+    req: &IssueRequest<'_>,
+    at: &IssueAt,
+    issued_by: PrincipalId,
 ) -> Result<Result<CredentialId, IssueRefusal>, MdError> {
+    let IssueAt {
+        tenant,
+        target,
+        commit,
+        expires_at_ms,
+    } = *at;
     if !active_target(txn, "credential_reset_issue", tenant, target).await? {
         return Ok(Err(IssueRefusal::Principal));
     }
@@ -313,7 +509,7 @@ async fn stage_issue<T: GuardedTxn>(
         credential_id: credential.as_bytes().to_vec(),
         target_principal_id: target.as_bytes().to_vec(),
         home_tenant_id: tenant.as_bytes().to_vec(),
-        issued_by: req.issued_by.as_bytes().to_vec(),
+        issued_by: issued_by.as_bytes().to_vec(),
         issued_at_ms: req.now_ms,
         expires_at_ms,
         // SEAM-14 INV-AUZ-42: only the token's hash is stored
@@ -340,7 +536,7 @@ pub async fn redeem<A: MetadataAuthority>(
     scope: &MetadataScope,
     req: &RedeemRequest<'_>,
 ) -> Result<Redeem, MdError> {
-    let (tenant, target, commit) = reset_scope(scope)?;
+    let (tenant, target, commit) = reset_scope(scope, ScopePurpose::CredentialReset)?;
     let mut txn = authority.begin(scope, options(scope, 3)).await?;
     match stage_redeem(&mut txn, req, tenant, target, commit).await {
         Ok(Some(generation)) => match txn.commit(None).await {

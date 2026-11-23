@@ -24,6 +24,7 @@ use nv_stx_types::context::ClusterBootstrapGrant;
 use nv_stx_types::context::ClusterSessionIssueGrant;
 use nv_stx_types::context::ClusterSessionReadGrant;
 use nv_stx_types::context::ClusterSessionRevokeGrant;
+use nv_stx_types::context::CredentialResetIssueGrant;
 use nv_stx_types::context::IngressGroupReadGrant;
 use nv_stx_types::context::IngressGroupWriteGrant;
 use nv_stx_types::context::LimitsAdminGrant;
@@ -708,8 +709,18 @@ pub enum ScopePurpose {
     /// insert-if-absent or compare-and-set at the revision read), the tenant's CredentialReset `0x27` rows (point get,
     /// insert-if-absent or compare-and-set) and System PrincipalByLoginName `0x05` rows (point get, insert-if-absent);
     /// every other family, principal, home, plain put, delete and marker is `MD_SCOPE_VIOLATION`
-    /// ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
+    /// ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value. (S4.10 P2 (b), nv-stx7's condition
+    /// M2) REDEEM ONLY: CP-019's `issue` refuses it, and its gate moves a reset only Outstanding -> Consumed by
+    /// compare-and-set, never inserts one.
     CredentialReset = 61,
+    /// (S4.10 P2 (b); granted by the XO, 24 November 2026; nv-stx7's condition M2) CP-019's credential-reset ISSUE for
+    /// ONE tenant principal, from a kernel-minted [`CredentialResetIssueGrant`]
+    /// ([`MetadataScope::for_credential_reset_issue`]): the target's reads as purpose 61's (its `0x04`, its `0x25`
+    /// prefix, a `0x05` point get), the tenant's `0x27` rows (point get, an Outstanding row inserted or replaced by
+    /// compare-and-set), the actor's system-home `0x04` and the System `0x06` rows read for the super-admin decision,
+    /// its actor's AdminIdempotency `0x0B` and the System T2 append. No `0x25` or `0x05` write, no Consumed reset: a
+    /// redeem never runs under it. Self-marked. An in-process tag, not a wire value.
+    CredentialResetIssue = 62,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -4057,6 +4068,52 @@ impl MetadataScope {
         }
     }
 
+    /// (S4.10 P2 (b)) The `CredentialResetIssue` scope of a kernel-minted [`CredentialResetIssueGrant`] (consumed: one
+    /// grant, one scope): Administrative, of the grant's tenant, naming its target, the dispatch's `actor` (its
+    /// AdminIdempotency actor and the principal CP-019 decides on) and self-marked with `commit`.
+    pub fn for_credential_reset_issue(
+        grant: CredentialResetIssueGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        Self::credential_reset_issue(
+            grant.tenant(),
+            grant.target(),
+            actor,
+            commit,
+            grant.deadline(),
+        )
+    }
+
+    /// (S4.10 P2 (b)) A test `CredentialResetIssue` scope that no kernel minted, as
+    /// [`MetadataScope::for_credential_reset_issue`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_credential_reset_issue(
+        tenant: TenantId,
+        target: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::credential_reset_issue(tenant, target, actor, commit, deadline)
+    }
+
+    fn credential_reset_issue(
+        tenant: TenantId,
+        target: PrincipalId,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            purpose: ScopePurpose::CredentialResetIssue,
+            self_marked: Some(commit),
+            target_user: Some(target),
+            ..Self::tenant_inventory_read(Some(tenant), deadline, actor)
+        }
+    }
+
     fn tenant_inventory_read(
         tenant: Option<TenantId>,
         deadline: Deadline,
@@ -6809,6 +6866,9 @@ impl RecordKey for PrincipalKey {
             // SEAM-03 INV-MD-02: (S4.10 P2 (a)) a CredentialReset scope names exactly its target's row, under its own
             // tenant: never another principal or home
             && !self.home.zip(Some(self.principal)).is_some_and(|k| reset_target(scope) == Some(k))
+            // SEAM-03 INV-MD-02: (S4.10 P2 (b)) and an issue scope its actor's row at the system home (its decision)
+            && !(self.home.is_none()
+                && crate::admin_audit::reset_issuer(scope) == Some(self.principal))
         {
             cluster_session_scope(scope)?;
         }
@@ -6817,10 +6877,13 @@ impl RecordKey for PrincipalKey {
 }
 
 /// (S4.10 P2 (a)) The `(home tenant, target principal)` of a `CredentialReset` scope of its one exact shape:
-/// Administrative, a tenant, no namespace, a target and a self-marked commit. `None` for every other scope.
+/// Administrative, a tenant, no namespace, a target and a self-marked commit; (P2 (b)) and of a `CredentialResetIssue`
+/// scope of that shape. `None` for every other scope.
 pub(crate) fn reset_target(scope: &MetadataScope) -> Option<(TenantId, PrincipalId)> {
-    (scope.purpose == ScopePurpose::CredentialReset
-        && scope.domain == DomainClass::Administrative
+    (matches!(
+        scope.purpose,
+        ScopePurpose::CredentialReset | ScopePurpose::CredentialResetIssue
+    ) && scope.domain == DomainClass::Administrative
         && scope.namespace.is_none()
         && scope.self_marked.is_some())
     .then_some(scope.tenant.zip(scope.target_user))
@@ -7840,6 +7903,10 @@ impl RecordKey for AdminIdempotencyKey {
             // (S3.6 slice 1a) the TenantCreate scope's own actor under the System header, never its new tenant's: a
             // retried create (a new tenant drawn) finds the first one's record
             Some(_) if crate::admin_audit::created_tenant(scope).is_some() && own_actor => {
+                crate::key::AdminScope::System
+            }
+            // (S4.10 P2 (b)) the CredentialResetIssue scope's own actor under the System header, never the tenant's
+            Some(_) if crate::admin_audit::reset_issuer(scope).is_some() && own_actor => {
                 crate::key::AdminScope::System
             }
             // (S3.6 slice 1b) the NamespaceCreate scope's own actor under the System header, never the tenant's or the new
@@ -10282,7 +10349,9 @@ impl<R: Record> ScopedRange<R> {
                 // (S3.6 slice 1a) and the tenant create's: its super-admin decision's one bounded range
                 || crate::admin_audit::created_tenant(scope).is_some()
                 // (S3.6 slice 1b) and the namespace create's, likewise
-                || crate::admin_audit::created_namespace(scope).is_some())
+                || crate::admin_audit::created_namespace(scope).is_some()
+                // (S4.10 P2 (b)) and the credential-reset issue's
+                || crate::admin_audit::reset_issuer(scope).is_some())
             && self.lead.is_none()
             && self.lead_byte.is_none();
         // SEAM-03 INV-MD-02: (S3.6 task 1 list, nv-stx5's yes, 18 Nov) the one tenant administrative range: an

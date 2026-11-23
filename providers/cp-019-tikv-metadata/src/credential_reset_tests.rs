@@ -24,6 +24,9 @@ use crate::bucket_admin::tests::{Mem, block_on, code};
 use nv_stx_errors::Deadline;
 use nv_stx_metadata::authority::{Record, Versioned};
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::role_binding::{
+    BindingScope, BindingScopeKind, RoleBinding, RoleBindingState, binding_subject::Subject,
+};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use std::time::{Duration, Instant};
 
@@ -116,6 +119,8 @@ fn store(old: bool) -> Mem {
         };
         plant(&mem, key.key_bytes().unwrap(), &row, TA);
     }
+    // (P2 (b)) the super administrator ADMIN: its system-home 0x04 and an Active System super-admin binding
+    plant_system_holder(&mem, ADMIN, 0xB1);
     if old {
         plant(
             &mem,
@@ -125,6 +130,42 @@ fn store(old: bool) -> Mem {
         );
     }
     mem
+}
+/// `who`'s system-home Principal `0x04`, Active at generation 1, and one Active System `system.super-admin` binding
+/// `[b; 16]` (role ID as the catalogue spells it, byte for byte).
+fn plant_system_holder(mem: &Mem, who: [u8; 16], b: u8) {
+    let row = PrincipalRecord {
+        principal_id: who.to_vec(),
+        kind: 1,
+        home_tenant_id: Vec::new(),
+        state: PRINCIPAL_ACTIVE,
+        state_generation: 1,
+    };
+    let key = PrincipalKey {
+        home: None,
+        principal: pid(who),
+    };
+    plant(mem, key.key_bytes().unwrap(), &row, [0; 16]);
+    let binding = RoleBinding {
+        binding_id: vec![b; 16],
+        subject: Some(Subject::PrincipalId(who.to_vec())),
+        role_id: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01],
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::System as i32,
+            ..BindingScope::default()
+        }),
+        granted_by: vec![0x52; 16],
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        ..RoleBinding::default()
+    };
+    let mut k = nv_stx_metadata::key::KeyBuf::administrative(
+        nv_stx_metadata::key::AdminScope::System,
+        0x06,
+    )
+    .unwrap();
+    k.id(&[b; 16]).unwrap();
+    plant(mem, k.finish().unwrap(), &binding, [0; 16]);
 }
 fn credential(c: [u8; 16], generation: u64) -> LocalCredentialBody {
     LocalCredentialBody {
@@ -140,7 +181,6 @@ fn credential(c: [u8; 16], generation: u64) -> LocalCredentialBody {
 fn ask<'a>(name: Option<&'a LoginName>, fresh: u8, h: u8, ttl_ms: u64) -> IssueRequest<'a> {
     IssueRequest {
         realm: realm(),
-        issued_by: pid(ADMIN),
         fresh_credential: cid([fresh; 16]),
         login: name,
         token_hash: hash(h),
@@ -148,11 +188,59 @@ fn ask<'a>(name: Option<&'a LoginName>, fresh: u8, h: u8, ttl_ms: u64) -> IssueR
         ttl_ms,
     }
 }
+/// (P2 (b)) The issue scope (purpose 62) of the super administrator `ADMIN` for the redeem scope `s`'s tenant, target
+/// and CommitId.
+fn as_issue(s: &MetadataScope, actor: [u8; 16]) -> MetadataScope {
+    MetadataScope::for_test_credential_reset_issue(
+        s.tenant_id().unwrap(),
+        s.target_user().unwrap(),
+        pid(actor),
+        *s.self_marked_commit().unwrap(),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+    )
+}
+/// `actor`'s request key for a token hashed `[h; 32]`: one key per token.
+fn idem(actor: [u8; 16], h: u8) -> ProfileIdempotency {
+    ProfileIdempotency {
+        actor: pid(actor),
+        key_fingerprint: [h; 8],
+        binding_digest: [h; 32],
+        operation: "tenants.users.credential_resets.create".into(),
+        committed_unix_ms: 1_800_000_000_000,
+        principal_state_generation: 1,
+    }
+}
+fn audit(a: &IssueAudit) -> Result<(AdminAuditDraft, [u8; 16]), MdError> {
+    Ok((
+        AdminAuditDraft::new(format!("reset {:?}", a.credential.as_bytes()).into_bytes()),
+        [0xAE; 16],
+    ))
+}
+/// `actor` issues `req` under `s`'s issue scope with `key`, the decision allowing (the store re-checks the grounds).
+fn issue_as(
+    mem: &Mem,
+    s: &MetadataScope,
+    actor: [u8; 16],
+    key: &ProfileIdempotency,
+    req: &IssueRequest<'_>,
+) -> Result<Issue, MdError> {
+    block_on(issue(mem, &as_issue(s, actor), req, key, |_| Ok(()), audit))
+}
+fn try_issue(mem: &Mem, s: &MetadataScope, req: &IssueRequest<'_>) -> Result<Issue, MdError> {
+    issue_as(
+        mem,
+        s,
+        ADMIN,
+        &idem(ADMIN, req.token_hash.as_bytes()[0]),
+        req,
+    )
+}
 fn issued(mem: &Mem, s: &MetadataScope, req: &IssueRequest<'_>) -> CredentialId {
-    match block_on(issue(mem, s, req)).unwrap() {
+    match try_issue(mem, s, req).unwrap() {
         Issue::Issued {
             credential,
             expires_at_ms,
+            ..
         } => {
             assert_eq!(expires_at_ms, T0 + req.ttl_ms);
             credential
@@ -294,14 +382,11 @@ fn an_issue_is_refused_with_nothing_written() {
         (ask(None, 0x25, 1, 0), IssueRefusal::Lifetime),
         (ask(None, 0x25, 1, 24 * HOUR + 1), IssueRefusal::Lifetime),
     ] {
-        assert_eq!(
-            block_on(issue(&mem, &s, &req)).unwrap(),
-            Issue::Refused(why)
-        );
+        assert_eq!(try_issue(&mem, &s, &req).unwrap(), Issue::Refused(why));
     }
     // no login for a target without a credential
     assert_eq!(
-        block_on(issue(&mem, &scope(TA, B, 0xC1), &ask(None, 0x25, 1, HOUR))).unwrap(),
+        try_issue(&mem, &scope(TA, B, 0xC1), &ask(None, 0x25, 1, HOUR)).unwrap(),
         Issue::Refused(IssueRefusal::NoCredential)
     );
     // a taken login; an absent target; the target under another tenant (its home is TA)
@@ -318,17 +403,12 @@ fn an_issue_is_refused_with_nothing_written() {
     );
     let before_taken = mem.snapshot();
     assert_eq!(
-        block_on(issue(
-            &mem,
-            &scope(TA, B, 0xC1),
-            &ask(Some(&taken), 0x26, 1, HOUR)
-        ))
-        .unwrap(),
+        try_issue(&mem, &scope(TA, B, 0xC1), &ask(Some(&taken), 0x26, 1, HOUR)).unwrap(),
         Issue::Refused(IssueRefusal::LoginTaken)
     );
     for s in [scope(TA, [0xEE; 16], 0xC1), scope(TB, B, 0xC1)] {
         assert_eq!(
-            block_on(issue(&mem, &s, &ask(Some(&name), 0x26, 1, HOUR))).unwrap(),
+            try_issue(&mem, &s, &ask(Some(&name), 0x26, 1, HOUR)).unwrap(),
             Issue::Refused(IssueRefusal::Principal)
         );
     }
@@ -340,8 +420,217 @@ fn an_issue_is_refused_with_nothing_written() {
         Duration::from_secs(5),
     ));
     assert_eq!(
-        code(block_on(issue(&mem, &other, &ask(None, 0x25, 1, HOUR)))),
+        code(block_on(issue(
+            &mem,
+            &other,
+            &ask(None, 0x25, 1, HOUR),
+            &idem(ADMIN, 1),
+            |_| Ok(()),
+            audit
+        ))),
         md::MD_SCOPE_VIOLATION
+    );
+}
+
+/// (P2 (b), nv-stx7's condition M2) DENY: an issue under the REDEEM scope (purpose 61) and a redeem under the ISSUE
+/// scope (purpose 62) are refused before anything is read, nothing written; ALLOW: each under its own scope works.
+#[test]
+fn an_issue_under_the_redeem_scope_and_a_redeem_under_the_issue_scope_are_refused() {
+    let mem = store(false);
+    let name = login("acme.root");
+    let redeem_scope = scope(TA, A, 0xC1);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(issue(
+            &mem,
+            &redeem_scope,
+            &ask(Some(&name), 0x25, 0x77, HOUR),
+            &idem(ADMIN, 0x77),
+            |_| Ok(()),
+            audit
+        ))),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.snapshot(), before);
+    let c = issued(&mem, &redeem_scope, &ask(Some(&name), 0x25, 0x77, HOUR));
+    let after = mem.snapshot();
+    let verifier = PhcString::from_stored(PHC.into());
+    let req = RedeemRequest {
+        credential: c,
+        token_hash: hash(0x77),
+        verifier: &verifier,
+        now_ms: T0 + 1,
+    };
+    let issue_scope = as_issue(&scope(TA, A, 0xC2), ADMIN);
+    assert_eq!(
+        code(block_on(redeem(&mem, &issue_scope, &req))),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.snapshot(), after);
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC2), c, 0x77, T0 + 1),
+        Redeem::Redeemed {
+            credential: c,
+            generation: 1
+        }
+    );
+}
+
+/// (P2 (b)) The issue's own authority. DENY: a principal with no super-admin binding (the store re-checks the locked
+/// rows, whatever `decide` says), a decision that refuses, an issue scope of another actor than the key's, a replay key
+/// under another digest; nothing written. ALLOW: the super administrator's issue writes the reset, ONE T2 event and the
+/// `0x0B` record naming the credential; a replay answers it with no token and writes nothing.
+#[test]
+fn only_the_super_admin_issues_and_a_replay_writes_nothing() {
+    let mem = store(true);
+    let s = scope(TA, A, 0xC1);
+    let req = ask(None, 0x25, 0x77, HOUR);
+    // a system-home principal with no binding
+    let nobody = [0x5D; 16];
+    let system_row = |p: [u8; 16], state: u32| PrincipalRecord {
+        principal_id: p.to_vec(),
+        kind: 1,
+        state,
+        state_generation: 1,
+        ..PrincipalRecord::default()
+    };
+    let system_key = |p: [u8; 16]| {
+        PrincipalKey {
+            home: None,
+            principal: pid(p),
+        }
+        .key_bytes()
+        .unwrap()
+    };
+    plant(
+        &mem,
+        system_key(nobody),
+        &system_row(nobody, PRINCIPAL_ACTIVE),
+        [0; 16],
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(issue_as(&mem, &s, nobody, &idem(nobody, 0x77), &req)),
+        auz::AUZ_DENIED
+    );
+    // the decision's own refusal is answered
+    assert_eq!(
+        code(block_on(issue(
+            &mem,
+            &as_issue(&s, ADMIN),
+            &req,
+            &idem(ADMIN, 0x77),
+            |_| Err(auz::AUZ_POLICY_CHANGED),
+            audit
+        ))),
+        auz::AUZ_POLICY_CHANGED
+    );
+    // the scope's actor must be the key's
+    assert_eq!(
+        code(issue_as(&mem, &s, ADMIN, &idem(nobody, 0x77), &req)),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW, then a replay, then the key under another digest
+    let first = try_issue(&mem, &s, &req).unwrap();
+    let Issue::Issued {
+        credential,
+        audit_seq,
+        audit_event_id,
+        ..
+    } = first
+    else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        (credential, audit_seq, audit_event_id),
+        (cid(OLD), 1, [0xAE; 16])
+    );
+    let written = mem.snapshot();
+    // the reset, its 0x0B record, the T2 event and the T2 head
+    assert_eq!(written.len(), before.len() + 4);
+    assert_eq!(
+        try_issue(&mem, &s, &req).unwrap(),
+        Issue::Replayed {
+            credential,
+            audit_seq: 1,
+            audit_event_id
+        }
+    );
+    let mut changed = idem(ADMIN, 0x77);
+    changed.binding_digest = [0x01; 32];
+    assert_eq!(
+        code(issue_as(&mem, &s, ADMIN, &changed, &req)),
+        err::ERR_IDEMPOTENCY_KEY_REUSED
+    );
+    assert_eq!(mem.snapshot(), written);
+    // the super administrator disabled since (its locked 0x04 no longer Active): refused, whatever `decide` says
+    plant(&mem, system_key(ADMIN), &system_row(ADMIN, 2), [0; 16]);
+    assert_eq!(
+        code(try_issue(&mem, &s, &ask(None, 0x25, 0x78, HOUR))),
+        auz::AUZ_DENIED
+    );
+}
+
+/// (P2 (b)) ALLOW, end to end: the token exactly as storage's issue answer builds it (`ResetSecret::draw`, 32 CSPRNG
+/// bytes; `token` over the issued credential's locator) parses with the redeem's own parser to a locator whose scope
+/// (purpose 61) and hash redeem the reset once; the clear token is stored nowhere. DENY: the system-home super
+/// administrator named as the route's user (a system-tenant user) is refused as an absent one, nothing written.
+#[test]
+fn p2b_the_routes_token_redeems_once_and_a_system_home_user_is_refused() {
+    use nv_stx_auth::token::{ResetLocator, ResetSecret, parse_reset};
+    let mem = store(false);
+    let name = login("acme.root");
+    let secret = ResetSecret::draw().unwrap();
+    let req = IssueRequest {
+        token_hash: secret.hash(),
+        ..ask(Some(&name), 0x25, 0, HOUR)
+    };
+    let key = idem(ADMIN, 0x91);
+    // DENY: the system-home ADMIN as the user under tenant A
+    let before = mem.snapshot();
+    assert_eq!(
+        issue_as(&mem, &scope(TA, ADMIN, 0xC1), ADMIN, &key, &req).unwrap(),
+        Issue::Refused(IssueRefusal::Principal)
+    );
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW: the issue, then the route's token
+    let Issue::Issued { credential, .. } =
+        issue_as(&mem, &scope(TA, A, 0xC1), ADMIN, &key, &req).unwrap()
+    else {
+        panic!("not issued");
+    };
+    let token = secret.token(&ResetLocator {
+        tenant: TA,
+        principal: A,
+        credential: *credential.as_bytes(),
+    });
+    let (at, presented) = parse_reset(&token).unwrap();
+    let redeem_scope = scope(at.tenant, at.principal, 0xC2);
+    let verifier = PhcString::from_stored(PHC.into());
+    let redeem_req = RedeemRequest {
+        credential: cid(at.credential),
+        token_hash: presented,
+        verifier: &verifier,
+        now_ms: T0 + 1,
+    };
+    assert_eq!(
+        block_on(redeem(&mem, &redeem_scope, &redeem_req)).unwrap(),
+        Redeem::Redeemed {
+            credential,
+            generation: 1
+        }
+    );
+    assert_eq!(
+        block_on(redeem(&mem, &redeem_scope, &redeem_req)).unwrap(),
+        Redeem::Refused
+    );
+    // SEAM-14 INV-AUZ-42: neither the token nor its secret half is in any stored row
+    let tail = &token.as_bytes()[token.len() - 43..];
+    assert!(
+        mem.snapshot()
+            .values()
+            .all(|v| !v.windows(tail.len()).any(|w| w == tail))
     );
 }
 

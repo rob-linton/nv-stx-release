@@ -199,6 +199,8 @@ pub async fn append_admin_audits<T: GuardedTxn>(
         && nv_stx_metadata::admin_audit::created_tenant(scope).is_none()
         // (S3.6 slice 1b) and the namespace create's, the System stream's event of its one new namespace
         && nv_stx_metadata::admin_audit::created_namespace(scope).is_none()
+        // (S4.10 P2 (b)) and the credential-reset issue's, the System stream's event of its one reset
+        && nv_stx_metadata::admin_audit::reset_issuer(scope).is_none()
     {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }

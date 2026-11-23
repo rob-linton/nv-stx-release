@@ -347,7 +347,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     // and a tenant user's added S3 key; (S3.6 slice 4, nv-stx7's ruling Q2) and its revoke; (S4.20 P3, SEAM-25 §3.25)
     // and a namespace's invoice draft, read and finalize; (S3.6 slice 1a, nv-stx7's ruling of 19 November 2026,
     // condition 1) and the tenant create; and (S3.6 slice 1b, the XO's ruling of 19 November 2026, option (b)) the
-    // namespace create in a tenant: exactly these eighteen
+    // namespace create in a tenant; (S4.10 P2 (b)) and a tenant user's credential reset: exactly these nineteen
     const GRANT: &str = "mgmt:system.role_bindings.create";
     const GET: &str = "mgmt:tenants.get";
     const LIST: &str = "mgmt:tenants.list";
@@ -356,6 +356,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const USERS: &str = "mgmt:tenants.users.create";
     const KEYS: &str = "mgmt:tenants.users.s3_credentials.create";
     const REVOKE: &str = "mgmt:tenants.users.s3_credentials.revoke";
+    const RESETS: &str = "mgmt:tenants.users.credential_resets.create";
     const INVOICE_CREATE: &str = "mgmt:tenants.billing.invoices.create";
     const INVOICE_GET: &str = "mgmt:tenants.billing.invoices.get";
     const INVOICE_FINALIZE: &str = "mgmt:tenants.billing.invoices.finalize";
@@ -381,6 +382,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             USERS,
             KEYS,
             REVOKE,
+            RESETS,
             INVOICE_CREATE,
             INVOICE_GET,
             INVOICE_FINALIZE,
@@ -414,6 +416,7 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             USERS,
             KEYS,
             REVOKE,
+            RESETS,
             INVOICE_CREATE,
             INVOICE_GET,
             INVOICE_FINALIZE,
@@ -1684,4 +1687,60 @@ fn s419_t1d_the_tenant_root_holds_exactly_ten_reads_and_no_role_binding_or_syste
     ] {
         assert!(!catalogue::tenant_root_holds(not), "{not}");
     }
+}
+
+/// (S4.10 P2 (b)) `mgmt:tenants.users.credential_resets.create` is `mgmt:` + the operation SEAM-17's route registry gives
+/// `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets` (read from the registry file), in both catalogue
+/// files with the user create's fields. ALLOW: `system.super-admin` holds it. DENY: no other built-in role does, in
+/// either file, and the system root's closed implicit set does not name it.
+#[test]
+fn p2b_the_credential_reset_action_is_the_registry_operation_and_only_super_admin_holds_it() {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/openapi/route-registry.v1.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let row = registry["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["method"] == "POST"
+                && r["path_template"] == "/v1/tenants/{tenant_id}/users/{user_id}/credential-resets"
+        })
+        .expect("the route is in the registry");
+    let want = format!("mgmt:{}", row["operation"].as_str().unwrap());
+    assert_eq!(
+        catalogue::ACTION_TENANTS_USERS_CREDENTIAL_RESETS_CREATE,
+        want
+    );
+    assert_eq!(row["action"]["fixed"], want.as_str());
+    let json = load("actions.v1.json");
+    let rows = json["actions"].as_array().unwrap();
+    let field = |id: &str| {
+        let mut r = rows.iter().find(|r| r["id"] == id).expect(id).clone();
+        r.as_object_mut().unwrap().remove("id");
+        r
+    };
+    assert_eq!(field(&want), field(catalogue::ACTION_TENANTS_USERS_CREATE));
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(&want))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.super-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == want.as_str())
+        })
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["system.super-admin"]);
+    assert!(!nv_stx_auth::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS.contains(&want.as_str()));
 }

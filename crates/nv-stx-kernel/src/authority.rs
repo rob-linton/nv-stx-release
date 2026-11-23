@@ -56,6 +56,7 @@ pub use nv_stx_types::context::ClusterAccountLookupGrant;
 pub use nv_stx_types::context::ClusterSessionIssueGrant;
 pub use nv_stx_types::context::ClusterSessionReadGrant;
 pub use nv_stx_types::context::ClusterSessionRevokeGrant;
+pub use nv_stx_types::context::CredentialResetIssueGrant;
 pub use nv_stx_types::context::IngressGroupReadGrant;
 pub use nv_stx_types::context::IngressGroupWriteGrant;
 pub use nv_stx_types::context::LimitsAdminGrant;
@@ -3370,6 +3371,55 @@ pub fn mint_tenant_user_s3_credential_grant(
         allow,
         target,
         user,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S4.10 P2 (b), `POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets`; the XO's grant of purpose 62 and
+/// nv-stx7's condition M2, 24 November 2026) The one-use [`CredentialResetIssueGrant`] one forwarded
+/// `metadata.tenant_user.credential_reset.create` dispatch issues one credential reset of `target` in `tenant` under
+/// (`MetadataScope::for_credential_reset_issue`, purpose `CredentialResetIssue`). Minted only for CP-023's dispatch on an
+/// admitted storage instance, now; like the tenant create's grant it grants nothing about the actor: CP-019 decides the
+/// super administrator on the System rows it locks in the issue's own transaction. A redeem's scope (purpose 61) is
+/// never built from it.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`, or this instance is not an admitted storage
+///   instance.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-34: CP-023's dispatch on an admitted storage instance, now; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_credential_reset_issue_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    origin: DispatchOriginRef<'_>,
+    tenant: TenantId,
+    target: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<CredentialResetIssueGrant, DomainError> {
+    // SEAM-03 INV-MD-02: kernel-minted for CP-023's forwarded dispatch only
+    let cp_023 = DispatchOriginRef::Provider {
+        code: METADATA_DISPATCH_HOST_METHOD,
+        provider: INGRESS_GROUPS_READ_PROVIDER,
+    };
+    if origin != cp_023 {
+        tracing::warn!(
+            ?origin,
+            "credential reset issue grant refused: the dispatch is not CP-023's"
+        );
+        return Err(DomainError::ScopeMismatch);
+    }
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(CredentialResetIssueGrant::mint(
+        &SEAL,
+        tenant,
+        target,
         local.issuer,
         deadline,
     ))
@@ -7844,6 +7894,74 @@ mod tests {
                         d
                     )
                     .unwrap_err(),
+                    want
+                );
+            }
+        }
+
+        /// (S4.10 P2 (b); purpose 62, nv-stx7's condition M2) ALLOW: CP-019's dispatch on an admitted storage instance
+        /// mints the issue grant of the path's tenant and user, and its scope is an ISSUE scope (purpose 62) of the
+        /// dispatch's actor, never a redeem scope. DENY: another origin, an lb instance, a stale admission, a spent
+        /// deadline.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn p2b_the_credential_reset_issue_grant_is_cp_023s_on_an_admitted_storage_only() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            use nv_stx_types::id::CommitId;
+            let l = storage_live();
+            let cp_023 = DispatchOriginRef::Provider {
+                code: 0x0101,
+                provider: "cp-023",
+            };
+            let tenant = TenantId::from_bytes([0x0A; 16]).unwrap();
+            let user = PrincipalId::from_bytes([0x62; 16]).unwrap();
+            let actor = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g =
+                mint_credential_reset_issue_grant(&l, &local(), cp_023, tenant, user, far).unwrap();
+            assert_eq!((g.tenant(), g.target()), (tenant, user));
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let commit = CommitId::from_bytes([0xC9; 16]).unwrap();
+            let s = MetadataScope::for_credential_reset_issue(g, commit, actor);
+            assert_eq!(s.purpose(), ScopePurpose::CredentialResetIssue);
+            assert_eq!(
+                (s.tenant_id(), s.target_user(), s.profile_actor()),
+                (Some(tenant), Some(user), Some(&actor))
+            );
+            assert_eq!(s.self_marked_commit(), Some(&commit));
+            for origin in [
+                DispatchOriginRef::Host,
+                DispatchOriginRef::Provider {
+                    code: 0x0101,
+                    provider: "cp-018",
+                },
+            ] {
+                assert_eq!(
+                    mint_credential_reset_issue_grant(&l, &local(), origin, tenant, user, far)
+                        .unwrap_err(),
+                    DomainError::ScopeMismatch,
+                    "{origin:?}"
+                );
+            }
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_credential_reset_issue_grant(live, &who, cp_023, tenant, user, d)
+                        .unwrap_err(),
                     want
                 );
             }

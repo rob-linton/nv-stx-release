@@ -460,6 +460,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_user_credential_revoke::OP_TENANT_USER_CREDENTIAL_REVOKE,
         ),
+        // S4.10 P2 (b) (nv-stx7's SEAM-14 condition M2, the XO's purpose 62): the super administrator's credential reset
+        // issue of a tenant user; the kernel mints its issue grant for CP-023 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            credential_reset_issue::OP_CREDENTIAL_RESET_ISSUE,
+        ),
         // S6.23 M9-2 (nv-stx3's rulings R17-R21, 16 November 2026): the cluster membership read and a node's declare
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -2370,6 +2377,10 @@ impl MetadataHandler for ProductHandler {
             }
             // (S3.6 slice 1a) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
             tenant_create::OP_TENANT_CREATE => self.tenant_create(&id, request),
+            // (S4.10 P2 (b)) admitted for CP-023 only (`allowed`); the issue is CP-019's in-transaction decision
+            credential_reset_issue::OP_CREDENTIAL_RESET_ISSUE => {
+                self.credential_reset_issue(origin, &id, request)
+            }
             // (S3.6 slice 1b) admitted for CP-023 only (`allowed`); the create is CP-019's in-transaction decision
             namespace_create::OP_NAMESPACE_CREATE => self.namespace_create(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
@@ -2724,6 +2735,8 @@ mod namespace_buckets;
 pub(crate) mod system_role_binding;
 // S3.6 slice 1a: the super administrator's tenant create
 mod tenant_create;
+// S4.10 P2 (b): the super administrator's credential reset issue of a tenant user
+mod credential_reset_issue;
 // S3.6 slice 1b: the super administrator's namespace create in a tenant
 mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read

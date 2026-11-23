@@ -189,6 +189,103 @@ pub fn parse_claim_secret(presented: &str) -> Option<TokenHash> {
     Some(TokenHash::of(presented))
 }
 
+/// (S4.10 P2 (b)) The credential-reset token's prefix (SEAM-14 §3.4 "Administrative reset"; its spelling is owed to
+/// SEAM-17 §3.10.2's token table in the daily docs).
+pub const RESET_PREFIX: &str = "nvx1p_";
+/// The locator's bytes: tenant ‖ principal ‖ credential.
+const LOCATOR_BYTES: usize = 48;
+/// The locator's characters (48 bytes, no partial group).
+const LOCATOR_CHARS: usize = 64;
+
+/// (S4.10 P2 (b)) Where a reset token's row is: its home tenant, its target principal and its credential. Not secret:
+/// it is in the token's clear text so the pre-auth redeem builds its scope from it; the secret half is what is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetLocator {
+    /// The target's home tenant (16 bytes).
+    pub tenant: [u8; 16],
+    /// The target principal (16 bytes).
+    pub principal: [u8; 16],
+    /// The reset's credential (16 bytes).
+    pub credential: [u8; 16],
+}
+
+/// (S4.10 P2 (b)) The secret half of a credential-reset token: [`TOKEN_BYTES`] bytes of the system CSPRNG as
+/// [`TOKEN_CHARS`] canonical base64url characters. Only [`ResetSecret::hash`] (the SHA-256 of those characters) is
+/// stored; the text is in the one answer that delivers the token, then dropped (wiped).
+pub struct ResetSecret {
+    text: Zeroizing<String>,
+    hash: TokenHash,
+}
+
+impl ResetSecret {
+    /// Draws a fresh secret.
+    ///
+    /// # Errors
+    /// [`AuthError::DependencyUnavailable`] if the random source fails.
+    pub fn draw() -> Result<Self, AuthError> {
+        let mut raw = Zeroizing::new([0u8; TOKEN_BYTES]);
+        SystemRandom::new()
+            .fill(&mut raw[..])
+            .map_err(|_| AuthError::DependencyUnavailable)?;
+        let mut text = Zeroizing::new(String::with_capacity(TOKEN_CHARS));
+        encode_into(&raw[..], &mut text);
+        let hash = TokenHash::of(&text);
+        Ok(Self { text, hash })
+    }
+
+    /// The stored hash.
+    pub const fn hash(&self) -> TokenHash {
+        self.hash
+    }
+
+    /// The full token text for `at`: [`RESET_PREFIX`] ‖ base64url(locator) ‖ the secret's characters.
+    pub fn token(&self, at: &ResetLocator) -> Zeroizing<String> {
+        let mut out = Zeroizing::new(String::with_capacity(
+            RESET_PREFIX.len() + LOCATOR_CHARS + TOKEN_CHARS,
+        ));
+        out.push_str(RESET_PREFIX);
+        let mut loc = [0u8; LOCATOR_BYTES];
+        loc[..16].copy_from_slice(&at.tenant);
+        loc[16..32].copy_from_slice(&at.principal);
+        loc[32..].copy_from_slice(&at.credential);
+        encode_into(&loc, &mut out);
+        out.push_str(&self.text);
+        out
+    }
+}
+
+impl fmt::Debug for ResetSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: the secret is returned once and never printed
+        f.debug_struct("ResetSecret")
+            .field("hash", &self.hash)
+            .finish_non_exhaustive()
+    }
+}
+
+// SEAM-18 INV-TEL-07: a reset secret has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for ResetSecret {}
+
+/// (S4.10 P2 (b)) Parses a presented credential-reset token into its locator and the hash of its secret half, or `None`
+/// for anything but [`RESET_PREFIX`], 64 canonical locator characters and 43 canonical secret characters (the redeem
+/// answers every `None` as a wrong token, so the parser is no oracle).
+pub fn parse_reset(presented: &str) -> Option<(ResetLocator, TokenHash)> {
+    let body = presented.strip_prefix(RESET_PREFIX)?;
+    if body.len() != LOCATOR_CHARS + TOKEN_CHARS || !body.is_ascii() {
+        return None;
+    }
+    let (loc, secret) = body.split_at(LOCATOR_CHARS);
+    let raw = decode(loc)?;
+    decode(secret).filter(|s| s.len() == TOKEN_BYTES)?;
+    let id = |r: core::ops::Range<usize>| <[u8; 16]>::try_from(raw.get(r)?).ok();
+    let at = ResetLocator {
+        tenant: id(0..16)?,
+        principal: id(16..32)?,
+        credential: id(32..48)?,
+    };
+    Some((at, TokenHash::of(secret)))
+}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn value(c: u8) -> Option<u32> {
@@ -405,5 +502,47 @@ mod tests {
         assert_eq!(s.text().len(), TOKEN_CHARS);
         assert!(parse_claim_secret(s.text()).unwrap().ct_eq(&s.hash()));
         assert!(!format!("{s:?}").contains(s.text()));
+    }
+
+    /// (S4.10 P2 (b)) A reset token carries 32 CSPRNG bytes (the entropy that makes one fast SHA-256 acceptable), its
+    /// locator round-trips, its stored hash is the hash of its secret half only, two draws differ, and a tampered or
+    /// malformed token parses to another hash or to nothing.
+    #[test]
+    fn p2b_a_reset_token_carries_32_random_bytes_and_round_trips() {
+        let at = ResetLocator {
+            tenant: [0x0E; 16],
+            principal: [0xA1; 16],
+            credential: [0x25; 16],
+        };
+        let s = ResetSecret::draw().unwrap();
+        let t = s.token(&at);
+        assert_eq!(t.len(), RESET_PREFIX.len() + 64 + 43);
+        let secret = &t[RESET_PREFIX.len() + 64..];
+        assert_eq!(decode(secret).unwrap().len(), 32);
+        assert_eq!(TOKEN_BYTES, 32);
+        let (back, hash) = parse_reset(&t).unwrap();
+        assert_eq!(back, at);
+        assert!(hash.ct_eq(&s.hash()));
+        assert!(!format!("{s:?}").contains(secret));
+        assert_ne!(ResetSecret::draw().unwrap().hash(), s.hash());
+        // another locator keeps the hash (the row lookup then misses); another secret changes it
+        let other = ResetLocator {
+            principal: [0xB1; 16],
+            ..at
+        };
+        assert_eq!(parse_reset(&s.token(&other)).unwrap().1, s.hash());
+        let mut flipped = t.to_string();
+        let last = flipped.pop().unwrap();
+        flipped.push(if last == 'A' { 'Q' } else { 'A' });
+        assert!(parse_reset(&flipped).is_none_or(|(_, h)| h != s.hash()));
+        for bad in [
+            "",
+            RESET_PREFIX,
+            &t[1..],
+            &format!("{}=", &t[..t.len() - 1]),
+            &t.replace(RESET_PREFIX, "nvx1a_"),
+        ] {
+            assert!(parse_reset(bad).is_none(), "{}", bad.len());
+        }
     }
 }
