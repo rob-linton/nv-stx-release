@@ -1175,10 +1175,35 @@ pub(crate) fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
 
 /// [`job_of`] with its context's deadline `budget` from now.
 pub(crate) fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
+    job_with_earlier(m, budget, Vec::new())
+}
+
+/// S6.21 gap 3d': the [`Job`] replay would build for a v5 carrier `m` whose earlier records read back as `earlier`
+/// (their checked receipts, in object order), with every receipt of the body.
+fn job_of_carrier(m: (ObjectMetaV1, DurabilityReceipt), earlier: Vec<DurabilityReceipt>) -> Job {
+    job_with_earlier(m, Duration::from_secs(5), earlier)
+}
+
+/// [`job_within`], its port answering a v5 carrier's earlier records with `earlier`.
+fn job_with_earlier(
+    m: (ObjectMetaV1, DurabilityReceipt),
+    budget: Duration,
+    earlier: Vec<DurabilityReceipt>,
+) -> Job {
     use std::cell::Cell;
     let captured: Cell<Option<Job>> = Cell::new(None);
-    struct Capture<'a>(&'a Cell<Option<Job>>);
+    struct Capture<'a>(&'a Cell<Option<Job>>, Vec<DurabilityReceipt>);
     impl ReplayPort for Capture<'_> {
+        fn earlier(
+            &self,
+            _: &[MetaEarlierRecord],
+            _: &DurabilityReceipt,
+        ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+            if self.1.is_empty() {
+                return Err(NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build());
+            }
+            Ok(self.1.clone())
+        }
         fn head(
             &self,
             _: &RequestContext,
@@ -1193,11 +1218,12 @@ pub(crate) fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration)
                 ctx: job.ctx.clone(),
                 put: job.put.clone(),
                 verdict: job.verdict,
-                ready: nv_stx_object_io::pipeline::put::PutReady::recovered(
+                // every receipt of the body (one, but for a v5 carrier's earlier records and the carrier)
+                ready: nv_stx_object_io::pipeline::put::PutReady::recovered_records(
                     job.commit_id,
                     job.ready.logical_length(),
                     job.ready.sha256().copied(),
-                    job.ready.receipts()[0].clone(),
+                    job.ready.receipts().to_vec(),
                 )
                 .unwrap()
                 .0,
@@ -1232,7 +1258,7 @@ pub(crate) fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration)
         ))
     };
     replay_namespace(
-        &Capture(&captured),
+        &Capture(&captured, earlier),
         &live(),
         vec![m],
         &dl,
@@ -4064,6 +4090,109 @@ fn c8b_a_replayed_chained_part_commits_its_chains_chunk_commits_as_its_leaves() 
         vec![(want, 0, true), (Vec::new(), 0, true)],
         "the chain's chunk commits as leaves, no chunk named; a one-page part names none"
     );
+}
+
+/// S6.21 gap 3d': a v5 carrier of a multi-record UploadPart (its last record, two earlier 64 KiB records listed, the
+/// part section naming part 4 of upload 0x55), with its earlier records' checked receipts.
+fn s621_part_carrier(g: u8) -> ((ObjectMetaV1, DurabilityReceipt), Vec<DurabilityReceipt>) {
+    use nv_stx_format::object_meta::MetaPart;
+    let ((mut m, r), stored) = carrier_meta(b"k", g, true);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 4,
+        checksum_alg: 2,
+        checksum: vec![0xC5; 4],
+    });
+    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+    ((m, r), checked)
+}
+
+/// S6.21 gap 3d' ALLOW (SEAM-05 owner condition 3 and 6): a multi-record part's v5 carrier left unpublished by a crash
+/// is replayed once, as its PART, never as a version of its key: the start reads its earlier records once (its
+/// marker absent) and publishes one job whose body is the earlier records then the carrier, naming its upload, number
+/// and checksum; its publication is one unguarded, answered, order-ruled part commit with no leaf and no chunk (as the
+/// two-sync commit of a part of 2..=16 records: one page, no leaves). The `PartsMd` port panics on a version
+/// publication.
+#[test]
+fn s621_3d_a_replayed_multi_record_part_is_staged_once_as_its_part() {
+    use super::bench_ack::publish_settled;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // the start: the unsettled carrier's earlier records read once, one publication of the whole body
+    let md = Md::default();
+    let ((m, r), checked) = s621_part_carrier(6);
+    md.earlier
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), checked.clone());
+    let n = run(&md, vec![(m.clone(), r.clone())]).unwrap();
+    assert_eq!((md.earlier_reads.get(), n.published), (1, 1));
+    let ids: Vec<nv_stx_types::id::RecordId> =
+        md.bodies.borrow()[0].iter().map(|x| x.record_id).collect();
+    assert_eq!(ids, vec![tid(0x70), tid(0x71), r.record_id]);
+    // the job it publishes: the part, its whole body, no chunk
+    let job = job_of_carrier((m, r.clone()), checked);
+    let part = job
+        .part
+        .as_ref()
+        .expect("a part's carrier replays as its part");
+    assert_eq!(part.upload_id.as_bytes(), &[0x55; 16]);
+    assert_eq!((part.part_number, part.checksum_alg), (4, 2));
+    assert_eq!(part.checksum.as_deref(), Some(&[0xC5; 4][..]));
+    assert_eq!(job.ready.receipts().len(), 3);
+    assert_eq!(job.ready.logical_length(), 3 * 65_536);
+    assert!(job.chunks.is_empty() && job.staged_event_id.is_none());
+    let stored = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+        leaves: std::sync::Mutex::default(),
+    };
+    publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
+    assert_eq!(
+        *stored.seen.lock().unwrap(),
+        vec![(4, Some(vec![0xC5; 4]), true)],
+        "one unguarded part commit"
+    );
+    assert_eq!(
+        *stored.leaves.lock().unwrap(),
+        vec![(Vec::new(), 0, true)],
+        "no leaf, no chunk, answered"
+    );
+}
+
+/// S6.21 gap 3d' DENY (SEAM-05 owner condition 3): the replayed multi-record part's commit finds its upload aborted or
+/// completed (`Orphaned`, object-io `s621_3d_a_multi_record_part_over_an_aborted_or_completed_upload_is_never_staged`:
+/// its marker alone), or a newer copy of its number already stored (`Superseded`,
+/// `s621_3d_a_replayed_multi_record_part_never_overwrites_a_newer_copy_of_its_number`): either settles it once,
+/// never retried and never an error, the orphan counted; nothing is published as a version (`PartsMd` panics on one).
+#[test]
+fn s621_3d_a_replayed_multi_record_part_of_a_closed_upload_or_an_older_copy_settles_unstaged() {
+    use super::bench_ack::{ORPHANED_PARTS, publish_settled};
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    use std::sync::atomic::Ordering;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for fate in [PartFate::Orphaned, PartFate::Superseded] {
+        let ((m, r), checked) = s621_part_carrier(7);
+        let job = job_of_carrier((m, r), checked);
+        let md = PartsMd {
+            fate,
+            seen: std::sync::Mutex::default(),
+            leaves: std::sync::Mutex::default(),
+        };
+        let before = ORPHANED_PARTS.load(Ordering::Relaxed);
+        publish_settled(&md, rt.handle(), &job).expect("settles");
+        assert_eq!(
+            md.seen.lock().unwrap().len(),
+            1,
+            "{fate:?}: one commit, no retry"
+        );
+        if fate == PartFate::Orphaned {
+            assert!(ORPHANED_PARTS.load(Ordering::Relaxed) > before, "counted");
+        }
+    }
 }
 
 /// q79 C5 (C3b condition 2): the chunks noted for a given-up chained PUT are what its DELETE's withdrawal hands over,

@@ -3172,6 +3172,205 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
         Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
     );
 }
+/// S6.21 gap 3d': the records of a multi-record UploadPart (three records, 13 bytes), as storage's one-sync part of
+/// 2..=16 records stages them.
+const S621_LENS: &[u64] = &[5, 5, 3];
+
+/// S6.21 gap 3d': commits part `n` of the [`S621_LENS`] candidate of generation `g`, commit `c`, by order at stamp
+/// `t` (the one-sync, answered part's background or replayed commit) or by arrival (`t` = `None`: two-sync).
+fn s621_part(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    t: Option<i64>,
+) -> Result<(PartOutcome, Option<PartFate>), NvStxError> {
+    let case = Case::new(g, c, S621_LENS);
+    let mut staged = case.req(ctx);
+    if let Some(t) = t {
+        staged.committed_at_ns = t;
+    }
+    let req = PartCommitRequest {
+        leaves: &[],
+        staged: &staged,
+        upload_id: upload_id(),
+        part_number: n,
+        checksum_alg: 0,
+        checksum: None,
+    };
+    match t {
+        Some(_) => block_on(commit_part_ordered(md, &req)).map(|(o, f)| (o, Some(f))),
+        None => block_on(commit_part(md, &req)).map(|o| (o, None)),
+    }
+}
+
+/// S6.21 gap 3d' ALLOW (SEAM-05 owner condition 6, and 4's metadata half): a one-sync multi-record part committed by
+/// order (its background or replayed commit) stages exactly what the two-sync commit of the same candidate stages:
+/// the same row count, the same part row but its generation (the order stamp, not 1), the same leaf page (three
+/// records, 13 bytes, one page and no leaves, as a two-sync part of 2..=16 records) and a directory entry per record.
+/// Condition 4: a Complete before that commit is `S3_PART_INVALID` with nothing written (never completed without the
+/// part); after it, the Complete publishes once, with the part's ETag in the multipart ETag (`ETAG_E1`, the Python
+/// hashlib oracle) and the part's length, and a second Complete is refused.
+#[test]
+fn s621_3d_an_ordered_multi_record_part_stages_as_the_two_sync_part_and_completes_once() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let two = Mem::default();
+    seed_bucket(&two, &ctx, Versioning::Unversioned);
+    create(&two, &ctx, KEY).unwrap();
+    s621_part(&two, &ctx, 1, (0x21, 0x31), None).unwrap();
+    let one = Mem::default();
+    seed_bucket(&one, &ctx, Versioning::Unversioned);
+    create(&one, &ctx, KEY).unwrap();
+    // condition 4: the part is acked but not yet committed; the Complete never completes without it
+    let before = rows(&one);
+    assert_eq!(
+        complete(&one, &ctx, KEY, &[(1, E1)], 0xC5)
+            .unwrap_err()
+            .code(),
+        s3::S3_PART_INVALID
+    );
+    assert_eq!(rows(&one), before, "the refused Complete wrote nothing");
+    assert_eq!(state(&one, &ctx), UploadState::Initiated);
+    let (o, fate) = s621_part(&one, &ctx, 1, (0x21, 0x31), Some(T)).unwrap();
+    assert_eq!(fate, Some(PartFate::Stored));
+    assert_eq!(o.part_generation, T as u64);
+    assert_eq!(rows(&one), rows(&two), "the same rows as the two-sync part");
+    let mut p1 = read::<MultipartPart>(&one, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    let p2 = read::<MultipartPart>(&two, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p1.part_generation, T as u64, "the order stamp");
+    assert_eq!(p2.part_generation, 1, "by arrival");
+    assert_eq!(p1.size, 13);
+    p1.part_generation = p2.part_generation;
+    assert_eq!(p1, p2, "the same part row but its generation");
+    let case = Case::new(0x21, 0x31, S621_LENS);
+    let page = page_key_in(KEY, case.manifest, 0);
+    let leaf = read::<ManifestPageBody>(&one, &ctx, &page).unwrap().record;
+    assert_eq!(
+        leaf,
+        read::<ManifestPageBody>(&two, &ctx, &page).unwrap().record,
+        "the same leaf page"
+    );
+    let p = decode_manifest_page(leaf.as_bytes(), AuthTagPolicy::Absent).unwrap();
+    assert_eq!((p.logical_start, p.logical_end), (0, 13));
+    for r in &case.receipts {
+        let rec = RecordDirectoryKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            record: r.record_id,
+        };
+        assert!(read::<RecordDirectoryEntry>(&one, &ctx, &rec).is_some());
+    }
+    // the Complete over it: published once, the part's ETag and length
+    let out = complete(&one, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
+    assert_eq!(out.etag, ETAG_E1.to_vec());
+    assert_eq!(out.logical_length, 13);
+    let (_, v) = head_and_assembly(&one, &ctx);
+    assert_eq!((v.logical_length, v.etag.as_slice()), (13, ETAG_E1));
+    let root = page_of(&one, &ctx, COMPLETE_MANIFEST);
+    let a = decode_manifest_page(root.as_bytes(), AuthTagPolicy::Absent).unwrap();
+    let Entries::Part(entries) = a.entries else {
+        panic!("an assembly root holds part entries")
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].part_manifest_id, *case.manifest.as_bytes());
+    assert_eq!((entries[0].logical_start, entries[0].logical_end), (0, 13));
+    assert!(complete(&one, &ctx, KEY, &[(1, E1)], 0xC6).is_err());
+    assert_eq!(state(&one, &ctx), UploadState::Completed);
+}
+
+/// S6.21 gap 3d' DENY (SEAM-05 owner condition 3, the upload check): a multi-record part answered one-sync and
+/// committed by order (live or by the start's replay) after its upload was aborted, or completed without it, is an
+/// orphan: its marker row alone commits; no part row, page or directory entry is staged, and nothing is published.
+#[test]
+fn s621_3d_a_multi_record_part_over_an_aborted_or_completed_upload_is_never_staged() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    for closed in ["aborted", "completed"] {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        create(&md, &ctx, KEY).unwrap();
+        let n = if closed == "aborted" {
+            abort(&md, &ctx, KEY, 0xA1).unwrap();
+            1
+        } else {
+            part_with(&md, &ctx, 1, (0x22, 0x32), 7, E1).unwrap();
+            complete(&md, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
+            2
+        };
+        let before = rows(&md);
+        let (_, fate) = s621_part(&md, &ctx, n, (0x21, 0x31), Some(T)).unwrap();
+        assert_eq!(fate, Some(PartFate::Orphaned), "{closed}");
+        assert!(
+            read::<MultipartPart>(&md, &ctx, &part_key(n)).is_none(),
+            "{closed}"
+        );
+        assert_eq!(rows(&md), before + 1, "{closed}: its marker row only");
+        let case = Case::new(0x21, 0x31, S621_LENS);
+        assert!(read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, case.manifest, 0)).is_none());
+        for r in &case.receipts {
+            let rec = RecordDirectoryKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                record: r.record_id,
+            };
+            assert!(
+                read::<RecordDirectoryEntry>(&md, &ctx, &rec).is_none(),
+                "{closed}"
+            );
+        }
+    }
+}
+
+/// S6.21 gap 3d' DENY (SEAM-05 owner condition 3, a newer upload of the number): part 1 is uploaded twice, both
+/// one-sync multi-record parts; the second (the later order stamp) publishes first, then the first, given up at a
+/// crash, is replayed. The replay commits its marker alone (`Superseded`): the second stays, its row unchanged.
+/// PRESERVE: a still later copy replaces it.
+#[test]
+fn s621_3d_a_replayed_multi_record_part_never_overwrites_a_newer_copy_of_its_number() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let (_, f) = s621_part(&md, &ctx, 1, (0x22, 0x32), Some(T + 200)).unwrap();
+    assert_eq!(f, Some(PartFate::Stored));
+    let second = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    let before = rows(&md);
+    let (_, f) = s621_part(&md, &ctx, 1, (0x21, 0x31), Some(T + 100)).unwrap();
+    assert_eq!(f, Some(PartFate::Superseded), "the replayed first copy");
+    assert_eq!(
+        read::<MultipartPart>(&md, &ctx, &part_key(1))
+            .unwrap()
+            .record,
+        second,
+        "the second copy stays"
+    );
+    assert_eq!(
+        second.staged_manifest_id,
+        Case::new(0x22, 0x32, S621_LENS)
+            .manifest
+            .as_bytes()
+            .to_vec()
+    );
+    assert_eq!(rows(&md), before + 1, "the replayed copy's marker row only");
+    let (_, f) = s621_part(&md, &ctx, 1, (0x23, 0x33), Some(T + 300)).unwrap();
+    assert_eq!(f, Some(PartFate::Stored));
+    assert_eq!(
+        read::<MultipartPart>(&md, &ctx, &part_key(1))
+            .unwrap()
+            .record
+            .part_generation,
+        T as u64 + 300
+    );
+}
+
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;

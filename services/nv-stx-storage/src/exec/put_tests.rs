@@ -18124,6 +18124,240 @@ mod bed_rerun {
                 assert_eq!(m.chain.expect("a v6 carrier").chunks, 3);
                 assert_eq!(m.part.expect("the part section").part_number, 2);
             }
+
+            /// S6.21 gap 3d': a 48-byte UploadPart (part 2 of `UPLOAD`) in three 16-byte records, admitted and accepted
+            /// against a view whose upload is `Initiated`, with its body and its signed Part permit.
+            fn s621_part<'s>(
+                fx: &mut Fx,
+                data: &'s MemStore,
+            ) -> (Put<'s>, Vec<u8>, px::FinalValidationPermit) {
+                const LEN: usize = 48;
+                let body: Vec<u8> = (0..LEN).map(|i| (i * 131 % 251) as u8).collect();
+                let sha = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body)
+                    .as_ref()
+                    .to_vec();
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let g = reserve_write(fx, A, 1);
+                let a = admitted(fx.admit(
+                    &part_with(A, "token-part-stage-a", Some(LEN as u64), g),
+                    fx.at(1),
+                ));
+                let put = PutExec::accept(
+                    &fx.s,
+                    a,
+                    data,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    Seq(0xC1),
+                    fx.at(1),
+                )
+                .unwrap();
+                let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
+                p.target = Some(px::PermitTarget {
+                    kind: Some(px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id: vec![0xC1; 16],
+                        upload_id: raw(UPLOAD).to_vec(),
+                        part_number: 2,
+                        generation: raw(GEN).to_vec(),
+                    })),
+                });
+                sign_permit(&mut p, &permit_key()).unwrap();
+                (put, body, p)
+            }
+
+            /// S6.21 gap 3d' ALLOW (SEAM-05 owner conditions 2 and 4): with `object_meta_one_sync_multi_record` on, an
+            /// UploadPart of three records holds its LAST record and is answered `PartStaged` one-sync. The two earlier
+            /// records are written first; the last record alone carries the OBJECT_META, a v9 value of carrier code 2
+            /// (v5's shape) listing the earlier records (record ID, each one's logical length and the byte-table
+            /// reference CRC-32C of its payload) and the part section (the upload, part 2), with the part's answered
+            /// ETag and length. Its job is the part's (upload and number), the whole body's three receipts, no chunk and
+            /// no staged event (one page, no leaves). Condition 4: a Complete of the upload's key, issued after the ack
+            /// and before the part's publication finished, waits for it at the exec read barrier.
+            #[test]
+            fn s621_3d_a_multi_record_part_is_answered_one_sync_with_v5_and_its_part_section() {
+                use nv_stx_format::object_meta::{EntryCheck, ObjectMetaV1};
+                use nv_stx_metadata::records::multipart::UploadState;
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                bed_view::with_upload(&mut store, UploadState::Initiated, 0);
+                let reads = ExecReads::new(store, &stand_ins);
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let (mut put, body, p) = s621_part(&mut fx, &data);
+                assert!(put.defer_for_bench(true, false), "the last record is held");
+                assert!(data.written.lock().unwrap().is_empty(), "nothing written");
+                send_windows(&fx, &mut put, &[&body]);
+                assert!(put.early_eligible());
+                let (staged, job) = match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &p,
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        let Some(px::outcome::Kind::PartStaged(s)) =
+                            c.outcome.as_ref().and_then(|o| o.kind.as_ref())
+                        else {
+                            panic!("not PartStaged: {c:?}");
+                        };
+                        (s.clone(), job)
+                    }
+                    other => panic!("not answered: {other:?}"),
+                };
+                assert_eq!(staged.part_number, 2);
+                assert_eq!(put.state(), PutState::Committed);
+                let part = job.part.as_ref().expect("a part job");
+                assert_eq!(part.upload_id.as_bytes(), &raw(UPLOAD));
+                assert_eq!(part.part_number, 2);
+                assert_eq!(job.ready.receipts().len(), 3);
+                assert!(job.chunks.is_empty() && job.staged_event_id.is_none());
+                let written = data.written.lock().unwrap().clone();
+                let payloads: Vec<Vec<u8>> = written.iter().map(|w| w.1.clone()).collect();
+                assert_eq!(
+                    payloads,
+                    body.chunks(16).map(<[u8]>::to_vec).collect::<Vec<_>>()
+                );
+                let metas = data.metas.lock().unwrap().clone();
+                assert_eq!(metas.len(), 1, "one carrier");
+                assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                assert_eq!(metas[0].1.get(8..10), Some(&[9u8, 0][..]), "a v9 value");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(!m.carrier_is_object && m.records.is_empty() && m.chain.is_none());
+                let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
+                assert_eq!(
+                    ids,
+                    vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
+                );
+                let checks: Vec<EntryCheck> = m.earlier.iter().map(|e| e.check).collect();
+                let want: Vec<EntryCheck> = written[..2]
+                    .iter()
+                    .map(|w| EntryCheck::Crc {
+                        logical_length: 16,
+                        payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, &w.1),
+                    })
+                    .collect();
+                assert_eq!(checks, want);
+                let section = m.part.expect("the part section");
+                assert_eq!((section.upload_id, section.part_number), (raw(UPLOAD), 2));
+                assert_eq!((m.logical_length, &m.etag), (48, &staged.etag));
+                // condition 4: the Complete of the upload's key waits for the part's background publication
+                assert_eq!(
+                    job.put.key.as_bytes(),
+                    KEY,
+                    "the part's place is its upload's key"
+                );
+                let ack = crate::exec::bench_ack::BenchAck::default();
+                let ticket = ack.admit(job.put.bucket, job.put.key.as_bytes()).unwrap();
+                let complete = px::target_identity::Kind::Complete(px::CompleteTarget {
+                    key: KEY.to_vec(),
+                    ..Default::default()
+                });
+                let (bucket, scope) = (job.put.bucket, *job.ctx.scope());
+                std::thread::scope(|s| {
+                    let h = s.spawn(|| {
+                        crate::exec::bench_ack::read_barrier(
+                            &ack,
+                            Some(&complete),
+                            Some(bucket),
+                            &scope,
+                        )
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    assert!(!h.is_finished(), "the Complete went ahead of the part");
+                    ack.finish(&ticket);
+                    assert!(h.join().unwrap(), "it goes on once the part is published");
+                });
+            }
+
+            /// S6.21 gap 3d' PRESERVE (SEAM-05 owner condition 1: the setting only, its default unchanged): with
+            /// `object_meta_one_sync_multi_record` off, the same three-record part holds nothing, is not eligible for an
+            /// early answer, writes its three records plainly (no OBJECT_META) and commits two-sync through
+            /// `commit_part`, as on main. DENY (condition 5): a conditional part (`If-None-Match`, set through the
+            /// test-only precondition: admission builds none for a part) holds nothing with the setting on.
+            #[test]
+            fn s621_3d_with_the_setting_off_or_a_condition_a_multi_record_part_is_two_sync() {
+                use nv_stx_object_io::pipeline::engine::PutCondition;
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let (mut put, _, _) = s621_part(&mut fx, &data);
+                put.with_condition(PutCondition::IfNoneMatchAny);
+                assert!(
+                    !put.defer_for_bench(true, false),
+                    "a conditional part holds nothing"
+                );
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let (mut put, body, p) = s621_part(&mut fx, &data);
+                assert!(
+                    !put.defer_for_bench(false, false),
+                    "the setting off: nothing held"
+                );
+                send_windows(&fx, &mut put, &[&body]);
+                assert!(!put.early_eligible(), "never answered early");
+                let pb = PartPub::new(Ok(1));
+                completed(run_part(&fx, &mut put, &p, &pb));
+                assert_eq!(pb.parts.borrow().len(), 1, "one two-sync part commit");
+                let written = data.written.lock().unwrap().clone();
+                let payloads: Vec<Vec<u8>> = written.iter().map(|w| w.1.clone()).collect();
+                assert_eq!(
+                    payloads,
+                    body.chunks(16).map(<[u8]>::to_vec).collect::<Vec<_>>()
+                );
+                assert!(data.metas.lock().unwrap().is_empty(), "no OBJECT_META");
+            }
+
+            /// S6.21 gap 3d' DENY (SEAM-05 owner condition 5, the S6.21 T1 ruling): a compressed bucket's three-record
+            /// UploadPart is refused `ERR_UNSUPPORTED` at accept (S4.8: a compressed part is not served), before any
+            /// byte, so it never reaches the one-sync hold; `one_sync_transforms` refuses it as well
+            /// (`s621_only_compression_joins_raw_buckets_on_the_one_sync_path`).
+            #[test]
+            fn s621_3d_a_compressed_buckets_multi_record_part_is_never_held() {
+                let mut sp = spec();
+                sp.live
+                    .as_mut()
+                    .expect("harness: spec() has a live authority")
+                    .buckets
+                    .insert((ns(A), tid(BUCKET)), s621_compressed_bucket());
+                let mut fx = Fx::from(sp);
+                let g = reserve_write(&mut fx, A, 1);
+                let mut env = part_with(A, "token-part-stage-a", Some(48), g);
+                let mut claim = lb_put_claim(A);
+                claim.operation = OperationCode(31);
+                claim.bucket = Some(s621_compressed_bucket());
+                match env.body.as_mut() {
+                    Some(Body::Dispatch(d)) => d.context = nv_stx_types::Cbe::to_cbe_vec(&claim),
+                    _ => unreachable!("part_with builds a Dispatch"),
+                }
+                let a = admitted(fx.admit(&env, fx.at(1)));
+                let store = MemStore::default();
+                let limits = EngineLimits {
+                    record_size: 16,
+                    ..RECORD_PATH
+                };
+                let put = PutExec::accept(
+                    &fx.s,
+                    a,
+                    &store,
+                    store_scope(),
+                    lb_peer(),
+                    Timeouts::default(),
+                    &limits,
+                    Seq(0xC1),
+                    fx.at(1),
+                );
+                match put {
+                    Err(r) => assert_eq!(r.error.code(), err::ERR_UNSUPPORTED),
+                    Ok(_) => panic!("a compressed bucket's part was accepted"),
+                }
+                assert!(store.written.lock().unwrap().is_empty(), "nothing written");
+            }
         }
     }
 }
