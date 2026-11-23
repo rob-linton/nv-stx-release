@@ -789,3 +789,14 @@ schema = "nv-stx.evidence.run.v1"
 reason = "unpublished run record, not evidence for any CT: runner output kept for transparency; its ct_ids name the probe's input only and the run's README claims no CT; the run was not published (secrets_removed false); redact.py scan found no hit in it"
 until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md"
 sha256 = "64211a5edfa02500cd9948ebfb8cf34da1b3db3e305c7515f711e7e8bc62899c"
+
+# S5.10 (WP-D4-10 task 3, storage half), card row 52s510 attempt 5 (21 Nov 2026, Pass 17/17): the scenario runner's
+# record as written (runner output, never rewritten; F76). It cannot list or validate as is: its run_id is the runner's
+# (io.storage-restart-mid-io.20261121T120534Z), not the directory's, and the runner at 90fc7329 gave a one-card real-card
+# record no `single-card` (SEAM-11 INV-TOP-48). Its ct_ids are empty; the run's README states what it qualifies.
+[[exempt]]
+path   = "evidence/runs/s510-a5-storage-restart-fsp01-20261121/run-record.json"
+schema = "nv-stx.evidence.run.v1"
+reason = "scenario-runner record kept as written: run_id is not its directory and dev_limitations lack single-card (runner at 90fc7329 did not add it); ct_ids, labels and dev_limitations empty at run time and not rewritten; claims no CT; check-secrets patterns, gitleaks and redact.py scan found no credential in it"
+until  = "permanent while the file is kept: the entry goes with the file. Digest pinned in the run's README.md"
+sha256 = "8424610a3b3a1383560f8e6271b70e016377f7a46376e4d969277e545415338b"

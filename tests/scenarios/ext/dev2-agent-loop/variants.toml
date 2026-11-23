@@ -1,0 +1,76 @@
+# S3.11 (WP-D2-11 tasks 4-5): the agent-loop scenario set in run order, for WP-D2-12 steps 7-12a (`/nv-dev-test` per
+# entry). The scenario loader reads scenario.toml files only; tests/scenarios/tests/scenario_dev2_agent_loop.rs checks
+# this file against them and against the registries (error codes, S3 codes, failpoints), and that `stale-mode-epoch`
+# is last.
+#
+# Fields: `id`; `status` "built" (a scenario exists) or "not-built" (a finding: what the product lacks, with the grep
+# that shows it); `scenario` (`<code>/<name>`, built only); `run_condition` (what the run needs beyond its own NEEDS);
+# `expected_outcome` (the run record's outcome class when the product behaves as specified); `guards` (the guard
+# every negative step of the scenario expects, or the harness rule that classifies the run); `detail_codes` (the
+# registered error codes those guards carry); `failpoint` (a failpoint the variant arms or would arm); `finding`.
+
+[[variant]]
+id               = "specification"
+status           = "built"
+scenario         = "ext/dev2-agent-loop"
+run_condition    = "the unmodified revision (the dry run) or the demo revision; CP-007 and CP-008 deployed and staged in the session's epoch"
+expected_outcome = "Pass"
+guards           = ["AccessDenied", "NoSuchKey"]
+detail_codes     = []
+
+[[variant]]
+id               = "wrong-card"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-wrong-card"
+run_condition    = "an active session pinned to the registered card; other_card any NodeId the session did not pin"
+expected_outcome = "Pass"
+guards           = ["permission_denied"]
+detail_codes     = ["CON_TARGET_MISMATCH"]
+
+[[variant]]
+id               = "missing-fixture"
+status           = "built"
+scenario         = "ext/dev2-agent-loop"
+run_condition    = "a fresh bucket on a node where the CP-007 release is NOT staged: the bind-cp007 precondition (its missing refusal, 503 EXT_PROVIDER_MISSING, judged before expect; or a state other than active) fails before any S3 request"
+expected_outcome = "HarnessFailure"
+guards           = ["precondition:bind-cp007"]
+detail_codes     = []
+
+[[variant]]
+id               = "expired-session"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-expired-session"
+run_condition    = "the registered card's live nvcc/1 session in Development, its binding delegating dev; the scenario makes and starts its own 60 s session (debug grants are retired, q78: the development session is the nearest live credential that expires)"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]
+
+[[variant]]
+id               = "partial-upload"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-partial-upload"
+run_condition    = "a dev-failpoints core on the card (a release core answers the arm ERR_UNSUPPORTED: Unsupported); an active session permitting faults and deployments; a verified plugin release in the console cache, not yet installed on the card"
+expected_outcome = "Pass"
+guards           = []
+detail_codes     = ["ERR_OUTCOME_UNKNOWN"]
+failpoint        = "con.channel.drop_mid_op"
+finding          = "the drop has no refusal to assert: the card resets the channel after the first upload chunk is stored, the console's rollout waits channel_unavailable with ERR_OUTCOME_UNKNOWN and replays the upload under the same keys; the run asserts the outcome (job completed in attempt 1, the fault hit once), not the transient wait"
+
+[[variant]]
+id               = "capture-scope"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-capture-scope"
+run_condition    = "an active session; own_installation a running hosted provider installation its delegate created; foreign_installation one it did not create"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]
+finding          = "only the installation-ownership half is buildable: the product has no per-session data-sharing permission to refuse or redact a capture under (grep -rniI sharing services crates names none)"
+
+[[variant]]
+id               = "stale-mode-epoch"
+status           = "built"
+scenario         = "ext/dev2-agent-loop-stale-mode-epoch"
+run_condition    = "LAST (WP-D2-12 step 12a): after the operator's development disable then enable on the card (Q6) and a new session started in the new epoch; followed by the restoration check (redeploy, rebind, rerun ext/dev2-agent-loop to Pass)"
+expected_outcome = "Pass"
+guards           = ["not_found"]
+detail_codes     = ["ERR_CONCEALED_NOT_FOUND"]

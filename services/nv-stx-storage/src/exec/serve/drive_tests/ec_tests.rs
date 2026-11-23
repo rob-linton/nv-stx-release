@@ -9581,6 +9581,38 @@ async fn s412b_b_the_openers_guard_refusal_is_scrub_bad_and_holds_nothing() {
     );
 }
 
+/// S4.10e, nv-stx7's condition 2: a KMS policy deny (DENIED_ROLE) of the scrub's unwrap. cp011's scrub door answers it
+/// `ERR_DEPENDENCY_UNAVAILABLE` (the real-KMS `cp011_e2e` proves that mapping on a real DENIED_ROLE), and the scrub
+/// counts the member "not checked (key unavailable)": unverifiable, NO integrity finding (`scrub_bad` 0, where the
+/// opener's guard trip `ERR_CONCEALED_DENIED` would be 1), nothing offered. The namespace is held as for an unavailable
+/// KMS, and a later pass opens the member again: PRESERVE, once the key is released it is checked and offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s410e_a_kms_policy_deny_on_the_scrub_path_records_no_integrity_finding() {
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    let (bed, md, _req, enc) = sealed_stripe("sb-s410e", 0xDA).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let opener = ScrubDouble::new(ScrubAnswer::KeyErr(
+        nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
+    ));
+    let mint = Arc::new(OpenMint::answering(Some(kernel_open_ctx(&enc))));
+    let reclaim = sealed_scrubber(&queue, Arc::clone(&opener) as _, &mint, &enc);
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
+    assert_eq!(opener.calls(), 1);
+    assert_eq!(
+        (run.scrub_bad, run.scrub_unverifiable),
+        (0, 1),
+        "a policy deny is not checked this pass, never an integrity finding: {run:?}"
+    );
+    assert!(queue.is_empty(), "nothing offered");
+    // retried by a later pass (the hold an unavailable KMS sets, shortened here)
+    reclaim.set_open_hold(Duration::ZERO);
+    opener.set(ScrubAnswer::Open);
+    let run = Box::pin(pass_without(&bed, &md, &reclaim, None)).await;
+    assert_eq!(opener.calls(), 2, "the member is opened again");
+    assert_eq!((run.scrub_bad, queue.len()), (1, 1), "PRESERVE: {run:?}");
+}
+
 /// S4.12b part (b), MED-1 of the review of df9c9d8a9 (nv-stx7's R2 and condition 5): sealed data members 1 and 2 are
 /// corrupt and the first member's open fails on a NON-busy key error (`bucket_keys`' `ERR_UNSUPPORTED`). That member
 /// is unverifiable this pass, never `scrub_bad`, and it holds nothing: the namespace's other member is still opened in

@@ -30,6 +30,8 @@ const MGMT: Role = Role {
         b"[Unit]\nDescription=test management-service unit\n",
     )),
     launcher: None,
+    worker_ctl: None,
+    role_files: &[],
     sysusers: None,
     tmpfiles: None,
 };
@@ -72,7 +74,7 @@ fn role_pin(
     edit: impl FnOnce(&mut nv_stx_build::record::BuildRecord),
 ) -> Written {
     let d = dist(r.package, r.package, edit);
-    let (t, files) = crate::service_nvx::assemble(r, &d, None, &ids(), &opts()).unwrap();
+    let (t, files) = crate::service_nvx::assemble(r, &d, None, None, &ids(), &opts()).unwrap();
     write(dir, tag, t, &files)
 }
 

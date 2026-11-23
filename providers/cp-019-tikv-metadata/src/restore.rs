@@ -21,10 +21,12 @@
 //!    `0x0B` record written naming the restore (status 202).
 //!
 //! **Abort** ([`TikvAuthority::abort_restore`]), in one transaction: the idempotency replay as above; the record
-//! (absent: `ERR_CONCEALED_NOT_FOUND`) moves `Planned`, `Validated` or `Staging` (S4.18 T4-2) → `Aborted` by
-//! compare-and-set, a terminal one is `BAK_RESTORE_STATE_CONFLICT`; the head is cleared by compare-and-set when it names
-//! this restore; the caller's audit row (`bak.restore.aborted`) and the `0x0B` record (status 200) commit with it.
-//! Nothing is staged before T4-3, so an abort discards nothing.
+//! (absent: `ERR_CONCEALED_NOT_FOUND`) moves `Planned`, `Validated`, `Staging` (S4.18 T4-2) or `Staged` (T4-3a) →
+//! `Aborted` by compare-and-set, a terminal one is `BAK_RESTORE_STATE_CONFLICT`; the head is cleared by compare-and-set
+//! when it names this restore; the caller's audit row (`bak.restore.aborted`) and the `0x0B` record (status 200) commit
+//! with it. (S4.18 T4-3a, ruling Q5) A restore that staged rows is written `Aborted` with `discard_pending` and KEEPS the
+//! head: [`crate::restore_stage::discard_step`] deletes its `0x31` rows in bounded steps and frees the head with the
+//! last one, and a create while a discard is pending is `BAK_RESTORE_STATE_CONFLICT`.
 //!
 //! **Validate** ([`TikvAuthority::validate_restore`], S4.18 T4-2), in one transaction: the idempotency replay; the
 //! record (absent: concealed) must be `Planned` and still bound to the plan digest the caller validated (another
@@ -41,9 +43,9 @@
 //! `BAK_RESTORE_STATE_CONFLICT`. The caller's `bak.restore.started` row and the `0x0B` record (status 202) commit with
 //! it.
 //!
-//! **Stage fence** ([`check_stage`], for T4-3's staging writers): inside the writer's own transaction, the record read
-//! for update must be `Staging` at the fence's generation and plan digest; anything else is
-//! `BAK_RESTORE_STATE_CONFLICT` (ruling R-c: a stale writer stops, it never refreshes).
+//! **Stage fence** ([`check_stage`], for T4-3's staging writers, [`crate::restore_stage`]): inside the writer's own
+//! transaction, the record read for update must be `Staging` at the fence's generation and plan digest; anything else is
+//! `BAK_RESTORE_STATE_CONFLICT` (ruling R-c: a stale writer stops, it never refreshes). It answers the record it locked.
 
 use core::num::NonZeroU64;
 
@@ -52,7 +54,7 @@ use nv_stx_errors::{NvStxError, bak, err, md};
 use nv_stx_metadata::authority::{
     BackupPolicyKey, CheckpointKey, GuardedTxn, IdempotencyRecordKey, MdError, MetadataAuthority,
     MetadataScope, OutboxEventDraft, OutboxPosition, Record as _, RestoreHeadKey, RestoreRecordKey,
-    ScopePurpose, TxnOptions,
+    ScopePurpose, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
 use nv_stx_metadata::records::backup_state::{Checkpoint, CheckpointState};
@@ -185,11 +187,11 @@ fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
 }
 
-fn malformed(why: &'static str) -> MdError {
+pub(crate) fn malformed(why: &'static str) -> MdError {
     MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
 }
 
-fn conflict() -> MdError {
+pub(crate) fn conflict() -> MdError {
     NvStxError::builder(bak::BAK_RESTORE_STATE_CONFLICT).build()
 }
 
@@ -420,7 +422,8 @@ async fn stage_create<T: GuardedTxn, F: CreateAudit>(
             .get::<RestoreRecord>(&RestoreRecordKey { restore: open })
             .await?
             .ok_or_else(|| malformed("the restore head names a restore that is not there"))?;
-        if !held.record.state().is_terminal() {
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3a, ruling Q5) a restore whose 0x31 rows are not yet discarded keeps the slot
+        if !held.record.state().is_terminal() || held.record.discard_pending {
             return Err(conflict());
         }
     }
@@ -490,7 +493,7 @@ async fn accepted_here<T: GuardedTxn>(
         && c.manifest_digest.as_deref() == Some(record.manifest_digest.as_slice()))
 }
 
-async fn emit_one<T: GuardedTxn>(
+pub(crate) async fn emit_one<T: GuardedTxn>(
     txn: &mut T,
     draft: OutboxEventDraft,
 ) -> Result<OutboxPosition, MdError> {
@@ -611,26 +614,28 @@ async fn stage_abort<T: GuardedTxn, F: AbortAudit>(
     let mut record = row.record;
     let from = record.state();
     // SEAM-24 INV-BAK-12: only a restore that is not over is aborted (promotion is forward-only; v1 stores Planned,
-    // Validated and Staging, and nothing is staged before T4-3, so the abort discards nothing)
+    // Validated, Staging and, S4.18 T4-3a, Staged; Verified is admitted for T4-3b)
     if !matches!(
         from,
         RestoreRecordState::Planning
             | RestoreRecordState::Planned
             | RestoreRecordState::Validated
             | RestoreRecordState::Staging
+            | RestoreRecordState::Staged
+            | RestoreRecordState::Verified
     ) {
         return Err(conflict());
     }
     let policy = BackupPolicyId::from_bytes(id16(&record.policy_id, "restore policy_id")?)
         .map_err(|_| malformed("restore policy_id is not a BackupPolicyId"))?;
     record.state = RestoreRecordState::Aborted as i32;
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3a, ruling Q5) a restore that staged rows owes their discard and keeps the head
+    // until `restore_stage::discard_step` has deleted them; one that staged nothing frees the head now
+    record.discard_pending = record.staged_batches > 0;
     // SEAM-03 INV-MD-12: the record and the head by compare-and-set at the revisions read
     txn.put_if_revision(&key, &record, Some(row.revision))?;
-    let head_key = RestoreHeadKey { namespace: n };
-    if let Some(h) = txn.get_for_update::<RestoreHead>(&head_key).await?
-        && h.record.open.as_deref() == Some(restore.as_bytes().as_slice())
-    {
-        txn.put_if_revision(&head_key, &RestoreHead { open: None }, Some(h.revision))?;
+    if !record.discard_pending {
+        free_head(txn, n, restore).await?;
     }
     // SEAM-18 INV-TEL-02: bak.restore.aborted commits with the Aborted record or not at all
     let (draft, audit_event_id) = audit(&AbortedFacts {
@@ -704,13 +709,13 @@ fn code_name(code: &str) -> bool {
 }
 
 /// The id of `record`'s policy.
-fn policy_of(record: &RestoreRecord) -> Result<BackupPolicyId, MdError> {
+pub(crate) fn policy_of(record: &RestoreRecord) -> Result<BackupPolicyId, MdError> {
     BackupPolicyId::from_bytes(id16(&record.policy_id, "restore policy_id")?)
         .map_err(|_| malformed("restore policy_id is not a BackupPolicyId"))
 }
 
 /// Clears the namespace's head by compare-and-set when it names `restore`.
-async fn free_head<T: GuardedTxn>(
+pub(crate) async fn free_head<T: GuardedTxn>(
     txn: &mut T,
     n: NamespaceId,
     restore: RestoreId,
@@ -911,30 +916,42 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
 /// The stage fence (module docs "Stage fence"): inside `txn`, whose scope is the restore's namespace, the restore must be
 /// `Staging` at `fence`'s generation and plan digest. T4-3's staging writers call it before every write.
 ///
+/// (S4.18 T4-3a) It answers the record it locked, so the writer's compare-and-set is at the revision the fence read.
+///
 /// # Errors
 /// `BAK_RESTORE_STATE_CONFLICT` for a stale or foreign fence (an absent record included); the store's class.
-pub async fn check_stage<T: GuardedTxn>(txn: &mut T, fence: &StageFence) -> Result<(), MdError> {
+pub async fn check_stage<T: GuardedTxn>(
+    txn: &mut T,
+    fence: &StageFence,
+) -> Result<Versioned<RestoreRecord>, MdError> {
     let row = txn
         .get_for_update::<RestoreRecord>(&RestoreRecordKey {
             restore: fence.restore,
         })
         .await?;
     // SEAM-24 INV-BAK-12: (ruling R-c) a stale writer stops: only the record's own generation and plan are current
-    let current = row.is_some_and(|r| {
-        let digest = <[u8; 32]>::try_from(r.record.plan_digest.as_slice()).ok();
-        r.record.state() == RestoreRecordState::Staging
-            && digest.is_some_and(|d| {
-                fence.is_current(RestoreState::Staging, r.record.stage_generation, &d)
-            })
-    });
-    if current {
-        Ok(())
-    } else {
-        tracing::warn!(
-            restore = %fence.restore.to_text(),
-            generation = fence.generation.get(),
-            "cp-019: a stale stage fence was refused"
-        );
-        Err(conflict())
+    match row {
+        Some(r) if fenced(&r.record, fence, RestoreRecordState::Staging) => Ok(r),
+        _ => {
+            tracing::warn!(
+                restore = %fence.restore.to_text(),
+                generation = fence.generation.get(),
+                "cp-019: a stale stage fence was refused"
+            );
+            Err(conflict())
+        }
     }
+}
+
+/// Whether `record` is in `state` at `fence`'s generation and bound to its plan digest.
+pub(crate) fn fenced(
+    record: &RestoreRecord,
+    fence: &StageFence,
+    state: RestoreRecordState,
+) -> bool {
+    let digest = <[u8; 32]>::try_from(record.plan_digest.as_slice()).ok();
+    // the fence's own rule is Staging's; a Staged record is held to the same generation and digest
+    record.state() == state
+        && digest
+            .is_some_and(|d| fence.is_current(RestoreState::Staging, record.stage_generation, &d))
 }

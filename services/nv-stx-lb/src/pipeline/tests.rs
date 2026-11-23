@@ -11140,30 +11140,28 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
     assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
 }
 
-/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09): a copy that touches an encrypted bucket is refused with the one named code
-/// `ERR_UNSUPPORTED` (501 NotImplemented), after both decisions and before the source is resolved, so no storage call
-/// is made and nothing is read or written (interim until a re-seal copy exists). DENY: CopyObject out of an encrypted
-/// bucket into a raw one, into an encrypted bucket from a raw one, and between two encrypted buckets; UploadPartCopy
-/// from an encrypted source and into an encrypted destination. PRESERVE: a raw-to-raw CopyObject and UploadPartCopy are
-/// authorized and resolve their source (they reach the EXEC step: the 503 of no storage session in this harness).
+/// WP-M0-20 4c slice 2b, narrowed by S4.10d (SEAM-05 INV-IO-09; nv-stx5's SEAM-05 ruling Q1-Q3 of 22 November 2026).
+/// DENY: the pairs a copy still does not serve are refused with the one named code `ERR_UNSUPPORTED` (501
+/// NotImplemented) at `Stage::Relay`, after both decisions and before the source is resolved, so no storage call is made
+/// and nothing is read or written: CopyObject out of an encrypted bucket into a raw one; UploadPartCopy from an
+/// encrypted source, into an encrypted destination, and between two encrypted buckets; CopyObject into a bucket both
+/// encrypted and compressed, from a raw and from an encrypted source. ALLOW (the re-seal copy): CopyObject from a raw
+/// bucket into an encrypted one and between two encrypted buckets is authorized and resolves its source (it reaches the
+/// EXEC step: the 503 of no storage session in this harness; storage's sealing of that write is `put_tests`'
+/// `s410d_*` and `cp011_e2e`'s `cp011_e2e_s410d_*`). PRESERVE: a raw-to-raw CopyObject and UploadPartCopy are
+/// authorized and resolve their source.
 #[test]
-fn a_copy_touching_an_encrypted_bucket_is_refused_before_any_storage_call() {
+fn s410d_a_copy_into_encrypted_is_served_and_unserved_pairs_are_refused_before_storage() {
     let mut d = world().serving_plan();
     d.buckets.push((A, b"enc".to_vec(), OWNER));
     d.buckets.push((A, b"enc2".to_vec(), OWNER));
-    d.encrypted = vec![b"enc".to_vec(), b"enc2".to_vec()];
+    d.buckets.push((A, b"enclz".to_vec(), OWNER));
+    d.encrypted = vec![b"enc".to_vec(), b"enc2".to_vec(), b"enclz".to_vec()];
+    d.compressed = vec![b"enclz".to_vec()];
     let denied = [
         (
             copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst"),
             "CopyObject encrypted to raw",
-        ),
-        (
-            copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst"),
-            "CopyObject raw to encrypted",
-        ),
-        (
-            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst"),
-            "CopyObject encrypted to encrypted",
         ),
         (
             part_copy_head(OWNER_KEY, SECRET, "/enc/src", "/own/dst", None),
@@ -11173,24 +11171,55 @@ fn a_copy_touching_an_encrypted_bucket_is_refused_before_any_storage_call() {
             part_copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst", None),
             "UploadPartCopy into an encrypted destination",
         ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst", None),
+            "UploadPartCopy encrypted to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/enclz/dst"),
+            "CopyObject raw into encrypted and compressed",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enclz/dst"),
+            "CopyObject encrypted into encrypted and compressed",
+        ),
     ];
-    let mut reqs: Vec<(&str, Vec<u8>)> = denied.iter().map(|(h, _)| (NAME, h.clone())).collect();
-    reqs.push((NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst")));
-    reqs.push((
-        NAME,
-        part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst", None),
-    ));
+    let allowed = [
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/enc/dst"),
+            "CopyObject raw to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/enc/src", "/enc2/dst"),
+            "CopyObject encrypted to encrypted",
+        ),
+        (
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst"),
+            "a raw-to-raw CopyObject",
+        ),
+        (
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst", None),
+            "a raw-to-raw UploadPartCopy",
+        ),
+    ];
+    let reqs: Vec<(&str, Vec<u8>)> = denied
+        .iter()
+        .chain(&allowed)
+        .map(|(h, _)| (NAME, h.clone()))
+        .collect();
     let (a, d) = answers("p-copy-enc", d, directory(NAME), true, reqs);
     for (answer, (_, what)) in a.iter().zip(&denied) {
         assert_refused(answer, 501, "NotImplemented", what);
         assert_eq!(answer.code, err::ERR_UNSUPPORTED, "{what}");
+        assert_eq!(answer.stage, Stage::Relay, "{what}");
     }
-    assert_authorized(&a[5], "a raw-to-raw CopyObject");
-    assert_authorized(&a[6], "a raw-to-raw UploadPartCopy");
+    for (answer, (_, what)) in a[denied.len()..].iter().zip(&allowed) {
+        assert_authorized(answer, what);
+    }
     assert_eq!(
         resolve_calls(&d),
-        2,
-        "only the two raw copies resolve their source: no refused copy reaches a read"
+        allowed.len(),
+        "only the served copies resolve their source: no refused copy reaches a read"
     );
 }
 

@@ -206,6 +206,18 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backups::CP_005,
             dispatch::OPERATION_BACKUP_GET,
         ),
+        // (S4.18 T5-2) the owner's import admission and its state read, relayed by CP-005 only, each inside its own
+        // route (`dispatch::BOUND_INNER_OPERATIONS`)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_ADMIT,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            imports::CP_005,
+            dispatch::OPERATION_IMPORT_GET,
+        ),
         // (S4.18 T4-1c) the owner's restore create, read and abort, relayed by CP-005 only, each inside its own route
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1374,12 +1386,42 @@ pub(crate) fn admit_compression(
         .map_err(|e| e.code())
 }
 
+/// (S4.10b) Whether this build may write `body`'s encryption default: `none` always; a selected profile only when this
+/// build links CP-011 (`linked`, feature `provider-cp-011`, an rlib until OD-EXT-03) and the selection is the built-in
+/// one (CP-019's `admit_encryption`, which its writer runs again). A refusal comes before the grant, so nothing is read
+/// or written.
+///
+/// # Errors
+/// `EXT_PROVIDER_MISSING` for a selected profile in a build without CP-011 or of another provider release;
+/// `ERR_UNSUPPORTED` for another suite or settings of the built-in release; `ERR_MALFORMED_MESSAGE` for a default its
+/// rules refuse.
+pub(crate) fn admit_encryption(
+    body: &nv_stx_metadata::records::namespace_security_profile::DefaultsUpdate,
+    linked: bool,
+) -> Result<(), ErrorCode> {
+    // (S4.10b2-2) the forwarded form: a selected default may name no key authority (CP-019 fills it from the
+    // namespace's registration in the write's transaction)
+    let Some(asked) = body
+        .encryption
+        .requested()
+        .map_err(|_| err::ERR_MALFORMED_MESSAGE)?
+    else {
+        return Ok(());
+    };
+    // SEAM-02 INV-DM-16: a selected provider this build does not link is refused, never written as if it were
+    if !linked {
+        tracing::info!("profile update refused: this build does not link the encryption provider");
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    }
+    nv_stx_cp_019_tikv_metadata::namespace_profile::admit_requested(&asked).map_err(|e| e.code())
+}
+
 /// `request`'s [`UpdateInput`].
 ///
 /// # Errors
 /// `ERR_MALFORMED_MESSAGE` for a target chain other than `[tenant, namespace]`, an absent or malformed principal
 /// (field 4) or idempotency binding (field 9), or a body the record's codec refuses; `ERR_PRECONDITION_REQUIRED`
-/// without `If-Match`; [`admit_compression`]'s refusals.
+/// without `If-Match`; [`admit_compression`]'s and [`admit_encryption`]'s refusals.
 fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
     let scope = chain_scope(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     // fields 4 and 9 (SEAM-17 §3.2.1): the agent fills both on this route; without them nothing is attributable or
@@ -1392,6 +1434,7 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
         nv_stx_metadata::records::namespace_security_profile::decode_defaults_update(&request.body)
             .map_err(|_| err::ERR_MALFORMED_MESSAGE)?;
     admit_compression(&body, cfg!(feature = "provider-cp-010"))?;
+    admit_encryption(&body, cfg!(feature = "provider-cp-011"))?;
     Ok(UpdateInput {
         scope,
         caller,
@@ -1991,7 +2034,19 @@ fn profile_answer(
         }
         Err(e) => {
             tracing::warn!(code = %e.code(), "SCC profile update refused by CP-019");
-            dispatch::problem_response(e.code(), id)
+            // (S4.10b2-2; nv-stx3's SEAM-17 ruling Q5 (a)) a binding refusal names the field that differs from the
+            // registration, never its value
+            let named = nv_stx_cp_019_tikv_metadata::namespace_profile::field_of(&e)
+                .filter(|_| e.code() == nv_stx_errors::mgt::MGT_FIELD_INVALID)
+                .and_then(|field| {
+                    let params = std::collections::BTreeMap::from([(
+                        "field".to_owned(),
+                        nv_stx_errors::map::problem::ParamValue::Text(field.to_owned()),
+                    )]);
+                    dispatch::problem_response_with_params(e.code(), id, params)
+                });
+            named
+                .or_else(|| dispatch::problem_response(e.code(), id))
                 .or_else(|| dispatch::problem_response(err::ERR_INTERNAL, id))
                 .unwrap_or_else(internal)
         }
@@ -2254,6 +2309,8 @@ impl MetadataHandler for ProductHandler {
             dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
             dispatch::OPERATION_BACKUP_OPEN => self.backup_open(&id, request),
             dispatch::OPERATION_BACKUP_GET => self.backup_get(&id, request),
+            dispatch::OPERATION_IMPORT_ADMIT => self.import_admit(&id, request),
+            dispatch::OPERATION_IMPORT_GET => self.import_get(&id, request),
             dispatch::OPERATION_RESTORE_CREATE => self.restore_create(&id, request),
             dispatch::OPERATION_RESTORE_GET => self.restore_get(&id, request),
             dispatch::OPERATION_RESTORE_ABORT => self.restore_abort(&id, request),
@@ -2594,9 +2651,11 @@ fn spawn(
 pub(crate) mod backup_policy;
 // S4.18 T2-1d-3b: `metadata.backup.open` and `metadata.backup.get`, behind `POST`/`GET N/backups`
 pub(crate) mod backups;
+// (S4.18 T5-2) the import admission and its state read
 pub(crate) mod descriptor;
 // S4.18 T5-1: `metadata.backup.export` and `metadata.backup.export_get`, behind `POST N/backups/{ck}/export` and its GET
 pub(crate) mod exports;
+pub(crate) mod imports;
 mod plugin_binding;
 pub(crate) mod policy_get;
 #[cfg(feature = "backup-loopback")]

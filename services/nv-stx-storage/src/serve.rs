@@ -2506,6 +2506,8 @@ async fn start_and_serve(
     // the node mode storage runs under is visible in STATUS (pilot shortcut 7b.3 (1))
     let base = format!("{base}; {}", node.status_text());
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
+    // S5.10 task 3 (SEAM-09 §3.17): the payload pool bytes gauge, one log line per change, from READY on
+    crate::registered_bytes::spawn();
     // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
     #[cfg(feature = "bed-config-source")]
     let mut open = match (&bed, read) {

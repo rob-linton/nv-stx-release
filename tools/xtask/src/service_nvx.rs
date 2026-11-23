@@ -14,6 +14,8 @@
 //! - **The manifest.** SEAM-19's core from the record and the caller's flags, the configless descriptor of
 //!   `package-core`, no `extension` (not a plugin or provider), empty `privileges`, and `units` naming the packed
 //!   unit file by path and SHA-256 (SEAM-19 §3.14 `units`; the verifier binds it, the helper's activation requires it).
+//!   (S4.23 T2 P3) storage's release also lists its worker-unit plumbing under [`ROLE_FILES_DIR`] and its launcher and
+//!   worker control helper as `tool` entrypoints, each from the same build as the role binary.
 //! - **The output.** The `.nvx` and `signing-request.json` through `core_nvx::write_unsigned`, so
 //!   `tools/signing/nvx-sign.py` signs it unchanged. Nothing here signs (SEAM-19 §3.15; D10).
 
@@ -51,6 +53,15 @@ pub struct Role {
     /// trusted worker launcher, which the worker template execs from `roles/storage/active/bin/`. A release of a role
     /// that names one is refused without it.
     pub launcher: Option<&'static str>,
+    /// (S4.23 T2 P3) A third bin of the role's package its release carries as a `tool` entrypoint, from its own
+    /// `xtask dist --bin` output of the same build ([`check_worker_ctl`]): storage's worker-unit control helper, which
+    /// `nv-stx-worker-ctl-storage@.service` execs from `roles/storage/active/bin/`. A release of a role that names one
+    /// is refused without it.
+    pub worker_ctl: Option<&'static str>,
+    /// (S4.23 T2 P3) The role's closed list of base-system files ([`RoleFile`]), each byte for byte its `packaging/`
+    /// file, packed under [`ROLE_FILES_DIR`]: `nv-stx-helper`'s InstallRelease holds each to its own compiled row and
+    /// writes its own bytes to the row's destination. Empty for every role but storage and (S5.8) the lb.
+    pub role_files: &'static [RoleFile],
     /// The role's `sysusers.d` fragment, byte for byte the shipped `packaging/<role>/sysusers.d/` file, packed as
     /// `core_layout::RELEASE_ROLE_SYSUSERS` 0444: the role account `nv-stx-helper`'s InstallRelease checks against its
     /// compiled `ROLE_ACCOUNTS` row and applies (the XO's q134, EX-D0-08). Only a data-service role with a row carries
@@ -63,16 +74,131 @@ pub struct Role {
     pub tmpfiles: Option<&'static [u8]>,
 }
 
+/// (S4.23 T2 P3) One base-system file a role release carries: its path in the release (below [`ROLE_FILES_DIR`]), its
+/// bytes (the shipped `packaging/` file, read at compile time) and its release mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleFile {
+    /// The path in the release. SEAM-19 §3.14's path rule admits no `@`, so a template unit's `@` is `+` here; the
+    /// helper's compiled row maps the path to the destination.
+    pub path: &'static str,
+    /// The file, byte for byte the `packaging/` file.
+    pub bytes: &'static [u8],
+    /// 0444 for a unit or the polkit rule, 0555 for the userdb generator.
+    pub mode: FileMode,
+}
+
+/// (S4.23 T2 P3) Where a role's [`RoleFile`]s sit in the release: the one prefix `nv-stx-helper`'s InstallRelease reads
+/// them from (its `role_files::RELEASE_ROLE_FILES`, spelled out here since xtask does not link the agent).
+pub const ROLE_FILES_DIR: &str = "role-files";
+
+/// (S4.23 T2 P3; MINOR-LOG 2026-11-21 "the product install path ships no worker-unit plumbing") storage's worker-unit
+/// plumbing and its role unit, which beds installed by hand: the role unit, the worker slots' userdb unit, the worker
+/// control socket and its per-connection service, the worker template, the polkit rule and the slots' userdb
+/// generator. `nv-stx-helper`'s `role_files::STORAGE_ROLE_FILES` holds the same seven files.
+pub const STORAGE_ROLE_FILES: [RoleFile; 7] = [
+    RoleFile {
+        path: "role-files/nv-stx-storage.service",
+        bytes: include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-slots.service",
+        bytes: include_bytes!("../../../packaging/storage/systemd/nv-stx-worker-slots.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-storage.socket",
+        bytes: include_bytes!(
+            "../../../packaging/storage/systemd/nv-stx-worker-ctl-storage.socket"
+        ),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-storage+.service",
+        bytes: include_bytes!(
+            "../../../packaging/storage/systemd/nv-stx-worker-ctl-storage@.service"
+        ),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nvstx-worker+.service",
+        bytes: include_bytes!("../../../packaging/storage/systemd/nvstx-worker@.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/50-nv-stx-worker.rules",
+        bytes: include_bytes!("../../../packaging/storage/polkit-1/rules.d/50-nv-stx-worker.rules"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-slots-userdb",
+        bytes: include_bytes!("../../../packaging/storage/libexec/nv-stx-worker-slots-userdb"),
+        mode: FileMode::Executable,
+    },
+];
+
+/// (S5.8; the XO's G1: no product path installed `nv-stx-lb.service`) the lb's twins of [`STORAGE_ROLE_FILES`]
+/// (`packaging/README.md` `lb/`): the role unit, the lb slots' userdb unit, the lb worker control socket and its
+/// per-connection service, the lb worker template, the polkit rule and the one userdb generator source, plus the lb
+/// workers' nested slice, which for storage the core package ships and for the lb only its release.
+/// `nv-stx-helper`'s `role_files::LB_ROLE_FILES` holds the same eight files.
+pub const LB_ROLE_FILES: [RoleFile; 8] = [
+    RoleFile {
+        path: "role-files/nv-stx-lb.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-lbworker-slots.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-lbworker-slots.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-lb.socket",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-worker-ctl-lb.socket"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-ctl-lb+.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nv-stx-worker-ctl-lb@.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nvstx-lbworker+.service",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nvstx-lbworker@.service"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nvstx-data-workers-lb.slice",
+        bytes: include_bytes!("../../../packaging/lb/systemd/nvstx-data-workers-lb.slice"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/51-nv-stx-lbworker.rules",
+        bytes: include_bytes!("../../../packaging/lb/polkit-1/rules.d/51-nv-stx-lbworker.rules"),
+        mode: FileMode::ReadOnly,
+    },
+    RoleFile {
+        path: "role-files/nv-stx-worker-slots-userdb",
+        bytes: include_bytes!("../../../packaging/storage/libexec/nv-stx-worker-slots-userdb"),
+        mode: FileMode::Executable,
+    },
+];
+
 /// The roles `package-service` packages (SEAM-19 §3.2's process table: kind, class, entrypoint and unit). kms is the
 /// role `nv-stx-helper` installs (InstallRelease takes kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026)
 /// and activates (`Activation::Required`); its row, storage's and the lb's match the helper's `ROLE_UNITS`. storage
 /// (S5.3 T1; activated since the XO's q134) and lb (activated since S4.22), both data-service releases installed by
 /// InstallRelease and activated through the data-service service upgrade, which tells them apart by the unit their
 /// manifest lists; verifier and console are packaged and signed so a production policy can admit their releases, and
-/// have no helper row, so each of their signed releases is admission evidence, not an install. lb is a data-service
-/// release (its role unit; the worker template, slice and polkit rule are a later row), verifier and console management-service
-/// releases (SEAM-19 §3.14 OD-DEP-09). (S5.4 P2) The verifier's release carries `nv-stx-verifier.service` (SEAM-19
-/// §3.2), shipped in `packaging/verifier/`.
+/// have no helper row, so each of their signed releases is admission evidence, not an install. (S4.23 T2 P3) storage's
+/// release also carries its worker-unit plumbing ([`STORAGE_ROLE_FILES`]: the role unit, the worker slots' userdb unit,
+/// the worker control socket and service, the worker template, the polkit rule and the userdb generator, under
+/// [`ROLE_FILES_DIR`]) and its worker control helper `bin/nv-stx-worker-ctl` ([`Role::worker_ctl`]), which the helper's
+/// InstallRelease installs; the lb is a data-service release whose release (S5.8) likewise carries its role unit and
+/// worker-unit plumbing ([`LB_ROLE_FILES`]; its launcher and worker control bins are a later row), verifier and
+/// console management-service releases (SEAM-19 §3.14 OD-DEP-09). (S5.4 P2) The verifier's release
+/// carries `nv-stx-verifier.service` (SEAM-19 §3.2), shipped in `packaging/verifier/`.
 pub const ROLES: [Role; 5] = [
     Role {
         name: "kms",
@@ -85,6 +211,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
         )),
         launcher: None,
+        worker_ctl: None,
+        role_files: &[],
         sysusers: None,
         tmpfiles: None,
     },
@@ -99,6 +227,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/storage/systemd/nv-stx-storage.service"),
         )),
         launcher: Some("nv-stx-worker-launch"),
+        worker_ctl: Some("nv-stx-worker-ctl"),
+        role_files: &STORAGE_ROLE_FILES,
         sysusers: Some(include_bytes!(
             "../../../packaging/storage/sysusers.d/nv-stx-storage.conf"
         )),
@@ -117,6 +247,9 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/lb/systemd/nv-stx-lb.service"),
         )),
         launcher: None,
+        worker_ctl: None,
+        // SEAM-19 OD-DEP-06: (§3.5) the lb's role unit and worker-unit plumbing, which the helper installs
+        role_files: &LB_ROLE_FILES,
         sysusers: Some(include_bytes!(
             "../../../packaging/lb/sysusers.d/nv-stx-lb.conf"
         )),
@@ -135,6 +268,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/verifier/systemd/nv-stx-verifier.service"),
         )),
         launcher: None,
+        worker_ctl: None,
+        role_files: &[],
         sysusers: None,
         tmpfiles: None,
     },
@@ -152,6 +287,8 @@ pub const ROLES: [Role; 5] = [
             include_bytes!("../../../packaging/console/systemd/nv-stx-console.service"),
         )),
         launcher: None,
+        worker_ctl: None,
+        role_files: &[],
         sysusers: None,
         tmpfiles: None,
     },
@@ -254,45 +391,74 @@ pub fn check_launcher(d: &DistOutput, l: Option<&DistOutput>, r: &Role) -> Findi
              --launcher-dist with the `xtask dist -p {} --bin {bin}` output of the same build",
             r.name, r.package
         )),
-        (Some(bin), Some(l)) => {
-            f.extend(check_release_dist(
-                l,
-                r.package,
-                bin,
-                None,
-                &format!("a {} release's launcher", r.kind),
+        (Some(bin), Some(l)) => f.extend(same_build_bin(d, l, r, bin, "launcher")),
+    }
+    f
+}
+
+/// (S4.23 T2 P3) Every reason `w` cannot be the worker control helper `r`'s release of `d` carries (empty when it
+/// can): [`check_launcher`]'s same-build rule for [`Role::worker_ctl`], so the helper the worker control unit execs as
+/// root is never from another tree or feature set than the storage it serves. A role with none takes none.
+pub fn check_worker_ctl(d: &DistOutput, w: Option<&DistOutput>, r: &Role) -> Findings {
+    let mut f = Findings::default();
+    match (r.worker_ctl, w) {
+        (None, None) => {}
+        (None, Some(_)) => f.err(format!(
+            "{}: a {} release carries no worker control helper; --worker-ctl-dist is for storage only",
+            r.package, r.name
+        )),
+        (Some(bin), None) => f.err(format!(
+            "{bin}: a {} release carries its worker control helper (nv-stx-worker-ctl-storage@.service execs it); \
+             pass --worker-ctl-dist with the `xtask dist -p {} --bin {bin}` output of the same build",
+            r.name, r.package
+        )),
+        (Some(bin), Some(w)) => f.extend(same_build_bin(d, w, r, bin, "worker control helper")),
+    }
+    f
+}
+
+/// The same-build rule of a second bin `bin` of `r`'s package (`l`, its dist output) beside the role binary `d`: a clean
+/// card release build of exactly that bin, whose source revision and tree, lockfile, target, deployment profile and
+/// features all equal `d`'s.
+fn same_build_bin(d: &DistOutput, l: &DistOutput, r: &Role, bin: &str, what: &str) -> Findings {
+    let mut f = check_release_dist(
+        l,
+        r.package,
+        bin,
+        None,
+        &format!("a {} release's {what}", r.kind),
+    );
+    let (a, b) = (&d.record, &l.record);
+    let same = [
+        ("source revision", a.source.revision == b.source.revision),
+        ("source tree", a.source.tree_sha256 == b.source.tree_sha256),
+        ("lockfile", a.lockfile_sha256 == b.lockfile_sha256),
+        ("target", a.target == b.target),
+        (
+            "deployment profile",
+            a.deployment_profile == b.deployment_profile,
+        ),
+        ("features", a.features == b.features),
+    ];
+    for (field, ok) in same {
+        if !ok {
+            f.err(format!(
+                "{bin}: its {field} is not {}'s: the {what} comes from the same build as the role binary",
+                r.package
             ));
-            let (a, b) = (&d.record, &l.record);
-            let same = [
-                ("source revision", a.source.revision == b.source.revision),
-                ("source tree", a.source.tree_sha256 == b.source.tree_sha256),
-                ("lockfile", a.lockfile_sha256 == b.lockfile_sha256),
-                ("target", a.target == b.target),
-                (
-                    "deployment profile",
-                    a.deployment_profile == b.deployment_profile,
-                ),
-                ("features", a.features == b.features),
-            ];
-            for (what, ok) in same {
-                if !ok {
-                    f.err(format!(
-                        "{bin}: its {what} is not {}'s: the launcher comes from the same build as the role binary",
-                        r.package
-                    ));
-                }
-            }
         }
     }
     f
 }
 
-/// The manifest template and the files, in `.nvx` order. `launcher` is the role's launcher dist ([`check_launcher`]),
-/// packed as a `tool` entrypoint under `bin/` with its own build record and SBOM.
+/// The manifest template and the files, in `.nvx` order. `launcher` is the role's launcher dist ([`check_launcher`])
+/// and `worker_ctl` its worker control helper's ([`check_worker_ctl`]), each packed as a `tool` entrypoint under `bin/`
+/// with its own build record and SBOM.
 pub fn assemble(
     role: &Role,
     d: &DistOutput,
     launcher: Option<&DistOutput>,
+    worker_ctl: Option<&DistOutput>,
     ids: &Identities,
     o: &NvxOpts,
 ) -> Result<(ArtifactManifest, Vec<PackFile>)> {
@@ -314,19 +480,24 @@ pub fn assemble(
         .split(',')
         .filter(|s| !s.is_empty())
         .collect();
-    // (S4.23 task 5) the launcher beside the entrypoint, under `bin/` with its own record and SBOM
-    let launched = role.launcher.zip(launcher).map(|(name, l)| {
-        (
-            name,
-            format!("bin/{name}"),
-            format!("share/build-record.{name}.json"),
-            format!("share/sbom.{name}.cdx.json"),
-            l,
-        )
-    });
+    // (S4.23 task 5) the launcher beside the entrypoint, under `bin/` with its own record and SBOM; (S4.23 T2 P3) then
+    // the worker control helper likewise
+    let tools: Vec<_> = [role.launcher.zip(launcher), role.worker_ctl.zip(worker_ctl)]
+        .into_iter()
+        .flatten()
+        .map(|(name, l)| {
+            (
+                name,
+                format!("bin/{name}"),
+                format!("share/build-record.{name}.json"),
+                format!("share/sbom.{name}.cdx.json"),
+                l,
+            )
+        })
+        .collect();
     let mut entrypoints = vec![json!({"name": bin, "path": entry_path, "kind": "service"})];
     let mut records = vec![json!({"entrypoint": bin, "path": record_path})];
-    if let Some((name, path, record, _, _)) = &launched {
+    for (name, path, record, _, _) in &tools {
         entrypoints.push(json!({"name": name, "path": path, "kind": "tool"}));
         records.push(json!({"entrypoint": name, "path": record}));
     }
@@ -398,6 +569,11 @@ pub fn assemble(
             text.to_vec(),
         ));
     }
+    // SEAM-19 OD-DEP-06: (§3.5) the role's worker-unit plumbing, each file byte for byte its packaging/ file at its release
+    // mode, which the helper's InstallRelease holds to its own compiled rows before it writes its own bytes
+    for rf in role.role_files {
+        files.push((rf.path.to_owned(), rf.mode, rf.bytes.to_vec()));
+    }
     files.extend([
         (
             CONFIG_PATH.to_owned(),
@@ -407,7 +583,7 @@ pub fn assemble(
         (record_path, FileMode::ReadOnly, d.record_bytes.clone()),
         (sbom_path, FileMode::ReadOnly, d.sbom.clone()),
     ]);
-    if let Some((_, path, record, sbom, l)) = launched {
+    for (_, path, record, sbom, l) in tools {
         files.extend([
             (path, FileMode::Executable, l.binary.clone()),
             (record, FileMode::ReadOnly, l.record_bytes.clone()),
@@ -426,6 +602,8 @@ pub struct Opts {
     pub deployment_profile: Option<String>,
     /// (S4.23 task 5) The `xtask dist --bin <launcher>` output of the role's launcher ([`Role::launcher`]).
     pub launcher_dist: Option<PathBuf>,
+    /// (S4.23 T2 P3) The `xtask dist --bin <helper>` output of the role's worker control helper ([`Role::worker_ctl`]).
+    pub worker_ctl_dist: Option<PathBuf>,
     pub nvx: NvxOpts,
 }
 
@@ -452,6 +630,10 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         (Some(bin), Some(dir)) => Some(read_dist(dir, bin)?),
         _ => None,
     };
+    let worker_ctl = match (r.worker_ctl, &o.worker_ctl_dist) {
+        (Some(bin), Some(dir)) => Some(read_dist(dir, bin)?),
+        _ => None,
+    };
     let mut f = check_dist(&d, r, o.deployment_profile.as_deref());
     if o.launcher_dist.is_some() && r.launcher.is_none() {
         f.err(format!(
@@ -461,11 +643,19 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     } else {
         f.extend(check_launcher(&d, launcher.as_ref(), r));
     }
+    if o.worker_ctl_dist.is_some() && r.worker_ctl.is_none() {
+        f.err(format!(
+            "{}: a {} release carries no worker control helper; --worker-ctl-dist is for storage only",
+            r.package, r.name
+        ));
+    } else {
+        f.extend(check_worker_ctl(&d, worker_ctl.as_ref(), r));
+    }
     if !f.ok() {
         return Ok(f.report("package-service"));
     }
     let ids = crate::core_nvx::load_identities(&o.nvx.trust_policy)?;
-    let (template, files) = assemble(r, &d, launcher.as_ref(), &ids, &o.nvx)?;
+    let (template, files) = assemble(r, &d, launcher.as_ref(), worker_ctl.as_ref(), &ids, &o.nvx)?;
     let name = file_name(&template)?;
     std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
     crate::core_nvx::write_unsigned(&o.out, &name, template, &files, &ids, "package-service")?;

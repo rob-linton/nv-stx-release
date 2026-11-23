@@ -2,13 +2,18 @@
 //! row; SEAM-18 §3.29 Alerts row, ruling Q7: in DEV-3 alerts are readable here only, with no delivery and no rule
 //! configuration).
 //!
-//! The answer always lists the three built-in rules of `nv_stx_mgmt_api::observability::BUILTIN_ALERTS`:
+//! The answer always lists the four built-in rules of `nv_stx_mgmt_api::observability::BUILTIN_ALERTS`:
 //! - `AuditReserveLow` is evaluated at request time from the host journal's audit-share tier, which the journal
 //!   computes with SEAM-18's one classifier (`nv_stx_telemetry::audit::reserve::tier_of`): firing at `warn` (free
 //!   ≤ 25 %, the §3.9 row that names this alert) and below, `ok` at `normal`, and `not_evaluated` when the journal
 //!   reports no tier (it is never guessed `ok`);
 //! - `AuditExportLag` and `TelemetryCoverageIncomplete` are `not_evaluated`: R2 delivery and coverage reporting are later
-//!   stages, and a later-stage feature never reads as a silent ok (SEAM-17 INV-MGT-34).
+//!   stages, and a later-stage feature never reads as a silent ok (SEAM-17 INV-MGT-34);
+//! - `CoreUpgradeArtifactMissing` (q134, XO 22 November 2026: settled by the product, no operator step) is evaluated at
+//!   request time from the host journal's core-upgrade records (`PackageHost::core_artifact_missing`): firing, naming
+//!   the missing artifact's digest only, while the newest core upgrade settled `superseded_by_loaded` or an
+//!   `activation_uncertain` or `failed_after_boundary` upgrade cannot be reverted; `ok` otherwise; `not_evaluated` with
+//!   no packages store or a journal that cannot say.
 //!
 //! `since` is the first evaluation this agent process made in the current state, kept in memory ([`AlertClock`]), so
 //! at the latest the agent's start; `null` while `not_evaluated`. Nothing is journalled, audited or delivered.
@@ -19,7 +24,7 @@ use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::observability::{
     AUDIT_EXPORT_LAG, AUDIT_RESERVE_LOW, AlertState, AlertView, AlertsView,
-    TELEMETRY_COVERAGE_INCOMPLETE,
+    CORE_UPGRADE_ARTIFACT_MISSING, TELEMETRY_COVERAGE_INCOMPLETE,
 };
 use nv_stx_telemetry::audit::proto::ReserveTier;
 use nv_stx_telemetry::audit::reserve::{
@@ -75,7 +80,25 @@ pub(crate) fn audit_reserve_low(tier: Option<ReserveTier>) -> (AlertState, Strin
 /// The in-memory start of each built-in alert's current state: `(state, session-clock ms)` per rule, in
 /// `BUILTIN_ALERTS` order. A state change restarts its clock; a restart of the agent forgets them all.
 #[derive(Debug, Default)]
-pub(crate) struct AlertClock(Mutex<[Option<(AlertState, u64)>; 3]>);
+pub(crate) struct AlertClock(Mutex<[Option<(AlertState, u64)>; 4]>);
+
+/// Why `CoreUpgradeArtifactMissing` is not evaluated.
+pub(crate) const CORE_ARTIFACT_UNKNOWN: &str =
+    "not evaluated: the packages store is not open or its core-upgrade records cannot be read";
+
+/// `CoreUpgradeArtifactMissing`'s state and detail from `PackageHost::core_artifact_missing` (`None`: no store).
+pub(crate) fn core_artifact_missing(
+    found: Option<Result<Option<String>, ()>>,
+) -> (AlertState, String) {
+    match found {
+        Some(Ok(Some(detail))) => (AlertState::Firing, detail),
+        Some(Ok(None)) => (
+            AlertState::Ok,
+            "no core upgrade waits on a missing core artifact".to_owned(),
+        ),
+        Some(Err(())) | None => (AlertState::NotEvaluated, CORE_ARTIFACT_UNKNOWN.to_owned()),
+    }
+}
 
 impl AlertClock {
     /// The session-clock instant rule `i` entered `state` (the first evaluation that saw it), recording `now_ms` when
@@ -95,13 +118,28 @@ impl AlertClock {
     }
 }
 
-/// The three built-in alerts for the audit share's `tier`, timed on `clock` at session-clock `now_ms`; `wall` turns a
-/// session-clock instant into its display time.
+/// The built-in alerts for the audit share's `tier`, with `CoreUpgradeArtifactMissing` not evaluated, timed on `clock`
+/// at session-clock `now_ms`; `wall` turns a session-clock instant into its display time.
 ///
 /// # Errors
 /// When a `since` cannot be rendered (a wall clock outside RFC 3339's range).
+#[cfg(test)]
 pub(crate) fn evaluate(
     tier: Option<ReserveTier>,
+    clock: &AlertClock,
+    now_ms: u64,
+    wall: impl Fn(u64) -> Result<String, ()>,
+) -> Result<AlertsView, ()> {
+    evaluate_with(tier, core_artifact_missing(None), clock, now_ms, wall)
+}
+
+/// [`evaluate`] with `CoreUpgradeArtifactMissing`'s evaluated `(state, detail)`.
+///
+/// # Errors
+/// When a `since` cannot be rendered (a wall clock outside RFC 3339's range).
+pub(crate) fn evaluate_with(
+    tier: Option<ReserveTier>,
+    core: (AlertState, String),
     clock: &AlertClock,
     now_ms: u64,
     wall: impl Fn(u64) -> Result<String, ()>,
@@ -120,6 +158,7 @@ pub(crate) fn evaluate(
             AlertState::NotEvaluated,
             COVERAGE_NOT_EVALUATED.to_owned(),
         ),
+        (CORE_UPGRADE_ARTIFACT_MISSING, core.0, core.1),
     ];
     let mut alerts = Vec::with_capacity(rules.len());
     for (i, (name, state, detail)) in rules.into_iter().enumerate() {
@@ -135,7 +174,7 @@ pub(crate) fn evaluate(
 }
 
 /// `GET /v1/system/observability/alerts`: node.admin (the session is verified by the caller: 401 before this), no
-/// query, then the three alerts.
+/// query, then the four alerts.
 pub(crate) fn list_route(target: &str, session: &VerifiedSession, host: &ClaimHost) -> Answer {
     // SEAM-14 INV-AUZ-13: the node's alerts are node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(session) {
@@ -146,7 +185,9 @@ pub(crate) fn list_route(target: &str, session: &VerifiedSession, host: &ClaimHo
     }
     // the tier the journal computes for its own admission (SEAM-18 §3.9, the one classifier), read only
     let (_, tier) = host.recovery.journal_state();
-    let view = evaluate(tier, &host.alert_clock, host.now_ms(), |ms| {
+    // q134: read from the packages store's journal records (no lock held across the two reads)
+    let core = core_artifact_missing(host.packages.as_ref().map(|p| p.core_artifact_missing()));
+    let view = evaluate_with(tier, core, &host.alert_clock, host.now_ms(), |ms| {
         host.wall(ms).map(|w| w.as_str().to_owned())
     });
     match view.map(|v| serde_json::to_vec(&v)) {
