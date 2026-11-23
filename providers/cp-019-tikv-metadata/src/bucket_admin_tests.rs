@@ -739,7 +739,7 @@ impl crate::restore_stage::StagingTxn for MemTxn<'_> {
         &mut self,
         after: Option<Vec<u8>>,
         limit: u32,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    ) -> Result<crate::restore_stage::StagedRows, MdError> {
         nv_stx_metadata::authority::check_scan_limit(limit)?;
         let gate = self.stage_gate()?;
         let r = match after {

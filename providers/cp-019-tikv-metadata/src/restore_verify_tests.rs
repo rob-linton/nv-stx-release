@@ -442,13 +442,16 @@ fn ct_bak_20_t43b_deny_not_staged_or_stale_fence_writes_nothing() {
     assert!(seen.failed.lock().unwrap().is_empty());
 }
 
+/// A refusal case: what it injects into the staged rows, and the code it fails the restore with.
+type RefusalCase = (&'static str, Box<dyn Fn(&Mem)>, StageCode);
+
 #[test]
 fn ct_bak_28_t43b_deny_each_refusal_fails_keeps_head_discard_pending() {
     let foreign = version_row(B, BKT, b"a", G1, 1, Kind::Object);
     let orphan = version_row(A, [0x77; 16], b"k", G1, 1, Kind::Object);
     let acl = (0x41u8, [0x41u8; 16].to_vec(), bucket_row().2);
     let gone = name_row();
-    let cases: Vec<(&str, Box<dyn Fn(&Mem)>, StageCode)> = vec![
+    let cases: Vec<RefusalCase> = vec![
         (
             "a value of another namespace",
             Box::new(move |m: &Mem| {

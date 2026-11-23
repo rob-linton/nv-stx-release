@@ -6772,7 +6772,7 @@ impl crate::restore_stage::StagingTxn for TikvTxn<'_> {
         &mut self,
         after: Option<Vec<u8>>,
         limit: u32,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    ) -> Result<crate::restore_stage::StagedRows, MdError> {
         check_scan_limit(limit)?;
         // SEAM-03 INV-MD-07: (S4.18 T4-3b) the scope's own restore header, resumed only from a key inside it; bounded
         // by `limit` (INV-MD-08); read at the start timestamp, never locked, never served as a live object

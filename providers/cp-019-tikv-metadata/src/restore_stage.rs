@@ -64,6 +64,9 @@ pub(crate) mod sealed {
     pub trait Sealed {}
 }
 
+/// (S4.18 T4-3b) One page of a restore's staged `(key, value)` rows, in key order.
+pub type StagedRows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// A `GuardedTxn` that can write a restore's `0x31` rows: CP-019's `TikvTxn` (and, in this crate's tests, the
 /// in-memory double). Sealed; every key passes the scope's gate ([`nv_stx_metadata::scope_gate::ScopeGate::staged_write`]),
 /// which admits only a `RestoreStage` scope's own restore header.
@@ -99,7 +102,7 @@ pub trait StagingTxn: GuardedTxn + Send + sealed::Sealed {
         &mut self,
         after: Option<Vec<u8>>,
         limit: u32,
-    ) -> impl Future<Output = Result<Vec<(Vec<u8>, Vec<u8>)>, MdError>> + Send;
+    ) -> impl Future<Output = Result<StagedRows, MdError>> + Send;
 
     /// Deletes each staged key.
     ///
