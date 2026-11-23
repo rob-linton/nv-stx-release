@@ -2857,3 +2857,7 @@ fn s425_a_jobs_delete_is_fenced_by_the_namespace_epoch() {
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert!(head.record.current.is_empty());
 }
+
+/// q193 (b): group DELETE transactions.
+#[path = "delete_group_tests.rs"]
+mod group;

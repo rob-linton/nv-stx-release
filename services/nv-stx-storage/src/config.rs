@@ -242,6 +242,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     object_meta_group_publication: bool,
+    /// q193 (b) ([`OBJECT_META_GROUP_DELETE_KEY`]; operator ruling, option (b)): key DELETEs of one bucket that arrive
+    /// while another DELETE of that bucket is in flight are deleted several per metadata transaction, the bucket's
+    /// locks taken once per group. OFF when absent; a product key (every `data-path` build). Every other build: unknown
+    /// key, exit 78.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    object_meta_group_delete: bool,
     /// q79 slice 3 ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]; SEAM-05 ruling (a) of lane nv-stx on #2169): a PutObject
     /// of 2..=16 records is answered one-sync, its last record carrying the OBJECT_META v5 once every earlier record is
     /// durable. ON when absent since q79 slice 4, which landed the last of lane nv-stx's two conditions on #2180 (a failed
@@ -961,6 +968,10 @@ fn data_io(
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
+
+/// The key of q193 (b)'s group DELETE transactions: off unless the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_GROUP_DELETE_KEY: &str = "object_meta_group_delete";
 
 /// The key of q79's multi-record one-sync (a body of 2..=16 records): on unless the values say `false` (slice 4).
 #[cfg(feature = "data-path")]
@@ -2414,6 +2425,9 @@ pub(crate) struct StorageConfig {
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
+    /// q193 (b)'s group DELETE transactions ([`OBJECT_META_GROUP_DELETE_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_group_delete: bool,
     /// q79's multi-record one-sync ([`OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY`]); on by default (slice 4).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync_multi_record: bool,
@@ -3179,6 +3193,8 @@ fn parse_inner(
         direct_min_object_bytes: direct_min_object_bytes(v.data_direct_min_object_bytes)?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
+        object_meta_group_delete: v.object_meta_group_delete,
         #[cfg(feature = "data-path")]
         object_meta_one_sync_multi_record: v.object_meta_one_sync_multi_record,
         #[cfg(feature = "data-path")]

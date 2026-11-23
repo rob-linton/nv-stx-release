@@ -350,8 +350,75 @@ async fn attempt<T: GuardedTxn + Send>(
         )?;
         j.job.admit_bucket(&bucket.record)?;
     }
+    attempt_key(
+        txn,
+        req,
+        (head_key, version_key),
+        stage,
+        events,
+        stamp,
+        (&bucket.record, disposition),
+        job,
+        None,
+    )
+    .await
+}
+
+/// q193 (b): what a group transaction takes once for all its members instead of once per member: the bucket's usage
+/// shard (each member's freed bytes, freed together at the end, [`free_group`]), the transaction's order stamp (one
+/// membership read) and the bucket's UnstampedDeleteMark (one write). `None` in a per-key DELETE: each step runs in
+/// place, as before.
+#[derive(Debug, Default)]
+struct GroupAcc {
+    /// Each member's freed version: (the member's own CommitId, the removed version's stored `commit_id`, its length).
+    frees: Vec<(CommitId, Vec<u8>, u64)>,
+    /// The transaction's order stamp, once a member read it ([`stamp_ts`]).
+    stamp: Option<u64>,
+    /// Whether a member emptied a head with no stamp in an unversioned bucket ([`mark_unstamped`] at the end).
+    mark: bool,
+}
+
+/// The removed version's bytes leave the bucket's usage: now ([`free`], a per-key DELETE) or with the group's members'
+/// at the group's end (`acc`, [`free_group`]).
+async fn free_or_defer<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    version: &ObjectVersion,
+    acc: Option<&mut GroupAcc>,
+) -> Result<(), NvStxError> {
+    match acc {
+        None => free(txn, req, version.logical_length, &version.commit_id).await,
+        Some(a) => {
+            a.frees.push((
+                req.commit_id,
+                version.commit_id.clone(),
+                version.logical_length,
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// One member's part of an attempt after the bucket-wide reads and locks: the head and version locks, the checks and the
+/// buffered writes of its own key ([`attempt`]'s rest, unchanged). With `acc` (a group transaction) the bucket-wide
+/// writes are left to the group ([`GroupAcc`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the attempt's keys and outputs, one each, plus a job's rechecks and the group's accumulator"
+)]
+async fn attempt_key<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    (head_key, version_key): (&ObjectHeadKey, &ObjectVersionKey),
+    stage: &mut &'static str,
+    events: &mut Vec<OutboxEventDraft>,
+    stamp: OrderStamp,
+    (bucket_record, disposition): (&BucketRecord, DeleteDisposition),
+    job: Option<&JobDelete<'_>>,
+    mut acc: Option<&mut GroupAcc>,
+) -> Result<Attempted, NvStxError> {
     if names_a_version(req) {
-        return delete_named(txn, req, head_key, version_key, stage, events, job)
+        return delete_named(txn, req, head_key, version_key, stage, events, job, acc)
             .await
             .map(|root| (root, None));
     }
@@ -395,27 +462,38 @@ async fn attempt<T: GuardedTxn + Send>(
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
-    free(
-        txn,
-        req,
-        version.record.logical_length,
-        &version.record.commit_id,
-    )
-    .await?;
+    free_or_defer(txn, req, &version.record, acc.as_deref_mut()).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
     // one-sync PUT published late is ordered against this DELETE (G3 `HeadOlderThan`): older loses, newer publishes.
-    // Only where the md.cleared_at gate is open and still at this transaction's membership revision (C1)
-    let cleared_at_tso = stamp_ts(txn, stamp).await?;
+    // Only where the md.cleared_at gate is open and still at this transaction's membership revision (C1). q193 (b): a
+    // group transaction reads it once, for every member (one transaction, one TSO, one membership revision)
+    let cleared_at_tso = match acc.as_deref_mut() {
+        None => stamp_ts(txn, stamp).await?,
+        Some(a) => match a.stamp {
+            Some(s) => s,
+            None => {
+                let s = stamp_ts(txn, stamp).await?;
+                a.stamp = Some(s);
+                s
+            }
+        },
+    };
     // SEAM-05 INV-IO-45: S6.23 (b2), an unversioned DELETE that empties the head with no stamp marks its bucket in this
-    // transaction, so a released node's late publication of an answer it cannot order is held
+    // transaction, so a released node's late publication of an answer it cannot order is held. q193 (b): in a group
+    // transaction the bucket's one mark is written once, at its end, for every member that needs it
     if cleared_at_tso == 0
-        && bucket.record.versioning
+        && bucket_record.versioning
             == nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32
     {
         *stage = "delete_mark";
-        mark_unstamped(txn, req.bucket, stamp.mark_window_ms()).await?;
+        match acc.as_deref_mut() {
+            None => {
+                mark_unstamped(txn, req.bucket, stamp.mark_window_ms()).await?;
+            }
+            Some(a) => a.mark = true,
+        }
     }
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
     let emptied = ObjectHead {
@@ -546,6 +624,10 @@ pub(crate) fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
 /// - The head is rewritten with a new revision, so every DELETE of any version of the key serialises on it. If the
 ///   removed version was current, the newest live version older than it becomes current (a delete marker included); if
 ///   none is left, the head has no current version. If it was the null version, the head names none.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the attempt's keys and outputs, one each, plus a job's rechecks and the group's accumulator"
+)]
 async fn delete_named<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
@@ -554,6 +636,7 @@ async fn delete_named<T: GuardedTxn + Send>(
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
     job: Option<&JobDelete<'_>>,
+    acc: Option<&mut GroupAcc>,
 ) -> Result<Option<ManifestRootRef>, NvStxError> {
     *stage = "head_lock";
     let head = txn
@@ -603,15 +686,10 @@ async fn delete_named<T: GuardedTxn + Send>(
     }
     // SEAM-21 INV-ADM-03: (owner ruling R7, as the key DELETE above) the removed version's bytes leave a limited
     // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
-    // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
+    // a permanent version delete would leave its bytes counted for good (a marker's length is 0). q193 (b): in a group
+    // transaction, freed with the other members' at the group's end, the shard locked once
     *stage = "quota_free";
-    free(
-        txn,
-        req,
-        version.record.logical_length,
-        &version.record.commit_id,
-    )
-    .await?;
+    free_or_defer(txn, req, &version.record, acc).await?;
     let null_version = if named_null {
         Vec::new()
     } else {
@@ -799,19 +877,29 @@ async fn fence_versioning<T: GuardedTxn + Send>(
     req: &DeleteRequest<'_>,
     record: &BucketRecord,
 ) -> Result<(), NvStxError> {
+    fence_stripe(txn, &stripe_of(req.bucket, req.key), record).await
+}
+
+/// The bucket PolicyStripe `key` of `bucket` falls in.
+fn stripe_of(bucket: BucketId, key: &ObjectKey) -> PolicyStripeKey {
     let mut digest = [0u8; 32];
-    let d = sha256(&stripe_hash_input(
-        req.bucket.as_bytes(),
-        req.key.as_bytes(),
-    ));
+    let d = sha256(&stripe_hash_input(bucket.as_bytes(), key.as_bytes()));
     for (o, i) in digest.iter_mut().zip(d.iter()) {
         *o = *i;
     }
-    let key = PolicyStripeKey {
-        scope: StripeScope::Bucket(req.bucket),
+    PolicyStripeKey {
+        scope: StripeScope::Bucket(bucket),
         stripe: stripe_from_digest(&digest),
-    };
-    match txn.get_for_update::<PolicyStripe>(&key).await? {
+    }
+}
+
+/// [`fence_versioning`]'s check of one stripe, read for update.
+async fn fence_stripe<T: GuardedTxn + Send>(
+    txn: &mut T,
+    key: &PolicyStripeKey,
+    record: &BucketRecord,
+) -> Result<(), NvStxError> {
+    match txn.get_for_update::<PolicyStripe>(key).await? {
         Some(s) if s.record.policy_generation != record.bucket_policy_generation => {
             tracing::info!(
                 "DELETE decided again: the bucket's versioning or policy changed after its snapshot"
@@ -1017,12 +1105,8 @@ pub async fn delete_job_version<Md: MetadataAuthority>(
     delete_as(md, req, OrderStamp::None, Some(&job)).await
 }
 
-async fn delete_as<Md: MetadataAuthority>(
-    md: &Md,
-    req: &DeleteRequest<'_>,
-    stamp: OrderStamp,
-    job: Option<&JobDelete<'_>>,
-) -> Result<DeleteOutcome, NvStxError> {
+/// A DELETE's refusals before any transaction, and its scope: every DELETE, per key or in a group, passes these first.
+fn precheck(req: &DeleteRequest<'_>) -> Result<MetadataScope, NvStxError> {
     // SEAM-14 INV-AUZ-13: (S4.18 T2-1c-1, nv-stx7's write-only condition) a backup writer's context never deletes: the
     // concealed miss, before anything is read or written
     if req.ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
@@ -1038,18 +1122,13 @@ async fn delete_as<Md: MetadataAuthority>(
     paired(req.withdraw, req.withdraw_ids)?;
     chunks_paired(req.withdraw, req.withdraw_chunks)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
-    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
-    let head_key = ObjectHeadKey {
-        bucket: req.bucket,
-        key: req.key.clone(),
-    };
-    let version_key = ObjectVersionKey {
-        bucket: req.bucket,
-        key: req.key.clone(),
-        generation: req.generation,
-    };
+    MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)
+}
+
+/// The DELETE's own `PublicationMarker`, under its own CommitId (SEAM-03 INV-MD-60).
+fn marker_of(req: &DeleteRequest<'_>) -> MarkerPut {
     // D37 K1: the delete's marker is grouped under its object
-    let marker = MarkerPut::object_of(
+    MarkerPut::object_of(
         req.bucket,
         req.key.clone(),
         req.commit_id,
@@ -1061,7 +1140,33 @@ async fn delete_as<Md: MetadataAuthority>(
             generation: req.generation.as_bytes().to_vec(),
             expires_after_ns: 0,
         },
-    );
+    )
+}
+
+/// The head and version keys of the DELETE's key.
+fn keys_of(req: &DeleteRequest<'_>) -> (ObjectHeadKey, ObjectVersionKey) {
+    (
+        ObjectHeadKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+        },
+        ObjectVersionKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+        },
+    )
+}
+
+async fn delete_as<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+    stamp: OrderStamp,
+    job: Option<&JobDelete<'_>>,
+) -> Result<DeleteOutcome, NvStxError> {
+    let scope = precheck(req)?;
+    let (head_key, version_key) = keys_of(req);
+    let marker = marker_of(req);
     let mut retries = 0u32;
     let started = std::time::Instant::now();
     loop {
@@ -1121,6 +1226,330 @@ async fn delete_as<Md: MetadataAuthority>(
         }
         retries += 1;
     }
+}
+
+/// q193 (b) (operator ruling, option (b)): the most DELETEs one group transaction carries. A removed version writes
+/// about ten rows (head, version, order, release, tags, lineage, its outbox rows, its marker), so 16 stay well under
+/// SEAM-03's 256-mutation bound (INV-MD-08); a group the store refuses anyway is deleted per key.
+pub const MAX_DELETE_GROUP: usize = 16;
+
+/// q193 (b): how a group DELETE ([`delete_group_ordered`]) left one member.
+#[derive(Debug)]
+pub enum GroupDeleted {
+    /// The group decided it: committed in the group transaction (its outcome, under its own CommitId and marker),
+    /// refused on its own (its refusal; nothing of it was written), or, the group's commit undetermined,
+    /// `MD_AMBIGUOUS_COMMIT` under its own CommitId, which the caller settles by that CommitId exactly as it settles an
+    /// undetermined per-key DELETE (SEAM-05 INV-IO-21: never replayed).
+    Decided(Result<DeleteOutcome, NvStxError>),
+    /// The group did not decide it (a group of one, a member that may not share the transaction, a conflict, a store
+    /// failure, a write set the store refused): nothing of it committed, and the caller deletes it on the per-key path
+    /// ([`delete_current_ordered`]) under the same CommitId.
+    PerKey,
+}
+
+/// q193 (b): whether `req` may be deleted in a group transaction at all: no given-up PUTs to withdraw (their rows and
+/// audit events stay with the per-key DELETE) and a context naming the request's bucket.
+fn groupable(req: &DeleteRequest<'_>) -> bool {
+    req.withdraw.is_empty()
+        && req.withdraw_chunks.is_empty()
+        && req.ctx.bucket().is_some_and(|b| b.bucket == req.bucket)
+}
+
+/// q193 (b): whether `a` and `b` may share a group DELETE transaction: both [`groupable`], the same bucket, distinct
+/// keys, the same versioning binding (bound or not) and metering, and contexts giving the same scope (everything but the
+/// deadline). A group therefore never spans buckets, namespaces or principals.
+#[must_use]
+pub fn may_group_delete(a: &DeleteRequest<'_>, b: &DeleteRequest<'_>) -> bool {
+    let scope = |r: &DeleteRequest<'_>| MetadataScope::from_verified(r.ctx, ScopePurpose::ObjectIo);
+    groupable(a)
+        && groupable(b)
+        // SEAM-05 INV-IO-14: one bucket per group, so one namespace
+        && a.bucket == b.bucket
+        && a.key != b.key
+        && a.versioning.is_some() == b.versioning.is_some()
+        && a.metered == b.metered
+        // SEAM-03 INV-MD-04: one scope per transaction, each member's from its own kernel-minted context (INV-MD-02)
+        && matches!((scope(a), scope(b)), (Ok(x), Ok(y)) if x.same_authority(&y))
+}
+
+/// q193 (b) (operator ruling, option (b); the S6.28 L1 precedent `publication::publish_group_in`): the key DELETEs
+/// `reqs` of one bucket in ONE metadata transaction, the bucket-wide locks taken once for all of them instead of once
+/// each: the BucketRecord and namespace fence read once, each distinct PolicyStripe of the members' keys locked once in
+/// stripe order (a provider bound), the bucket's usage shard 0 locked and written once ([`quota::free_group_in`]), the
+/// order stamp read once and the UnstampedDeleteMark written at most once. Each member runs its per-key attempt
+/// unchanged inside the transaction (its decision, guards, head and version locks, versioning result, outbox events and
+/// quota delta), and the commit writes every member's own marker (`GuardedTxn::commit_many`; SEAM-03 INV-MD-60 per
+/// member). The answer is per member, in `reqs` order ([`GroupDeleted`]):
+/// - a member refused before any transaction, or refused on its own inside one (a guard, its decision, not found), is
+///   decided with that refusal alone, and the rest are grouped again in a fresh transaction;
+/// - any conflict, store failure or refused write set ends the group with nothing committed, and every member left goes
+///   per key: the worst case is the per-key path;
+/// - an undetermined group commit is settled per member by its own CommitId (the caller's reconcile).
+///
+/// At most [`MAX_DELETE_GROUP`] members; a larger or single-member call answers every member [`GroupDeleted::PerKey`].
+pub async fn delete_group_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    reqs: &[DeleteRequest<'_>],
+    stamp: OrderStamp,
+) -> Vec<GroupDeleted> {
+    let mut out: Vec<GroupDeleted> = reqs.iter().map(|_| GroupDeleted::PerKey).collect();
+    if reqs.len() < 2 || reqs.len() > MAX_DELETE_GROUP {
+        return out;
+    }
+    let mut live: Vec<usize> = Vec::with_capacity(reqs.len());
+    for (i, req) in reqs.iter().enumerate() {
+        // as `delete_as` refuses them, before any transaction: the member's own refusal
+        if let Err(e) = precheck(req) {
+            out[i] = GroupDeleted::Decided(Err(e));
+            continue;
+        }
+        if groupable(req) && live.iter().all(|&j| may_group_delete(&reqs[j], req)) {
+            live.push(i);
+        }
+    }
+    while live.len() > 1 {
+        match group_once(md, reqs, &live, stamp).await {
+            Group::Committed(outs) => {
+                for (&i, o) in live.iter().zip(outs) {
+                    out[i] = GroupDeleted::Decided(Ok(o));
+                }
+                return out;
+            }
+            Group::Member(k, e) => {
+                let i = live.remove(k);
+                out[i] = GroupDeleted::Decided(Err(e));
+            }
+            Group::Ambiguous => {
+                // SEAM-05 INV-IO-21: each member's marker was in the one commit; each is settled by its own CommitId,
+                // never replayed
+                tracing::warn!(
+                    members = live.len(),
+                    "DELETE group commit undetermined; each member is reconciled by its own CommitId"
+                );
+                for &i in &live {
+                    out[i] = GroupDeleted::Decided(Err(
+                        nv_stx_metadata::authority::ambiguous_commit(&reqs[i].commit_id),
+                    ));
+                }
+                return out;
+            }
+            Group::Failed => return out,
+        }
+    }
+    out
+}
+
+/// How one group transaction ended.
+enum Group {
+    /// Committed: each member's outcome, in the order of the members given.
+    Committed(Vec<DeleteOutcome>),
+    /// Member `.0` (an index into the members given) was refused on its own; nothing was committed.
+    Member(usize, NvStxError),
+    /// The commit's outcome is unknown.
+    Ambiguous,
+    /// Nothing was committed, for a reason that is not one member's own.
+    Failed,
+}
+
+/// Why a group's staging stopped.
+enum Staged {
+    /// Member `.0` was refused on its own.
+    Member(usize, NvStxError),
+    /// The group as a whole (a conflict, a store failure, a bucket-wide refusal).
+    Group(NvStxError),
+}
+
+/// A member's error as the group reads it: a SEAM-03 store error (a conflict, a bound, an unavailable store) is the
+/// group's, never pinned on one member; anything else is the member's own refusal.
+fn staged(k: usize, e: NvStxError) -> Staged {
+    if e.code().domain() == md::MD_CONFLICT.domain() {
+        Staged::Group(e)
+    } else {
+        Staged::Member(k, e)
+    }
+}
+
+/// One group transaction over `reqs[live]`.
+async fn group_once<Md: MetadataAuthority>(
+    md: &Md,
+    reqs: &[DeleteRequest<'_>],
+    live: &[usize],
+    stamp: OrderStamp,
+) -> Group {
+    // SEAM-20 INV-ERR-19: the transaction runs under the member whose deadline comes first, so it never outlives any
+    // member's request; every member's scope is the same but for the deadline (`may_group_delete`)
+    let now = std::time::Instant::now();
+    let Some(&first) = live
+        .iter()
+        .min_by_key(|&&i| reqs[i].ctx.deadline().remaining(now))
+    else {
+        return Group::Failed;
+    };
+    let Ok(scope) = MetadataScope::from_verified(reqs[first].ctx, ScopePurpose::ObjectIo) else {
+        return Group::Failed;
+    };
+    let mut txn = match begin(md, &scope, reqs[first].ctx).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::debug!(code = %e.code(), "DELETE group did not begin; each member deletes per key");
+            return Group::Failed;
+        }
+    };
+    let (done, markers) = match stage_group(&mut txn, reqs, live, stamp).await {
+        Ok(s) => s,
+        Err(Staged::Member(k, e)) => {
+            let _ = txn.rollback().await;
+            return Group::Member(k, e);
+        }
+        Err(Staged::Group(e)) => {
+            let _ = txn.rollback().await;
+            tracing::debug!(code = %e.code(), members = live.len(), "DELETE group stopped; each member deletes per key");
+            return Group::Failed;
+        }
+    };
+    match txn.commit_many(markers).await {
+        // SEAM-05 INV-IO-01: each member's outcome exists only once the commit with its marker returned
+        Ok(CommitOutcome::Committed { commit_ts }) => Group::Committed(
+            live.iter()
+                .zip(done)
+                .map(|(&i, (manifest_root, marker))| DeleteOutcome {
+                    generation: reqs[i].generation,
+                    commit_ts,
+                    manifest_root,
+                    marker,
+                })
+                .collect(),
+        ),
+        Err(e)
+            if e.code() == md::MD_AMBIGUOUS_COMMIT
+                || e.effect() == nv_stx_errors::Effect::Unknown =>
+        {
+            Group::Ambiguous
+        }
+        Err(e) => {
+            tracing::debug!(code = %e.code(), members = live.len(), "DELETE group not committed; each member deletes per key");
+            Group::Failed
+        }
+    }
+}
+
+/// The reads, checks and buffered writes of one group transaction: the bucket-wide reads and locks once, each member's
+/// per-key attempt, then the bucket-wide writes once and every member's events. Answers each member's attempt and the
+/// markers to commit, in member order.
+async fn stage_group<T: GuardedTxn + Send>(
+    txn: &mut T,
+    reqs: &[DeleteRequest<'_>],
+    live: &[usize],
+    stamp: OrderStamp,
+) -> Result<(Vec<Attempted>, Vec<MarkerPut>), Staged> {
+    let lead = &reqs[live[0]];
+    // WP-D0-13 task 5, once for the group: the BucketRecord with the namespace fence (every member's context carries the
+    // same epoch, `may_group_delete`), and each member's empty writer-lock read
+    let bucket = fenced_bucket(
+        txn,
+        lead.ctx.fencing().namespace_epoch,
+        lead.bucket,
+        lead.key,
+    )
+    .await
+    .map_err(Staged::Group)?
+    .ok_or_else(|| Staged::Group(refuse(err::ERR_CONCEALED_NOT_FOUND)))?;
+    for &i in &live[1..] {
+        // SEAM-06 INV-LK-05: each member's key is checked against no writer lock inside the transaction
+        txn.guard(nv_stx_metadata::authority::Guard::NoWriterLock {
+            bucket: reqs[i].bucket,
+            key: reqs[i].key.clone(),
+        })
+        .await
+        .map_err(Staged::Group)?;
+    }
+    // S4.6 slice 2 (the F5 race), once per distinct stripe and in stripe order, so two groups lock them in one order: a
+    // versioning change committed after the snapshot conflicts the group (and its members then go per key)
+    if lead.versioning.is_some() {
+        let mut stripes: Vec<PolicyStripeKey> = live
+            .iter()
+            .map(|&i| stripe_of(reqs[i].bucket, reqs[i].key))
+            .collect();
+        stripes.sort_by_key(|k| k.stripe);
+        stripes.dedup();
+        for k in &stripes {
+            fence_stripe(txn, k, &bucket.record)
+                .await
+                .map_err(Staged::Group)?;
+        }
+    }
+    let mut acc = GroupAcc::default();
+    let mut events = Vec::new();
+    let mut done = Vec::with_capacity(live.len());
+    for (k, &i) in live.iter().enumerate() {
+        let a = member_attempt(txn, &reqs[i], &bucket.record, stamp, &mut events, &mut acc)
+            .await
+            .map_err(|e| staged(k, e))?;
+        done.push(a);
+    }
+    // SEAM-21 INV-ADM-03: the members' removed bytes leave the bucket's usage in this transaction, shard 0 read for
+    // update and written once
+    let frees: Vec<(CommitId, Option<CommitId>, u64)> = acc
+        .frees
+        .iter()
+        .map(|(commit, published, len)| {
+            let published = <[u8; 16]>::try_from(published.as_slice())
+                .ok()
+                .and_then(|b| CommitId::from_bytes(b).ok());
+            (*commit, published, *len)
+        })
+        .collect();
+    super::quota::free_group_in(txn, lead.bucket, lead.metered, &frees)
+        .await
+        .map_err(Staged::Group)?;
+    // SEAM-05 INV-IO-45: S6.23 (b2), the bucket's one UnstampedDeleteMark for every member that emptied a head unstamped
+    if acc.mark {
+        mark_unstamped(txn, lead.bucket, stamp.mark_window_ms())
+            .await
+            .map_err(Staged::Group)?;
+    }
+    // each partition's events in one `emit_all` (its head read once), partitions in ascending order, members in order
+    let mut by_partition: std::collections::BTreeMap<u16, Vec<OutboxEventDraft>> =
+        std::collections::BTreeMap::new();
+    for ev in events {
+        by_partition.entry(ev.partition).or_default().push(ev);
+    }
+    for (_, evs) in by_partition {
+        txn.emit_all(evs).await.map_err(Staged::Group)?;
+    }
+    // SEAM-03 INV-MD-60: every member's own marker, under its own CommitId, in this one commit
+    let markers = live.iter().map(|&i| marker_of(&reqs[i])).collect();
+    Ok((done, markers))
+}
+
+/// One member's attempt in a group transaction: its decision on the BucketRecord the group read, then its per-key
+/// attempt ([`attempt_key`]) with the bucket-wide writes left to the group, then its withdrawals (none: a member has no
+/// given-up PUT, [`groupable`]).
+async fn member_attempt<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    bucket: &BucketRecord,
+    stamp: OrderStamp,
+    events: &mut Vec<OutboxEventDraft>,
+    acc: &mut GroupAcc,
+) -> Result<Attempted, NvStxError> {
+    let disposition = delete_disposition(req.versioning, bucket.versioning)?;
+    let (head_key, version_key) = keys_of(req);
+    let mut stage = "group";
+    let done = attempt_key(
+        txn,
+        req,
+        (&head_key, &version_key),
+        &mut stage,
+        events,
+        stamp,
+        (bucket, disposition),
+        None,
+        Some(acc),
+    )
+    .await?;
+    withdraw_given_up(txn, req, events).await?;
+    Ok(done)
 }
 
 /// S6.23 (XO ruling on Q4; the SEAM-03 owner's ObjectHead field 10): a key DELETE that found no current version to

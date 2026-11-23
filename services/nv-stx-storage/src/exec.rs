@@ -132,6 +132,9 @@ mod writer_lease_tests;
 // S6.23 (the SEAM-03 owner's md.cleared_at gate): the one stamp-or-not decision of this process's DELETEs
 #[cfg(feature = "data-path")]
 pub(crate) mod cleared_at_gate;
+// q193 (b): concurrent key DELETEs of one bucket in group transactions (`object_meta_group_delete`, off by default)
+#[cfg(feature = "data-path")]
+pub(crate) mod delete_group;
 // S6.23 MAJOR-B: a returning node's held keys (per-key write gate, own not-found reads answered retryable)
 #[cfg(feature = "data-path")]
 pub(crate) mod held_keys;
