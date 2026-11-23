@@ -2,11 +2,11 @@
 //! its layout through `exec::ec::select_cluster_layout` and takes its stripe from `exec::ec::cluster_write`). The EC gate
 //! is passed open as a test input; the product constant stays closed, and every product PUT is unchanged.
 
-use nv_stx_metadata::records::record_directory::CoverageLevel;
 use nv_stx_topology::layout::{Case, Refusal};
+use nv_stx_topology::protection::DomainLevel;
 
 use super::*;
-use crate::exec::ec::{coverage_row, recheck_pieces};
+use crate::exec::ec::recheck_pieces;
 
 /// The W4 view of `c` from its coordinator: every peer eligible, rotation 0, no voters.
 fn view<'a>(snapshot: &'a TopologySnapshot, eligible: &'a [NodeId]) -> PutView<'a> {
@@ -187,15 +187,12 @@ fn s432_s5e_e3_at_three_servers_by_two_pools() {
         &c.snapshot(),
     )
     .expect("W6 passes");
-    let row = coverage_row(&run.selected.coverage, 4).expect("written at floor 4");
-    assert!(!row.below_policy);
+    // the layout's coverage (field 16's source; S5e part 2 writes it, behind `coverage_writable`, inside S5's W1)
+    let cov = &run.selected.coverage;
+    assert!(!cov.below_policy);
     assert_eq!(
-        (row.distinct_servers, row.tolerated_servers, row.level),
-        (3, 1, CoverageLevel::Server as i32)
-    );
-    assert!(
-        coverage_row(&run.selected.coverage, 3).is_none(),
-        "never stored below the floor"
+        (cov.distinct_servers, cov.tolerated_servers, cov.level),
+        (3, 1, DomainLevel::Server)
     );
 }
 
@@ -219,9 +216,9 @@ fn s432_s5e_e6_at_six_servers() {
         &c.snapshot(),
     )
     .expect("W6 passes");
-    let row = coverage_row(&run.selected.coverage, 4).unwrap();
-    assert!(!row.below_policy);
-    assert_eq!((row.distinct_servers, row.tolerated_servers), (6, 2));
+    let cov = &run.selected.coverage;
+    assert!(!cov.below_policy);
+    assert_eq!((cov.distinct_servers, cov.tolerated_servers), (6, 2));
     let rt = rt();
     let mut data = Vec::new();
     for r in receipts.iter().take(4) {
@@ -274,8 +271,6 @@ fn s432_s5e_e3_under_target_e6_is_below_policy() {
     assert_eq!(s.case, Case::E3);
     assert!(s.coverage.below_policy);
     assert_eq!(s.coverage.tolerated_servers, 1);
-    let row = coverage_row(&s.coverage, 4).unwrap();
-    assert!(row.below_policy);
     assert!(matches!(write_of(&c, &s, true), ClusterWrite::Pieces(_)));
 }
 

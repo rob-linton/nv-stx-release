@@ -26,22 +26,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nv_stx_encoded_store::store::StoreScope;
-use nv_stx_metadata::records::record_directory::{
-    CoverageLevel, ProtectionCoverage, coverage_writable,
-};
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::ec::{
     CopyPlan, EcMember, EcPlain, EcPlan, ParityCoder, PeerPieces, ec_limits,
 };
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_topology::layout::{
-    BodyClass, Coverage, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
+    BodyClass, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
 };
 use nv_stx_topology::placement::{
     NodeLifecycle, OpaquePoolRef, PoolState, ProtectionPolicyId, SlotTarget, TopologySnapshot,
 };
 use nv_stx_topology::protection::{
-    DataVerdict, DomainLevel, Infeasibility, ProtectionPolicy, ProtectionScheme, check,
+    DataVerdict, Infeasibility, ProtectionPolicy, ProtectionScheme, check,
 };
 use nv_stx_types::id::{AllocationId, NodeId};
 
@@ -402,36 +399,6 @@ pub(crate) fn recheck_pieces(
         DataVerdict::Pass => Ok(()),
         DataVerdict::Fail(why) => Err(why),
     }
-}
-
-/// S4.32 S5e (DESIGN §3.6, field 16): the coverage every member row of a stripe carries, from the layout's `coverage`,
-/// only where the record floor `floor` lets a writer set the field (`coverage_writable`, protocol ≥ 4); `None` below
-/// the floor (reported, never stored) or for a level the row cannot name.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
-    )
-)]
-pub(crate) fn coverage_row(coverage: &Coverage, floor: u32) -> Option<ProtectionCoverage> {
-    if !coverage_writable(floor) {
-        return None;
-    }
-    let level = match coverage.level {
-        DomainLevel::Pool => CoverageLevel::Pool,
-        DomainLevel::Node => CoverageLevel::Node,
-        DomainLevel::Server => CoverageLevel::Server,
-        DomainLevel::Rack => CoverageLevel::Rack,
-        DomainLevel::Site => CoverageLevel::Site,
-        _ => return None,
-    };
-    Some(ProtectionCoverage {
-        below_policy: coverage.below_policy,
-        distinct_servers: u32::from(coverage.distinct_servers),
-        tolerated_servers: u32::from(coverage.tolerated_servers),
-        level: level as i32,
-    })
 }
 
 /// Rob q125: the `m + 1` copy pools of one PUT, the home pool `h` first and then the next pools of the same rotation
