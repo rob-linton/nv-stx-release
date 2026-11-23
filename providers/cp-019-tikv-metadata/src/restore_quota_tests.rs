@@ -133,8 +133,11 @@ fn granted_staged(allowance: u64, committed: i64, estimate: u64) -> (Mem, Metada
     (mem, s)
 }
 
+/// The verify-time fresh ID, used only when the start reserved nothing.
+const FRESH: [u8; 16] = [0x6E; 16];
+
 fn true_up() -> RestoreTrueUp {
-    RestoreTrueUp::new(&sscope(A, R)).unwrap()
+    RestoreTrueUp::new(&sscope(A, R), ReservationId::from_bytes(FRESH).unwrap()).unwrap()
 }
 
 fn verify_quota(mem: &Mem, seen: &Seen) -> Result<VerifyWritten, MdError> {
@@ -435,10 +438,38 @@ fn t43e_preserve_transient_hook_error_keeps_staged_and_releases_nothing() {
 }
 
 #[test]
-fn t43e_deny_a_granted_namespace_without_the_restores_reservation() {
-    // started with no grant (nothing reserved); a grant appears before verification
-    let (mem, s) = staged_restore();
-    grant(&mem, &s, 100, 0, 0);
+fn t43e_true_up_reserves_when_the_start_reserved_nothing() {
+    // an estimate of 0 (an inventory with no data records) reserves nothing at the start
+    let (mem, s) = granted_staged(100, 0, 0);
+    assert_eq!(reservations(&mem), 0);
+    assert!(record_of(&mem, &s, R).unwrap().reservation_id.is_empty());
+    // SEAM-21 INV-ADM-03: ALLOW: the true-up reserves the levels under its fresh ID, counter == Σ field 24
+    let w = verify_quota(&mem, &Seen::default()).unwrap();
+    assert_eq!(w.written.state, RestoreRecordState::Verified);
+    let r = record_of(&mem, &s, R).unwrap();
+    assert_eq!(r.reservation_id, FRESH.to_vec());
+    assert_eq!(counter(&mem, &s), (0, 8));
+    assert_eq!(
+        mem.get::<QuotaReservation>(&s, &res_key(FRESH))
+            .unwrap()
+            .record
+            .entries[0]
+            .amount,
+        8
+    );
+    // DENY: the same over the ceiling (5 committed of 10) fails the restore, nothing reserved, never Verified
+    let (mem, s) = granted_staged(10, 5, 0);
+    let w = verify_quota(&mem, &Seen::default()).unwrap();
+    assert!(w.quota_refused);
+    assert_eq!(
+        record_of(&mem, &s, R).unwrap().state(),
+        RestoreRecordState::Failed
+    );
+    assert_eq!(counter(&mem, &s), (5, 0));
+    assert_eq!(reservations(&mem), 0);
+    // DENY: a field 30 naming a reservation that is gone is fenced: nothing written, still Staged
+    let (mem, s) = granted_staged(100, 0, 60);
+    mem.remove_value(&res_key(RES).encode(&s).unwrap());
     let before = mem.snapshot();
     let e = verify_quota(&mem, &Seen::default()).unwrap_err();
     assert_eq!(e.code(), adm::ADM_RESERVATION_FENCED);
@@ -454,4 +485,5 @@ fn t43e_deny_a_granted_namespace_without_the_restores_reservation() {
         RestoreRecordState::Verified
     );
     assert!(record_of(&mem, &s, R).unwrap().reservation_id.is_empty());
+    assert_eq!(reservations(&mem), 0);
 }

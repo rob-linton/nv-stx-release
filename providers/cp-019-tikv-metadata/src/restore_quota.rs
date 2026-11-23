@@ -7,16 +7,18 @@
 //!
 //! - **Take** ([`on_start`]), once, in the `Validated → Staging` start, before any `0x31` row: the caller's estimate
 //!   (the verified manifest's `inventory.stored_bytes`) is reserved. No shard means no `Max` grant: nothing is written
-//!   (OD-ADM-03 "not counted here"). Over the allowance is `ADM_QUOTA_EXCEEDED`, nothing written. The reservation's ID
-//!   goes to RestoreRecord field 30. A resume (`Staging(g) → Staging(g + 1)`) and a replayed start take nothing.
+//!   (OD-ADM-03 "not counted here"); an estimate of 0 reserves nothing either (OD-ADM-06). Over the allowance is
+//!   `ADM_QUOTA_EXCEEDED`, nothing written. The reservation's ID goes to RestoreRecord field 30. A resume
+//!   (`Staging(g) → Staging(g + 1)`) and a replayed start take nothing.
 //! - **Backstop** ([`on_start`]), in every start, first: a kind-12 reservation of the namespace whose anchor names a
 //!   terminal or absent restore is released, at most [`MAX_BACKSTOP`] per start.
 //! - **True-up** ([`RestoreTrueUp`], the T4-3b [`VerifyTrueUp`] hook), at `Staged → Verified`: the reservation moves
 //!   to Σ `restored_levels.logical_total_bytes` (RestoreRecord field 24, binding condition (a)). An increase is
 //!   rechecked against the allowance (`ADM_QUOTA_EXCEEDED`: the verifying transaction rolls back and
 //!   [`crate::restore_verify::verify_stage`] fails the restore in a fresh one); a decrease returns the excess; a sum of 0
-//!   releases the reservation. A namespace with a grant shard but no reservation for a restore with restored bytes is
-//!   `ADM_RESERVATION_FENCED` (a reservation missing where one is required).
+//!   releases the reservation. With a grant and no reservation (the start reserved nothing: an estimate of 0, or no
+//!   grant then) the levels are reserved now, under the hook's fresh ID, with the same recheck. A field 30 naming a
+//!   reservation that is gone is `ADM_RESERVATION_FENCED` (a reservation missing where one is required).
 //! - **Release** ([`release`]), in the transaction that writes the restore `Failed` or `Aborted`: the reservation's
 //!   amount leaves the shard's `reserved` and the record is deleted; field 30 is cleared. No reservation answers
 //!   [`Released::Gone`] (idempotent).
@@ -78,6 +80,33 @@ fn missing() -> MdError {
 
 fn shard_key(n: NamespaceId) -> UsageCounterShardKey {
     UsageCounterShardKey::namespace(n, DIMENSION, SHARD)
+}
+
+/// A fresh kind-12 reservation `id` of `amount` (> 0) anchored on `restore`, inserted (never overwriting).
+fn insert_reservation<T: GuardedTxn>(
+    txn: &mut T,
+    n: NamespaceId,
+    restore: RestoreId,
+    id: ReservationId,
+    amount: u64,
+) -> Result<(), MdError> {
+    let record = QuotaReservation {
+        reservation_id: id.as_bytes().to_vec(),
+        kind: RESERVATION_KIND_RESTORE,
+        anchor: restore.as_bytes().to_vec(),
+        entries: vec![ReservationEntry {
+            scope_kind: SCOPE_KIND_NAMESPACE,
+            scope_id: n.as_bytes().to_vec(),
+            dimension: u32::from(DIMENSION),
+            shard: u32::from(SHARD),
+            amount,
+        }],
+        state: RESERVATION_STATE_RESERVED,
+        created_tso_ms: txn.start_ts() >> 18,
+        // no lease: released by the restore's own terminal transaction or the backstop, never by expiry
+        expires_tso_ms: 0,
+    };
+    txn.put_if_revision(&reservation_key(n, id), &record, None)
 }
 
 fn reservation_key(n: NamespaceId, reservation: ReservationId) -> QuotaReservationKey {
@@ -157,7 +186,9 @@ impl Shard {
 
     /// `amount` reserved against the allowance (OD-ADM-06: 0 reserves nothing).
     fn reserve(&mut self, amount: u64) -> Result<u64, MdError> {
-        let allowance = self.allowance().ok_or_else(missing)?;
+        let allowance = self
+            .allowance()
+            .ok_or_else(|| malformed("a restore reserves on a namespace shard that is absent"))?;
         // SEAM-21 INV-ADM-03: the check and the debit are one step on the counters read for update: committed +
         // reserved <= allowance
         let (next, got) =
@@ -234,23 +265,7 @@ pub(crate) async fn on_start<T: GuardedTxn>(
             tracing::warn!(restore = %restore.to_text(), estimate = ask.estimate, code = %e.code(), "cp-019: a restore start reserved nothing");
         })?;
         if amount > 0 {
-            let record = QuotaReservation {
-                reservation_id: ask.reservation.as_bytes().to_vec(),
-                kind: RESERVATION_KIND_RESTORE,
-                anchor: restore.as_bytes().to_vec(),
-                entries: vec![ReservationEntry {
-                    scope_kind: SCOPE_KIND_NAMESPACE,
-                    scope_id: n.as_bytes().to_vec(),
-                    dimension: u32::from(DIMENSION),
-                    shard: u32::from(SHARD),
-                    amount,
-                }],
-                state: RESERVATION_STATE_RESERVED,
-                created_tso_ms: txn.start_ts() >> 18,
-                // no lease: released by the restore's own terminal transaction or the backstop, never by expiry
-                expires_tso_ms: 0,
-            };
-            txn.put_if_revision(&reservation_key(n, ask.reservation), &record, None)?;
+            insert_reservation(txn, n, restore, ask.reservation, amount)?;
             taken = Some(ask.reservation);
         }
     }
@@ -418,17 +433,19 @@ async fn backstop<T: GuardedTxn>(
 #[derive(Clone, Copy, Debug)]
 pub struct RestoreTrueUp {
     namespace: NamespaceId,
+    fresh: ReservationId,
 }
 
 impl RestoreTrueUp {
-    /// The true-up of `scope`'s restore: its RestoreStage scope's namespace.
+    /// The true-up of `scope`'s restore (its RestoreStage scope's namespace), with `fresh`, a fresh `ReservationId`
+    /// (kernel mint) used only when the restore holds no reservation yet.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for a scope with no namespace.
-    pub fn new(scope: &MetadataScope) -> Result<Self, MdError> {
+    pub fn new(scope: &MetadataScope, fresh: ReservationId) -> Result<Self, MdError> {
         scope
             .namespace_id()
-            .map(|namespace| Self { namespace })
+            .map(|namespace| Self { namespace, fresh })
             .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())
     }
 }
@@ -450,15 +467,26 @@ impl VerifyTrueUp for RestoreTrueUp {
         let found = find(txn, n, facts.restore, record).await?;
         let mut shard = Shard::read(txn, n).await?;
         let Some((key, held, old)) = found else {
-            if shard.allowance().is_some() && target > 0 {
+            if !record.reservation_id.is_empty() {
+                // the record names a reservation that is gone: never re-reserved silently
                 tracing::warn!(
                     restore = %facts.restore.to_text(),
-                    target,
-                    "cp-019: a verified restore holds no reservation in a namespace with a quota grant"
+                    "cp-019: a staged restore's reservation is gone"
                 );
                 return Err(missing());
             }
-            record.reservation_id.clear();
+            if shard.allowance().is_none() || target == 0 {
+                // OD-ADM-03 / OD-ADM-06: no Max grant, or nothing restored: nothing is reserved
+                return Ok(());
+            }
+            // SEAM-21 INV-ADM-03: the start reserved nothing (an estimate of 0, or no grant then): the levels are reserved
+            // now against the allowance, before Verified
+            shard.reserve(target).inspect_err(|e| {
+                tracing::warn!(restore = %facts.restore.to_text(), target, code = %e.code(), "cp-019: a restore's true-up was refused");
+            })?;
+            shard.put(txn, n)?;
+            insert_reservation(txn, n, facts.restore, self.fresh, target)?;
+            record.reservation_id = self.fresh.as_bytes().to_vec();
             return Ok(());
         };
         if target == old {

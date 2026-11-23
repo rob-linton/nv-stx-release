@@ -585,6 +585,7 @@ impl RestoreOps for Fake {
         _: CommitId,
         _: Deadline,
         restore: RestoreId,
+        _: &RestoreReserve,
         idem: &ProfileIdempotency,
         audit: &RestoreEvent,
     ) -> Result<RestoreWritten, MdError> {
