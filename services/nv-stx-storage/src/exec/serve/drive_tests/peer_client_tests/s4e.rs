@@ -19,7 +19,7 @@ use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
 use nv_stx_object_io::pipeline::ec::{EcMember, EcPlan, ec_limits};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_object_io::pipeline::put::{PutReady, PutSession, RecordIds};
-use nv_stx_topology::layout::{BodyClass, DefaultLayout, Layout, PutView, select_layout};
+use nv_stx_topology::layout::{BodyClass, DefaultLayout, Layout, PutView, Selected};
 use nv_stx_topology::placement::{
     NodeLifecycle, NodeView, OpaquePoolRef, PoolCapacityView, PoolState, ProtectionPolicyId,
     TopologySnapshot,
@@ -34,8 +34,18 @@ use nv_stx_object_io::pipeline::publication::{PublishRequest, publish};
 use super::super::peer_stage_tests::Owners;
 use super::super::{CAP, publish_request_default, put_req, real_pool_on};
 use super::*;
+
+// S4.32 S5e: the EC write path's layout, write choice, W6 re-check and field 16 over this module's cross-server PUT
+#[cfg(test)]
+mod s5e;
+
+// S4.32 S4f: the GET of this module's cross-server stripe, from each holder, through the FetchSource client
+#[cfg(test)]
+mod s4f;
 use crate::exec::audit_sealer::run_tests::Mem;
-use crate::exec::ec::{cluster_pieces, cluster_plan};
+use crate::exec::ec::{
+    ClusterWrite, GateReport, cluster_plan, cluster_write, select_cluster_layout,
+};
 use crate::exec::peer_client::ec::{PeerEcStager, PieceMint, PiecePlan, PieceScope};
 use crate::exec::peer_stage::fetch::{RecordOwners, StoredReader};
 use crate::exec::serve::write_scopes;
@@ -254,7 +264,11 @@ impl RecordIds for PieceIds {
         Ok(RecordId::from_bytes(id).unwrap())
     }
     fn ec_group_id(&mut self) -> Result<EcGroupId, NvStxError> {
-        Ok(EcGroupId::from_bytes([0xEC; 16]).unwrap())
+        // (S4.32 S5e) one ID per stripe: a body of several stripes names each its own
+        self.1 += 1;
+        let mut id = [0xEC; 16];
+        id[15] = self.1;
+        Ok(EcGroupId::from_bytes(id).unwrap())
     }
 }
 
@@ -319,6 +333,8 @@ enum Fault {
 /// One cross-server PUT's outcome.
 struct Run {
     ready: Result<PutReady, NvStxError>,
+    /// (S4.32 S5e) The layout the PUT was written under.
+    selected: Selected,
     planned: PiecePlan,
     after: PiecePlan,
     faulty: Option<[u8; 16]>,
@@ -355,13 +371,27 @@ fn logged_debug<T>(f: impl FnOnce() -> T) -> (T, String) {
 
 /// The PUT of `body` coordinated by [`COORD`] on `c` under target `target`, with `fault`.
 fn put_across(c: &Cluster, target: ProtectionPolicyId, fault: Fault, body: &[u8]) -> Run {
+    put_across_with(c, target, fault, body, &EngineLimits::DEFAULT)
+}
+
+/// [`put_across`] under `limits` (S4.32 S5e: a `record_size` that cuts the body into several stripes).
+fn put_across_with(
+    c: &Cluster,
+    target: ProtectionPolicyId,
+    fault: Fault,
+    body: &[u8],
+    limits: &EngineLimits,
+) -> Run {
     let rt_targets = rt();
     let rt_coord = rt();
     let snapshot = c.snapshot();
     let eligible: Vec<NodeId> = c.peers.iter().map(|p| node(p.node)).collect();
-    let sel = select_layout(
+    // S4.32 S5e: the layout and the write it asks for go through the EC write path's own selection (the gate passed
+    // open as a test input; the product constant is closed) and its layout-keyed choice
+    let coder = crate::ec::tests::test_coder();
+    let sel = select_cluster_layout(
+        &GateReport::new(),
         DefaultLayout::Ec4p2,
-        // the gate passed open as a test input; the product constant is closed
         true,
         target,
         BodyClass::Coded,
@@ -376,7 +406,17 @@ fn put_across(c: &Cluster, target: ProtectionPolicyId, fault: Fault, body: &[u8]
     .unwrap();
     assert!(matches!(sel.layout, Layout::Ec(_)), "{:?}", sel.case);
     let alloc_of = |n: &NodeId, p: &DriveId| c.allocation_of(n, p);
-    let planned = cluster_pieces(&sel, &snapshot, &eligible, node(COORD), &alloc_of).unwrap();
+    let planned = match cluster_write(
+        &sel,
+        Some(&coder),
+        &snapshot,
+        &eligible,
+        node(COORD),
+        &alloc_of,
+    ) {
+        ClusterWrite::Pieces(p) => p,
+        other => panic!("{other:?}"),
+    };
     let faulty = match fault {
         Fault::None => None,
         Fault::DeadHolderOf(i) | Fault::TamperHolderOf(i) => {
@@ -432,7 +472,6 @@ fn put_across(c: &Cluster, target: ProtectionPolicyId, fault: Fault, body: &[u8]
     };
     let ctx = ctx();
     let scopes = write_scopes(&pool_data(&c.coord.pools), &ctx, CAP).unwrap();
-    let coder = crate::ec::tests::test_coder();
     let stager = PeerEcStager::new(
         planned.clone(),
         PieceScope {
@@ -447,7 +486,7 @@ fn put_across(c: &Cluster, target: ProtectionPolicyId, fault: Fault, body: &[u8]
     );
     let plan = cluster_plan(&planned, &coder, &*c.coord.set, &scopes, &stager, 1).unwrap();
     let req = put_req(body.len() as u64, b"s4e/across");
-    let limits = ec_limits(body.len() as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let limits = ec_limits(body.len() as u64, 4, limits).unwrap();
     let home = scopes
         .iter()
         .find(|(p, _)| *p == planned.members()[0].pool)
@@ -502,6 +541,7 @@ fn put_across(c: &Cluster, target: ProtectionPolicyId, fault: Fault, body: &[u8]
         .collect();
     Run {
         ready,
+        selected: sel,
         planned,
         after,
         faulty,
@@ -687,6 +727,82 @@ fn s432_s4e_a_failed_peer_member_is_re_placed_within_the_caps() {
     assert!(shape.values().all(|n| *n <= 2), "{shape:?}");
     assert_eq!(run.after.excluded(), &[dead]);
     assert_ne!(run.after, run.planned);
+}
+
+/// 320,000 bytes cut into 40,000-byte records: two 4+2 stripes, every record within one inline C4 stage.
+const LEN2: usize = 320_000;
+
+/// [`EngineLimits::DEFAULT`] with 40,000-byte records, so a [`LEN2`] body is two stripes.
+fn two_stripe_limits() -> EngineLimits {
+    EngineLimits {
+        record_size: 40_000,
+        ..EngineLimits::DEFAULT
+    }
+}
+
+/// Every stripe's receipts in member order (data, then parity), stripe by stripe.
+fn stripes_of(ready: &PutReady) -> Vec<Vec<DurabilityReceipt>> {
+    let rows = ready.ec().expect("an erasure-coded PUT");
+    let k = ready.receipts().len() / rows.stripes().len();
+    rows.stripes()
+        .iter()
+        .zip(ready.receipts().chunks(k))
+        .map(|(s, data)| data.iter().chain(s.parity()).cloned().collect())
+        .collect()
+}
+
+/// S4.32 S5e, must-fix 1 (S4e-2 review M1): a member re-placed in the FIRST stripe of a PUT no longer breaks the next
+/// stripe. On 4 servers × 2 pools (E3: 2, 2, 1, 1) the server holding members 2 and 3 is lost; stripe 0 re-places both
+/// once within the caps, and stripe 1 (whose members object-io still names at their first slots) stages them on the
+/// same replacements instead of failing with an internal error (500). The PUT completes with two stripes, no member on
+/// the lost server, at most 2 per server in each stripe, and every stripe's data members read back from their holders
+/// SHA-256-equal to the body.
+#[test]
+fn s432_s5e_m1_a_member_re_placed_mid_object_completes_and_every_stripe_reads_back() {
+    let c = cluster("replace2", 3, 2);
+    let body = body_of(LEN2);
+    let run = put_across_with(
+        &c,
+        ProtectionPolicyId::Ec4p2Server1,
+        Fault::DeadHolderOf(2),
+        &body,
+        &two_stripe_limits(),
+    );
+    let dead = node(run.faulty.unwrap());
+    let ready = run
+        .ready
+        .expect("the PUT completes with a member re-placed mid-object");
+    let stripes = stripes_of(&ready);
+    assert_eq!(stripes.len(), 2, "two stripes");
+    let rt = rt();
+    let mut data = Vec::new();
+    for (j, receipts) in stripes.iter().enumerate() {
+        assert_eq!(receipts.len(), 6, "stripe {j}");
+        assert!(
+            receipts.iter().all(|r| r.node != dead),
+            "stripe {j}: nothing on the lost server"
+        );
+        let shape = per_server(&c, receipts);
+        assert!(shape.values().all(|n| *n <= 2), "stripe {j}: {shape:?}");
+        for r in receipts.iter().take(4) {
+            let holder = c
+                .nodes()
+                .into_iter()
+                .find(|n| node(n.node) == r.node)
+                .unwrap();
+            data.extend(read_member(&rt, holder, r));
+        }
+    }
+    // the same replacement for both stripes: members 2 and 3 sit on the same nodes in stripe 0 and stripe 1
+    for i in [2, 3] {
+        assert_eq!(stripes[0][i].node, stripes[1][i].node, "member {i}");
+    }
+    assert_eq!(
+        sha(&data),
+        sha(&body),
+        "every stripe reads back sha256-equal"
+    );
+    assert_eq!(run.after.excluded(), &[dead]);
 }
 
 /// (2) DENY: on 3 servers × 2 pools no spare keeps the caps, so a lost peer's members are not re-placed: the PUT is
