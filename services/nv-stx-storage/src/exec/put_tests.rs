@@ -3392,8 +3392,9 @@ mod bed_rerun {
         /// (the lb's `copy_write` sends the same `PutTarget` and windows a client PutObject sends), so the copy's
         /// sealing is this arm's: `cp011::sealer_for` on the bucket context admission re-derived.
         /// DENY: a destination bucket whose BEP the KMS does not grant to this namespace (namespace B's) gets a sealer,
-        /// then `IssueDekBatch` is refused at the first record: the PUT fails with the explicit
-        /// `ERR_DEPENDENCY_UNAVAILABLE` (503), nothing is published and no record reaches the store, sealed or raw.
+        /// then `IssueDekBatch` is refused at the first record: the PUT fails with the explicit, non-retryable
+        /// `ERR_CONCEALED_DENIED` (S3 403; S4.10e, #3956: a KMS policy deny is never a retryable 503), nothing is
+        /// published and no record reaches the store, sealed or raw.
         /// ALLOW: the same PUT into a bucket under the namespace's own BEP is committed once and its one record is
         /// sealed (its stored payload is not the plaintext).
         #[cfg(feature = "provider-cp-011")]
@@ -3435,15 +3436,20 @@ mod bed_rerun {
             assert_eq!(failure.status, RpcStatus::Failed);
             assert_eq!(
                 failure.error.code(),
-                err::ERR_DEPENDENCY_UNAVAILABLE,
+                err::ERR_CONCEALED_DENIED,
                 "{:?}",
                 failure.error
+            );
+            assert_eq!(
+                failure.error.retry(),
+                nv_stx_errors::RetryClass::No,
+                "a policy deny is never retried"
             );
             let s3 = nv_stx_errors::map::s3::to_s3(
                 &failure.error,
                 nv_stx_errors::map::s3::S3Resource::Object,
             );
-            assert_eq!(s3.http, 503, "a 5xx, never a success");
+            assert_eq!(s3.http, 403, "a concealed deny, never a success or a retryable 503");
             assert_eq!(published, 0, "no version published");
             assert!(written.is_empty(), "a record was written: {written:?}");
             // ALLOW: the namespace's own BEP is granted; committed once, its record sealed

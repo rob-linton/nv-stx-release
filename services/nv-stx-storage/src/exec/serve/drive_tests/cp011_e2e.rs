@@ -1343,8 +1343,8 @@ async fn record_beps(
 /// KEY_CONTEXT names the destination BEP, never the source's, while every source record still names the source BEP (no
 /// record shared or rewrapped); no 64-byte window of the plaintext is in any pool file.
 /// DENY: a destination whose KMS refuses `IssueDekBatch` (a bucket naming namespace B's BEP, which this namespace does
-/// not hold) fails its first record with the explicit `ERR_DEPENDENCY_UNAVAILABLE`, and not one byte under the pool root
-/// changes (no sealed record, no raw one).
+/// not hold) fails its first record with the explicit, non-retryable `ERR_CONCEALED_DENIED` (S4.10e, #3956), and not one
+/// byte under the pool root changes (no sealed record, no raw one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cp011_e2e_s410d_a_copy_reseals_under_its_bep_and_a_refused_batch_writes_nothing() {
     const RECORD: u64 = 64 << 10;
@@ -1487,7 +1487,12 @@ async fn cp011_e2e_s410d_a_copy_reseals_under_its_bep_and_a_refused_batch_writes
             .map(|_| ())
             .expect_err("a refused batch never finishes the PUT"),
     };
-    assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE, "{e:?}");
+    assert_eq!(e.code(), err::ERR_CONCEALED_DENIED, "{e:?}");
+    assert_eq!(
+        e.retry(),
+        nv_stx_errors::RetryClass::No,
+        "a policy deny is never retried"
+    );
     assert_eq!(pool_sha256(&root.0), before, "a byte reached the pool");
     drop(bed);
 }
