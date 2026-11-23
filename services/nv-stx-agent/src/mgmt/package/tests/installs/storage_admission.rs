@@ -740,6 +740,7 @@ fn lb(h: &Arc<ClaimHost>, d: &Path) -> Lb {
         node: node(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        dropins: None,
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
     p.set_lb_launcher(launcher);
