@@ -142,6 +142,51 @@ fn a_second_claimer_is_refused_while_the_lease_runs_and_takes_over_only_after_it
     assert_eq!(job(&mem, &s, j), taken);
 }
 
+/// (S4.25 sweep) A takeover keeps Job field 22 `delete_cursor` as it keeps field 19: the claim rewrites only the lease
+/// fields of the locked row. ALLOW: under the new fence the next key above the cursor is admitted. DENY: under the new
+/// fence a key at or below the cursor is still `Behind` (a redelivery's re-scan deletes nothing), and the first
+/// holder's stale fence can write no cursor.
+#[test]
+fn s425_sweep_a_takeover_keeps_the_jobs_delete_cursor() {
+    use nv_stx_object_io::pipeline::delete::{DeleteJobRowRefusal, admit_delete_job_row};
+    static NOW: AtomicU64 = AtomicU64::new(2_500_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let (mem, c) = (Mem::default(), ctx());
+    let s = scope(&c);
+    let (a, b) = (Jobs::with_holder(A, now), Jobs::with_holder(B, now));
+    let j = block_on(a.enqueue(&mem, &s, bucket(), input())).unwrap();
+    let la = block_on(a.claim(&mem, &s, bucket(), j)).unwrap();
+    // A's sweep deleted up to `k/5` (and published an output) before its lease lapsed
+    let written = mem.replace_all::<Job>(|mut r| {
+        r.delete_cursor = b"k/5".to_vec();
+        r.output_generation = vec![0x6E; 16];
+        r
+    });
+    assert_eq!(written, 1);
+    NOW.store(2_500_000 + LEASE_MS + SKEW_MS, Ordering::SeqCst);
+    let lb = block_on(b.claim(&mem, &s, bucket(), j)).unwrap();
+    assert_eq!(lb.fence, la.fence + 1, "taken over");
+    let taken = job(&mem, &s, j);
+    assert_eq!(taken.delete_cursor, b"k/5".to_vec(), "field 22 kept");
+    assert_eq!(taken.output_generation, vec![0x6E; 16], "as field 19 is");
+    for k in [&b"k/5"[..], &b"k/1"[..]] {
+        assert_eq!(
+            admit_delete_job_row(Some(&taken), lb.fence, k),
+            Err(DeleteJobRowRefusal::Behind),
+            "{k:?}"
+        );
+    }
+    assert_eq!(
+        admit_delete_job_row(Some(&taken), la.fence, b"k/6"),
+        Err(DeleteJobRowRefusal::Fenced),
+        "the first holder's stale fence"
+    );
+    let next = admit_delete_job_row(Some(&taken), lb.fence, b"k/6").unwrap();
+    assert_eq!(next.delete_cursor, b"k/6".to_vec());
+}
+
 /// DENY: a holder resuming a job after its own lease expired fails explicitly at its first step, with nothing written,
 /// and the job is claimable again only after the skew allowance.
 #[test]

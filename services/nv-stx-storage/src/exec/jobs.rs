@@ -263,6 +263,7 @@ impl Jobs {
             output_generation: Vec::new(),
             binding_id: input.binding.map(|(b, _)| b.to_vec()).unwrap_or_default(),
             binding_generation: input.binding.map_or(0, |(_, g)| g),
+            delete_cursor: Vec::new(),
         };
         let idem = JobIdempotencyKey {
             key: input.idempotency,

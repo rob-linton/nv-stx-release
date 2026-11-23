@@ -2996,6 +2996,7 @@ fn job_row() -> nv_stx_metadata::records::job::Job {
         output_generation: Vec::new(),
         binding_id: Vec::new(),
         binding_generation: 0,
+        delete_cursor: Vec::new(),
     }
 }
 
