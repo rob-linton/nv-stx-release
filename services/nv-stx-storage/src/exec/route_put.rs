@@ -1261,6 +1261,11 @@ where
     let descriptor_auth = a.ec.as_ref().and_then(|w| w.auth);
     let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let ec_layout = ec_choice.copies.is_some();
+    // S4.32 S5 part 2: a bound copies PUT's cross-server copies (its peer drives), declared before the PUT session that
+    // borrows them; the W1 pin below sets it
+    let cross: Option<super::copier::Prepared<'_>>;
+    let put_ctx = Arc::clone(&a.admitted.ctx);
+    let placement_generation = a.admitted.placement;
     let mut put = PutExec::accept_with(
         a.session,
         a.admitted,
@@ -1285,24 +1290,30 @@ where
     // A lone server (fewer than 2 eligible bound servers) refuses the PUT: FAILED `IO_ADMISSION_REJECTED` (503 SlowDown)
     // with `retry_after_ms`; writes resume by themselves once a second server is eligible again. No bound view, U and
     // local-dev take main's path unchanged
+    let mut copier: Option<(Arc<super::copier::Copier>, super::cross_server::W1View)> = None;
     let placement = match a.cross_server.and_then(|s| s.view()) {
         None => None,
         Some(v) => {
             let r = v.resolve(put.commit_id());
             super::cross_server::report_level(&r);
             match r {
-                // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy. Until the peer
-                // copier is wired (the copies write path), such a PUT is refused retryable, as R is, never acked on
-                // one server
-                Ok(p) if p.bound_copies() => {
-                    super::cross_server::copier_missing(&p);
-                    return Err(PutFailure {
-                        status: RpcStatus::Failed,
-                        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
-                            .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
-                            .build(),
-                    });
-                }
+                // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy: (S4.32 S5 part 2)
+                // it is written through the cross-server copier when the source supplies one; without one it is
+                // refused retryable, as R is, never acked on one server
+                Ok(p) if p.bound_copies() => match a
+                    .cross_server
+                    .and_then(|s| s.copier())
+                    .filter(|_| super::cross_server::COPIER_ACKS)
+                {
+                    Some(c) => {
+                        copier = Some((c, v));
+                        Some(p)
+                    }
+                    None => {
+                        super::cross_server::copier_missing(&p);
+                        return Err(cross_refused());
+                    }
+                },
                 Ok(p) => Some(p),
                 Err(refused) => {
                     // SEAM-05 INV-IO-17: never acked on fewer than two servers, never a silent reduction
@@ -1315,6 +1326,47 @@ where
                 }
             }
         }
+    };
+    // S4.32 S5 part 2 (DESIGN §3.5): the copier's slots, each peer slot's node reachable now or re-placed once, before
+    // any byte; a slot with no node, a node-local EC layout (never combined with cross-server copies in this slice) or a
+    // node without its drives is refused retryable, as a missing copier is
+    cross = match (&placement, copier) {
+        (Some(p), Some((c, view))) => {
+            let Some(stripe) = a
+                .stripe
+                .as_ref()
+                .filter(|_| !ec_layout && ec_choice.coded.is_none())
+            else {
+                tracing::error!(
+                    case = p.case().as_str(),
+                    "S4.32 S5: a bound copies PUT on a node without its drive plan, or under a node-local EC layout, \
+                     is refused retryable"
+                );
+                return Err(cross_refused());
+            };
+            match super::copier::prepare(
+                &c,
+                p,
+                &view,
+                &put_ctx,
+                put.commit_id(),
+                placement_generation,
+                stripe.drives,
+                &stripe.scopes,
+                stripe.start,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(e) => {
+                    tracing::warn!(
+                        case = p.case().as_str(),
+                        reason = e.as_str(),
+                        "S4.32 S5: a bound copies PUT has no slot set; refused retryable before any byte"
+                    );
+                    return Err(cross_refused());
+                }
+            }
+        }
+        _ => None,
     };
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
@@ -1349,7 +1401,9 @@ where
         }
         None => b.ack.ack_mode_two_sync(ec_layout),
     };
+    // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()
+        && cross.is_none()
         && !a.bench.as_ref().is_some_and(ack_two_sync)
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
@@ -1418,9 +1472,45 @@ where
         }
         Some(super::ec::Copies::TooFewPools) => (false, None),
     };
+    // S4.32 S5 part 2: a bound copies PUT is written as copies on its slots' pools (Rob q125's write path): slot 0 the
+    // home pool, a coordinator D2 slot its own named pool, each peer slot the copier's pool for that peer. A body that
+    // writes no record (inline or empty) has nothing to copy. The ack waits for every slot (a copied PUT is never
+    // answered early), and the W6 re-check holds before the publication
+    let (cross_copied, ec_refused) = match cross.as_ref() {
+        Some(c) if w1.is_ok() && ec_refused.is_none() => {
+            match put.set_copies(nv_stx_object_io::pipeline::ec::CopyPlan {
+                drives: &c.drives,
+                pools: c.pools.clone(),
+            }) {
+                Ok(on) => {
+                    if on {
+                        copy_pools.extend(c.local_extra.iter().cloned().map(|s| (s, None)));
+                        let peer = Arc::clone(c.drives.put());
+                        let source = a.cross_server;
+                        put.set_copies_check(Box::new(move |receipts, copies| {
+                            // SEAM-05 INV-IO-17: the copies held, against a snapshot read again; none refuses
+                            match peer.w6(source.and_then(|s| s.view()), receipts, copies) {
+                                Ok(()) => true,
+                                Err(r) => {
+                                    tracing::warn!(
+                                        reason = r.as_str(),
+                                        "S4.32 S5: the W6 re-check refused a copied PUT's copies; nothing is published"
+                                    );
+                                    false
+                                }
+                            }
+                        }));
+                    }
+                    (on, None)
+                }
+                Err(e) => (false, Some(ec_refusal(&e))),
+            }
+        }
+        _ => (false, ec_refused),
+    };
     if let Some(plan) = a
         .stripe
-        .filter(|_| !coded && !copied && ec_refused.is_none())
+        .filter(|_| !coded && !copied && !cross_copied && ec_refused.is_none())
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1446,11 +1536,27 @@ where
         early: a.early_windows,
         put_zero_copy: a.put_zero_copy,
     };
-    let out = match (w1, ec_refused) {
+    let mut out = match (w1, ec_refused) {
         (Ok(()), None) => serve_put(&mut put, &drive, io),
         (Ok(()), Some(f)) => Err(f),
         (Err(r), _) => Err(r.into()),
     };
+    // S4.32 S5 part 2: a copied PUT that did not commit abandons every peer stage it holds (never one whose publication's
+    // outcome is still open), and a peer copy's failure is answered retryable, never acked with fewer copies
+    if let Some(c) = cross.as_ref() {
+        let peer = c.drives.put();
+        if let Err(f) = &mut out
+            && put.outcome() != Outcome::Publishing
+            && f.status != RpcStatus::OutcomeUnknown
+            && f.error.code() != nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+        {
+            peer.abandon_all();
+            // SEAM-05 INV-IO-17: the PUT is refused retryable with Retry-After
+            if peer.failed() {
+                *f = cross_refused();
+            }
+        }
+    }
     // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
     // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
     if let Err(f) = &out
@@ -1482,6 +1588,18 @@ where
         }
     }
     out
+}
+
+/// S4.32 S5 (DESIGN §3.6 R1, §3.5): a bound copies PUT that cannot be written with all its cross-server copies is
+/// FAILED `IO_ADMISSION_REJECTED` (the lb's 503 SlowDown) with `retry_after_ms` = `protection.refuse_retry_after_s` ×
+/// 1000, never acked with fewer copies.
+fn cross_refused() -> PutFailure {
+    PutFailure {
+        status: RpcStatus::Failed,
+        error: NvStxError::builder(io::IO_ADMISSION_REJECTED)
+            .retry_after(super::cross_server::REFUSE_RETRY_AFTER_S * 1000)
+            .build(),
+    }
 }
 
 /// S4.12b C3: the stripe-descriptor authenticator a PUT session takes: the host's (`auth`, borrowed from

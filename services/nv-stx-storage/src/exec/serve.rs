@@ -665,8 +665,8 @@ impl super::peer_stage::StageHost for PoolsStageHost {
         Some(self.placement)
     }
 
-    fn drives(&self) -> &dyn DynDriveIo {
-        &*self.drives
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        Some(&*self.drives)
     }
 
     fn read_scope(
@@ -685,6 +685,35 @@ impl super::peer_stage::StageHost for PoolsStageHost {
 
     fn owners(&self) -> Option<&dyn super::peer_stage::fetch::RecordOwners> {
         self.owners.as_deref()
+    }
+}
+
+/// (S4.32 S5) A C4 target's view of an exec host's data path, read at each stage: until the pools open every stage is
+/// refused (no write scope, no drives). It serves no fetch (no RecordOwner source in this start).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct LazyStageHost {
+    data: Arc<OnceLock<DataPath>>,
+    placement: nv_stx_types::generation::PlacementGeneration,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl super::peer_stage::StageHost for LazyStageHost {
+    fn write_scope(
+        &self,
+        scope: &NamespaceScope,
+        allocation: nv_stx_types::id::AllocationId,
+        capability: nv_stx_types::id::ScopedCapabilityId,
+    ) -> Option<(DriveId, StoreScope)> {
+        peer_write_scope(&self.data.get()?.pools, scope, allocation, capability)
+    }
+
+    fn placement_generation(&self) -> Option<nv_stx_types::generation::PlacementGeneration> {
+        Some(self.placement)
+    }
+
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        self.data.get().map(|d| &*d.drives as &dyn DynDriveIo)
     }
 }
 
@@ -958,6 +987,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     rebalance_bytes_per_pass: u64,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
+    /// (S4.32 S5) The C4 admitted peer set's refresh, handed to the writer lease when it is made
+    /// ([`Self::set_peer_feed`]); `None` (every start without `storage_peers`) feeds nothing.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    peer_feed: std::sync::Mutex<Option<super::writer_lease::PeerFeed>>,
     /// Storage's key provider: `Absent` (data-KMS `not_used`, SEAM-15 §3.9; WP-D0-13 task 7) unless `[kms]` is
     /// configured, then `Present` ([`Self::with_keys`], WP-M0-20 task 4c), which still refuses every key-using request.
     keys: KeyProviderHandle,
@@ -1266,6 +1299,27 @@ impl<S: ExecSource> ExecHost<S> {
     /// time gate only while the handle reads `Qualified` (or a development `TestClock`) at that op; until then (no time
     /// policy, an unqualified NTS client, too few agreeing sources) every op is refused `ERR_FEATURE_UNQUALIFIED`, as
     /// before (SEAM-06 INV-LK-31, INV-LK-32: never the host's own clock).
+    /// (S4.32 S5) Feeds every ClusterMembership record the writer lease reads to `feed` (the C4 admitted peer set of
+    /// `storage_peers`). Without it nothing is fed.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_peer_feed(&self, feed: super::writer_lease::PeerFeed) {
+        *self
+            .peer_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(feed);
+    }
+
+    /// (S4.32 S5) This host's data path as a C4 target sees it, read at each stage (the pools open after the start).
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn c4_stage_host(&self) -> LazyStageHost {
+        LazyStageHost {
+            data: Arc::clone(&self.data),
+            placement: nv_stx_types::generation::PlacementGeneration::FIRST,
+        }
+    }
+
     pub(crate) fn with_trusted_time(mut self, time: crate::time_sampler::TimeHandle) -> Self {
         self.trusted_time = Some(time);
         self
@@ -1388,6 +1442,7 @@ impl<S: ExecSource> ExecHost<S> {
             scrub_bytes_per_s: 0,
             rebalance_bytes_per_pass: super::reclaim::REBALANCE_BYTES_PER_PASS,
             data: Arc::new(OnceLock::new()),
+            peer_feed: std::sync::Mutex::new(None),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(knobs.reclaim),
@@ -2135,6 +2190,15 @@ impl<S: ExecSource> ExecHost<S> {
             lease.allow_rejoin(counts);
         }
         let lease = Arc::new(lease);
+        // S4.32 S5: the C4 admitted peer set follows the record the lease thread reads
+        if let Some(feed) = self
+            .peer_feed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            lease.set_peer_feed(feed);
+        }
         bench.set_lease(Arc::clone(&lease));
         let port = Arc::new(MdLease {
             meta: self.meta.clone(),

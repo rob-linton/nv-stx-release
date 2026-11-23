@@ -1090,6 +1090,84 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// S4.32 S5 `storage_peers`, DENY half (XO, operator q134: an interim bed/dev input, no production surface): a build
+/// without `bed-config-source` (default, `generic`) refuses `[[storage_peers]]` as an unknown key (exit 78), with the
+/// loader's own refusal, so a product config can never open a C4 surface. PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s432_s5_storage_peers_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-storage-peers");
+    v["storage_peers"] = json!([{ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" }]);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut empty = values("no-storage-peers-empty");
+    empty["storage_peers"] = json!([]);
+    assert_eq!(
+        refused(empty).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "even an empty list is an unknown key in this build"
+    );
+    assert!(parse_t(&file(values("no-storage-peers-ok"), ROLE)).is_ok());
+}
+
+/// S4.32 S5 `storage_peers`, ALLOW half: a `bed-config-source` build parses `[[storage_peers]]` (node and `tcp://` IP
+/// address); absent is empty. DENY beside it: a short node, a DNS host, port 0, an unknown field and a node listed
+/// twice are refused at load.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s432_s5_the_bed_config_source_build_parses_storage_peers() {
+    let mut v = values("storage-peers");
+    v["storage_peers"] = json!([
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" },
+        { "node": "3e".repeat(16), "addr": "tcp://[fd00::3]:7443" }
+    ]);
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.storage_peers.len(), 2);
+    assert_eq!(*c.storage_peers[0].node.as_bytes(), [0x3d; 16]);
+    assert_eq!(c.storage_peers[0].addr, "10.0.0.2:7443".parse().unwrap());
+    assert_eq!(c.storage_peers[1].addr, "[fd00::3]:7443".parse().unwrap());
+    assert!(
+        parse_t(&file(values("storage-peers-absent"), ROLE))
+            .expect("valid")
+            .storage_peers
+            .is_empty()
+    );
+    for (tag, entry) in [
+        (
+            "short",
+            json!({ "node": "3d".repeat(15), "addr": "tcp://10.0.0.2:7443" }),
+        ),
+        (
+            "dns",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://peer.example:7443" }),
+        ),
+        (
+            "port0",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:0" }),
+        ),
+        (
+            "scheme",
+            json!({ "node": "3d".repeat(16), "addr": "10.0.0.2:7443" }),
+        ),
+        (
+            "unknown",
+            json!({ "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443", "x": 1 }),
+        ),
+    ] {
+        let mut v = values(tag);
+        v["storage_peers"] = json!([entry]);
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{tag} is refused");
+    }
+    let mut twice = values("twice");
+    twice["storage_peers"] = json!([
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.2:7443" },
+        { "node": "3d".repeat(16), "addr": "tcp://10.0.0.3:7443" }
+    ]);
+    assert!(
+        parse_t(&file(twice, ROLE)).is_err(),
+        "a node listed twice is refused"
+    );
+}
+
 /// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
 /// unknown key (exit 78), so the product's write variant never depends on a bed key.
 #[cfg(not(feature = "bed-config-source"))]

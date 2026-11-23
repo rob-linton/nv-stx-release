@@ -180,8 +180,8 @@ impl StageHost for NoPools {
     fn placement_generation(&self) -> Option<PlacementGeneration> {
         PlacementGeneration::new(1)
     }
-    fn drives(&self) -> &dyn DynDriveIo {
-        &self.0
+    fn drives(&self) -> Option<&dyn DynDriveIo> {
+        Some(&self.0)
     }
 }
 
@@ -1479,6 +1479,50 @@ fn s432_c4_dial_to_fenced_or_removed_peer_is_refused() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// S4.32 S5 (`storage_peers` ruling): the dialler's admitted set fed from `0x22` for the CONFIGURED peers only. DENY: a
+/// configured peer the record shows Fenced, or Declared (seeded), is refused before any connect. ALLOW: the same peer
+/// Active (instance generation 1) connects to the real acceptor and answers a StageStatus.
+#[test]
+fn s432_s5_a_configured_peer_connects_only_while_0x22_shows_it_active() {
+    let w = World::new_tls("s5-cfg-peer");
+    let rt = rt();
+    let (acc, addr) = acceptor(&w, Some(vec![PEER_NODE]), &rt);
+    let p = peer(&w, "s5-cfg-peer", PEER_NODE, "storage", STORAGE_ROLE);
+    let configured = [node(STORAGE_NODE)];
+    for state in [MemberState::Fenced, MemberState::DeclaredSeeded] {
+        let set = Arc::new(PeerAdmittedSet::default());
+        set.refresh_configured(
+            &record(&[(PEER_NODE, MemberState::Active), (STORAGE_NODE, state)]),
+            &node(PEER_NODE),
+            &configured,
+        );
+        let mut me = dial_identity(&w, &p);
+        me.admitted = set;
+        assert_eq!(
+            dial_at(&me, node(STORAGE_NODE), addr).unwrap_err(),
+            DialError::NotAdmitted,
+            "DENY {state:?}"
+        );
+    }
+    let set = Arc::new(PeerAdmittedSet::default());
+    set.refresh_configured(
+        &record(&[
+            (PEER_NODE, MemberState::Active),
+            (STORAGE_NODE, MemberState::Active),
+        ]),
+        &node(PEER_NODE),
+        &configured,
+    );
+    let mut me = dial_identity(&w, &p);
+    me.admitted = set;
+    let mut conn =
+        dial_at(&me, node(STORAGE_NODE), addr).expect("ALLOW: an Active configured peer");
+    assert_ok(&conn.call(&stage_status(), 5_000), "ALLOW: StageStatus");
+    drop(conn);
+    drop(acc);
+    let _ = std::fs::remove_dir_all(&w.dir);
+}
+
 /// S5.6 3a-R2 DENY: a membership update that drops the peer closes its live C4 sessions within one refresh, and a stage
 /// in flight ends with a typed error, never the success the target produced:
 /// (a) the acceptor's set drops the dialler (Fenced) while a stage is held in the target: the dialler gets
@@ -1963,3 +2007,7 @@ fn s432_c4_idle_session_redials_without_breaker_failure() {
 
 // S4.32 S2f round 2 (5): the PEER EVENT routing end to end through this acceptor
 mod event_routing_tests;
+
+// S4.32 S5 part 2: the copier's holder facts and its stages over this acceptor and the real dial
+#[cfg(test)]
+mod copier_dial_tests;

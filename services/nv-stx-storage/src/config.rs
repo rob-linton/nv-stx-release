@@ -313,6 +313,13 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     metering: Option<MeteringValues>,
+    /// S4.32 S5 ([`STORAGE_PEERS_KEY`]): this node's C4 storage peers, each a node id and its `storage.rpc` address. Only
+    /// a bed build (`bed-config-source`) accepts it (every other build: unknown key, exit 78); absent or empty opens
+    /// nothing (no inbound C4 target, no dialler).
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    storage_peers: Vec<StoragePeerValues>,
     /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
     /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing, which only a bed build
     /// (`bed-config-source`) accepts; absent keys take the defaults (20 000 and 5 000 ms). S6.23 L1 (the XO's ruling Q2,
@@ -583,6 +590,71 @@ struct MeteringValues {
 /// The key of the plugin-work producer assignment (S3.4 T7 follow-up M1).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_KEY: &str = "metering";
+/// S4.32 S5: the bed's C4 storage peers (`[[storage_peers]]`, each `node` and `addr`).
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+pub(crate) const STORAGE_PEERS_KEY: &str = "storage_peers";
+
+/// One `[[storage_peers]]` entry as written.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoragePeerValues {
+    /// The peer's 16-byte NodeId, 32 hex digits.
+    node: String,
+    /// Its `storage.rpc` (SEAM-12 0x0020) address, `tcp://ip:port`.
+    addr: String,
+}
+
+/// One C4 storage peer (S4.32 S5): the node the dialler holds the session to (its verified admission decision must
+/// name it) and the `storage.rpc` address its directory row grants egress to.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoragePeer {
+    pub(crate) node: nv_stx_types::id::NodeId,
+    pub(crate) addr: std::net::SocketAddr,
+}
+
+/// The `[[storage_peers]]` entries: each `node` 32 hex digits (a valid NodeId, listed once) and `addr` `tcp://ip:port`
+/// (an IP literal, IPv6 bracketed, port 1-65535). The address is a literal so the directory's egress grant names it
+/// exactly; a DNS name is refused.
+// S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+#[cfg(feature = "bed-config-source")]
+fn storage_peers(v: &[StoragePeerValues]) -> Result<Vec<StoragePeer>, StorageConfigError> {
+    let mut out: Vec<StoragePeer> = Vec::with_capacity(v.len());
+    for p in v {
+        let bytes = (p.node.len() == 32)
+            .then(|| {
+                (0..16)
+                    .map(|i| u8::from_str_radix(p.node.get(i * 2..i * 2 + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .flatten()
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .ok_or_else(|| field(STORAGE_PEERS_KEY, "each node must be 32 hex digits"))?;
+        let node = nv_stx_types::id::NodeId::from_bytes(bytes)
+            .map_err(|_| field(STORAGE_PEERS_KEY, "each node must be a valid NodeId"))?;
+        let addr = p
+            .addr
+            .strip_prefix("tcp://")
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.port() != 0)
+            .ok_or_else(|| {
+                field(
+                    STORAGE_PEERS_KEY,
+                    "each addr must be tcp://ip:port (an IP literal, port 1-65535)",
+                )
+            })?;
+        if out.iter().any(|o| o.node == node) {
+            return Err(field(STORAGE_PEERS_KEY, "each node may be listed once"));
+        }
+        out.push(StoragePeer { node, addr });
+    }
+    Ok(out)
+}
+
 /// Its `ProducerId`.
 #[cfg(feature = "bed-config-source")]
 const METERING_PRODUCER_ID_KEY: &str = "metering.producer_id";
@@ -2449,6 +2521,10 @@ pub(crate) struct StorageConfig {
     /// default) builds no producer and counts nothing.
     #[cfg(feature = "bed-config-source")]
     pub(crate) metering: Option<MeteringConfig>,
+    /// S4.32 S5: `[[storage_peers]]` ([`STORAGE_PEERS_KEY`]); empty (the default) opens no C4 surface.
+    // S4.32 INTERIM: removed by S5b (peer addresses derived from 0x22 Active members)
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) storage_peers: Vec<StoragePeer>,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
     #[cfg(feature = "provider-cp-018")]
@@ -3199,6 +3275,8 @@ fn parse_inner(
         metering_enabled: v.billing.metering_enabled,
         #[cfg(feature = "bed-config-source")]
         metering: metering(v.metering.as_ref())?,
+        #[cfg(feature = "bed-config-source")]
+        storage_peers: storage_peers(&v.storage_peers)?,
         #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]

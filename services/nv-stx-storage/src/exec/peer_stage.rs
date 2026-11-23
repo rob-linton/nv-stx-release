@@ -375,8 +375,8 @@ pub(crate) trait StageHost: Send + Sync {
     ) -> Option<(DriveId, StoreScope)>;
     /// This node's current placement generation (SEAM-11 §3.20); `None` when it cannot be read (fail closed).
     fn placement_generation(&self) -> Option<PlacementGeneration>;
-    /// This node's drives.
-    fn drives(&self) -> &dyn DynDriveIo;
+    /// This node's drives; (S4.32 S5) `None` before its data path opened (a stage then fails, nothing written).
+    fn drives(&self) -> Option<&dyn DynDriveIo>;
     /// S2f: this node's kernel READ store scope of `allocation` on pool `pool`, which must be an allocation of
     /// `scope`'s namespace on that pool, under `capability`; `None` otherwise (the record is not held here). The
     /// default holds nothing.
@@ -612,7 +612,7 @@ fn kind_of(code: u32) -> Option<RecordKind> {
 }
 
 /// One staged record as the drive job's owned record (its payload moved, never copied).
-fn owned_record(r: pp::StagedRecord) -> Option<OwnedRecord> {
+pub(crate) fn owned_record(r: pp::StagedRecord) -> Option<OwnedRecord> {
     Some(OwnedRecord {
         record_id: RecordId::from_bytes(id16(&r.record_id)?).ok()?,
         kind: kind_of(r.kind)?,
@@ -637,7 +637,10 @@ fn owned_record(r: pp::StagedRecord) -> Option<OwnedRecord> {
 }
 
 /// The SEAM-04 receipt's wire form, with the digest of the bytes written.
-fn receipt_wire(d: &DurabilityReceipt, payload_sha256: [u8; 32]) -> Option<pp::DurabilityReceipt> {
+pub(crate) fn receipt_wire(
+    d: &DurabilityReceipt,
+    payload_sha256: [u8; 32],
+) -> Option<pp::DurabilityReceipt> {
     Some(pp::DurabilityReceipt {
         receipt_version: u32::from(d.receipt_version),
         record_id: d.record_id.as_bytes().to_vec(),
@@ -660,6 +663,81 @@ fn receipt_wire(d: &DurabilityReceipt, payload_sha256: [u8; 32]) -> Option<pp::D
         provider_digest: d.provider_digest.to_cbe().to_vec(),
         scope_capability: d.scope_capability.as_bytes().to_vec(),
         payload_sha256: payload_sha256.to_vec(),
+    })
+}
+
+/// (S4.32 S5 copier) The inverse of [`receipt_wire`]: one `StageReceipt` entry back as the SEAM-04 receipt the target's
+/// store issued (SEAM-08 INV-RPC-31: carried unchanged), and the SHA-256 the target synced. `None` for any field that
+/// is not a valid value of its type (a wrong length, an unknown flush profile or qualification code, a locator that does
+/// not decode): the coordinator then counts no copy.
+pub(crate) fn receipt_from_wire(
+    w: &pp::DurabilityReceipt,
+) -> Option<(DurabilityReceipt, [u8; 32])> {
+    use nv_stx_format::desc::{FlushProfile, Qualification};
+    let receipt = DurabilityReceipt {
+        receipt_version: u16_of(w.receipt_version)?,
+        record_id: RecordId::from_bytes(id16(&w.record_id)?).ok()?,
+        tenant: TenantId::from_bytes(id16(&w.tenant)?).ok()?,
+        namespace: NamespaceId::from_bytes(id16(&w.namespace)?).ok()?,
+        security_domain: SecurityDomainId::from_bytes(id16(&w.security_domain)?).ok()?,
+        node: NodeId::from_bytes(id16(&w.node)?).ok()?,
+        locator: nv_stx_format::locator::decode_locator(&w.locator).ok()?,
+        allocation_generation: w.allocation_generation,
+        logical_length: w.logical_length,
+        stored_length: w.stored_length,
+        prefix_crc32c: w.prefix_crc32c,
+        payload_crc32c: w.payload_crc32c,
+        representation: representation_of(w.representation.as_ref()?)?,
+        flush_profile: FlushProfile::from_code(u16_of(w.flush_profile)?).ok()?,
+        qualification: Qualification::from_code(u16_of(w.qualification)?).ok()?,
+        sync_seq: w.sync_seq,
+        writer_epoch: w.writer_epoch,
+        staging_lease_id: StagingLeaseId::from_bytes(id16(&w.staging_lease_id)?).ok()?,
+        provider_digest: nv_stx_types::ArtifactDigest::from_cbe(
+            <[u8; 32]>::try_from(w.provider_digest.as_slice()).ok()?,
+        ),
+        scope_capability: ScopedCapabilityId::from_bytes(id16(&w.scope_capability)?).ok()?,
+    };
+    let synced = <[u8; 32]>::try_from(w.payload_sha256.as_slice()).ok()?;
+    Some((receipt, synced))
+}
+
+/// (S4.32 S5 copier) The inverse of [`owned_record`]: a drive job's owned record as the inline `StagedRecord` wire form
+/// (SEAM-08 C4 carries SEAM-04 `RecordWrite` unchanged), its payload the record's stored bytes (the gathered parts in
+/// order when it has them, else its flat payload) and `payload_sha256` the SHA-256 of exactly those bytes, computed here.
+/// `None` for a record with no bytes or a field the wire cannot carry.
+pub(crate) fn staged_from_owned(r: &OwnedRecord) -> Option<pp::StagedRecord> {
+    let payload: Vec<u8> = if r.parts.is_empty() {
+        r.payload.clone()
+    } else {
+        let mut v = Vec::with_capacity(r.parts.iter().map(|p| p.len()).sum());
+        for p in &r.parts {
+            v.extend_from_slice(p);
+        }
+        v
+    };
+    if payload.is_empty() {
+        return None;
+    }
+    Some(pp::StagedRecord {
+        record_id: r.record_id.as_bytes().to_vec(),
+        kind: u32::from(r.kind.code()),
+        security_domain: r.security_domain.as_bytes().to_vec(),
+        representation: Some(representation_wire(&r.representation)),
+        logical_length: r.logical_length,
+        staging_lease: r.staging_lease.as_bytes().to_vec(),
+        payload_sha256: sha256(&payload).to_vec(),
+        payload,
+        tlvs: r
+            .tlvs
+            .iter()
+            .map(|t| pp::RecordTlv {
+                typ: u32::from(t.typ),
+                flags: u32::from(t.flags),
+                value: t.value.clone(),
+            })
+            .collect(),
+        payload_len: 0,
     })
 }
 
@@ -919,7 +997,14 @@ impl<H: StageHost> PeerTarget<H> {
             stream: None,
             io: WriteIo::Pool,
         };
-        let done = self.host.drives().write_job(pool, job).await;
+        let Some(drives) = self.host.drives() else {
+            self.set_state(commit, stage_id, state::ABANDONED);
+            tracing::warn!(
+                "C4 stage refused: this node's data path is not open; no receipt is sent"
+            );
+            return Err((RpcStatus::Failed, io::IO_ADMISSION_REJECTED));
+        };
+        let done = drives.write_job(pool, job).await;
         let receipts = match done.receipts {
             Ok(r) => r,
             Err(e) => {
@@ -1405,6 +1490,16 @@ impl<H: StageHost> PeerTarget<H> {
         let stage = self.release_windowed(session, Some(stream), "half-close");
         let fetch = self.release_fetch(session, Some(stream), "half-close");
         (stage || fetch).then(|| answer(RpcStatus::PayloadInvalid, io::IO_INTEGRITY_FAILURE))
+    }
+
+    /// (S4.32 S5 copier tests) Every stage this target remembers: (commit, stage, state).
+    #[cfg(test)]
+    pub(crate) fn stages(&self) -> Vec<([u8; 16], [u8; 16], u32)> {
+        let s = self.stages.lock().unwrap_or_else(|p| p.into_inner());
+        s.map
+            .iter()
+            .map(|((c, st), e)| (*c, *st, e.state))
+            .collect()
     }
 
     fn stage_state(&self, commit: [u8; 16], stage: [u8; 16]) -> Option<u32> {
