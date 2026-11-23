@@ -12,6 +12,8 @@ lz4_flex      = { workspace = true }
 # The DOCA engine's dependency, only with feature `doca` (SEAM-16 OD-EXT-31 (a)): a build without it, such as every
 # generic-host build, has no nv-stx-nvidia in its graph.
 nv-stx-nvidia = { workspace = true, optional = true }
+# The device decoder's refusal log (SEAM-18 fields).
+tracing       = { workspace = true }
 
 [dev-dependencies]
 # tests/cp010_golden_vectors.rs reads the SEAM-02 representation-code registry JSON (the lz4 versions' oracle)
