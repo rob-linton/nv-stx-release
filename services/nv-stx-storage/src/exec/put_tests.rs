@@ -5124,6 +5124,7 @@ mod bed_rerun {
                         ProtectionState, RecordOwner,
                     };
                     use nv_stx_object_io::pipeline::get::SnapshotSource;
+                    use nv_stx_object_io::pipeline::reclaim::OrphanClock;
                     use nv_stx_types::context::{ProtectionCensusGrant, RequestContext};
                     use nv_stx_types::id::{AdmissionId, ClusterId, CommitId, NamespaceId};
                     use nv_stx_types::scope::NamespaceScope;
@@ -5819,6 +5820,14 @@ mod bed_rerun {
                                 Ok(staged)
                             })
                         }
+                        fn confirm<'a>(
+                            &'a self,
+                            unit: &'a Unit,
+                            staged: &'a Self::Staged,
+                            deadline: nv_stx_errors::Deadline,
+                        ) -> StageFuture<'a, ()> {
+                            self.inner.confirm(unit, staged, deadline)
+                        }
                         fn writes(
                             &self,
                             unit: &Unit,
@@ -5830,6 +5839,461 @@ mod bed_rerun {
                         fn abandon(&self, staged: Self::Staged) {
                             self.inner.abandon(staged);
                         }
+                    }
+
+                    /// What D's own sweep did between the stage and the CAS ([`Swept`]).
+                    #[derive(Debug, Default)]
+                    struct SweepSeen {
+                        /// D's segments the sweep proposed that hold the staged record.
+                        proposed: usize,
+                        /// Of those, the segments it unlinked under its locked recheck.
+                        unlinked: usize,
+                        /// A proposal built by hand for the staged copy's segment (as one made before any pin), and
+                        /// whether its locked apply unlinked it.
+                        forced: Option<bool>,
+                        /// The staged copy read back from D after the sweep (`None`: it is gone).
+                        copy_after: Option<Vec<u8>>,
+                    }
+
+                    /// A copy step that runs the TARGET's (D's) own reclaim sweep in process between its stage and
+                    /// its CAS (M1, XO MAJOR): with `expire`, D's stage pins are ended first (their time passed);
+                    /// the sweep runs with a zero grace (every sighting due at once, as an earlier abandoned attempt's
+                    /// stale sighting of the same record and segment would make it) and twice (a first sighting, then
+                    /// due), then a hand-made proposal of the copy's segment is applied under the lock.
+                    struct Swept<'m> {
+                        inner: CopySteps,
+                        md: &'m Outbox,
+                        d: &'m Holder,
+                        expire: bool,
+                        seen: Arc<Mutex<SweepSeen>>,
+                    }
+
+                    struct SweptStep<'m> {
+                        inner: crate::exec::reprotect::pass::CopyStep,
+                        md: &'m Outbox,
+                        d: &'m Holder,
+                        expire: bool,
+                        seen: Arc<Mutex<SweepSeen>>,
+                    }
+
+                    impl<'m> StepFactory for Swept<'m> {
+                        type Step = SweptStep<'m>;
+                        fn step(&self, auth: UnitAuthority) -> SweptStep<'m> {
+                            SweptStep {
+                                inner: self.inner.step(auth),
+                                md: self.md,
+                                d: self.d,
+                                expire: self.expire,
+                                seen: Arc::clone(&self.seen),
+                            }
+                        }
+                    }
+
+                    /// `h`'s store scope of its own allocation in the test namespace, under `ops`.
+                    fn holder_scope(
+                        h: &Holder,
+                        ops: nv_stx_encoded_store::store::StoreOps,
+                    ) -> nv_stx_encoded_store::store::StoreScope {
+                        nv_stx_encoded_store::store::StoreScope {
+                            capability: tid(0x99),
+                            tenant: put_ctx().scope().tenant,
+                            namespace: put_ctx().scope().namespace,
+                            allocation: nv_stx_types::id::AllocationId::from_bytes(h.alloc)
+                                .unwrap(),
+                            allocation_generation: 1,
+                            ops,
+                            writer_epoch: None,
+                        }
+                    }
+
+                    /// The record at `locator` read back from `h`'s own pool, or `None` when it cannot be read.
+                    async fn try_read(
+                        h: &Holder,
+                        record: RecordId,
+                        domain: nv_stx_types::id::SecurityDomainId,
+                        locator: nv_stx_format::locator::RecordLocatorV1,
+                        len: usize,
+                    ) -> Option<Vec<u8>> {
+                        let mut buf = vec![0u8; len + 4096];
+                        let got = h
+                            .set
+                            .read_record(
+                                &holder_scope(h, nv_stx_encoded_store::store::StoreOps::READ),
+                                nv_stx_encoded_store::store::ReadRequest {
+                                    record_id: record,
+                                    security_domain: domain,
+                                    locator,
+                                    range: None,
+                                },
+                                &mut buf,
+                            )
+                            .await
+                            .ok()?;
+                        Some(got.payload[..len].to_vec())
+                    }
+
+                    /// `h`'s reclaim sweep over its own allocation, as its reclaimer runs it: plan, then apply each
+                    /// proposal under the locked recheck, with `live`'s leases and pins and a zero orphan grace.
+                    /// Answers the proposals holding `record`, and how many of them were unlinked.
+                    async fn sweep(
+                        md: &Outbox,
+                        h: &Holder,
+                        live: &nv_stx_object_io::pipeline::reclaim::LiveLeases,
+                        clock: &nv_stx_object_io::pipeline::reclaim::OrphanClock,
+                        record: RecordId,
+                        now_ms: u64,
+                    ) -> (usize, usize) {
+                        use nv_stx_encoded_store::store::StoreOps;
+                        use nv_stx_object_io::pipeline::reclaim::{
+                            Orphans, apply_sweep, plan_sweep,
+                        };
+                        let o = Orphans {
+                            live,
+                            clock,
+                            grace_ms: 0,
+                        };
+                        let scope =
+                            MetadataScope::for_maintenance(&put_ctx(), put_ctx().deadline());
+                        let plan = plan_sweep(
+                            &md.mem,
+                            &*h.set,
+                            &scope,
+                            &holder_scope(h, StoreOps::READ),
+                            now_ms,
+                            3_600_000,
+                            Some(o),
+                        )
+                        .await
+                        .expect("D's sweep plans");
+                        let mut proposed = 0;
+                        let mut unlinked = 0;
+                        for d in plan.iter().filter(|d| d.records.contains(&record)) {
+                            proposed += 1;
+                            if apply_sweep(
+                                &md.mem,
+                                &*h.set,
+                                &scope,
+                                &holder_scope(h, StoreOps::RECLAIM),
+                                d,
+                                now_ms,
+                                3_600_000,
+                                Some(o),
+                            )
+                            .await
+                            .expect("D's sweep applies")
+                            {
+                                unlinked += 1;
+                            }
+                        }
+                        (proposed, unlinked)
+                    }
+
+                    impl ReprotectStep for SweptStep<'_> {
+                        type Staged = crate::exec::reprotect::pass::Staged;
+                        fn kind(&self) -> StepKind {
+                            self.inner.kind()
+                        }
+                        fn applies(&self, unit: &Unit, view: &ReprotectView<'_>) -> bool {
+                            self.inner.applies(unit, view)
+                        }
+                        fn stage<'a>(
+                            &'a self,
+                            unit: &'a Unit,
+                            view: &'a ReprotectView<'a>,
+                        ) -> StageFuture<'a, Self::Staged> {
+                            Box::pin(async move {
+                                let staged = self.inner.stage(unit, view).await?;
+                                let rc = &staged.receipt;
+                                if self.expire {
+                                    self.d.expire_pins();
+                                }
+                                // D's reclaimer, between the stage and the CAS: a first sighting, then due at once
+                                let (p1, u1) = sweep(
+                                    self.md,
+                                    self.d,
+                                    &self.d.live,
+                                    &OrphanClock::default(),
+                                    rc.record_id,
+                                    1_000,
+                                )
+                                .await;
+                                let clock = OrphanClock::default();
+                                let _ = sweep(
+                                    self.md,
+                                    self.d,
+                                    &self.d.live,
+                                    &clock,
+                                    rc.record_id,
+                                    2_000,
+                                )
+                                .await;
+                                let (p2, u2) = sweep(
+                                    self.md,
+                                    self.d,
+                                    &self.d.live,
+                                    &clock,
+                                    rc.record_id,
+                                    3_000,
+                                )
+                                .await;
+                                // a proposal of the copy's segment made before any pin (as by a pass that planned
+                                // before the stage), applied under the lock
+                                let forced = {
+                                    use nv_stx_encoded_store::store::StoreOps;
+                                    use nv_stx_object_io::pipeline::reclaim::{
+                                        DeadSegment, Orphans, apply_sweep,
+                                    };
+                                    let segs = self
+                                        .d
+                                        .set
+                                        .scan_segments(&holder_scope(self.d, StoreOps::READ))
+                                        .await
+                                        .expect("D's scan");
+                                    match segs.into_iter().find(|g| {
+                                        g.segment.segment_id == rc.locator.segment_id
+                                            && g.records.iter().any(|r| r.record_id == rc.record_id)
+                                    }) {
+                                        Some(g) => {
+                                            let scope = MetadataScope::for_maintenance(
+                                                &put_ctx(),
+                                                put_ctx().deadline(),
+                                            );
+                                            Some(
+                                                apply_sweep(
+                                                    &self.md.mem,
+                                                    &*self.d.set,
+                                                    &scope,
+                                                    &holder_scope(self.d, StoreOps::RECLAIM),
+                                                    &DeadSegment {
+                                                        segment: g.segment,
+                                                        records: g
+                                                            .records
+                                                            .iter()
+                                                            .map(|r| r.record_id)
+                                                            .collect(),
+                                                        leases: g
+                                                            .records
+                                                            .iter()
+                                                            .map(|r| r.staging_lease)
+                                                            .collect(),
+                                                    },
+                                                    3_000,
+                                                    3_600_000,
+                                                    Some(Orphans {
+                                                        live: &self.d.live,
+                                                        clock: &clock,
+                                                        grace_ms: 0,
+                                                    }),
+                                                )
+                                                .await
+                                                .expect("D's locked apply"),
+                                            )
+                                        }
+                                        // already unlinked by the sweep above
+                                        None => None,
+                                    }
+                                };
+                                let len = usize::try_from(rc.logical_length).unwrap();
+                                let copy_after = try_read(
+                                    self.d,
+                                    rc.record_id,
+                                    rc.security_domain,
+                                    rc.locator,
+                                    len,
+                                )
+                                .await;
+                                *self.seen.lock().unwrap() = SweepSeen {
+                                    proposed: p1 + p2,
+                                    unlinked: u1 + u2,
+                                    forced,
+                                    copy_after,
+                                };
+                                Ok(staged)
+                            })
+                        }
+                        fn confirm<'a>(
+                            &'a self,
+                            unit: &'a Unit,
+                            staged: &'a Self::Staged,
+                            deadline: nv_stx_errors::Deadline,
+                        ) -> StageFuture<'a, ()> {
+                            self.inner.confirm(unit, staged, deadline)
+                        }
+                        fn writes(
+                            &self,
+                            unit: &Unit,
+                            staged: &Self::Staged,
+                            view: &ReprotectView<'_>,
+                        ) -> Result<Vec<CasWrite>, NvStxError> {
+                            self.inner.writes(unit, staged, view)
+                        }
+                        fn abandon(&self, staged: Self::Staged) {
+                            self.inner.abandon(staged);
+                        }
+                    }
+
+                    /// C's copy (an original holder's) read back from C's own pool, SHA-256-equal to `body`.
+                    fn c_still_holds(
+                        rt: &tokio::runtime::Runtime,
+                        w: &World,
+                        row: &RecordDirectoryEntry,
+                        body: &[u8],
+                    ) {
+                        let (record, domain) = record_of(row);
+                        let p = row
+                            .placements
+                            .iter()
+                            .find(|p| p.node_id == C.to_vec())
+                            .expect("C's placement");
+                        let loc = nv_stx_format::locator::decode_locator(&p.locator).unwrap();
+                        assert_eq!(
+                            sha(&w.holders[1].read(rt, record, domain, loc, body.len())),
+                            sha(body),
+                            "the original holder C still holds the record"
+                        );
+                    }
+
+                    /// S4.32 S6r part 2 M1 (XO MAJOR) ALLOW, the pin honoured: D's own reclaim sweep runs between the
+                    /// stage and the CAS, with a zero grace (every sighting due at once, as an earlier abandoned
+                    /// attempt's stale sighting would make it). D's staged copy is MOVED to that sweep (the row exists
+                    /// and does not name it yet), but D's stage pins it: the sweep proposes nothing holding it, and a
+                    /// proposal of its segment made as before any pin is refused under the lock; the copy still reads
+                    /// back. The CAS's probe (StageStatus, under the row lock) finds the pin holding, so the row gains
+                    /// D's placement, whose copy reads back SHA-256-equal; C, an original holder, still holds the
+                    /// record; and afterwards, with no pin at all, D's sweep takes nothing (the row names the copy).
+                    ///
+                    /// Falsifier: without the sweep's pin checks the copy is unlinked here, and the probe alone (with
+                    /// the pin still held) would let the row name a copy that is gone.
+                    #[test]
+                    fn s432_s6r_m1_the_targets_sweep_between_stage_and_cas_keeps_the_pinned_copy() {
+                        let rt = mt();
+                        let (w, md, body) = c3_then_lose_b("s6r-m1-pin", &rt, 0x5A1);
+                        let before = the_row(&md);
+                        let (peers, _) = lanes(&w, COORD);
+                        let k = kernel(COORD, 0);
+                        let seen = Arc::new(Mutex::new(SweepSeen::default()));
+                        let swept = Swept {
+                            inner: steps(&w, COORD, peers),
+                            md: &md,
+                            d: &w.holders[2],
+                            expire: false,
+                            seen: Arc::clone(&seen),
+                        };
+                        let r = run_pass(
+                            &rt,
+                            COORD,
+                            &md,
+                            &census(&md),
+                            &facts_of(&w, COORD),
+                            &k,
+                            &swept,
+                        );
+                        let s = seen.lock().unwrap();
+                        assert_eq!(
+                            (s.proposed, s.unlinked),
+                            (0, 0),
+                            "pinned: D's sweep proposes nothing: {s:?}"
+                        );
+                        assert_eq!(
+                            s.forced,
+                            Some(false),
+                            "a proposal made before the pin is refused under the lock: {s:?}"
+                        );
+                        assert_eq!(
+                            s.copy_after.as_deref().map(sha),
+                            Some(sha(&body)),
+                            "the staged copy survives D's sweep"
+                        );
+                        assert_eq!((r.repaired, r.abandoned), (1, 0), "{r:?}");
+                        let after = the_row(&md);
+                        assert_eq!(
+                            after.placements[..3],
+                            before.placements[..],
+                            "every placement kept"
+                        );
+                        let added = after.placements.last().unwrap();
+                        assert_eq!(added.node_id, D.to_vec(), "D's placement added");
+                        let (record, domain) = record_of(&after);
+                        let loc = nv_stx_format::locator::decode_locator(&added.locator).unwrap();
+                        assert_eq!(
+                            sha(&w.holders[2].read(&rt, record, domain, loc, body.len())),
+                            sha(&body),
+                            "the row names a copy that reads back SHA-256-equal from D"
+                        );
+                        c_still_holds(&rt, &w, &after, &body);
+                        // committed: the row names the copy, so D's sweep keeps it with no pin at all
+                        let (p, u) = rt.block_on(sweep(
+                            &md,
+                            &w.holders[2],
+                            &nv_stx_object_io::pipeline::reclaim::LiveLeases::default(),
+                            &OrphanClock::default(),
+                            record,
+                            9_000,
+                        ));
+                        assert_eq!(
+                            (p, u),
+                            (0, 0),
+                            "after the commit the copy is live, pinned or not"
+                        );
+                    }
+
+                    /// S4.32 S6r part 2 M1 (XO MAJOR) DENY, the pin gone: D's stage pins end (their time passed)
+                    /// before D's sweep runs between the stage and the CAS: the sweep takes the moved copy (it can no
+                    /// longer be read from D). The CAS's probe under the row lock finds D's stage no longer pinned
+                    /// (StageStatus answers it, and it becomes, Abandoned), so nothing is written: the row does not
+                    /// name the reclaimed copy (its placements are the PUT's), the unit is abandoned, and no
+                    /// acknowledged byte is lost (C, an original holder, still holds the record).
+                    ///
+                    /// Falsifier: with the probe removed (or answered from the stage state alone) the row gains a
+                    /// placement on D naming bytes that are gone.
+                    #[test]
+                    fn s432_s6r_m1_a_copy_reclaimed_before_the_cas_is_never_named() {
+                        let rt = mt();
+                        let (w, md, body) = c3_then_lose_b("s6r-m1-gone", &rt, 0x5A2);
+                        let before = the_row(&md);
+                        let (peers, _) = lanes(&w, COORD);
+                        let k = kernel(COORD, 0);
+                        let seen = Arc::new(Mutex::new(SweepSeen::default()));
+                        let swept = Swept {
+                            inner: steps(&w, COORD, peers),
+                            md: &md,
+                            d: &w.holders[2],
+                            expire: true,
+                            seen: Arc::clone(&seen),
+                        };
+                        let r = run_pass(
+                            &rt,
+                            COORD,
+                            &md,
+                            &census(&md),
+                            &facts_of(&w, COORD),
+                            &k,
+                            &swept,
+                        );
+                        let s = seen.lock().unwrap();
+                        assert!(
+                            s.unlinked >= 1 || s.forced == Some(true),
+                            "harness: with the pin ended, D's sweep takes the moved copy: {s:?}"
+                        );
+                        assert!(
+                            s.copy_after.is_none(),
+                            "harness: the staged copy is gone from D: {s:?}"
+                        );
+                        assert_eq!((r.repaired, r.abandoned), (0, 1), "{r:?}");
+                        let after = the_row(&md);
+                        assert_eq!(
+                            after, before,
+                            "nothing written: the row never names the reclaimed copy"
+                        );
+                        assert!(
+                            !nodes_of(&after).contains(D.as_slice()),
+                            "no placement on D"
+                        );
+                        c_still_holds(&rt, &w, &after, &body);
+                        assert!(
+                            wait_stage(&w.holders[2], state::ABANDONED),
+                            "D's stage is abandoned"
+                        );
                     }
 
                     /// S4.32 S6r part 2 (ii) DENY, a lost CAS (M4): the row changes between the stage and the commit:

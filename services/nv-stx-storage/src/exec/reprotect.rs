@@ -235,8 +235,9 @@ pub(crate) type StageFuture<'a, T> =
 /// 1. [`applies`](Self::applies) on the pass's view;
 /// 2. [`stage`](Self::stage), awaited within [`ReprotectView::deadline`];
 /// 3. inside ONE metadata transaction, after reading every row of the unit again and a fresh view in that
-///    transaction: [`recheck`](Self::recheck) against the fresh view, then [`writes`](Self::writes), each committed
-///    under `put_if_revision` with the revision read by the pass;
+///    transaction: [`recheck`](Self::recheck) against the fresh view, [`confirm`](Self::confirm) (every target still
+///    holds the staged bytes, pinned), then [`writes`](Self::writes), each committed under `put_if_revision` with the
+///    revision read by the pass;
 /// 4. on a lost CAS, a refused re-check, a failed commit or any error after the stage, [`abandon`](Self::abandon) with
 ///    the staged result.
 ///
@@ -281,6 +282,23 @@ pub(crate) trait ReprotectStep: Send + Sync {
         let _ = (unit, staged, fresh);
         Ok(())
     }
+
+    /// (M1, XO MAJOR of 23 November 2026) The commit-time probe, run inside the transaction with every unit row locked,
+    /// after [`recheck`](Self::recheck) and before the writes: every target still holds what `stage` staged, durable
+    /// and pinned against its reclaimer (the copy step: C4 `StageStatus` answers the stage `Durable`, which a target
+    /// answers only while the stage's pin holds). A staged piece the row does not name yet is *moved* to its target's
+    /// sweep, and only the pin keeps it until the row does; without this probe a row could name a piece already
+    /// unlinked. Required of every step (S6e's EC steps probe each piece they staged the same way).
+    ///
+    /// # Errors
+    /// A target that no longer holds a piece, or no answer within `deadline`: nothing is written and the engine
+    /// abandons the stage.
+    fn confirm<'a>(
+        &'a self,
+        unit: &'a Unit,
+        staged: &'a Self::Staged,
+        deadline: Deadline,
+    ) -> StageFuture<'a, ()>;
 
     /// The rows to write once `staged` is durable, each guarded by its row's revision as read. `view` is the fresh
     /// view of the transaction (a re-grade sets field 16 coverage and the layout from it).

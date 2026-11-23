@@ -14,7 +14,8 @@
 //!    read through its RecordOwner `0x2B` intent (the unit and its revision), re-checked (scope, owner, M3) on a fresh
 //!    view, the step applies, the step stages, then ONE transaction: the RecordOwner and the row are locked
 //!    (`get_for_update`), the revision must still be the unit's (M4), scope, owner and the copy target rule are run
-//!    again on the FRESH row and a FRESH view, the step's re-check runs, and each of the step's writes is a
+//!    again on the FRESH row and a FRESH view, the step's re-check runs, the step's commit-time probe confirms every
+//!    target still holds the staged bytes pinned (M1, below), and each of the step's writes is a
 //!    `put_if_revision` on one of the unit's rows at the unit's revision. No blind put, no delete. The commit carries the
 //!    unit's own standalone marker (its CommitId, the one the ReplicaWrite token bound). A changed or vanished row is
 //!    skipped, never counted repaired, and its stage abandoned (M5: `abandon` spawns its own work).
@@ -27,6 +28,17 @@
 //! a `ReplicaWrite` token minted from the unit's repair context, for the record and the target node only. The staged
 //! record keeps the stored record's staging lease (peer.proto field 6), which has long ended: a stage no row comes to
 //! name is an orphan for the target's reclaimer.
+//!
+//! **M1 (XO MAJOR of 23 November 2026): the staged copy is pinned, and probed under the row lock.** The record already
+//! has a row, so to the target's sweep the staged copy is a *moved* copy (the row names it elsewhere), taken once its
+//! sighting is past the grace; a sighting of the same record and segment left by an earlier abandoned attempt can make
+//! it due at once. The target therefore pins the stage's records from its open, before the write, until the stage is
+//! abandoned or `peer_stage::STAGE_PIN_TTL` ends, and its sweep never takes a pinned record's copy (checked again under
+//! its row lock, before any unlink). Inside the act's transaction, with the row locked, [`CopyStep`]'s
+//! `confirm` asks the target `StageStatus`: it answers `Durable` only while the pin holds, and holds it
+//! `peer_stage::PROBE_HOLD` from the probe, longer than any unit. So the row is written only while the copy is pinned,
+//! and once it names the copy the copy is no longer moved. A target that answers anything else, or nothing, writes no
+//! row and the stage is abandoned.
 #![cfg_attr(
     not(test),
     allow(
@@ -61,7 +73,11 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_object_io::pipeline::drive_io::OwnedRecord;
 use nv_stx_object_io::pipeline::get::SnapshotSource;
+use nv_stx_rpc::peer::{method, state};
+use nv_stx_rpc::proto::envelope::Body as ReqBody;
 use nv_stx_rpc::proto::peer as pp;
+use nv_stx_rpc::proto::response_envelope::Body as RespBody;
+use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{ProtectionCensusGrant, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PlacementGeneration};
 use nv_stx_types::id::{
@@ -80,7 +96,8 @@ use super::super::outbox_scan::GrantLive;
 use super::super::peer_client::breaker::{PeerHealth, Tuning};
 use super::super::peer_client::plan::{CopyPlan, CopyTarget as PlanTarget};
 use super::super::peer_client::{
-    MintFor, Minted, PeerConnector, PeerScope, SlotOutcome, SlotRequest, abandon, stage_peer_slots,
+    MintFor, Minted, PeerConnector, PeerScope, SlotOutcome, SlotRequest, abandon, envelope,
+    stage_peer_slots,
 };
 use super::super::peer_stage::{receipt_from_wire, staged_from_owned};
 use super::{
@@ -103,6 +120,13 @@ const UNIT_DEADLINE: Duration = Duration::from_secs(30);
 const GRANT_DEADLINE: Duration = Duration::from_secs(120);
 /// What one spawned `AbandonStage` may take.
 const ABANDON_BUDGET_MS: u64 = 5_000;
+/// (M1) The most a commit-time `StageStatus` probe takes (and never past the unit's deadline).
+const CONFIRM_BUDGET_MS: u64 = 5_000;
+// M1: a probed pin outlives any unit (its context's deadline bounds stage, probe and commit)
+const _: () = assert!(
+    super::super::peer_stage::PROBE_HOLD.as_secs() >= 2 * UNIT_DEADLINE.as_secs()
+        && super::super::peer_stage::STAGE_PIN_TTL.as_secs() >= 10 * UNIT_DEADLINE.as_secs()
+);
 /// The most raw rows one pass's census reads.
 pub(crate) const PASS_MAX_ROWS: u64 = 1_000_000;
 
@@ -857,6 +881,12 @@ where
             tracing::info!(code = %e.code(), "storage: re-protect: the step's commit-time re-check refused");
             return Ok(Err(("the step's re-check refused", false)));
         }
+        // M1 (XO MAJOR of 23 November 2026): with the rows locked, every target still holds the staged bytes, pinned
+        // against its reclaimer, so the row never names a copy its target's sweep took (no grace is relied on)
+        if let Err(e) = step.confirm(unit, staged, deadline).await {
+            tracing::warn!(code = %e.code(), "storage: re-protect: a target no longer holds the staged copy; nothing is written");
+            return Ok(Err(("a target no longer holds the staged copy", false)));
+        }
         let writes = match step.writes(unit, staged, &fresh) {
             Ok(w) if !w.is_empty() => w,
             Ok(_) => return Ok(Err(("the step wrote nothing", false))),
@@ -1115,6 +1145,42 @@ impl Peers {
                 error = ?e,
                 "storage: re-protect: a stage cannot be abandoned (no session); its record stays an orphan for the target's reclaimer"
             ),
+        }
+    }
+}
+
+impl Peers {
+    /// (M1) The state `node` answers for `stage` of `scope`'s commit (C4 `StageStatus`), within `budget_ms`; `None` when
+    /// it answers nothing for it (no session, no answer, a refusal, or no such stage). Blocking.
+    fn status(
+        &self,
+        node: NodeId,
+        scope: &PeerScope,
+        stage: [u8; 16],
+        budget_ms: u64,
+    ) -> Option<u32> {
+        let lane = self.lane(node);
+        let mut g = lane.lock().unwrap_or_else(PoisonError::into_inner);
+        let within = g
+            .health
+            .slot_deadline_ms(0, budget_ms)
+            .min(budget_ms)
+            .max(1);
+        let call = g.connector.session(node, within).ok()?;
+        let env = envelope(
+            scope,
+            method::STAGE_STATUS,
+            within,
+            ReqBody::StageStatus(pp::StageStatus {}),
+        );
+        let r = call.call(&env, within).ok()?;
+        match &r.body {
+            Some(RespBody::StageStatusAnswer(a)) if r.status == RpcStatus::Ok.to_wire() => a
+                .stages
+                .iter()
+                .find(|x| x.stage_id.as_slice() == stage.as_slice())
+                .map(|x| x.state),
+            _ => None,
         }
     }
 }
@@ -1411,6 +1477,47 @@ impl ReprotectStep for CopyStep {
                 receipt: d,
                 scope,
             })
+        })
+    }
+
+    fn confirm<'a>(
+        &'a self,
+        _unit: &'a Unit,
+        staged: &'a Self::Staged,
+        deadline: Deadline,
+    ) -> StageFuture<'a, ()> {
+        Box::pin(async move {
+            let left = deadline
+                .remaining(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| refuse(err::ERR_DEADLINE_EXCEEDED))?
+                .min(Duration::from_millis(CONFIRM_BUDGET_MS));
+            let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+            // C4 I/O blocks: the probe runs on its own thread, never a runtime worker
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (peers, node, scope, stage) = (
+                Arc::clone(&self.peers),
+                staged.node,
+                staged.scope.clone(),
+                staged.stage,
+            );
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-reprotect-probe".into())
+                .spawn(move || {
+                    let _ = tx.send(peers.status(node, &scope, stage, left_ms));
+                });
+            if spawned.is_err() {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            match tokio::time::timeout(left, rx).await {
+                Ok(Ok(Some(state::DURABLE))) => Ok(()),
+                Ok(Ok(got)) => {
+                    tracing::warn!(peer = ?staged.node, state = ?got, "storage: re-protect: the target does not hold the stage durable and pinned");
+                    Err(refuse(nv_stx_errors::io::IO_CANDIDATE_ABANDONED))
+                }
+                Ok(Err(_)) => Err(refuse(err::ERR_INTERNAL)),
+                Err(_) => Err(refuse(err::ERR_DEADLINE_EXCEEDED)),
+            }
         })
     }
 
