@@ -445,6 +445,8 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        source_bucket: Vec::new(),
+        grantee: Vec::new(),
     };
     put(k.clone(), encode_owned(&s, &k, &grant).unwrap());
     for (job, idem) in core::iter::once((JOB, [0x1D; 32])).chain(extras.iter().map(|i| extra(*i).1))
