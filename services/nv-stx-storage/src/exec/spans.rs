@@ -383,6 +383,19 @@ pub(crate) fn collect<T>(op: impl FnOnce() -> T) -> (T, Vec<Child>) {
     (out, close())
 }
 
+/// Runs `op` on this thread with `held` as its collector in place of the open Dispatch's, swapped back after: the calls
+/// `op` makes gather in `held`, for a [`fold_back`] later, as [`collect`]'s do on a thread of their own (S6.28 fix A: a
+/// PUT body ingested on the session's thread keeps the ingest thread's collector). `op` must not unwind (its caller
+/// catches a panic inside it), or the Dispatch's collector is not swapped back.
+pub(crate) fn collect_into<T>(held: &mut Vec<Child>, op: impl FnOnce() -> T) -> T {
+    let outer = OPEN.with(|o| o.borrow_mut().replace(std::mem::take(held)));
+    let out = op();
+    *held = OPEN
+        .with(|o| std::mem::replace(&mut *o.borrow_mut(), outer))
+        .unwrap_or_default();
+    out
+}
+
 /// Merges what [`collect`] gathered into this thread's open Dispatch and returns the operation's result.
 pub(crate) fn fold_back<T>((out, calls): (T, Vec<Child>)) -> T {
     calls.into_iter().for_each(merge);

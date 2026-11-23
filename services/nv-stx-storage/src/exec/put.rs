@@ -1270,6 +1270,16 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         self.ingest.as_ref().map_or(1, PutSession::batch)
     }
 
+    /// S6.28 fix A: the records the engine plans for this PUT's body (`PutSession::planned`); 0 before `accept`.
+    pub(crate) fn ingest_planned(&self) -> usize {
+        self.ingest.as_ref().map_or(0, PutSession::planned)
+    }
+
+    /// S6.28 fix A: the body's declared length (the object's, or a part's own).
+    pub(crate) fn declared_len(&self) -> u64 {
+        self.req.len
+    }
+
     /// S6.27: stripes this PUT's records over the node's pools (`PutSession::set_stripe`, which applies it only to a
     /// multi-record PUT written as records, never to a held one); called right after `accept` and the bench hold,
     /// before any window. Whether it applies.

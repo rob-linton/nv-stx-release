@@ -2462,6 +2462,10 @@ mod bed_rerun {
             held: Vec<u32>,
             /// How many events were read after the first sent event (`Accepted`), and before it.
             read_before_sent: usize,
+            /// S6.28 fix A: the store whose written records are counted as each `StreamEnd` and permit is read, into
+            /// `probed` ("end" or "permit", the count).
+            probe: Option<std::sync::Arc<MemStore>>,
+            probed: Vec<(&'static str, usize)>,
         }
 
         impl StreamIo for Script {
@@ -2469,7 +2473,19 @@ mod bed_rerun {
                 if self.sent.is_empty() {
                     self.read_before_sent += 1;
                 }
-                self.inbox.pop_front().ok_or(StreamClosed)
+                let ev = self.inbox.pop_front().ok_or(StreamClosed)?;
+                if let Some(store) = &self.probe {
+                    let what = match &ev.event {
+                        Some(Event::StreamEnd(_)) => Some("end"),
+                        Some(Event::FinalValidationPermit(_)) => Some("permit"),
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        self.probed
+                            .push((what, store.written.lock().unwrap().len()));
+                    }
+                }
+                Ok(ev)
             }
             fn held_windows(&self) -> Vec<u32> {
                 self.held.clone()
@@ -3529,6 +3545,177 @@ mod bed_rerun {
             );
             assert_eq!(s.sent.len(), 1, "only Accepted: {:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+        }
+
+        /// S6.28 fix A: what one scripted body did, for comparing the session-thread path with the ingest thread's: the
+        /// answer (its ETag, or its status and code), every event sent after `Accepted` (whose payload token is fresh
+        /// per run), the events left unread, the records written, the publications and the Dispatch's span classes
+        /// (op, calls, failed; durations differ run to run).
+        #[derive(Debug, PartialEq)]
+        struct BodyRun {
+            answer: Result<String, (RpcStatus, ErrorCode)>,
+            sent: Vec<px::StreamEvent>,
+            unread: Vec<px::StreamEvent>,
+            written: Vec<Written>,
+            published: usize,
+            spans: Vec<(&'static str, u32, u32)>,
+        }
+
+        /// S6.28 fix A: [`serve_zero_copy`]'s admitted 3-byte PUT over `inbox`, through the ingest thread when `thread`
+        /// is set ([`FORCE_INGEST_THREAD`]), else as `route_put` chooses; with the ingest threads it started and the
+        /// store's probe (the records written as `StreamEnd` and the permit were read).
+        fn body_run(
+            inbox: Vec<px::StreamEvent>,
+            thread: bool,
+            zero_copy: bool,
+        ) -> (BodyRun, u64, Vec<(&'static str, usize)>) {
+            use crate::exec::route_put::{FORCE_INGEST_THREAD, INGEST_SPAWNS};
+            let store = std::sync::Arc::new(MemStore::default());
+            let mut s = Script {
+                probe: Some(std::sync::Arc::clone(&store)),
+                ..Script::default()
+            };
+            s.inbox.extend(inbox);
+            let publisher = Pub::new(Then::Commit);
+            FORCE_INGEST_THREAD.with(|f| f.set(thread));
+            INGEST_SPAWNS.with(|n| n.set(0));
+            crate::exec::spans::open();
+            let r = serve_zero_copy(&mut s, &publisher, &store, zero_copy);
+            let spans = crate::exec::spans::close()
+                .into_iter()
+                .map(|c| (c.op, c.calls, c.failed))
+                .collect();
+            FORCE_INGEST_THREAD.with(|f| f.set(false));
+            let spawned = INGEST_SPAWNS.with(std::cell::Cell::get);
+            let run = BodyRun {
+                answer: r
+                    .map(|c| format!("{:?}", committed_put(&c).etag))
+                    .map_err(|f| (f.status, f.error.code())),
+                sent: s.sent.get(1..).unwrap_or_default().to_vec(),
+                unread: s.inbox.iter().cloned().collect(),
+                written: store.written.lock().unwrap().clone(),
+                published: publisher.count(),
+                spans,
+            };
+            (run, spawned, s.probed)
+        }
+
+        fn posted(seq: u32, logical_offset: u64, bytes: &[u8], len: u32) -> px::StreamEvent {
+            ev(Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset,
+                len,
+                window: bytes.to_vec(),
+                crc32c: crc32c(bytes),
+            }))
+        }
+
+        fn end_and_permit() -> [px::StreamEvent; 2] {
+            [
+                ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                ev(Event::FinalValidationPermit(permit_abc())),
+            ]
+        }
+
+        /// S6.28 fix A, the spawn: N small PUTs served one after another on one session's thread start no ingest
+        /// thread (each body is written on that thread), and each commits; forced through the ingest thread, the same N
+        /// PUTs start one thread each (the counter discriminates).
+        #[test]
+        fn s628a_small_puts_on_one_session_start_no_ingest_thread() {
+            const N: u64 = 8;
+            let two = || {
+                let mut inbox = vec![posted(0, 0, b"ab", 2), posted(1, 2, b"c", 1)];
+                inbox.extend(end_and_permit());
+                inbox
+            };
+            for thread in [false, true] {
+                let mut spawned = 0;
+                for i in 0..N {
+                    let (run, n, _) = body_run(two(), thread, i % 2 == 1);
+                    assert_eq!(
+                        run.answer,
+                        Ok(format!("{:?}", pv("etag-abc"))),
+                        "thread {thread}, PUT {i}"
+                    );
+                    spawned += n;
+                }
+                assert_eq!(
+                    spawned,
+                    if thread { N } else { 0 },
+                    "ingest threads started over {N} PUTs (forced: {thread})"
+                );
+            }
+        }
+
+        /// S6.28 fix A, PRESERVE: the same body on the session's thread and through the ingest thread, copied and
+        /// shared (`put_zero_copy`), gives the same answer, the same releases and grants in the same order, the same
+        /// events read, the same records (same IDs, same bytes in order), the same publications and the same span
+        /// classes, for a body that commits, a window the engine refuses (its length field is not its bytes'), and a
+        /// window out of order (its offset repeats the first's). On the session's thread every record of the body is
+        /// written before `StreamEnd` is even read (SEAM-05 §3.7, SEAM-04 INV-PF-11); on both, before the permit is.
+        #[test]
+        fn s628a_the_session_thread_path_answers_as_the_ingest_thread_does() {
+            let mut ok = vec![posted(0, 0, b"ab", 2), posted(1, 2, b"c", 1)];
+            ok.extend(end_and_permit());
+            let mut refused = vec![posted(0, 0, b"abc", 4)];
+            refused.extend(end_and_permit());
+            let mut reordered = vec![posted(0, 0, b"a", 1), posted(1, 0, b"bc", 2)];
+            reordered.extend(end_and_permit());
+            let refusal = Err((RpcStatus::PayloadInvalid, dm::DM_MALFORMED_ENCODING));
+            let cases = [
+                ("commits", ok, Ok(format!("{:?}", pv("etag-abc")))),
+                ("refused", refused, refusal.clone()),
+                ("out of order", reordered, refusal),
+            ];
+            for (what, inbox, answer) in cases {
+                for zero_copy in [false, true] {
+                    let (inline, spawned, probed) = body_run(inbox.clone(), false, zero_copy);
+                    let (threaded, _, threaded_probed) = body_run(inbox.clone(), true, zero_copy);
+                    let at = format!("{what}, zero copy {zero_copy}");
+                    assert_eq!(spawned, 0, "{at}: no ingest thread");
+                    assert_eq!(inline, threaded, "{at}");
+                    assert_eq!(inline.answer, answer, "{at}");
+                    if inline.answer.is_ok() {
+                        assert_eq!(inline.written.len(), 1, "{at}");
+                        assert_eq!(inline.written[0].1, b"abc", "{at}: the bytes in order");
+                        assert_eq!(inline.published, 1, "{at}");
+                        assert_eq!(
+                            probed,
+                            vec![("end", 1), ("permit", 1)],
+                            "{at}: durable before StreamEnd is read"
+                        );
+                        assert!(
+                            threaded_probed.contains(&("permit", 1)),
+                            "{at}: {threaded_probed:?}"
+                        );
+                        // the releases and grants of both windows, in order
+                        let seqs: Vec<_> = inline
+                            .sent
+                            .iter()
+                            .map(|e| match &e.event {
+                                Some(Event::WindowReleased(r)) => ("released", r.seq),
+                                Some(Event::WindowGrant(g)) => ("grant", g.grants[0].window_seq),
+                                other => panic!("{at}: {other:?}"),
+                            })
+                            .collect();
+                        assert_eq!(
+                            seqs,
+                            vec![
+                                ("released", 0),
+                                ("grant", CREDITS),
+                                ("released", 1),
+                                ("grant", 1 + CREDITS)
+                            ],
+                            "{at}"
+                        );
+                    } else {
+                        assert!(inline.written.is_empty(), "{at}: {:?}", inline.written);
+                        assert_eq!(inline.published, 0, "{at}");
+                        // StreamEnd was read (the one event after the refused window), the permit never
+                        assert_eq!(inline.unread.len(), 1, "{at}: {:?}", inline.unread);
+                    }
+                }
+            }
         }
 
         /// S5.10 task 2, local IPC half (SEAM-09 CT-TR-14 and the local half of CT-TR-21): the completion of a relayed

@@ -3,7 +3,8 @@
 //! 1. `Accepted`, carrying [`CREDITS`] window grants (`window_seq` 0..[`CREDITS`]);
 //! 2. per inline `WindowPosted`: its CRC-32C and length checked here, queued for the PUT's ingest thread, then at once
 //!    `WindowReleased { seq }` (the private copy, not durability) and `WindowGrant { seq + CREDITS }`; the ingest
-//!    thread writes the windows through [`PutExec::window`] in order (D9-4h, [`ingest_body`]);
+//!    thread writes the windows through [`PutExec::window`] in order (D9-4h, [`ingest_body`]; S6.28 fix A: a small
+//!    one-batch body is written on the session's thread instead, [`ingests_on_session`]);
 //! 3. `StreamEnd`, then the lb's `FinalValidationPermit`, re-run over a fresh view of the PUT's scope
 //!    ([`PutExec::permit_over_reads`]) and published to the metadata store through [`MdPublisher`].
 //!
@@ -2130,6 +2131,142 @@ fn recv_shared(io: &mut dyn StreamIo) -> Result<(Queued, u32), BodyStop> {
     Ok((Queued::Shared(fields, w.window), seq))
 }
 
+/// The body's next window, checked ([`window_ok`], or [`recv_shared`] for a shared one), with its sequence number. Any
+/// other event, a bad window or a lost stream stops the body.
+fn next_window(io: &mut dyn StreamIo, shared: bool) -> Result<(Queued, u32), BodyStop> {
+    // S6.27 (`put_zero_copy`): the window as a `Bytes` slice of its frame ([`recv_shared`]); else as before
+    if shared {
+        return recv_shared(io);
+    }
+    let Ok(ev) = io.recv_event() else {
+        return Err(BodyStop::Lost);
+    };
+    let w = match ev.event {
+        Some(Event::WindowPosted(w)) => w,
+        _ => return Err(BodyStop::Event(Box::new(ev))),
+    };
+    if !window_ok(&w) {
+        return Err(BodyStop::BadWindow);
+    }
+    let seq = w.seq;
+    Ok((Queued::Copied(w), seq))
+}
+
+/// Writes one queued window through `put` in order ([`Queued::write_to`]): its call folded into `writes`, its bytes and
+/// write time recorded on `meter`. The written bytes, or the refusal that ends the body.
+fn ingest_window<St: EncodedStore, E: IdEntropy>(
+    put: &mut PutExec<'_, St, E>,
+    session: &ExecSession,
+    rt: &tokio::runtime::Handle,
+    meter: &StageMeter,
+    writes: &Mutex<super::spans::Child>,
+    w: Queued,
+) -> Result<u64, PutRefused> {
+    let at = Instant::now();
+    let t = super::spans::Timer::start();
+    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+    let len = w.len();
+    let wrote = rt.block_on(w.write_to(put, session, at));
+    if let Ok(mut f) = writes.lock() {
+        f.add(t, wrote.is_ok());
+    }
+    wrote?;
+    let n = u64::try_from(len).unwrap_or(u64::MAX);
+    meter.record(n, at.elapsed());
+    Ok(n)
+}
+
+/// S6.28 fix A: whether a body is ingested on the session's own thread ([`ingest_on_session`]) instead of a fresh
+/// ingest thread. Both must hold:
+/// - `declared_len` is at most [`CREDITS`] × [`MAX_WINDOW`]: `Accepted` (with the early windows) credits sequences
+///   0..[`CREDITS`], so the lb holds a credit for every window of the body before it posts the first, and never waits
+///   on a release while it streams it (the session still releases each window before writing it);
+/// - `planned` records are at most one `batch` (`PutSession::batch`, the records per `fdatasync`): the cut writes
+///   records only when a batch fills or the last planned record is cut, so the only durable write is made by the window
+///   that completes the body. No window before it waits on a record's `fdatasync`.
+///
+/// Every other body (a multi-record or multi-batch one, or one longer than its initial credit) keeps the ingest thread,
+/// so the lb streams on while its records are made durable (S6.18).
+fn ingests_on_session(declared_len: u64, planned: usize, batch: usize) -> bool {
+    let credited = u64::try_from(MAX_WINDOW).map_or(0, |w| w.saturating_mul(u64::from(CREDITS)));
+    #[cfg(test)]
+    if FORCE_INGEST_THREAD.with(std::cell::Cell::get) {
+        return false;
+    }
+    declared_len <= credited && planned <= batch.max(1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: the ingest threads this thread started for PUT bodies ([`ingest_body`]); S6.28 fix A counts them.
+    pub(crate) static INGEST_SPAWNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// TEST ONLY: every body on this thread takes the ingest thread ([`ingests_on_session`] answers `false`), so a test
+    /// runs one body both ways.
+    pub(crate) static FORCE_INGEST_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// S6.28 fix A: [`ingest_body`] on the session's own thread, for a body [`ingests_on_session`] admits: no thread is
+/// started. The same steps in the same order as the ingest thread's path: each window is read and checked, released and
+/// re-granted at once, then written ([`ingest_window`]) before the next is read, so every window is written in order and
+/// the first other event is returned only after every window before it is written durably. A refused window (or a
+/// panic in its write, caught as the ingest thread's join catches it) ends the body after one more event is read, as the
+/// session reads one more before it finds the ingest thread gone; a window whose release fails is still written, as
+/// the ingest thread writes what it holds. The writes' provider calls go to a collector of their own, swapped in around
+/// each write and folded into the Dispatch's after the body, as the ingest thread's is after its join.
+fn ingest_on_session<St: EncodedStore, E: IdEntropy>(
+    put: &mut PutExec<'_, St, E>,
+    session: &ExecSession,
+    rt: &tokio::runtime::Handle,
+    io: &mut dyn StreamIo,
+    meter: &StageMeter,
+    shared: bool,
+    writes: &Mutex<super::spans::Child>,
+) -> (BodyStop, Option<Result<u64, PutRefused>>) {
+    let mut own = Vec::new();
+    let mut bytes = 0u64;
+    let stop = loop {
+        let (w, seq) = match next_window(&mut *io, shared) {
+            Ok(w) => w,
+            Err(stop) => break stop,
+        };
+        let released = release_and_regrant(io, seq);
+        let wrote = super::spans::collect_into(&mut own, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ingest_window(put, session, rt, meter, writes, w)
+            }))
+        });
+        let ended = match wrote {
+            Ok(Ok(n)) => {
+                bytes = bytes.saturating_add(n);
+                None
+            }
+            Ok(Err(r)) => Some(Some(Err(r))),
+            // a panic: the thread's join would have caught it, and its collector is lost with it
+            Err(_) => {
+                own.clear();
+                Some(None)
+            }
+        };
+        if let Some(written) = ended {
+            // the session read one more event before it found the ingest thread gone
+            let stop = if released {
+                next_window(&mut *io, shared)
+                    .err()
+                    .unwrap_or(BodyStop::IngestEnded)
+            } else {
+                BodyStop::Lost
+            };
+            super::spans::fold_back(((), own));
+            return (stop, written);
+        }
+        if !released {
+            break BodyStop::Lost;
+        }
+    };
+    super::spans::fold_back(((), own));
+    (stop, Some(Ok(bytes)))
+}
+
 /// The window's `WindowReleased` and the grant of the next sequence number; `false` when the stream is gone.
 fn release_and_regrant(io: &mut dyn StreamIo, seq: u32) -> bool {
     let released = event(Event::WindowReleased(px::WindowReleased { seq }));
@@ -2169,6 +2306,10 @@ enum BodyStop {
 /// [`StreamIo::recv_event_shared`], so its bytes are a `Bytes` slice of the frame it arrived in, and the ingest thread
 /// hands that slice on ([`PutExec::window_shared`]): the payload is never copied between the frame and the drive
 /// writer's `pwritev`. The checks, the order, the releases and grants, the digest and the bytes written are the same.
+///
+/// S6.28 fix A: a body [`ingests_on_session`] admits (one fully credited at `Accepted`, whose records are all written by
+/// its last window) starts no ingest thread: [`ingest_on_session`] takes the same steps on this thread, with the same
+/// order, releases, grants, refusals, answer and spans.
 fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     session: &ExecSession,
@@ -2179,76 +2320,54 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
-    // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
-    let depth = ingest_depth(put.ingest_batch());
-    let (stop, written) = std::thread::scope(|sc| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(depth);
-        let ingest = &mut *put;
-        let writes = &writes;
-        let worker = std::thread::Builder::new()
-            .name("put-ingest".into())
-            // D36 #110 follow-up (measurement only): the thread's own collector takes its drive span lines, folded into
-            // the Dispatch's after the join
-            .spawn_scoped(sc, move || {
-                super::spans::collect(|| -> Result<u64, PutRefused> {
-                    let mut bytes = 0u64;
-                    for w in rx {
-                        let at = Instant::now();
-                        let t = super::spans::Timer::start();
-                        // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
-                        let len = w.len();
-                        let wrote = rt.block_on(w.write_to(ingest, session, at));
-                        if let Ok(mut f) = writes.lock() {
-                            f.add(t, wrote.is_ok());
-                        }
-                        wrote?;
-                        let n = u64::try_from(len).unwrap_or(u64::MAX);
-                        meter.record(n, at.elapsed());
-                        bytes = bytes.saturating_add(n);
-                    }
-                    Ok(bytes)
-                })
-            });
-        let Ok(worker) = worker else {
-            return (BodyStop::NoThread, Some(Ok(0)));
-        };
-        let stop = loop {
-            // S6.27 (`put_zero_copy`): the window as a `Bytes` slice of its frame ([`recv_shared`]); else as before
-            if shared {
-                let (w, seq) = match recv_shared(&mut *io) {
-                    Ok(w) => w,
-                    Err(stop) => break stop,
+    // S6.28 fix A: a body no window of which waits on the lb's credit or on a record's `fdatasync` is written on this
+    // thread, with no ingest thread started (0.567 ms of every 64 KiB PUT's CPU on the card)
+    let (stop, written) =
+        if ingests_on_session(put.declared_len(), put.ingest_planned(), put.ingest_batch()) {
+            ingest_on_session(put, session, rt, io, meter, shared, &writes)
+        } else {
+            // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
+            let depth = ingest_depth(put.ingest_batch());
+            std::thread::scope(|sc| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(depth);
+                let ingest = &mut *put;
+                let writes = &writes;
+                #[cfg(test)]
+                INGEST_SPAWNS.with(|n| n.set(n.get().saturating_add(1)));
+                let worker = std::thread::Builder::new()
+                    .name("put-ingest".into())
+                    // D36 #110 follow-up (measurement only): the thread's own collector takes its drive span lines,
+                    // folded into the Dispatch's after the join
+                    .spawn_scoped(sc, move || {
+                        super::spans::collect(|| -> Result<u64, PutRefused> {
+                            let mut bytes = 0u64;
+                            for w in rx {
+                                let n = ingest_window(ingest, session, rt, meter, writes, w)?;
+                                bytes = bytes.saturating_add(n);
+                            }
+                            Ok(bytes)
+                        })
+                    });
+                let Ok(worker) = worker else {
+                    return (BodyStop::NoThread, Some(Ok(0)));
                 };
-                if tx.send(w).is_err() {
-                    break BodyStop::IngestEnded;
-                }
-                if !release_and_regrant(io, seq) {
-                    break BodyStop::Lost;
-                }
-                continue;
-            }
-            let Ok(ev) = io.recv_event() else {
-                break BodyStop::Lost;
-            };
-            let w = match ev.event {
-                Some(Event::WindowPosted(w)) => w,
-                _ => break BodyStop::Event(Box::new(ev)),
-            };
-            if !window_ok(&w) {
-                break BodyStop::BadWindow;
-            }
-            let seq = w.seq;
-            if tx.send(Queued::Copied(w)).is_err() {
-                break BodyStop::IngestEnded;
-            }
-            if !release_and_regrant(io, seq) {
-                break BodyStop::Lost;
-            }
+                let stop = loop {
+                    let (w, seq) = match next_window(&mut *io, shared) {
+                        Ok(w) => w,
+                        Err(stop) => break stop,
+                    };
+                    if tx.send(w).is_err() {
+                        break BodyStop::IngestEnded;
+                    }
+                    if !release_and_regrant(io, seq) {
+                        break BodyStop::Lost;
+                    }
+                };
+                // the queue closes, the ingest thread writes what it holds and ends
+                drop(tx);
+                (stop, worker.join().ok().map(super::spans::fold_back))
+            })
         };
-        // the queue closes, the ingest thread writes what it holds and ends
-        drop(tx);
-        (stop, worker.join().ok().map(super::spans::fold_back))
-    });
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);
     }
@@ -2504,7 +2623,41 @@ impl CommitClock {
 
 #[cfg(test)]
 mod depth_tests {
-    use super::{INGEST_DEPTH, ingest_depth};
+    use super::{CREDITS, INGEST_DEPTH, MAX_WINDOW, ingest_depth, ingests_on_session};
+
+    /// S6.28 fix A: only a body fully credited at `Accepted` (at most CREDITS × MAX_WINDOW bytes) whose records are one
+    /// batch is written on the session's thread: a 64 KiB one-record PUT (two windows) is, and so is a one-stripe
+    /// erasure-coded body (its k records one batch) and an empty one; a body one byte longer than the credit, or of
+    /// more records than one batch (one window before the last would wait on a record's `fdatasync`), keeps the ingest
+    /// thread (S6.18).
+    #[test]
+    fn s628a_only_a_credited_one_batch_body_skips_the_ingest_thread() {
+        let credited = u64::from(CREDITS) * u64::try_from(MAX_WINDOW).unwrap();
+        assert_eq!(credited, 245_760);
+        for (len, planned, batch) in [
+            (65_536, 1, 1),
+            (credited, 1, 1),
+            (3, 0, 1),
+            (0, 0, 1),
+            (65_536, 4, 4),
+        ] {
+            assert!(
+                ingests_on_session(len, planned, batch),
+                "{len} B, {planned} records, batch {batch}"
+            );
+        }
+        for (len, planned, batch) in [
+            (credited + 1, 1, 1),
+            (65_536, 2, 1),
+            (65_536, 5, 4),
+            (u64::MAX, 1, 1),
+        ] {
+            assert!(
+                !ingests_on_session(len, planned, batch),
+                "{len} B, {planned} records, batch {batch}"
+            );
+        }
+    }
 
     /// S6.18: one record's windows per record the engine syncs at once; a PUT without a gather hold (batch 1) keeps the
     /// one-record queue it had.
