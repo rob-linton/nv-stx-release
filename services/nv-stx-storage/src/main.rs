@@ -123,6 +123,9 @@ mod cp011;
 // S4.8 task 3: CP-010 compression and decoding of a compressed bucket's records (in default and generic)
 #[cfg(feature = "provider-cp-010")]
 mod cp010;
+// S4.9 slice 1: the keyed CP-009 dedup fingerprint over the data-KMS fingerprint working-key lease (default, generic)
+#[cfg(feature = "provider-cp-009")]
+mod fingerprint_key;
 // S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
 #[cfg(feature = "provider-cp-011")]

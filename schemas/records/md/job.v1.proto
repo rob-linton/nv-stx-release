@@ -42,6 +42,8 @@ message Job {
   uint64 binding_generation = 21; // and the binding generation it runs under, >= 1; 0 exactly when binding_id is empty.
                                   // A rebind to a later generation fences the old lease; a claim or step under another
                                   // generation is refused (a worker never serves two binding generations)
+  bytes delete_cursor = 22;       // (S4.25 sweep) the highest key this job deleted, <= 1024 B; written in the delete's
+                                  // transaction; kept on takeover; empty = none
 }
 
 // 0x031F, family 0x83. The entry's key orders due jobs by `(state, due_ns)`; the body repeats the job's fence when

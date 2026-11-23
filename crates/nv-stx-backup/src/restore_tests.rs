@@ -296,6 +296,7 @@ fn ct_bak_28_allow_a_sealed_full_checkpoint_under_the_anchor_plans() {
             base_seq: SEQ,
             profile_version: 0,
             key_dependencies: 0,
+            stored_bytes: 0,
         }
     );
     assert_eq!(p.manifest_digest, sealed.manifest_digest);
@@ -633,10 +634,35 @@ fn ct_bak_28_t43b_deny_inventory_records_v4() {
         }),
         ..manifest(HOME)
     };
+    // (S4.18 T4-3f) the stored bytes are no longer an item: the start carries them (RestoreRecord field 31)
     assert_unsupported(
         &refused(plan(&repo_of(&op, &m, HOME), &a)),
         &["inventory records (3)"],
     );
+}
+
+/// DENY (S4.18 T4-3f, the SEAM-24 owner's Q-3; replaces T4-3e's D2 interim refusal): an inventory whose records and
+/// stored bytes disagree (stored bytes with no records, or records with no stored bytes) is not one an accepted
+/// checkpoint signed: refused at planning (create and validate) as BAK_REPOSITORY_INTEGRITY, so a recorded estimate of 0
+/// always means no records.
+#[test]
+fn t43f_deny_inventory_bytes_and_records_disagree_integrity() {
+    let op = key();
+    let a = anchor(&op);
+    for (records, stored_bytes) in [(0, 4096), (3, 0)] {
+        let m = wire::Manifest {
+            inventory: Some(wire::Inventory {
+                records,
+                stored_bytes,
+                ..Default::default()
+            }),
+            ..manifest(HOME)
+        };
+        assert_integrity(
+            &refused(plan(&repo_of(&op, &m, HOME), &a)),
+            Some(RepositoryObject::Manifest),
+        );
+    }
 }
 
 /// CT-BAK-28 ALLOW (S4.18 T4-3b): an inventory of zero records, as T2-1 writes it, still plans.
@@ -651,7 +677,9 @@ fn ct_bak_28_t43b_allow_zero_inventory_plans() {
         }),
         ..manifest(HOME)
     };
-    assert_eq!(plan(&repo_of(&op, &m, HOME), &a).unwrap().seq, SEQ);
+    let p = plan(&repo_of(&op, &m, HOME), &a).unwrap();
+    // (S4.18 T4-3f) an empty inventory carries an explicit estimate of 0
+    assert_eq!((p.seq, p.stored_bytes), (SEQ, 0));
 }
 
 const ALL_STATES: [RestoreState; 10] = [
@@ -751,6 +779,7 @@ fn t41_plan_digest_changes_when_any_input_changes() {
         base_seq: SEQ,
         profile_version: 3,
         key_dependencies: 0,
+        stored_bytes: 0,
     };
     let anchor_sha = [0xA5; 32];
     let base = plan_digest(&rd, &p, TargetMode::Replace, &anchor_sha, &sha);
@@ -840,6 +869,7 @@ fn a_plan() -> Plan {
         base_seq: SEQ,
         profile_version: 4,
         key_dependencies: 0,
+        stored_bytes: 0,
     }
 }
 

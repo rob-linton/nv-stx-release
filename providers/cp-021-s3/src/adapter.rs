@@ -1005,7 +1005,10 @@ impl core::fmt::Debug for WriterLockArgs {
 }
 
 /// The one header named `name`: `Ok(None)` absent, `Err(())` repeated.
-fn single_header<'a>(req: &'a ParsedRequest<'_>, name: &[u8]) -> Result<Option<&'a [u8]>, ()> {
+pub(crate) fn single_header<'a>(
+    req: &'a ParsedRequest<'_>,
+    name: &[u8],
+) -> Result<Option<&'a [u8]>, ()> {
     let mut it = req
         .headers()
         .iter()

@@ -657,3 +657,42 @@ pub(crate) fn registration_scope(
     }
     .unwrap()
 }
+
+/// (S4.10c) The self-marked scope of `op` (`SecurityDomainRegister`: the registration's record scope;
+/// `SecurityProfileUpdate`: the profile update's) over `scope`, acting as `actor`, from a REAL kernel grant over an
+/// admitted live view whose namespace values are `namespace` (a real-TiKV test passes the store's own view, as
+/// `ProductHandler::live` reads it), with a deadline 9 s after the grant clock. For the S4.10c end-to-end test.
+pub(crate) fn admin_scope(
+    op: nv_stx_types::context::NamespaceAdminOp,
+    scope: NamespaceScope,
+    namespace: nv_stx_kernel::authority::LiveNamespace,
+    commit: nv_stx_types::id::CommitId,
+    actor: PrincipalId,
+) -> nv_stx_metadata::authority::MetadataScope {
+    use super::super::ProfileLive;
+    use super::super::tests::{admitted_live, clock, grant_local};
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_types::context::NamespaceAdminOp;
+    let grant = grant_for_op(
+        op,
+        scope,
+        1_800_000_009_000,
+        clock(1_800_000_000_000i128, 0),
+        |s| {
+            Ok(ProfileLive {
+                scope: s,
+                namespace: Some(namespace),
+                ..admitted_live(s)
+            })
+        },
+        &grant_local(),
+    )
+    .unwrap();
+    match op {
+        NamespaceAdminOp::SecurityDomainRegister => {
+            MetadataScope::for_security_domain_registration(grant, commit, actor)
+        }
+        _ => MetadataScope::for_namespace_profile(grant, commit, actor),
+    }
+    .unwrap()
+}

@@ -19,7 +19,8 @@ default = ["simd-active"]
 doca =["dep:nv-stx-nvidia"]
 # The `nv-stx.ec.v1` export (`src/cabi_export.rs`, the crate's one allowlisted unsafe module). Built as its own cdylib,
 # never linked by a core crate: `cargo rustc -p nv-stx-cp-012-ec --release --lib --features cabi-export --crate-type
-# cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) only when `ec_layout` is set.
+# cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) when `[ec_provider]` names it:
+# the write coder with `ec_layout`, else the read/repair-only decoder (S4.32 S4e-3, SEAM-04 OD-PF-14 (b)).
 cabi-export = ["dep:nv-stx-provider-abi"]
 # The SIMD kernels (`src/simd/`) are always compiled and selected at run time; this feature makes the best available
 # one the engine's ACTIVE kernel. On by default since the paired x86 + aarch64 A/B (23 November 2026: B, simd-active,
