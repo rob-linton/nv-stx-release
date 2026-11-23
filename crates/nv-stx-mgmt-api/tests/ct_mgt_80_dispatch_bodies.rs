@@ -1288,3 +1288,47 @@ fn s418_b3a_target_chain_fields_reads_the_raw_chain() {
         Err(DispatchRefusal::Malformed)
     );
 }
+
+/// (S4.20 P3) Field 16 `lent_ids`: ALLOW one kind with one ID (round-trips, `lent_one` names it) and the bounds
+/// exactly; DENY a zero or non-u16 kind, a kind twice, no ID, too many IDs or kinds, an ID of 15 or zero bytes.
+#[test]
+fn s420p3_lent_ids_are_bounded_and_named_by_kind() {
+    use nv_stx_mgmt_api::dispatch::{LentIds, MAX_LENT_IDS, MAX_LENT_KINDS};
+    let lent = |kind: u32, ids: Vec<Vec<u8>>| LentIds { kind, ids };
+    let with = |l: Vec<LentIds>| DispatchRequest {
+        lent_ids: l,
+        ..update()
+    };
+    let one = with(vec![lent(0x0095, vec![vec![0x95; 16]])]);
+    assert_eq!(check_request(&one), Ok(()));
+    assert_eq!(decode_request(&one.encode_to_vec()).unwrap(), one);
+    assert_eq!(one.lent_one(0x0095), Some([0x95; 16]));
+    assert_eq!(one.lent_one(0x009B), None);
+    assert_eq!(update().lent_one(0x0095), None);
+    // two IDs of the kind are not "the one"
+    let two = with(vec![lent(0x0095, vec![vec![1; 16], vec![2; 16]])]);
+    assert_eq!(check_request(&two), Ok(()));
+    assert_eq!(two.lent_one(0x0095), None);
+    let full = with(
+        (1..=u32::try_from(MAX_LENT_KINDS).unwrap())
+            .map(|k| lent(k, vec![vec![3; 16]; MAX_LENT_IDS]))
+            .collect(),
+    );
+    assert_eq!(check_request(&full), Ok(()));
+    let bad = [
+        vec![lent(0, vec![vec![1; 16]])],
+        vec![lent(0x1_0000, vec![vec![1; 16]])],
+        vec![lent(0x95, vec![vec![1; 16]]), lent(0x95, vec![vec![2; 16]])],
+        vec![lent(0x95, vec![])],
+        vec![lent(0x95, vec![vec![1; 16]; MAX_LENT_IDS + 1])],
+        vec![lent(0x95, vec![vec![1; 15]])],
+        vec![lent(0x95, vec![vec![0; 16]])],
+        (1..=u32::try_from(MAX_LENT_KINDS + 1).unwrap())
+            .map(|k| lent(k, vec![vec![3; 16]]))
+            .collect(),
+    ];
+    for l in bad {
+        let r = with(l);
+        assert_eq!(check_request(&r), Err(DispatchRefusal::Malformed), "{r:?}");
+    }
+}

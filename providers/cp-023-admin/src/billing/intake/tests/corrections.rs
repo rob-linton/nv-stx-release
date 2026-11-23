@@ -532,8 +532,8 @@ fn s420_p2_5_review_a_mixed_counter_and_level_batch_is_held_whole() {
 /// nv-stx5's Q4 (1): a source guard over every product source file of cp-023 (each module the crate compiles): the
 /// ADMINISTRATIVE 0x1B is named only by `FAMILY_CORRECTION`; that name builds a key only in `correction_key`, and is
 /// otherwise only a `records.read` family field; `correction_key` is called only by `correction_write`, which is
-/// called once; and the one `RecordWrite` constructor takes its family from its key. So cp-023 has no other 0x1B
-/// write path.
+/// called once; and the `RecordWrite` constructors (intake's and, since S4.20 P3, the invoice route's) take their
+/// family from their key. So cp-023 has no other 0x1B write path.
 #[test]
 fn s420_p2_5_cp023_has_one_usage_correction_write_path() {
     fn walk(dir: &Path, out: &mut Vec<(String, String)>) {
@@ -566,9 +566,12 @@ fn s420_p2_5_cp023_has_one_usage_correction_write_path() {
             .collect()
     };
     let mut family_uses = Vec::new();
-    let (mut writes, mut key_calls, mut write_calls) = (0, 0, 0);
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let (mut key_calls, mut write_calls) = (0, 0);
     for (name, text) in &files {
-        for l in code(text) {
+        let lines = code(text);
+        for (i, l) in lines.iter().enumerate() {
+            let l = l.as_str();
             assert!(
                 !(l.contains("0x1B") || l.contains("0x1b"))
                     || l.contains("FAMILY_CORRECTION: u8 = 0x1B;"),
@@ -577,7 +580,14 @@ fn s420_p2_5_cp023_has_one_usage_correction_write_path() {
             if l.contains("FAMILY_CORRECTION") && !l.contains("const FAMILY_CORRECTION") {
                 family_uses.push((name.clone(), l.trim().to_owned()));
             }
-            writes += l.matches("RecordWrite {").count();
+            for _ in l.matches("RecordWrite {") {
+                // the constructor's family line, which must take the family from the validated key
+                let family = lines
+                    .get(i + 1)
+                    .map(|f| f.trim().to_owned())
+                    .unwrap_or_default();
+                writes.push((name.clone(), family));
+            }
             key_calls += l.matches("correction_key(").count();
             write_calls += l.matches("correction_write(").count();
         }
@@ -598,9 +608,29 @@ fn s420_p2_5_cp023_has_one_usage_correction_write_path() {
             .count(),
         1
     );
+    // (S4.20 P3) two RecordWrite constructors: NamespaceRun::write (intake) and the invoice route's `write`; each takes
+    // its family from its key, and the invoice route names no 0x1B (above), so neither is another 0x1B write path
+    let mut sites: Vec<&str> = writes
+        .iter()
+        .map(|(n, f)| {
+            assert_eq!(
+                f, "family: h.family,",
+                "{n}: a RecordWrite family not from its key"
+            );
+            if n.ends_with("billing/intake.rs") {
+                "intake"
+            } else if n.ends_with("billing/invoice_route.rs") {
+                "invoice_route"
+            } else {
+                panic!("{n}: a RecordWrite constructor outside intake.rs and invoice_route.rs")
+            }
+        })
+        .collect();
+    sites.sort_unstable();
     assert_eq!(
-        writes, 1,
-        "one RecordWrite constructor (NamespaceRun::write)"
+        sites,
+        ["intake", "invoice_route"],
+        "one RecordWrite constructor each in NamespaceRun::write and the invoice route's write"
     );
     assert_eq!(key_calls, 2, "correction_key: its definition and one call");
     assert_eq!(

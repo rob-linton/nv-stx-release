@@ -620,7 +620,13 @@ fn bind_step(b: &Bed, m: &nv_stx_package::pinned::PinnedManifest) -> Result<usiz
 }
 
 /// Installs a native-dependency `name` whose `lib/libq.so.1` is `lib`, and returns its digest.
-fn installed_nd(b: &Bed, n: u32, name: &str, release_id: &str, lib: &[u8]) -> ArtifactDigest {
+pub(crate) fn installed_nd(
+    b: &Bed,
+    n: u32,
+    name: &str,
+    release_id: &str,
+    lib: &[u8],
+) -> ArtifactDigest {
     let d = stage_nd(b, name, release_id, &nd_files(lib));
     executed(b, &op(n), run(b, &op(n), &install(&d)));
     d

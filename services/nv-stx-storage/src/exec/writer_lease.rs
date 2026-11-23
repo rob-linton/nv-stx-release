@@ -168,6 +168,9 @@ struct Holder {
 }
 
 /// This process's writer lease (module doc).
+/// (S4.32 S5) What the lease thread hands each ClusterMembership record it reads to ([`WriterLease::set_peer_feed`]).
+pub(crate) type PeerFeed = Box<dyn Fn(&ClusterMembership) + Send + Sync>;
+
 pub(crate) struct WriterLease {
     /// `false`: every check passes (tests of the bench path alone; S6.23 M1: every bed start requires its lease).
     required: bool,
@@ -229,6 +232,9 @@ pub(crate) struct WriterLease {
     /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none or
     /// unread); a change drops the DELETE stamp gate's cache (`super::cleared_at_gate`).
     membership_revision: AtomicU64,
+    /// (S4.32 S5) Fed every ClusterMembership record the lease thread reads: the C4 admitted peer set's refresh
+    /// ([`Self::set_peer_feed`]); unset, nothing is fed.
+    peer_feed: std::sync::OnceLock<PeerFeed>,
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
@@ -310,6 +316,7 @@ impl WriterLease {
             one_sync_off: AtomicBool::new(false),
             one_sync_mode: AtomicU8::new(0),
             membership_revision: AtomicU64::new(0),
+            peer_feed: std::sync::OnceLock::new(),
             #[cfg(test)]
             last_release: Mutex::new(None),
             #[cfg(test)]
@@ -337,6 +344,20 @@ impl WriterLease {
     /// S6.23 (the md.cleared_at gate): the ClusterMembership record revision the lease thread read last (0: none).
     pub(crate) fn membership_revision(&self) -> u64 {
         self.membership_revision.load(Ordering::Acquire)
+    }
+
+    /// (S4.32 S5) Feeds `feed` every ClusterMembership record the lease thread reads from now on (the C4 admitted peer
+    /// set's refresh). Set once; a second call is ignored.
+    pub(crate) fn set_peer_feed(&self, feed: PeerFeed) {
+        let _ = self.peer_feed.set(feed);
+    }
+
+    /// (S4.32 S5) Hands `record` to the peer feed, when one is set. A failed or empty read feeds nothing: the set keeps
+    /// what it last admitted, and each session stays bound by both admission decisions' own expiry (MED-4).
+    pub(crate) fn feed_peers(&self, record: &ClusterMembership) {
+        if let Some(f) = self.peer_feed.get() {
+            f(record);
+        }
     }
 
     /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot).
@@ -898,6 +919,10 @@ pub(crate) fn renew_and_join(
             Ok(rec) => {
                 lease.note_members(rec.as_ref().map(|(r, _)| r));
                 lease.note_membership_revision(rec.as_ref().map_or(0, |(_, rev)| *rev));
+                // SEAM-13 INV-ID-11: (S4.32 S5) the C4 admitted set follows the record this pass read
+                if let Some((r, _)) = &rec {
+                    lease.feed_peers(r);
+                }
                 if let Some((r, _)) = &rec
                     && r.protocol_floor > super::membership::MEMBERSHIP_PROTOCOL
                 {

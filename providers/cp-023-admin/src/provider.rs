@@ -341,6 +341,12 @@ pub fn route_full(
             ),
         ));
     }
+    // S4.20 P3: the invoice draft, read and finalization (a super administrator's, the agent's System gate)
+    if crate::billing::invoice_route::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::invoice_route::route(&request, forward),
+        ));
+    }
     // S4.19 T3: the owner-only bucket ownership transfer
     if crate::bucket_ownership::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

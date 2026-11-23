@@ -63,6 +63,11 @@ pub(crate) const ACTION_CONFIG_APPLY: u32 = 97;
 const REPLAYS: usize = 64;
 /// The provenance every top-level key of an applied `values` object gets in the role's file.
 pub(crate) const PROVENANCE_DESIRED: &str = "desired";
+/// The provenance of a key the agent derives itself (CP-012 PR 3, the SEAM-19 owner's ruling P3: storage's
+/// `ec_provider` from the release's pinned native-dependency); the relaunch digests skip it (condition 4).
+pub(crate) const PROVENANCE_AGENT: &str = "agent";
+/// Storage's `[ec_provider]` key (nv-stx-storage `EC_PROVIDER_KEY`), the one key the agent provides today.
+pub(crate) const EC_PROVIDER_KEY: &str = "ec_provider";
 
 /// The applied document: its generation and the checked document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,27 +675,37 @@ impl RoleConfig {
         let effective =
             nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&bytes, role)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-        let canonical = nv_stx_config::effective::canonical(&effective.values)
+        // condition 4: the agent's own keys are not the applied document's, so the digest compares only what an apply
+        // gave
+        let mut values = effective.values;
+        if let Some(o) = values.as_object_mut() {
+            o.retain(|k, _| {
+                effective.provenance.get(k).map(String::as_str) != Some(PROVENANCE_AGENT)
+            });
+        }
+        let canonical = nv_stx_config::effective::canonical(&values)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(rec::sha256(&canonical))
     }
 
     /// Renders and installs `role`'s configuration for the release `artifact`, if the applied document names the
-    /// role.
+    /// role, with `agent`'s keys merged in under provenance [`PROVENANCE_AGENT`].
     ///
     /// # Errors
-    /// Why the role must not be launched: no store, a render refusal, or an install failure.
+    /// Why the role must not be launched: no store, an applied key that is also one of `agent`'s (the release pins it),
+    /// a render refusal, or an install failure.
     pub(crate) fn install(
         &self,
         role: &str,
         artifact: &ArtifactDigest,
+        agent: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Installed, String> {
         let Some(store) = self.desired.as_ref() else {
             return Err("the desired configuration store did not open".into());
         };
         let Some(applied) = store.current() else {
             tracing::warn!(role, "no desired config for {role}: launched without one");
-            return Ok(Installed::NoEntry);
+            return self.no_entry(role, artifact, agent);
         };
         let Some(values) = applied.document.values_for(role) else {
             tracing::warn!(
@@ -698,14 +713,112 @@ impl RoleConfig {
                 f.generation = applied.generation,
                 "no desired config for {role}: launched without one"
             );
-            return Ok(Installed::NoEntry);
+            return self.no_entry(role, artifact, agent);
         };
-        let text = artifact.to_string();
-        let release = text.strip_prefix("sha256:").unwrap_or(&text);
         let provenance: BTreeMap<String, String> = values
             .keys()
             .map(|k| (k.clone(), PROVENANCE_DESIRED.to_owned()))
             .collect();
+        let generation = self.put(role, artifact, values.clone(), provenance, agent)?;
+        tracing::info!(role, f.generation = generation, f.desired_generation = applied.generation,
+            release = %artifact, "the role's effective configuration is installed");
+        Ok(Installed::Generation(generation))
+    }
+
+    /// CP-012 PR 3c (the XO's ruling on 3b's M2): with no applied entry for `role`, the role keeps the configuration it
+    /// runs on, but the agent's keys in it follow the release. When `agent` differs from the agent keys of the
+    /// installed `current.json`, that file's other keys (with their provenance) are rendered again with `agent`'s, as
+    /// the next generation; when they are equal, nothing is written ([`Installed::NoEntry`]). With nothing installed, an
+    /// empty `agent` is [`Installed::NoEntry`] as before; a non-empty one is refused: the pinned provider would not
+    /// load.
+    ///
+    /// # Errors
+    /// The installed file cannot be read, a key collides as in [`Self::install`], or a pin has no configuration to
+    /// carry it.
+    fn no_entry(
+        &self,
+        role: &str,
+        artifact: &ArtifactDigest,
+        agent: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Installed, String> {
+        // only storage's configuration carries agent keys; every other role keeps the file it runs on, unread
+        if role != STORAGE && agent.is_empty() {
+            return Ok(Installed::NoEntry);
+        }
+        let dir = self.services_root.join(role);
+        let read = || -> Result<Option<(u64, nv_stx_config::effective::EffectiveConfig<serde_json::Value>)>, String> {
+            let Some(c) = nv_stx_runtime::effective_file::current_generation(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+            else {
+                return Ok(None);
+            };
+            let path = dir.join(nv_stx_runtime::effective_file::generation_file(c));
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&bytes, role)
+                .map(|e| Some((c, e)))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let (c, effective) = match read() {
+            Ok(Some(found)) => found,
+            // nothing installed, or a file the role refuses itself at start: no pin, nothing written (as before)
+            Ok(None) | Err(_) if agent.is_empty() => return Ok(Installed::NoEntry),
+            Ok(None) => {
+                return Err(format!(
+                    "{role} has no configuration to carry the release's pinned native dependency: apply a {role} \
+                     entry"
+                ));
+            }
+            Err(why) => return Err(why),
+        };
+        let serde_json::Value::Object(mut values) = effective.values else {
+            return Err(format!("{role}'s installed values are not an object"));
+        };
+        let mut provenance = effective.provenance;
+        let is_agent = |p: Option<&String>| p.map(String::as_str) == Some(PROVENANCE_AGENT);
+        let installed: serde_json::Map<String, serde_json::Value> = values
+            .iter()
+            .filter(|(k, _)| is_agent(provenance.get(*k)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if installed == *agent {
+            return Ok(Installed::NoEntry);
+        }
+        values.retain(|k, _| !is_agent(provenance.get(k)));
+        provenance.retain(|_, p| p != PROVENANCE_AGENT);
+        let generation = self.put(role, artifact, values, provenance, agent)?;
+        tracing::info!(role, f.generation = generation, f.from_generation = c, release = %artifact,
+            "no desired config for {role}: its installed configuration is rendered again with the release's pinned \
+             native dependency");
+        Ok(Installed::Generation(generation))
+    }
+
+    /// Renders `values` (with `provenance`) and `agent`'s keys (provenance [`PROVENANCE_AGENT`]) for the release
+    /// `artifact` and installs them: the current generation when the bytes are the same, else the next.
+    ///
+    /// # Errors
+    /// A key of `agent` already in `values` (the release pins it), a render refusal, or an install failure.
+    fn put(
+        &self,
+        role: &str,
+        artifact: &ArtifactDigest,
+        mut values: serde_json::Map<String, serde_json::Value>,
+        mut provenance: BTreeMap<String, String>,
+        agent: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<u64, String> {
+        let text = artifact.to_string();
+        let release = text.strip_prefix("sha256:").unwrap_or(&text);
+        // the SEAM-19 owner's ruling: an applied key the agent derives from the release is refused, never overridden
+        if let Some(k) = agent.keys().find(|k| values.contains_key(*k)) {
+            return Err(format!(
+                "the applied document sets {role}'s `{k}`, which the release's pinned native dependency provides"
+            ));
+        }
+        provenance.extend(
+            agent
+                .keys()
+                .map(|k| (k.clone(), PROVENANCE_AGENT.to_owned())),
+        );
+        values.extend(agent.iter().map(|(k, v)| (k.clone(), v.clone())));
         let render = |generation: u64| {
             nv_stx_config::effective::render(
                 role,
@@ -751,9 +864,7 @@ impl RoleConfig {
                 )
             },
         )?;
-        tracing::info!(role, f.generation = generation, f.desired_generation = applied.generation,
-            release = %artifact, "the role's effective configuration is installed");
-        Ok(Installed::Generation(generation))
+        Ok(generation)
     }
 }
 
@@ -925,7 +1036,7 @@ mod tests {
 
         assert_eq!(applied("k-p1-with-0001", "\"0\"", with), "\"1\"");
         assert_eq!(
-            cfg.install("storage", &release),
+            cfg.install("storage", &release, &serde_json::Map::new()),
             Ok(Installed::Generation(1))
         );
         let one = current();
@@ -935,7 +1046,7 @@ mod tests {
 
         assert_eq!(applied("k-p1-without-01", "\"1\"", without), "\"2\"");
         assert_eq!(
-            cfg.install("storage", &release),
+            cfg.install("storage", &release, &serde_json::Map::new()),
             Ok(Installed::Generation(2)),
             "the generation went up"
         );
@@ -947,6 +1058,240 @@ mod tests {
             two.values
         );
         assert_eq!(two.values["listener"]["port"], 9000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CP-012 PR 3 (the SEAM-19 owner's ruling P3, conditions 4 and the operator refusal): the agent's `ec_provider`
+    /// is rendered with provenance `agent`; the installed digest skips it, so it equals the applied document's; a pin
+    /// change is a new generation. DENY: an applied document that sets `ec_provider` itself is refused while the agent
+    /// provides it, and nothing is installed.
+    #[test]
+    fn cp012_the_agent_ec_provider_renders_as_agent_and_the_digest_skips_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!(
+            "nvstx-desired-cp012-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+        ));
+        let host = Arc::new(DesiredConfigHost::open(j, 1_762_400_000_000).unwrap());
+        let admin = PrincipalId::from_bytes([0x70; 16]).unwrap();
+        let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+        let plain = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000}}}]}"#;
+        let operator = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000},"ec_provider":{"library":"/x/lib.so","sha256":"00"}}}]}"#;
+        let applied = |key: &str, tag: &str, body: &[u8]| {
+            let Answer::Tagged(200, _, t) = host.apply(admin, key, Some(tag), body, &rq) else {
+                panic!("the apply was not accepted");
+            };
+            t
+        };
+        let services = d.join("services");
+        std::fs::create_dir_all(services.join("storage")).unwrap();
+        std::fs::set_permissions(
+            services.join("storage"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        let cfg = RoleConfig {
+            desired: Some(Arc::clone(&host)),
+            services_root: services.clone(),
+            preset: "empty-core@2".to_owned(),
+        };
+        let release = ArtifactDigest([0xa1; 32]);
+        let ec = |lib: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "ec_provider".to_owned(),
+                serde_json::json!({"library": lib, "sha256": "ab".repeat(32)}),
+            );
+            m
+        };
+        let current = || {
+            let b = std::fs::read(
+                services
+                    .join("storage")
+                    .join(nv_stx_runtime::effective_file::CURRENT),
+            )
+            .unwrap();
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&b, "storage")
+                .unwrap()
+        };
+
+        assert_eq!(applied("k-cp012-plain-01", "\"0\"", plain), "\"1\"");
+        // ALLOW: rendered, provenance agent; the applied key keeps provenance desired
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v1/lib.so")),
+            Ok(Installed::Generation(1))
+        );
+        let one = current();
+        assert_eq!(one.values["ec_provider"]["library"], "/v1/lib.so");
+        assert_eq!(one.provenance["ec_provider"], PROVENANCE_AGENT);
+        assert_eq!(one.provenance["listener"], PROVENANCE_DESIRED);
+        // condition 4: the installed digest is the applied document's
+        let want = storage_values_digest(host.current().map(|a| a.document).as_ref(), STORAGE);
+        assert_eq!(cfg.installed_values_digest("storage", 1).ok(), want);
+        // the same pin keeps the generation; another library (a rollback or an upgrade) is the next one
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v1/lib.so")),
+            Ok(Installed::Generation(1))
+        );
+        assert_eq!(
+            cfg.install("storage", &release, &ec("/v0/lib.so")),
+            Ok(Installed::Generation(2))
+        );
+        assert_eq!(current().values["ec_provider"]["library"], "/v0/lib.so");
+        // no pin: the file has no ec_provider (today's behaviour)
+        assert_eq!(
+            cfg.install("storage", &release, &serde_json::Map::new()),
+            Ok(Installed::Generation(3))
+        );
+        assert!(current().values.get("ec_provider").is_none());
+
+        // DENY: an operator-supplied ec_provider while the release pins one
+        assert_eq!(applied("k-cp012-operat-1", "\"1\"", operator), "\"2\"");
+        let e = cfg
+            .install("storage", &release, &ec("/v1/lib.so"))
+            .unwrap_err();
+        assert!(e.contains("`ec_provider`"), "{e}");
+        assert_eq!(current().generation, 3, "nothing installed");
+        // without a pin the operator's table renders as before
+        assert_eq!(
+            cfg.install("storage", &release, &serde_json::Map::new()),
+            Ok(Installed::Generation(4))
+        );
+        assert_eq!(current().provenance["ec_provider"], PROVENANCE_DESIRED);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// CP-012 PR 3c (the XO's ruling on 3b's M2): with no storage entry applied, an upgrade to a release pinning
+    /// another library renders the installed configuration again with the new `ec_provider` (its applied keys kept);
+    /// the same pin writes nothing; an upgrade to an unpinned release drops it. DENY: with nothing installed a pin is
+    /// refused (it could not load). PRESERVE: nothing installed and no pin, and another role, are `NoEntry` as before.
+    #[test]
+    fn cp012_with_no_storage_entry_the_installed_config_follows_the_pin() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!(
+            "nvstx-desired-cp012c-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+        ));
+        let host = Arc::new(DesiredConfigHost::open(j, 1_762_400_000_000).unwrap());
+        let admin = PrincipalId::from_bytes([0x70; 16]).unwrap();
+        let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+        let with = br#"{"services":[{"service":"storage","values":{"listener":{"port":9000}}}]}"#;
+        let without = br#"{"services":[{"service":"kms","values":{"state_dir":"/s"}}]}"#;
+        let applied = |key: &str, tag: &str, body: &[u8]| {
+            let Answer::Tagged(200, _, t) = host.apply(admin, key, Some(tag), body, &rq) else {
+                panic!("the apply was not accepted");
+            };
+            t
+        };
+        let role_dirs = |root: &std::path::Path| {
+            for r in ["storage", "kms"] {
+                std::fs::create_dir_all(root.join(r)).unwrap();
+                std::fs::set_permissions(root.join(r), std::fs::Permissions::from_mode(0o750))
+                    .unwrap();
+            }
+        };
+        let services = d.join("services");
+        role_dirs(&services);
+        let cfg = RoleConfig {
+            desired: Some(Arc::clone(&host)),
+            services_root: services.clone(),
+            preset: "empty-core@2".to_owned(),
+        };
+        // the library FILE digests of two releases' bytes (the resolver's own, rendered as given)
+        let file_digest =
+            |b: &[u8]| -> String { rec::sha256(b).iter().map(|x| format!("{x:02x}")).collect() };
+        let ec = |lib: &str, bytes: &[u8]| {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                EC_PROVIDER_KEY.to_owned(),
+                serde_json::json!({"library": lib, "sha256": file_digest(bytes)}),
+            );
+            m
+        };
+        let (v1, v2) = (b"ec library v1".as_slice(), b"ec library v2".as_slice());
+        let current = || {
+            let b = std::fs::read(
+                services
+                    .join("storage")
+                    .join(nv_stx_runtime::effective_file::CURRENT),
+            )
+            .unwrap();
+            nv_stx_config::effective::EffectiveConfig::<serde_json::Value>::parse(&b, "storage")
+                .unwrap()
+        };
+        let (r1, r2) = (ArtifactDigest([0xa1; 32]), ArtifactDigest([0xa2; 32]));
+
+        assert_eq!(applied("k-cp012c-with-01", "\"0\"", with), "\"1\"");
+        assert_eq!(
+            cfg.install("storage", &r1, &ec("/v1/lib.so", v1)),
+            Ok(Installed::Generation(1))
+        );
+        assert_eq!(applied("k-cp012c-wout-01", "\"1\"", without), "\"2\"");
+        // the same release and pin: nothing written
+        assert_eq!(
+            cfg.install("storage", &r1, &ec("/v1/lib.so", v1)),
+            Ok(Installed::NoEntry)
+        );
+        assert_eq!(current().generation, 1);
+        // ALLOW: the upgrade to a release pinning v2 renders v2's library, by its file digest; the applied key stays
+        assert_eq!(
+            cfg.install("storage", &r2, &ec("/v2/lib.so", v2)),
+            Ok(Installed::Generation(2))
+        );
+        let two = current();
+        assert_eq!(two.values[EC_PROVIDER_KEY]["library"], "/v2/lib.so");
+        assert_eq!(
+            two.values[EC_PROVIDER_KEY]["sha256"],
+            file_digest(v2).as_str()
+        );
+        assert_eq!(two.provenance[EC_PROVIDER_KEY], PROVENANCE_AGENT);
+        assert_eq!(two.values["listener"]["port"], 9000);
+        assert_eq!(two.provenance["listener"], PROVENANCE_DESIRED);
+        // an unpinned release drops it; then nothing more to write
+        assert_eq!(
+            cfg.install("storage", &r1, &serde_json::Map::new()),
+            Ok(Installed::Generation(3))
+        );
+        assert!(current().values.get(EC_PROVIDER_KEY).is_none());
+        assert_eq!(current().values["listener"]["port"], 9000);
+        assert_eq!(
+            cfg.install("storage", &r1, &serde_json::Map::new()),
+            Ok(Installed::NoEntry)
+        );
+        // PRESERVE: another role with no entry is not read or written
+        assert_eq!(
+            cfg.install("kms", &r1, &serde_json::Map::new()).map(|_| ()),
+            Ok(())
+        );
+
+        // DENY: nothing installed and a pin: refused; PRESERVE: nothing installed and no pin
+        let empty = d.join("services-empty");
+        role_dirs(&empty);
+        let fresh = RoleConfig {
+            desired: Some(Arc::clone(&host)),
+            services_root: empty,
+            preset: "empty-core@2".to_owned(),
+        };
+        let e = fresh
+            .install("storage", &r2, &ec("/v2/lib.so", v2))
+            .unwrap_err();
+        assert!(e.contains("no configuration to carry"), "{e}");
+        assert_eq!(
+            fresh.install("storage", &r2, &serde_json::Map::new()),
+            Ok(Installed::NoEntry)
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

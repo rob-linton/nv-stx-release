@@ -211,6 +211,10 @@ pub struct XfsStore {
     /// Option (A), S6.20 E5: one replay-floor write at a time (read, merge, replace).
     #[cfg(feature = "object-meta")]
     floor_lock: Mutex<()>,
+    /// S6.26 (XO, 23 Nov 2026): how many threads the start's crash-replay scan reads unsettled segments on
+    /// ([`XfsStore::with_replay_scan_workers`]).
+    #[cfg(feature = "object-meta")]
+    replay_scan_workers: usize,
     /// OD-PF-16: closed lanes waiting for [`XfsStore::seal_lanes_blocking`] (sealed off the PUT path), each with its
     /// `(allocation, segment)` so a reclaim can withdraw one without its lane lock. A lane leaves the queue only once
     /// sealed (its seal ran under its lane lock) or withdrawn by a reclaim, so a segment is never freed while it seals.
@@ -324,6 +328,12 @@ pub struct ObjectMetaScan {
     pub quarantined: Vec<ScanRegion>,
     /// The floor the scan ran with: only [`crate::replay_floor::FloorState::Loaded`] skipped anything.
     pub floor: crate::replay_floor::FloorState,
+    /// S6.26: the threads the segment reads ran on (at most the segments read).
+    pub scan_workers: usize,
+    /// S6.26: the bytes the walks read through, over every segment read, and the most of one segment (with the scan's
+    /// time, these tell a latency-bound start from a bandwidth-bound one).
+    pub bytes_read: u64,
+    pub max_segment_bytes: u64,
 }
 
 /// Option (A), S6.20 E5: a byte range of one segment a replay scan reports (damaged or quarantined).
@@ -335,6 +345,86 @@ pub struct ScanRegion {
     pub len: u64,
     /// From a CRC-verified prefix only.
     pub record_id: Option<[u8; 16]>,
+}
+
+/// S6.26 (XO, 23 Nov 2026): the most threads the crash-replay scan reads segments on. The B1 crash start scanned its 8
+/// open lanes' segments one after another (scan_ms 33,295), one pread per record.
+#[cfg(feature = "object-meta")]
+pub const MAX_REPLAY_SCAN_WORKERS: usize = 8;
+
+#[cfg(feature = "object-meta")]
+fn default_replay_scan_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_REPLAY_SCAN_WORKERS)
+}
+
+/// One segment the crash-replay scan reads: its ID and the offsets the caller quarantined in it.
+#[cfg(feature = "object-meta")]
+type ScanTask = ([u8; 16], Vec<u64>);
+
+/// S6.26: reads every `todo` segment through [`crate::lane::scan_segment_for_replay_quarantining`] on up to `workers`
+/// threads (the calling thread one of them) and returns the results in `todo`'s order, so the caller's fold sees what
+/// a one-thread scan sees. The work is read-only: a later segment read after an earlier one failed is dropped unread
+/// by the fold. A helper thread that cannot be spawned (a unit's TasksMax, or `may_spawn` false) never fails the start:
+/// it only leaves more work to the others, down to the calling thread alone. Returns the results and the threads that
+/// ran.
+#[cfg(feature = "object-meta")]
+fn scan_segments_in_order(
+    root: std::os::fd::BorrowedFd<'_>,
+    alloc: &[u8; 16],
+    reg: &(dyn ReprRegistry + Send + Sync),
+    todo: &[ScanTask],
+    workers: usize,
+    may_spawn: &dyn Fn() -> bool,
+) -> (
+    Vec<Result<crate::lane::ReplaySegmentScan, NvStxError>>,
+    usize,
+) {
+    use crate::lane::scan_segment_for_replay_quarantining;
+    let one =
+        |(id, here): &ScanTask| scan_segment_for_replay_quarantining(root, alloc, id, reg, here);
+    let workers = workers.min(todo.len());
+    if workers <= 1 {
+        return (
+            todo.iter().map(one).collect(),
+            usize::from(!todo.is_empty()),
+        );
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut got = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(t) = todo.get(i) else {
+                return got;
+            };
+            got.push((i, one(t)));
+        }
+    };
+    let (mut all, ran) = std::thread::scope(|s| {
+        let helpers: Vec<_> = (1..workers)
+            .filter(|_| may_spawn())
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("nvstx-replay-scan".into())
+                    .spawn_scoped(s, work)
+                    .ok()
+            })
+            .collect();
+        let ran = helpers.len().saturating_add(1);
+        let mut all = work();
+        for h in helpers {
+            match h.join() {
+                Ok(got) => all.extend(got),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        (all, ran)
+    });
+    // each index below todo.len() was taken by exactly one thread, and every thread ran until none was left
+    all.sort_unstable_by_key(|(i, _)| *i);
+    (all.into_iter().map(|(_, r)| r).collect(), ran)
 }
 
 /// Option (A), S6.20 E5: a failed replay scan; `stop` names the segment and offset of a record this reader cannot
@@ -374,8 +464,20 @@ impl XfsStore {
             retired: Mutex::new(Vec::new()),
             #[cfg(feature = "object-meta")]
             floor_lock: Mutex::new(()),
+            #[cfg(feature = "object-meta")]
+            replay_scan_workers: default_replay_scan_workers(),
             to_seal: Mutex::new(Vec::new()),
         }
+    }
+
+    /// S6.26 (XO, 23 Nov 2026): the crash-replay scan reads up to `n` unsettled segments at a time, each on its own
+    /// thread. The result is folded in segment order, so it equals a one-thread scan's (the default is the host's
+    /// parallelism, at most [`MAX_REPLAY_SCAN_WORKERS`]). `n` is clamped to 1..=[`MAX_REPLAY_SCAN_WORKERS`].
+    #[cfg(feature = "object-meta")]
+    #[must_use]
+    pub fn with_replay_scan_workers(mut self, n: usize) -> Self {
+        self.replay_scan_workers = n.clamp(1, MAX_REPLAY_SCAN_WORKERS);
+        self
     }
 
     /// D36 lane fan-out: spreads each key's small-record batches (every payload at most [`FANOUT_MAX_PAYLOAD`], no
@@ -1814,7 +1916,7 @@ impl XfsStore {
         use_floor: bool,
         quarantine: &std::collections::BTreeSet<([u8; 16], u64)>,
     ) -> Result<ObjectMetaScan, ReplayScanError> {
-        use crate::lane::{ReplayEnd, scan_segment_for_replay_quarantining};
+        use crate::lane::ReplayEnd;
         use crate::replay_floor::{FloorState, read_floor};
         use nv_stx_format::object_meta::ObjectMetaV1;
         use nv_stx_types::id::SecurityDomainId;
@@ -1837,7 +1939,11 @@ impl XfsStore {
             damaged: Vec::new(),
             quarantined: Vec::new(),
             floor,
+            scan_workers: 0,
+            bytes_read: 0,
+            max_segment_bytes: 0,
         };
+        let mut todo: Vec<ScanTask> = Vec::new();
         for id in self.segment_ids(&alloc).map_err(plain)? {
             // E5: a settled segment is not read again (fail-safe: only a valid floor of this allocation skips)
             if out.floor.loaded().is_some_and(|f| f.lists(&id)) {
@@ -1849,14 +1955,24 @@ impl XfsStore {
                 .filter(|(s, _)| *s == id)
                 .map(|(_, o)| *o)
                 .collect();
-            let scan = scan_segment_for_replay_quarantining(
-                self.root.as_fd(),
-                &alloc,
-                &id,
-                self.reg.as_ref(),
-                &here,
-            )
-            .map_err(plain)?;
+            todo.push((id, here));
+        }
+        // S6.26: every unlisted segment is still read in full; only the reads overlap. The fold below takes them in
+        // segment order and stops at the first failure, as the one-thread scan did
+        let (scans, workers) = scan_segments_in_order(
+            self.root.as_fd(),
+            &alloc,
+            self.reg.as_ref(),
+            &todo,
+            self.replay_scan_workers,
+            &|| true,
+        );
+        out.scan_workers = workers;
+        for ((id, _), scan) in todo.iter().zip(scans) {
+            let id = *id;
+            let scan = scan.map_err(plain)?;
+            out.bytes_read = out.bytes_read.saturating_add(scan.bytes);
+            out.max_segment_bytes = out.max_segment_bytes.max(scan.bytes);
             // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
             let mut held = false;
             match scan.end {
@@ -2613,5 +2729,39 @@ impl EncodedStore for XfsStore {
         buf: &'b mut [u8],
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         self.read_for_seal_blocking(scope, req, buf)
+    }
+}
+
+#[cfg(all(test, feature = "object-meta"))]
+#[allow(clippy::unwrap_used)]
+mod replay_scan_tests {
+    use super::{BaselineRepr, ScanTask, scan_segments_in_order};
+    use std::os::fd::AsFd;
+
+    /// S6.26 (nv-stx's condition (c)): helper threads that cannot be spawned (a unit's TasksMax) never fail the start.
+    /// DENY: with every spawn refused, the calling thread alone answers every segment. ALLOW: with spawns allowed,
+    /// min(workers, segments) threads run and the answers are the same. None of the segments exists here, so each
+    /// answer is the open error, one per task in order (the integration tests prove the order over real segments).
+    #[test]
+    fn a_refused_spawn_scans_every_segment_on_the_calling_thread() {
+        let dir = std::env::temp_dir().join(format!("cp014-replay-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::File::open(&dir).unwrap();
+        let todo: Vec<ScanTask> = (1u8..=6).map(|i| ([i; 16], Vec::new())).collect();
+        let (refuse, allow) = (|| false, || true);
+        let alloc = [0xAB; 16];
+        let (refused, ran) =
+            scan_segments_in_order(root.as_fd(), &alloc, &BaselineRepr, &todo, 8, &refuse);
+        assert_eq!(ran, 1, "every spawn refused: the calling thread alone");
+        assert_eq!(refused.len(), todo.len(), "every segment answered");
+        assert!(refused.iter().all(Result::is_err), "no segment exists here");
+        let (spawned, ran) =
+            scan_segments_in_order(root.as_fd(), &alloc, &BaselineRepr, &todo, 8, &allow);
+        assert_eq!(ran, todo.len(), "min(workers, segments) threads");
+        assert_eq!(format!("{refused:?}"), format!("{spawned:?}"));
+        let (none, ran) =
+            scan_segments_in_order(root.as_fd(), &alloc, &BaselineRepr, &[], 8, &allow);
+        assert!(none.is_empty() && ran == 0, "nothing to read, no thread");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

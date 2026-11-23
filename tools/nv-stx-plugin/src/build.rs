@@ -515,9 +515,47 @@ fn locate_project(dir: &Path, pin: &str) -> Command {
     c
 }
 
+/// The C/C++ source and header extensions a foreign-language worker package carries (CT-WS-26's list).
+const C_CPP_EXTENSIONS: [&str; 8] = ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
+
+/// The C/C++ sources directly in `dir` and in `dir/src`, as paths relative to `dir`, sorted.
+fn c_cpp_sources(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for sub in ["", "src"] {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|x| C_CPP_EXTENSIONS.contains(&x.to_string_lossy().as_ref()))
+            {
+                out.push(Path::new(sub).join(e.file_name()).display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Q4 (SEAM-16): name and version come from `nv-stx-plugin.toml`; `Cargo.toml` must agree.
 pub(crate) fn identity(dir: &Path) -> Result<(String, String), Failure> {
     let (plugin_path, cargo_path) = (dir.join("nv-stx-plugin.toml"), dir.join("Cargo.toml"));
+    // SEAM-16 INV-EXT-10: a plugin worker is a Rust crate built with the public SDK; a C/C++ worker package is refused
+    // by name, before any other input is read (also SEAM-10 INV-FFI-30, CT-FFI-24)
+    if !cargo_path.is_file() {
+        let foreign = c_cpp_sources(dir);
+        if !foreign.is_empty() {
+            return Err(Failure::invalid(format!(
+                "foreign_language_worker: {} is not a Rust crate (no Cargo.toml) and holds C/C++ sources ({}); a \
+                 plugin worker is a Rust crate built with the public SDK, and a C/C++ worker package is refused \
+                 (SEAM-16 INV-EXT-10, SEAM-10 INV-FFI-30)",
+                dir.display(),
+                foreign.join(", ")
+            )));
+        }
+    }
     let (plugin, cargo) = (read_toml(&plugin_path)?, read_toml(&cargo_path)?);
     let name = package_str(&plugin, "name", &plugin_path)?;
     let version = package_str(&plugin, "version", &plugin_path)?;

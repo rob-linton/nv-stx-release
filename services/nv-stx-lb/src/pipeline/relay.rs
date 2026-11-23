@@ -307,6 +307,11 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
                 .build(),
         );
     }
+    // S4.32 S5 (DESIGN §3.6 R1): storage's retry hint (a lone server's refusal carries 5 s) renders as Retry-After;
+    // the error registry's kind for the code decides whether it shows (CP-021 writes the header only for a known hint)
+    if let Some(ms) = e.retry_after_ms {
+        return S3Error::new(NvStxError::builder(e.code).retry_after(ms).build());
+    }
     code(e.code)
 }
 
@@ -2515,6 +2520,7 @@ mod stopped_after_head_tests {
             code: err::ERR_TRANSPORT_LOST,
             rule: CLIENT_GONE,
             commit: None,
+            retry_after_ms: None,
         };
         assert_eq!(level_of(&counts, &gone), "INFO");
         assert_eq!(counts.snapshot().client_aborts, 1);
@@ -2523,11 +2529,13 @@ mod stopped_after_head_tests {
                 code: err::ERR_TRANSPORT_LOST,
                 rule: "storage's session ended during the GET",
                 commit: None,
+                retry_after_ms: None,
             },
             ExecFail {
                 code: err::ERR_DEADLINE_EXCEEDED,
                 rule: "the client took no GET body bytes within the idle bound",
                 commit: None,
+                retry_after_ms: None,
             },
         ] {
             assert_eq!(level_of(&counts, &other), "WARN", "{}", other.rule);

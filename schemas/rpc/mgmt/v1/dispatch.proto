@@ -88,6 +88,19 @@ message DispatchRequest {
   // none (the agent refuses one). CP-023 refuses it on any other route, refuses a key route without it, and refuses a
   // kms_op that is not the route's. Opaque and byte-capped (op_body <= 4096, assertion <= 8192 bytes); never logged.
   KmsAdminHop kms_admin = 15;
+  // S4.20 P3 (the XO's InvoiceId lend ruling of 23 November 2026, the tick precedent's route twin): the IDs the
+  // agent's kernel drew for THIS dispatch alone and lends to the handler, per the agent's static route lend table (the
+  // invoice draft: exactly one InvoiceId 0x0095). Filled by the agent only, fresh per dispatch, never from the request;
+  // a handler never sets it and an inner hop carries none (the agent refuses one). The agent's relay refuses a nested
+  // records.commit insert of the lend's family naming an ID this dispatch did not lend, or naming one twice. An ID the
+  // dispatch does not use is dropped, never lent again.
+  repeated LentIds lent_ids = 16;
+}
+
+// S4.20 P3: one kind's IDs lent to one dispatch (field 16).
+message LentIds {
+  uint32 kind = 1;                      // the SEAM-02 ID kind code (0x0095 InvoiceId)
+  repeated bytes ids = 2;               // 16 bytes each, never zero
 }
 
 // S4.14: what CP-023 needs to build one SEAM-22 KmsAdminRequest (it cannot evaluate; providers never call evaluate).
