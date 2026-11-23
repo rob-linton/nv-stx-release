@@ -5,8 +5,8 @@
 //! and writes the namespace's grant shard `0x61` (`0x03 ‖ namespace ‖ 0x0004 ‖ 0`, whose `allowance` is the granted
 //! `Max`) once per transaction ([`Shard`]: a transaction's reads do not see its own writes):
 //!
-//! - **Take** ([`on_start`]), once, in the `Validated → Staging` start, before any `0x31` row: the caller's estimate
-//!   (the verified manifest's `inventory.stored_bytes`) is reserved. No shard means no `Max` grant: nothing is written
+//! - **Take** ([`on_start`]), once, in the `Validated → Staging` start, before any `0x31` row: the record's estimate
+//!   (S4.18 T4-3f: field 31, the verified manifest's `inventory.stored_bytes`) is reserved. No shard means no `Max` grant: nothing is written
 //!   (OD-ADM-03 "not counted here"); an estimate of 0 reserves nothing either (OD-ADM-06). Over the allowance is
 //!   `ADM_QUOTA_EXCEEDED`, nothing written. The reservation's ID goes to RestoreRecord field 30. A resume
 //!   (`Staging(g) → Staging(g + 1)`) and a replayed start take nothing.
@@ -24,7 +24,7 @@
 //!   [`Released::Gone`] (idempotent).
 //!
 //! Field 30 empty on a `Staging`-or-later restore never means "no reservation": [`find`] then looks it up by anchor (the
-//! SEAM-21 owner's rule). Promotion's convert is T4-3f's.
+//! SEAM-21 owner's rule). Promotion's convert is T4-4's (its final transaction, the V7 shape).
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_errors::{NvStxError, adm, md};
@@ -52,11 +52,11 @@ pub const MAX_LOOKUP_PAGES: u32 = 4;
 /// The most leaked reservations one start's backstop releases; the next start releases the rest.
 pub const MAX_BACKSTOP: usize = 16;
 
-/// What a start reserves (the caller's facts).
+/// What the caller gives a start to reserve under. The estimate is not the caller's: (S4.18 T4-3f) the start reads the
+/// restore record's `reserve_estimate` (field 31, the verified manifest's `inventory.stored_bytes` recorded with the
+/// plan).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreReserve {
-    /// The estimate: the verified manifest's `inventory.stored_bytes`.
-    pub estimate: u64,
     /// A fresh `ReservationId` (kernel mint), used only when a reservation is written.
     pub reservation: ReservationId,
 }
@@ -106,6 +106,8 @@ fn insert_reservation<T: GuardedTxn>(
         // no lease: released by the restore's own terminal transaction or the backstop, never by expiry
         expires_tso_ms: 0,
     };
+    // SEAM-21 INV-ADM-09: a restore reservation is never created before its restore record commits (the backstop's
+    // "absent = leaked" depends on it)
     txn.put_if_revision(&reservation_key(n, id), &record, None)
 }
 
@@ -243,7 +245,7 @@ fn amount_of(r: &QuotaReservation, n: NamespaceId, restore: RestoreId) -> Result
 }
 
 /// The start's quota steps (module docs), inside the start's transaction: the backstop, then (with `take`, the
-/// `Validated → Staging` start only) the reservation of `take.estimate`. Answers the reservation taken.
+/// `Validated → Staging` start only) the reservation of `take`'s estimate under its ID. Answers the reservation taken.
 ///
 /// # Errors
 /// `ADM_QUOTA_EXCEEDED` when the estimate does not fit beside the shard's committed and reserved usage (the caller
@@ -252,22 +254,22 @@ pub(crate) async fn on_start<T: GuardedTxn>(
     txn: &mut T,
     n: NamespaceId,
     restore: RestoreId,
-    take: Option<&RestoreReserve>,
+    take: Option<(u64, ReservationId)>,
 ) -> Result<Option<ReservationId>, MdError> {
     let mut shard = Shard::read(txn, n).await?;
     backstop(txn, &mut shard, n, restore).await?;
     let mut taken = None;
-    if let Some(ask) = take
+    if let Some((estimate, id)) = take
         && shard.allowance().is_some()
     {
         // SEAM-21 INV-ADM-01: the restore's stock is reserved before any 0x31 row is staged, in the start's one
         // transaction (a namespace with no Max grant is not counted here, OD-ADM-03: nothing written)
-        let amount = shard.reserve(ask.estimate).inspect_err(|e| {
-            tracing::warn!(restore = %restore.to_text(), estimate = ask.estimate, code = %e.code(), "cp-019: a restore start reserved nothing");
+        let amount = shard.reserve(estimate).inspect_err(|e| {
+            tracing::warn!(restore = %restore.to_text(), estimate, code = %e.code(), "cp-019: a restore start reserved nothing");
         })?;
         if amount > 0 {
-            insert_reservation(txn, n, restore, ask.reservation, amount)?;
-            taken = Some(ask.reservation);
+            insert_reservation(txn, n, restore, id, amount)?;
+            taken = Some(id);
         }
     }
     shard.put(txn, n)?;

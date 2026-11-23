@@ -270,11 +270,13 @@ impl TikvAuthority {
     }
 
     /// Moves a validated or staging restore to its next stage generation (module docs "Start", S4.18 T4-2), taking its
-    /// quota reservation of `reserve` at `Validated → Staging` (S4.18 T4-3e, [`crate::restore_quota`]).
+    /// quota reservation at `Validated → Staging` (S4.18 T4-3e, [`crate::restore_quota`]): the record's own
+    /// `reserve_estimate` (field 31, S4.18 T4-3f) under `reserve`'s fresh ID.
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION`; `MD_VALUE_MALFORMED`; `ERR_CONCEALED_NOT_FOUND`; `ERR_IDEMPOTENCY_KEY_REUSED`;
-    /// `BAK_RESTORE_STATE_CONFLICT`; `DM_GENERATION_OVERFLOW`; `ADM_QUOTA_EXCEEDED`; the audit closure's refusal;
+    /// `BAK_RESTORE_STATE_CONFLICT`; `BAK_SCHEMA_UNSUPPORTED` for a validated record without field 31 (written before
+    /// it); `DM_GENERATION_OVERFLOW`; `ADM_QUOTA_EXCEEDED`; the audit closure's refusal;
     /// `MD_DEADLINE`; the store's class. Nothing is written on any of them.
     pub async fn start_restore<F: StartAudit>(
         &self,
@@ -896,7 +898,20 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
         .map_err(MdError::from)?;
     // (S4.18 T4-3e) the backstop releases a kind-12 reservation of a restore that is over (or gone); the reservation is
     // taken once, at Validated -> Staging (a resume keeps the one it holds)
-    let take = (from == RestoreRecordState::Validated).then_some(reserve);
+    let take = if from == RestoreRecordState::Validated {
+        // SEAM-21 INV-ADM-01: (S4.18 T4-3f; nv-stx2's Q-2 condition) the estimate is the recorded plan's, read from the
+        // record locked here, never the caller's; a record written before field 31 is refused, never reserved at 0
+        let Some(estimate) = record.reserve_estimate else {
+            tracing::warn!(
+                restore = %restore.to_text(),
+                "cp-019: a restore start refused: its record carries no reserve estimate (written before field 31)"
+            );
+            return Err(NvStxError::builder(bak::BAK_SCHEMA_UNSUPPORTED).build());
+        };
+        Some((estimate, reserve.reservation))
+    } else {
+        None
+    };
     if let Some(r) = crate::restore_quota::on_start(txn, n, restore, take).await? {
         record.reservation_id = r.as_bytes().to_vec();
     }

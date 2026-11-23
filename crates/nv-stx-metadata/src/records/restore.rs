@@ -16,7 +16,8 @@
 //! `restored_levels`, still `schema_version` 1 (ruling Q3: 24 and its name were T4-1 placeholders that never carried
 //! data): empty unless `Verified`, `Failed` or `Aborted`, non-zero bucket IDs strictly ascending, at most
 //! [`MAX_RESTORED_LEVELS`]. S4.18 T4-3e adds field 30 `reservation_id` (V7), still `schema_version` 1: empty or a
-//! 16-byte non-zero id, never set before `Staging`. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! 16-byte non-zero id, never set before `Staging`. S4.18 T4-3f adds field 31 `reserve_estimate` (V7), still
+//! `schema_version` 1: present only with a plan. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
 //! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
 //! transactions write either row (`ScopePurpose::RestoreAdmin`), and (S4.18 T4-3a) its staging transactions
 //! (`ScopePurpose::RestoreStage`).
@@ -222,6 +223,12 @@ pub struct RestoreRecord {
     /// reservation up by its anchor (the `restore_id`).
     #[prost(bytes = "vec", tag = "30")]
     pub reservation_id: Vec<u8>,
+    /// (S4.18 T4-3f, V7) The verified manifest's `inventory.stored_bytes`, written with the plan and never changed: the
+    /// estimate the `Validated → Staging` start reserves. `Some` exactly when a plan was recorded (an explicit 0 is a
+    /// plan whose inventory lists no records); `None` on a record written before this field, whose start CP-019
+    /// refuses rather than reserve 0.
+    #[prost(uint64, optional, tag = "31")]
+    pub reserve_estimate: Option<u64>,
 }
 
 /// RestoreHead v1 (`0x0350`), family `0xB0` kind `0x0D`, keyed `(kind 0x0D, id = the namespace's own NamespaceId)`.
@@ -476,6 +483,10 @@ impl Body for RestoreRecord {
             ) {
                 return Err(bad("restore reservation_id set before Staging"));
             }
+        }
+        // SEAM-24 INV-BAK-12: (S4.18 T4-3f) the start's estimate comes only from a recorded plan
+        if self.reserve_estimate.is_some() && self.plan_digest.is_empty() {
+            return Err(bad("restore reserve_estimate set without a plan"));
         }
         let failed = state == RestoreRecordState::Failed;
         if failed != !self.failure_code.is_empty() || (failed && !code_shape(&self.failure_code)) {
