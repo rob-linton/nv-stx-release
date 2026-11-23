@@ -24,7 +24,7 @@
 //!   [`Released::Gone`] (idempotent).
 //!
 //! Field 30 empty on a `Staging`-or-later restore never means "no reservation": [`find`] then looks it up by anchor (the
-//! SEAM-21 owner's rule). Promotion's convert is T4-3f's.
+//! SEAM-21 owner's rule). Promotion's convert is T4-4's (its final transaction, the V7 shape).
 
 use nv_stx_admission::escrow::{self, EscrowRefusal, ShardCounts};
 use nv_stx_errors::{NvStxError, adm, md};
@@ -106,6 +106,8 @@ fn insert_reservation<T: GuardedTxn>(
         // no lease: released by the restore's own terminal transaction or the backstop, never by expiry
         expires_tso_ms: 0,
     };
+    // SEAM-21 INV-ADM-09: a restore reservation is never created before its restore record commits (the backstop's
+    // "absent = leaked" depends on it)
     txn.put_if_revision(&reservation_key(n, id), &record, None)
 }
 
