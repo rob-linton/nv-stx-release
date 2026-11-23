@@ -72,7 +72,14 @@
 //!   scoping key is the key header's tenant, which must be the dispatch chain's tenant, and the value names the same
 //!   tenant and `invoice_id`, checked on write and on read. BillingSystem is SYSTEM-scoped (`01 20 00 ‖ 0x1F ‖ kind ‖
 //!   key`; kind 1, the invoice number counter of one prefix, OD-BIL-10): the value names its key; the CAS is what makes
-//!   two concurrent finalizations gap-free. A finalization's Invoice CAS and counter CAS are one `records.commit`, one
+//!   two concurrent finalizations gap-free. (XO tenancy ruling of 23 November 2026) The counter is nonetheless bound to
+//!   one tenant AT THE GATE: its prefix (the key's `esc` component, read through the key codec) begins with the 16 raw
+//!   bytes of the dispatch chain's `tenant_id`, the same bytes an Invoice key's `01 20 01 ‖ tenant_id` header carries,
+//!   checked on the key before any insert, compare-and-set or read by key ([`check_key_tenant`]); a prefix naming
+//!   another tenant, or shorter than a tenant ID, is refused as a key not owned, the concealed not-found 0x1C's
+//!   cross-tenant keys answer, and nothing is written or read. The value names the same tenant (`tenant_id`, field 4,
+//!   which its codec checks is the prefix's first 16 bytes), checked against the chain's on write and on read. A
+//!   finalization's Invoice CAS and counter CAS are one `records.commit`, one
 //!   transaction: both or neither. A tenant-homed route principal acts only in its own tenant (the read's C5 check);
 //!   every scope refusal of a route commit is the concealed not-found, as a route read's. The route reads Invoice by key
 //!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only.
@@ -157,10 +164,16 @@ pub(crate) struct FamilyRow {
     /// (S4.20 P3 prerequisite; XO ruling of 23 November 2026) The one [`Caller`] whose `records.commit` writes the
     /// family: the TICK the intake and closure families, a ROUTE the invoice families. The other never does.
     pub(crate) writer: Caller,
+    /// (S4.20 P3; XO tenancy ruling of 23 November 2026) For a system-scope family whose key is nonetheless one
+    /// tenant's: the tenant its whole key names, which must be the dispatch chain's on write and on read by key;
+    /// `None` for any other (a tenant- or namespace-scope key's header already carries it).
+    pub(crate) key_tenant: Option<KeyTenant>,
 }
 
 /// (S4.20 P2-2) A family body's `namespace_id`, after its typed decode.
 pub(crate) type BodyNamespace = fn(&[u8]) -> Result<[u8; 16], &'static str>;
+/// (S4.20 P3) The tenant a whole key names, through the key codec.
+pub(crate) type KeyTenant = fn(&[u8]) -> Result<[u8; 16], &'static str>;
 /// (S4.20 P2-5) `Ok` when a body (second) names the key tuple (first).
 pub(crate) type BodyKey = fn(&[u8], &[u8]) -> Result<(), &'static str>;
 
@@ -190,6 +203,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     FamilyRow {
         family: 0x15,
@@ -201,6 +215,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     FamilyRow {
         family: 0x16,
@@ -212,6 +227,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     // (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2) the interval closure rows: insert-if-absent and compare-and-set only, no
     // delete; the value names its key's namespace
@@ -225,6 +241,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     FamilyRow {
         family: 0x18,
@@ -236,6 +253,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     FamilyRow {
         family: 0x1A,
@@ -247,6 +265,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: None,
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     // (S4.20 P2-5; SEAM-03 owner nv-stx5's Q4) the ADMINISTRATIVE UsageCorrection (not the namespace-domain 0x1B
     // NodeWindow): INSERT-ONLY (no replace, no delete); the value names its whole key, the namespace included
@@ -260,6 +279,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: Some(usage_correction_names_key),
         body_tenant: None,
         writer: Caller::Tick,
+        key_tenant: None,
     },
     // (S4.20 P3 prerequisite; XO ruling of 23 November 2026; SEAM-03 co-owner read: nv-stx5) the invoice families,
     // written by CP-023's management ROUTE only. Invoice: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1C ‖ invoice_id`
@@ -275,10 +295,13 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_key: Some(invoice_names_key),
         body_tenant: Some(invoice_tenant),
         writer: Caller::Route,
+        key_tenant: None,
     },
     // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
     // insert-if-absent (the first number) and compare-and-set (the next); the CAS is what keeps two concurrent
-    // finalizations gap-free (OD-BIL-10): one commits, the other is MD_CONFLICT and retries. The value names its key
+    // finalizations gap-free (OD-BIL-10): one commits, the other is MD_CONFLICT and retries. The value names its key.
+    // (XO tenancy ruling of 23 November 2026) The prefix begins with its tenant's 16-byte tenant_id, which must be the
+    // dispatch chain's (checked on the key before any write or read), and the value names the same tenant
     FamilyRow {
         family: 0x1F,
         provider: super::CP_023,
@@ -287,8 +310,9 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         decode: decode_billing_system,
         body_namespace: None,
         body_key: Some(billing_system_names_key),
-        body_tenant: None,
+        body_tenant: Some(billing_system_tenant),
         writer: Caller::Route,
+        key_tenant: Some(billing_system_key_tenant),
     },
 ];
 
@@ -360,6 +384,44 @@ fn billing_system_names_key(tuple: &[u8], b: &[u8]) -> Result<(), &'static str> 
         Ok(())
     } else {
         Err("the value names another key")
+    }
+}
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) A BillingSystem body's tenant (its codec checked that the key
+/// prefix begins with it).
+fn billing_system_tenant(b: &[u8]) -> Result<[u8; 16], &'static str> {
+    let v = nv_stx_billing::records::decode_billing_system(b).map_err(|e| e.0)?;
+    v.tenant().map_err(|e| e.0)
+}
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) The tenant a whole BillingSystem key names: the key codec reads
+/// `kind ‖ key` after the system header (an escaped component, never compared as raw key bytes), and the unescaped
+/// prefix's first 16 bytes are its tenant_id. A key of another shape, or a prefix shorter than a tenant ID, names none.
+fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], &'static str> {
+    let (h, mut r) = nv_stx_metadata::key::read_header(key).map_err(|_| "key")?;
+    if h.family != 0x1F {
+        return Err("not a BillingSystem key");
+    }
+    r.byte().map_err(|_| "key")?;
+    let prefix = r.esc().map_err(|_| "key")?;
+    r.finish().map_err(|_| "key")?;
+    nv_stx_billing::records::billing_system_key_tenant(&prefix).map_err(|e| e.0)
+}
+
+/// (S4.20 P3; XO tenancy ruling of 23 November 2026) A whole `key` of `family` that names a tenant beyond its header
+/// (a [`FamilyRow::key_tenant`] row) names `ns`'s: another tenant's, or none, is refused as a key not owned (concealed
+/// for a ROUTE caller), before any write or read.
+fn check_key_tenant(family: u8, key: &[u8], ns: &NamespaceScope) -> Result<(), Refusal> {
+    let Some(of) = FAMILIES
+        .iter()
+        .find(|r| r.family == family)
+        .and_then(|r| r.key_tenant)
+    else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-02: (XO tenancy ruling of 23 November 2026) a system-scope counter is bound to the dispatch
+    // chain's tenant at the gate: a route acting in tenant A never inserts, compare-and-sets or reads tenant B's
+    match of(key) {
+        Ok(t) if &t == ns.tenant.as_bytes() => Ok(()),
+        _ => Err(Refusal::KeyNotOwned),
     }
 }
 
@@ -556,7 +618,8 @@ pub(crate) const READS: &[ReadRow] = &[
     // `tenants.billing.usage.get`: IntervalUsage and GapRecord, and (S4.20 P2-2, nv-stx5's Q3) the window's
     // IntervalStatus rows by key only; (S4.20 P2-5, nv-stx5's Q4 (4)) an interval's UsageCorrections by exactly
     // `namespace_id ‖ interval_start_ms`; (S4.20 P3 prerequisite) the invoice routes' Invoice rows by key or as the
-    // whole of the route tenant's family (an empty prefix), and the BillingSystem counter by key only
+    // whole of the route tenant's family (an empty prefix), and the BillingSystem counter by key only, a key whose
+    // prefix begins with the chain tenant's id (XO tenancy ruling of 23 November 2026; `check_key_tenant`)
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
@@ -917,6 +980,9 @@ fn check_write(
     {
         return Err(Refusal::KeyNotOwned);
     }
+    // SEAM-03 INV-MD-02: (XO tenancy ruling of 23 November 2026) a system-scope key bound to a tenant names the
+    // dispatch chain's (BillingSystem's prefix), on insert and compare-and-set alike, before the value is looked at
+    check_key_tenant(w.family, &key, ns)?;
     // SEAM-03 INV-MD-02: (nv-stx5's B3) one commit, one namespace: the dispatch's (a family whose key names one)
     if matches!(scope, OwnedKeyScope::Namespace(_))
         && tuple_id(&key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes()))
@@ -1749,6 +1815,9 @@ fn check_owned_key(key: &[u8], ns: &NamespaceScope, family: u8) -> Result<(), Re
     if h.domain != DomainClass::Administrative || h.family != family || !key.starts_with(&header) {
         return Err(Refusal::KeyNotOwned);
     }
+    // SEAM-03 INV-MD-02: (XO tenancy ruling of 23 November 2026) a system-scope key bound to a tenant (BillingSystem's
+    // prefix) names the dispatch chain's, or it is never read
+    check_key_tenant(family, key, ns)?;
     if matches!(scope, OwnedKeyScope::Namespace(_))
         && tuple_id(key, "namespace_id").ok() != Some(Some(*ns.namespace.as_bytes()))
     {

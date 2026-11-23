@@ -13,7 +13,11 @@
 // Rules (`nv_stx_billing::records::decode_billing_system`, refusals are MD_VALUE_MALFORMED):
 // - `kind` is 1 (another kind is refused until it is defined); `kind` and `key` equal the key's (the storage host
 //   refuses a write and releases no read where they differ);
-// - `key` is 1..=64 bytes;
+// - `key` is 16..=64 bytes and begins with the counter's tenant's 16-byte `tenant_id` (XO tenancy ruling of 23
+//   November 2026: a counter belongs to one tenant; the storage host refuses, concealed, a write or a read by key whose
+//   prefix does not begin with the dispatch chain's tenant);
+// - `tenant_id` is 16 non-zero bytes and equals the first 16 bytes of `key` (the storage host checks it is the
+//   dispatch chain's tenant on write and on read);
 // - `last_number` is the last number assigned under the prefix, never 0.
 syntax = "proto3";
 
@@ -21,6 +25,7 @@ package nvstx.bil.v1;
 
 message BillingSystem {
   uint32 kind = 1;                           // the key's kind: 1 = invoice number counter
-  bytes key = 2;                             // the key's esc component: the number prefix, 1..=64 bytes
+  bytes key = 2;                             // the key's esc component: the number prefix, tenant_id ‖ rest, 16..=64 bytes
   uint64 last_number = 3;                    // the last number assigned under the prefix, >= 1
+  bytes tenant_id = 4;                       // the counter's tenant: 16 bytes, non-zero, the key's first 16 bytes
 }

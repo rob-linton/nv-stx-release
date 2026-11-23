@@ -10,13 +10,15 @@
 )] // an integration-test file; SEAM-01 §3.11
 
 use nv_stx_billing::records::{
-    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem, INVOICE_SCHEMA_ID,
-    Invoice, InvoiceKey, MAX_BILLING_SYSTEM_KEY, decode_billing_system, decode_invoice,
-    encode_billing_system, encode_invoice, invoice_state,
+    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BILLING_SYSTEM_TENANT_LEN,
+    BillingSystem, INVOICE_SCHEMA_ID, Invoice, InvoiceKey, MAX_BILLING_SYSTEM_KEY,
+    billing_system_key_tenant, decode_billing_system, decode_invoice, encode_billing_system,
+    encode_invoice, invoice_state,
 };
 use prost::Message as _;
 
 const TENANT: [u8; 16] = [0x7E; 16];
+const FOREIGN: [u8; 16] = [0x99; 16];
 const IX: [u8; 16] = [0x95; 16];
 
 fn draft() -> Invoice {
@@ -27,11 +29,17 @@ fn draft() -> Invoice {
     }
 }
 
+/// A tenant-bound number prefix: `TENANT ‖ rest` (XO tenancy ruling of 23 November 2026).
+fn prefix_of(tenant: [u8; 16], rest: &[u8]) -> Vec<u8> {
+    [&tenant[..], rest].concat()
+}
+
 fn counter() -> BillingSystem {
     BillingSystem {
         kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
-        key: b"INV-2026".to_vec(),
+        key: prefix_of(TENANT, b"INV-2026"),
         last_number: 1,
+        tenant_id: TENANT.to_vec(),
     }
 }
 
@@ -103,12 +111,23 @@ fn a_counter_round_trips() {
     let v = counter();
     let back = decode_billing_system(&encode_billing_system(&v).unwrap()).unwrap();
     assert_eq!(back, v);
+    assert_eq!(back.tenant().unwrap(), TENANT);
+    assert_eq!(billing_system_key_tenant(&back.key).unwrap(), TENANT);
     let max = BillingSystem {
-        key: vec![b'P'; MAX_BILLING_SYSTEM_KEY],
+        key: prefix_of(
+            TENANT,
+            &[b'P'; MAX_BILLING_SYSTEM_KEY - BILLING_SYSTEM_TENANT_LEN],
+        ),
         last_number: u64::MAX,
         ..counter()
     };
     assert!(encode_billing_system(&max).is_ok());
+    // ALLOW: the bare tenant_id is the shortest prefix
+    let bare = BillingSystem {
+        key: TENANT.to_vec(),
+        ..counter()
+    };
+    assert!(encode_billing_system(&bare).is_ok());
 }
 
 #[test]
@@ -127,11 +146,44 @@ fn a_counter_breaking_the_rules_is_refused() {
             ..counter()
         },
         BillingSystem {
-            key: vec![b'P'; MAX_BILLING_SYSTEM_KEY + 1],
+            key: prefix_of(
+                TENANT,
+                &[b'P'; MAX_BILLING_SYSTEM_KEY - BILLING_SYSTEM_TENANT_LEN + 1],
+            ),
             ..counter()
         },
         BillingSystem {
             last_number: 0,
+            ..counter()
+        },
+        // DENY (XO tenancy ruling of 23 November 2026): a prefix not bound to the value's tenant
+        BillingSystem {
+            key: b"INV-2026".to_vec(),
+            ..counter()
+        },
+        BillingSystem {
+            key: TENANT[..15].to_vec(),
+            ..counter()
+        },
+        BillingSystem {
+            key: prefix_of(FOREIGN, b"INV-2026"),
+            ..counter()
+        },
+        BillingSystem {
+            key: prefix_of([0; 16], b"INV-2026"),
+            tenant_id: [0; 16].to_vec(),
+            ..counter()
+        },
+        BillingSystem {
+            tenant_id: Vec::new(),
+            ..counter()
+        },
+        BillingSystem {
+            tenant_id: FOREIGN.to_vec(),
+            ..counter()
+        },
+        BillingSystem {
+            tenant_id: TENANT[..15].to_vec(),
             ..counter()
         },
     ];

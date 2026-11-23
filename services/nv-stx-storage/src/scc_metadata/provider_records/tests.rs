@@ -1315,7 +1315,9 @@ fn p1b1_deny_a_family_outside_the_table() {
             &[WriteKind::Insert, WriteKind::Replace]
         };
         assert_eq!(r.kinds, want, "{:#04x}", r.family);
-        // (S4.20 P3 prerequisite) and the invoice families' values name their keys too; only Invoice names its tenant
+        // (S4.20 P3 prerequisite) and the invoice families' values name their keys too; only Invoice and (XO tenancy
+        // ruling of 23 November 2026) BillingSystem name their tenant, and only BillingSystem's system-scope key names
+        // one beyond its header (its prefix's first 16 bytes)
         assert_eq!(
             r.body_key.is_some(),
             matches!(r.family, 0x1B | 0x1C | 0x1F),
@@ -1324,7 +1326,13 @@ fn p1b1_deny_a_family_outside_the_table() {
         );
         assert_eq!(
             r.body_tenant.is_some(),
-            r.family == 0x1C,
+            matches!(r.family, 0x1C | 0x1F),
+            "{:#04x}",
+            r.family
+        );
+        assert_eq!(
+            r.key_tenant.is_some(),
+            r.family == 0x1F,
             "{:#04x}",
             r.family
         );

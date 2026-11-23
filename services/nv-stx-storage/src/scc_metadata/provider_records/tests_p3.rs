@@ -12,6 +12,10 @@
 //!   either family is `MD_CONFLICT` and writes nothing, also inside the batch (the other write is not applied); of two
 //!   counter CASes at one revision exactly one wins; the route still cannot write `0x14`..`0x1B`; the tick cannot write
 //!   `0x1C`/`0x1F`; a delete, a plain put or an ack from the route is refused; a non-CP-023 provider writes neither.
+//! - (XO tenancy ruling of 23 November 2026) The counter's prefix begins with its tenant's 16 id bytes: a route acting
+//!   in tenant A inserts, compare-and-sets and reads by key only a counter whose prefix begins with A's id; one naming
+//!   tenant B, shorter than a tenant ID or untenanted is concealed, unread and unwritten; a stored counter whose value
+//!   names B is never released.
 
 use nv_stx_billing::records::{
     BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem, INVOICE_SCHEMA_ID,
@@ -22,11 +26,20 @@ use nv_stx_types::id::TenantId;
 
 use super::*;
 
-const PREFIX: &[u8] = b"INV-2026";
 const FOREIGN: [u8; 16] = [0x99; 16];
 
 fn own() -> [u8; 16] {
     *ns().tenant.as_bytes()
+}
+
+/// A number prefix bound to `tenant` (XO tenancy ruling of 23 November 2026): its 16 id bytes, then `rest`.
+fn prefix_of(tenant: [u8; 16], rest: &[u8]) -> Vec<u8> {
+    [&tenant[..], rest].concat()
+}
+
+/// The own tenant's counter prefix.
+fn own_prefix() -> Vec<u8> {
+    prefix_of(own(), b"INV-2026")
 }
 
 fn ix_key(tenant: [u8; 16], id: u8) -> Vec<u8> {
@@ -49,14 +62,16 @@ fn ctr_key_in(scope: AdminScope, prefix: &[u8]) -> Vec<u8> {
 }
 
 fn ctr_key() -> Vec<u8> {
-    ctr_key_in(AdminScope::System, PREFIX)
+    ctr_key_in(AdminScope::System, &own_prefix())
 }
 
+/// A counter body under `prefix`, naming the tenant the prefix begins with.
 fn ctr_body(prefix: &[u8], n: u64) -> Vec<u8> {
     encode_billing_system(&BillingSystem {
         kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
         key: prefix.to_vec(),
         last_number: n,
+        tenant_id: prefix[..16].to_vec(),
     })
     .unwrap()
 }
@@ -172,12 +187,17 @@ fn s420_p3_allow_route_invoice_and_counter_writes_and_one_finalize_batch() {
     let c = ctr_key();
     let r = route_commit(
         &d,
-        vec![ctr_write(&c, &ctr_body(PREFIX, 1), "insert", None)],
+        vec![ctr_write(&c, &ctr_body(&own_prefix(), 1), "insert", None)],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let r = route_commit(
         &d,
-        vec![ctr_write(&c, &ctr_body(PREFIX, 2), "replace", Some(1))],
+        vec![ctr_write(
+            &c,
+            &ctr_body(&own_prefix(), 2),
+            "replace",
+            Some(1),
+        )],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let before = d.counts().2;
@@ -186,7 +206,7 @@ fn s420_p3_allow_route_invoice_and_counter_writes_and_one_finalize_batch() {
         &d,
         vec![
             ix_write(&ix, &finalized, "replace", Some(2)),
-            ctr_write(&c, &ctr_body(PREFIX, 3), "replace", Some(2)),
+            ctr_write(&c, &ctr_body(&own_prefix(), 3), "replace", Some(2)),
         ],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -194,7 +214,7 @@ fn s420_p3_allow_route_invoice_and_counter_writes_and_one_finalize_batch() {
     assert_eq!(a.written, 2);
     assert_eq!(d.counts().2, before + 1, "one transaction");
     assert_eq!(d.raw(&ix), Some((finalized, 3)));
-    assert_eq!(d.raw(&c), Some((ctr_body(PREFIX, 3), 3)));
+    assert_eq!(d.raw(&c), Some((ctr_body(&own_prefix(), 3), 3)));
 }
 
 // ---- records.commit: DENY -------------------------------------------------------------------------------------------
@@ -212,7 +232,7 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
             &d,
             vec![
                 ix_write(&ix, &draft, "insert", None),
-                ctr_write(&c, &ctr_body(PREFIX, 1), "insert", None),
+                ctr_write(&c, &ctr_body(&own_prefix(), 1), "insert", None),
             ]
         )
         .status,
@@ -223,14 +243,19 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
     assert_eq!(detail_code(&r), "MD_CONFLICT", "a stale invoice CAS");
     let r = route_commit(
         &d,
-        vec![ctr_write(&c, &ctr_body(PREFIX, 2), "replace", Some(7))],
+        vec![ctr_write(
+            &c,
+            &ctr_body(&own_prefix(), 2),
+            "replace",
+            Some(7),
+        )],
     );
     assert_eq!(detail_code(&r), "MD_CONFLICT", "a stale counter CAS");
     let r = route_commit(
         &d,
         vec![
             ix_write(&ix, &finalized, "replace", Some(1)),
-            ctr_write(&c, &ctr_body(PREFIX, 2), "replace", Some(7)),
+            ctr_write(&c, &ctr_body(&own_prefix(), 2), "replace", Some(7)),
         ],
     );
     assert_eq!(
@@ -243,22 +268,32 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
         Some((draft.clone(), 1)),
         "the invoice CAS not applied"
     );
-    assert_eq!(d.raw(&c), Some((ctr_body(PREFIX, 1), 1)));
+    assert_eq!(d.raw(&c), Some((ctr_body(&own_prefix(), 1), 1)));
     let r = route_commit(&d, vec![ix_write(&ix, &draft, "insert", None)]);
     assert_eq!(detail_code(&r), "MD_CONFLICT", "a second draft insert");
     // two finalizations racing for the next number: both CAS revision 1, exactly one commits
     let first = route_commit(
         &d,
-        vec![ctr_write(&c, &ctr_body(PREFIX, 2), "replace", Some(1))],
+        vec![ctr_write(
+            &c,
+            &ctr_body(&own_prefix(), 2),
+            "replace",
+            Some(1),
+        )],
     );
     let second = route_commit(
         &d,
-        vec![ctr_write(&c, &ctr_body(PREFIX, 2), "replace", Some(1))],
+        vec![ctr_write(
+            &c,
+            &ctr_body(&own_prefix(), 2),
+            "replace",
+            Some(1),
+        )],
     );
     let won = [&first, &second].iter().filter(|r| r.status == 200).count();
     assert_eq!(won, 1);
     assert_eq!(detail_code(&second), "MD_CONFLICT");
-    assert_eq!(d.raw(&c), Some((ctr_body(PREFIX, 2), 2)));
+    assert_eq!(d.raw(&c), Some((ctr_body(&own_prefix(), 2), 2)));
 }
 
 /// DENY: another tenant. A caller homed elsewhere, a chain naming another tenant, a key under another tenant's header
@@ -298,10 +333,10 @@ fn s420_p3_deny_a_route_write_of_another_tenant() {
         let r = route_commit(&d, vec![ix_write(&key, &b, "insert", None)]);
         assert_eq!(r, concealed(), "{what}");
     }
-    let tc = ctr_key_in(AdminScope::Tenant(own()), PREFIX);
+    let tc = ctr_key_in(AdminScope::Tenant(own()), &own_prefix());
     let r = route_commit(
         &d,
-        vec![ctr_write(&tc, &ctr_body(PREFIX, 1), "insert", None)],
+        vec![ctr_write(&tc, &ctr_body(&own_prefix(), 1), "insert", None)],
     );
     assert_eq!(r, concealed(), "a counter under a tenant header");
     for (b, what) in [
@@ -315,7 +350,7 @@ fn s420_p3_deny_a_route_write_of_another_tenant() {
         &d,
         vec![ctr_write(
             &ctr_key(),
-            &ctr_body(b"OTHER", 1),
+            &ctr_body(&prefix_of(own(), b"OTHER"), 1),
             "insert",
             None,
         )],
@@ -334,6 +369,123 @@ fn s420_p3_deny_a_route_write_of_another_tenant() {
         route_commit(&d, vec![ix_write(&ix, &draft, "insert", None)]).status,
         200
     );
+}
+
+/// DENY (XO tenancy ruling of 23 November 2026): the system-scope counter is bound to the dispatch chain's tenant at the
+/// gate. A route acting in the own tenant (homed there, or with no tenant home) cannot insert, compare-and-set or read
+/// by key a counter whose prefix names another tenant, is shorter than a tenant ID, or is untenanted: each is the
+/// concealed not-found 0x1C's cross-tenant keys answer, no transaction reaches the store and nothing is written; a
+/// batch carrying one such write alongside an own one writes neither; the other tenant's stored counter is unchanged.
+/// ALLOW: the same callers insert, compare-and-set and read by key their own tenant's counters, the bare 16-byte
+/// tenant ID being the shortest prefix.
+#[test]
+fn s420_p3_deny_a_counter_of_another_tenant_and_allow_the_own_one() {
+    let d = Deps::new();
+    let foreign_prefix = prefix_of(FOREIGN, b"INV-2026");
+    let fk = ctr_key_in(AdminScope::System, &foreign_prefix);
+    let fbody = ctr_body(&foreign_prefix, 5);
+    // tenant B's counter, as tenant B's own route would have committed it
+    seed_raw(&d, &fk, fbody.clone(), 1);
+    let sk = ctr_key_in(AdminScope::System, &own()[..15]);
+    let uk = ctr_key_in(AdminScope::System, b"INV-2026");
+    let before = d.counts();
+    for home in [Some(own()), None] {
+        for (key, body, what) in [
+            (&fk, ctr_body(&foreign_prefix, 6), "another tenant's prefix"),
+            (
+                &sk,
+                ctr_body(&own_prefix(), 1),
+                "a prefix shorter than a tenant id",
+            ),
+            (&uk, ctr_body(&own_prefix(), 1), "an untenanted prefix"),
+        ] {
+            let insert = commit_body(vec![ctr_write(key, &body, "insert", None)], None);
+            let r = route_commit_as(&d, &cp023(), ns(), home, &insert);
+            assert_eq!(r, concealed(), "insert, {what}, home {home:?}");
+            let cas = commit_body(vec![ctr_write(key, &body, "replace", Some(1))], None);
+            let r = route_commit_as(&d, &cp023(), ns(), home, &cas);
+            assert_eq!(r, concealed(), "compare-and-set, {what}, home {home:?}");
+            let r = route_read_as(&d, home, &keys_body(0x1F, &[suffix(key)]));
+            assert_eq!(r, concealed(), "read by key, {what}, home {home:?}");
+            assert!(!String::from_utf8_lossy(&r.body).contains(&hex(&fbody)));
+        }
+        // one foreign counter in a finalize batch fails the own counter's write with it
+        let batch = commit_body(
+            vec![
+                ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+                ctr_write(&fk, &ctr_body(&foreign_prefix, 6), "replace", Some(1)),
+            ],
+            None,
+        );
+        let r = route_commit_as(&d, &cp023(), ns(), home, &batch);
+        assert_eq!(
+            r,
+            concealed(),
+            "a batch with a foreign counter, home {home:?}"
+        );
+    }
+    assert_eq!(
+        (d.counts().1, d.counts().2),
+        (before.1, before.2),
+        "no transaction reached the store"
+    );
+    assert_eq!(d.raw(&fk), Some((fbody, 1)), "tenant B's counter unchanged");
+    assert_eq!(
+        (d.raw(&sk), d.raw(&uk), d.raw(&ctr_key())),
+        (None, None, None)
+    );
+    // ALLOW: the own tenant's counters, by a caller homed there and by one with no tenant home
+    for (home, p) in [(Some(own()), own_prefix()), (None, own().to_vec())] {
+        let k = ctr_key_in(AdminScope::System, &p);
+        let r = route_commit_as(
+            &d,
+            &cp023(),
+            ns(),
+            home,
+            &commit_body(vec![ctr_write(&k, &ctr_body(&p, 1), "insert", None)], None),
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let r = route_commit_as(
+            &d,
+            &cp023(),
+            ns(),
+            home,
+            &commit_body(
+                vec![ctr_write(&k, &ctr_body(&p, 2), "replace", Some(1))],
+                None,
+            ),
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(d.raw(&k), Some((ctr_body(&p, 2), 2)));
+        let got = answer(&route_read_as(&d, home, &keys_body(0x1F, &[suffix(&k)])));
+        assert_eq!(got.rows.len(), 1);
+        assert_eq!(got.rows[0].key, suffix(&k));
+        assert_eq!(got.rows[0].value, hex(&ctr_body(&p, 2)));
+        assert_eq!(got.rows[0].revision, 2);
+    }
+    assert_eq!(d.raw(&fk), Some((ctr_body(&foreign_prefix, 5), 1)));
+}
+
+/// DENY: a stored counter under the own tenant's key whose value is not that tenant's is never released (the value's
+/// tenant is checked on read too).
+#[test]
+fn s420_p3_deny_a_stored_counter_whose_value_names_another_tenant() {
+    let d = Deps::new();
+    let k = ctr_key();
+    // a value naming tenant B (its own prefix and tenant_id), seeded under tenant A's key
+    let foreign = ctr_body(&prefix_of(FOREIGN, b"INV-2026"), 3);
+    seed_raw(&d, &k, foreign.clone(), 1);
+    let r = route_read_as(&d, Some(own()), &keys_body(0x1F, &[suffix(&k)]));
+    assert_ne!(r.status, 200, "a value naming another tenant");
+    assert!(!String::from_utf8_lossy(&r.body).contains(&hex(&foreign)));
+    // ALLOW: the own value under the same key is released
+    seed_raw(&d, &k, ctr_body(&own_prefix(), 3), 2);
+    let got = answer(&route_read_as(
+        &d,
+        Some(own()),
+        &keys_body(0x1F, &[suffix(&k)]),
+    ));
+    assert_eq!(got.rows[0].value, hex(&ctr_body(&own_prefix(), 3)));
 }
 
 fn ix_key_in(scope: AdminScope, id: u8) -> Vec<u8> {
@@ -407,7 +559,12 @@ fn s420_p3_deny_route_kinds_cross_caller_families_and_another_provider() {
         OP_RECORDS_COMMIT,
         ns(),
         &commit_body(
-            vec![ctr_write(&ctr_key(), &ctr_body(PREFIX, 1), "insert", None)],
+            vec![ctr_write(
+                &ctr_key(),
+                &ctr_body(&own_prefix(), 1),
+                "insert",
+                None,
+            )],
             None,
         ),
     );
@@ -455,7 +612,7 @@ fn s420_p3_allow_route_reads_of_its_invoices_and_the_counter() {
             vec![
                 ix_write(&a, &ix_body(own(), 0x11, 1), "insert", None),
                 ix_write(&b, &ix_body(own(), 0x22, 3), "insert", None),
-                ctr_write(&ctr_key(), &ctr_body(PREFIX, 4), "insert", None),
+                ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 4), "insert", None),
             ]
         )
         .status,
@@ -482,7 +639,7 @@ fn s420_p3_allow_route_reads_of_its_invoices_and_the_counter() {
             &keys_body(0x1F, &[suffix(&ctr_key())]),
         ));
         assert_eq!(ctr.rows.len(), 1);
-        assert_eq!(ctr.rows[0].value, hex(&ctr_body(PREFIX, 4)));
+        assert_eq!(ctr.rows[0].value, hex(&ctr_body(&own_prefix(), 4)));
         assert_eq!(ctr.rows[0].revision, 1);
     }
 }
