@@ -2037,6 +2037,35 @@ fn the_head_age_guard_never_lets_an_older_put_replace_a_newer_version() {
     assert_eq!(out.version_seq, 2);
 }
 
+/// S6.21 3e: the guard of a conditional one-sync PUT decided absent at its answer. ALLOW: over no head it publishes.
+/// DENY: over a current object version it is refused `IO_SELECTION_MOVED` (the head moved since the answer: a fence
+/// hole), never 412, whether the order half would hold (a later answer, `T + 1`) or not (`T - 1`), and nothing commits.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s621_3e_a_conditional_answer_never_publishes_over_a_current_object() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with(PutCondition::IfNoneMatchAnyOlderThan(T)),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 1);
+    let commits = counts(&md).1;
+    for at in [T - 1, T + 1] {
+        let e = run(
+            &md,
+            &ctx,
+            &Case::new(0x12, 0x62, &[10]).with(PutCondition::IfNoneMatchAnyOlderThan(at)),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_SELECTION_MOVED, "answered at {at}");
+    }
+    assert_eq!(counts(&md).1, commits, "a moved head commits nothing");
+}
+
 /// S6.22 slice A2 (XO required test 1, the publication half; storage's
 /// `a2_a_put_over_a_pre_tso_head_takes_two_sync_once_then_one_sync` is the route half). A head written before A2
 /// (`tso_ordered` false, as every request not stamped from a raw TSO writes it) is stamped 2 s ahead of PD. The

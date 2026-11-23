@@ -128,6 +128,14 @@ pub enum PutCondition {
         /// locked in the publication transaction, satisfies `mark + mark_window > at`.
         mark_window: i64,
     },
+    /// S6.21 3e (SEAM-05 owner conditions 3 and 4, 24 November 2026): the background publication or crash replay of a
+    /// conditional (`If-None-Match: *`) one-sync PUT decided at its answer against an absent key. Both guards hold:
+    /// [`Self::IfNoneMatchAny`] (no current object version; a current one means the head moved since the answer, a
+    /// fence hole, refused `IO_SELECTION_MOVED`, never 412 and never retried) and [`Self::HeadOlderThan`]`(at)` (the
+    /// order guard: a later DELETE's stamp or delete marker supersedes it, refused `IO_PRECONDITION_FAILED` as an
+    /// unconditional answered PUT's). Never built from a request.
+    #[cfg(feature = "object-meta")]
+    IfNoneMatchAnyOlderThan(i64),
 }
 
 /// (S4.7 folder ACL slice B, nv-stx's SEAM-05 ruling of 16 November 2026) SEAM-05 guard G3 `HeadIs(Selection)`: what

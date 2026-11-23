@@ -2046,19 +2046,32 @@ pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>
         }),
         // BENCH ARM (A): a current version of unknown age is never replaced; S6.23 (XO ruling on Q4): an emptied head
         // is ordered by its DELETE's stamp when it carries one (a strict `<`, as the head's own time)
+        // S6.21 3e: the order half here; the If-None-Match half is checked first, apart (`g3_moved`)
         #[cfg(feature = "object-meta")]
-        PutCondition::HeadOlderThan(at) | PutCondition::HeadOrderedBefore { at, .. } => head
-            .is_none_or(|h| {
-                if h.record.current.is_empty() {
-                    return h.record.cleared_at_tso == 0
-                        || tso_order_ns(h.record.cleared_at_tso) < *at;
-                }
-                h.record
-                    .summary
-                    .as_ref()
-                    .is_some_and(|s| s.last_modified_ns < *at)
-            }),
+        PutCondition::HeadOlderThan(at)
+        | PutCondition::HeadOrderedBefore { at, .. }
+        | PutCondition::IfNoneMatchAnyOlderThan(at) => head.is_none_or(|h| {
+            if h.record.current.is_empty() {
+                return h.record.cleared_at_tso == 0 || tso_order_ns(h.record.cleared_at_tso) < *at;
+            }
+            h.record
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.last_modified_ns < *at)
+        }),
     }
+}
+
+/// S6.21 3e: whether `cond` is [`PutCondition::IfNoneMatchAnyOlderThan`] over a head with a current object version: the
+/// key was decided absent at the answer, so the head moved since (a fence hole). Refused `IO_SELECTION_MOVED`, never
+/// 412, so the caller tells it from a later DELETE's supersession (the order half, `g3_holds`).
+pub(crate) fn g3_moved(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+    #[cfg(feature = "object-meta")]
+    if matches!(cond, PutCondition::IfNoneMatchAnyOlderThan(_)) {
+        return !g3_holds(&PutCondition::IfNoneMatchAny, head);
+    }
+    let _ = (cond, head);
+    false
 }
 
 /// S6.23 (XO design B): whether `cond` is [`PutCondition::HeadOrderedBefore`] over a head it cannot order against a
@@ -2523,6 +2536,11 @@ async fn attempt<T: GuardedTxn + Send>(
     // S6.23 (XO design B): a held late publication never lands over a DELETE it cannot order (no stamp): refused,
     // never 412 and never retried as a guard-key conflict, nothing written (the caller keeps its record)
     if g3_unordered(&req.put.conditional, current.as_ref()) {
+        return Err(selection_moved());
+    }
+    // SEAM-05 INV-IO-07: S6.21 3e, a conditional answered PUT decided against an absent key never publishes over a
+    // current object version (the head moved since its answer): refused, never 412, nothing written
+    if g3_moved(&req.put.conditional, current.as_ref()) {
         return Err(selection_moved());
     }
     // SEAM-05 INV-IO-45: S6.23 (b2), the SEAM-03 owner's mark rule: a held late publication over a head with no current
