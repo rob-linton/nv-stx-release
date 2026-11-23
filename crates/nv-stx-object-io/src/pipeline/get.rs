@@ -1732,6 +1732,10 @@ pub struct GetEngine<M> {
     /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
     /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
     coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the erasure-coded records this engine planned with no parity coder
+    /// ([`GetEngine::uncoded_stripe_records`]); the first is logged at ERROR, so a node that holds stripes and loaded no
+    /// decoder is never silent.
+    uncoded: AtomicU64,
     /// S4.12b R1a: the host's repair queue ([`GetEngine::set_repair_queue`]); a degraded GET whose data member's own
     /// read failed offers the rebuilt member to it. Without one nothing is offered.
     #[cfg(feature = "ec-provisional")]
@@ -1974,6 +1978,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
+            uncoded: AtomicU64::new(0),
             #[cfg(feature = "ec-provisional")]
             repair: std::sync::OnceLock::new(),
             #[cfg(feature = "ec-provisional")]
@@ -2003,6 +2008,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.32 S4e-3 (SEAM-04 OD-PF-14 (b)): the erasure-coded records this engine has planned a read of with no parity
+    /// coder injected. Such a record is read as a plain one when its own read succeeds; a lost one fails its read, never
+    /// rebuilt and never wrong bytes.
+    pub fn uncoded_stripe_records(&self) -> u64 {
+        self.uncoded.load(Ordering::Relaxed)
     }
 
     /// S4.12b C2: injects the manifest-auth authenticator every GET checks a sealed stripe's descriptor tag with. Set
@@ -2977,6 +2989,18 @@ impl<M: SnapshotSource> GetEngine<M> {
             };
             self.plan_record(leaf, record, &entry, superseding, a, b, reads)
                 .map_err(at_leaf)?;
+            // SEAM-04 OD-PF-14: ruling (b), an erasure-coded member read with no decoder is never silent (ERROR once
+            // per engine); its read goes on as a plain record's, and a lost one fails as before
+            if entry.stripe.is_some()
+                && self.coder.get().is_none()
+                && self.uncoded.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                tracing::error!(
+                    record = ?record,
+                    "io.get: an erasure-coded record is read with no parity coder: a lost member of its stripe cannot \
+                     be rebuilt (the host loaded no decoder; SEAM-04 OD-PF-14 (b))"
+                );
+            }
             // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
             // S4.12b C1: a sealed record's stripe is a sealed stripe (sealed data members, kind-3 parity with escrow)
             #[cfg(feature = "ec-provisional")]
