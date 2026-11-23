@@ -94,6 +94,11 @@ const ORIGIN: &str = "io.reclaim";
 /// Row writes per reclamation transaction, below SEAM-03 §3.23's 256 mutations with room for the marker.
 pub const ROWS_PER_TXN: usize = 200;
 
+/// (S4.18 T4-3f-2a) How long an open restore's record lease stays live after its driver's last renewal
+/// ([`LiveLeases::renew_restore`]): the staging lease's 300 s in SEAM-05's lifetimes table (OD-IO-15).
+// SEAM-05 INV-IO-23 OD-IO-15: an open restore is a live request only while its driver renews it, never forever
+pub const RESTORE_LEASE_TTL: core::time::Duration = core::time::Duration::from_secs(300);
+
 /// Debug target of the per-step timing lines (XO, 11 Nov 2026: run 15d's reclaimer retired ~55 versions/s; which
 /// step holds a handoff is measured before any batching). Numbers only (SEAM-18): no key, name or ID.
 const STEP: &str = "io.reclaim.step";
@@ -138,6 +143,8 @@ pub struct DeadSegment {
 #[derive(Debug, Default)]
 pub struct LiveLeases {
     held: Mutex<HashMap<[u8; 16], usize>>,
+    /// (S4.18 T4-3f-2a) An open restore's record lease -> when its driver last renewed it ([`Self::renew_restore`]).
+    restores: Mutex<HashMap<[u8; 16], std::time::Instant>>,
     completes: std::sync::Arc<Mutex<HashMap<[u8; 16], usize>>>,
     remote: std::sync::OnceLock<std::sync::Arc<dyn RemoteWindows>>,
 }
@@ -207,6 +214,33 @@ impl LiveLeases {
         self.held
             .lock()
             .map_or(true, |held| held.contains_key(lease.as_bytes()))
+    }
+
+    /// (S4.18 T4-3f-2a; nv-stx's Q-S05-1 ruling (a)) The restore driver renews its record lease (RestoreRecord field
+    /// 32) at each step, as a PUT's executor renews its staging lease: the reclaimer honours an open restore's lease only
+    /// within [`RESTORE_LEASE_TTL`] of the last renewal ([`Self::restore_alive`]), so a restore whose driver went away
+    /// never pins its records forever. In memory, like the held set: after a restart only a renewal makes it live again.
+    pub fn renew_restore(&self, lease: StagingLeaseId) {
+        self.renew_restore_at(lease, std::time::Instant::now());
+    }
+
+    /// [`Self::renew_restore`] as of `at` (a test's clock). Renewals older than the TTL are dropped here.
+    pub fn renew_restore_at(&self, lease: StagingLeaseId, at: std::time::Instant) {
+        if let Ok(mut m) = self.restores.lock() {
+            let now = std::time::Instant::now();
+            m.retain(|_, t| now.saturating_duration_since(*t) < RESTORE_LEASE_TTL);
+            m.insert(*lease.as_bytes(), at);
+        }
+    }
+
+    /// Whether `lease` was renewed within [`RESTORE_LEASE_TTL`] ([`Self::renew_restore`]). A poisoned map answers
+    /// `true`: fail closed, nothing is reclaimed as an orphan.
+    pub fn restore_alive(&self, lease: StagingLeaseId) -> bool {
+        self.restores.lock().map_or(true, |m| {
+            m.get(lease.as_bytes()).is_some_and(|t| {
+                std::time::Instant::now().saturating_duration_since(*t) < RESTORE_LEASE_TTL
+            })
+        })
     }
 
     /// q79 C8d: installs the cross-node hook (once; a second is ignored and answered `false`).

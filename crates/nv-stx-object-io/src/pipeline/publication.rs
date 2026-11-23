@@ -762,8 +762,18 @@ fn generation_exists(ctx: &RequestContext, generation: InternalGenerationId) -> 
     e
 }
 
-/// One copy's `Placement` (SEAM-03 §3.6.3, from its SEAM-04 receipt).
-fn placement(r: &DurabilityReceipt, placement_generation: u64) -> Result<Placement, NvStxError> {
+/// One copy's `Placement` (SEAM-03 §3.6.3, from its SEAM-04 receipt). Pure: the receipt and the generation are its
+/// only inputs. (S4.18 T4-3f-2a; nv-stx's Q-S05-2 ruling) A restore and a PUT share it: a restored record's copies are
+/// placed from their receipts exactly as a PUT places its own (the restore passes the namespace's current protection
+/// inputs, as a PUT would), so a restored RecordDirectory `0x22` equals a PUT's for the same receipts.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the receipt's locator does not encode.
+// SEAM-05 INV-IO-16: one placement rule for every writer of a 0x22 entry, foreground PUT or restore
+pub fn placement(
+    r: &DurabilityReceipt,
+    placement_generation: u64,
+) -> Result<Placement, NvStxError> {
     let locator = nv_stx_format::locator::encode_locator(&r.locator)
         .map_err(|_| refuse(err::ERR_INTERNAL))?;
     Ok(Placement {

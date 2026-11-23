@@ -122,16 +122,11 @@ fn ct_bak_20_t43f2_fill_passes_r11_with_coverage_none() {
     for source in [live(), covered()] {
         let snap = RecordDirectoryEntry::decode_snapshot(&RID, &source.snapshot_body()).unwrap();
         let filled = snap.fill(vec![placement(0x61), placement(0x62)]).unwrap();
-        // SEAM-03 INV-MD-38: (Q-S24-2) coverage none at every floor; placements from the receipts at generation 1
+        // SEAM-03 INV-MD-38: (Q-S24-2) coverage none at every floor; (Q-S05-2) the placements exactly as given, their
+        // generation the caller's current one
         assert_eq!(filled.coverage, None);
         assert_eq!(filled.stripe, None);
-        assert_eq!(filled.placements.len(), 2);
-        assert!(
-            filled
-                .placements
-                .iter()
-                .all(|p| p.placement_generation == 1)
-        );
+        assert_eq!(filled.placements, vec![placement(0x61), placement(0x62)]);
         // every other field kept
         assert_eq!(
             (

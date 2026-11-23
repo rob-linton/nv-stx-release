@@ -241,6 +241,75 @@ async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
     }
 }
 
+/// (S4.18 T4-3f-2a; nv-stx's Q-S05-1 ruling) The record lease (RestoreRecord field 32) of the namespace's open restore,
+/// read once per pass per namespace (condition (c)) in one read-only transaction: `Some` only while the namespace's
+/// RestoreHead names a restore that is not terminal (Staging, Staged, Verified or Promoting) and carries a lease;
+/// `None` for no open restore, a terminal one (Failed or Aborted, even with its discard pending) or one with no lease
+/// yet. The caller honours it only while the restore's driver renews it (condition (a)).
+///
+/// # Errors
+/// The store's error, `MD_VALUE_MALFORMED` for a head naming a missing restore or a lease that is not an ID: the caller
+/// takes no orphan in that namespace this pass (condition (b), fail closed).
+pub(crate) async fn open_restore_lease<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+) -> Result<Option<nv_stx_types::id::StagingLeaseId>, nv_stx_metadata::authority::MdError> {
+    use nv_stx_metadata::authority::{RestoreHeadKey, RestoreRecordKey};
+    use nv_stx_metadata::records::restore::{RestoreHead, RestoreRecord, RestoreRecordState};
+    let malformed = |why: &'static str| {
+        nv_stx_metadata::authority::MdError::from(
+            nv_stx_metadata::error::MdCodecError::ValueMalformed(why),
+        )
+    };
+    let namespace = scope
+        .namespace_id()
+        .ok_or_else(|| malformed("reclaim scope names no namespace"))?;
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let answer = async {
+        let Some(open) = txn
+            .get::<RestoreHead>(&RestoreHeadKey { namespace })
+            .await?
+            .and_then(|h| h.record.open)
+        else {
+            return Ok(None);
+        };
+        let restore = <[u8; 16]>::try_from(open.as_slice())
+            .ok()
+            .and_then(|b| nv_stx_types::id::RestoreId::from_bytes(b).ok())
+            .ok_or_else(|| malformed("restore head open is not a RestoreId"))?;
+        let held = txn
+            .get::<RestoreRecord>(&RestoreRecordKey { restore })
+            .await?
+            .ok_or_else(|| malformed("the restore head names a restore that is not there"))?
+            .record;
+        let open_state = matches!(
+            RestoreRecordState::try_from(held.state),
+            Ok(RestoreRecordState::Staging
+                | RestoreRecordState::Staged
+                | RestoreRecordState::Verified
+                | RestoreRecordState::Promoting)
+        );
+        if !open_state || held.record_lease.is_empty() {
+            return Ok(None);
+        }
+        <[u8; 16]>::try_from(held.record_lease.as_slice())
+            .ok()
+            .and_then(|b| nv_stx_types::id::StagingLeaseId::from_bytes(b).ok())
+            .map(Some)
+            .ok_or_else(|| malformed("restore record_lease is not a StagingLeaseId"))
+    }
+    .await;
+    let _ = txn.rollback().await;
+    answer
+}
+
+/// (S4.18 T4-3f-2a) Namespace passes that took no orphan because their open restore could not be read
+/// ([`open_restore_lease`] failed). Process-wide.
+pub(crate) static RESTORE_LEASE_READ_SKIPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// What one [`Reclaimer::run_once`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReclaimRun {
@@ -1461,12 +1530,42 @@ impl Reclaimer {
                 *ctx.scope().tenant.as_bytes(),
                 *ctx.scope().namespace.as_bytes(),
             );
-            let orphans = (!scrub_only && !self.holds_orphans(&ns)).then_some(Orphans {
+            let mut orphans = (!scrub_only && !self.holds_orphans(&ns)).then_some(Orphans {
                 live: &self.live,
                 clock: &clock,
                 grace_ms: self.delay_ms,
             });
             let pairs = scopes_of(&ctx, cap);
+            // SEAM-05 INV-IO-23: (S4.18 T4-3f-2a, nv-stx's Q-S05-1) an open restore is a live request: its record lease
+            // is held for this namespace's whole pass (plan and unlink recheck alike) while its driver renews it; a
+            // restore whose driver stopped renewing lapses and its records go after the grace like an abandoned PUT's
+            let _restore_hold = if orphans.is_some() {
+                let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                match open_restore_lease(md, &scope).await {
+                    Ok(Some(lease)) if self.live.restore_alive(lease) => {
+                        Some(self.live.hold(lease))
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        // condition (b): this namespace only takes no orphan this pass; the others proceed
+                        orphans = None;
+                        let n = RESTORE_LEASE_READ_SKIPS
+                            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                            .saturating_add(1);
+                        tracing::warn!(
+                            tenant = %ctx.scope().tenant,
+                            namespace = %ctx.scope().namespace,
+                            code = %e.code(),
+                            allocations_skipped = pairs.len(),
+                            skips_total = n,
+                            "exec: the namespace's open restore could not be read; no orphan is taken in it this pass"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if pairs.is_empty() {
                 tracing::warn!(
                     "exec: a namespace seen by the reclaimer has no allocation on an open pool"

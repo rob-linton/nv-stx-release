@@ -59,6 +59,9 @@ pub const MAX_BACKSTOP: usize = 16;
 pub struct RestoreReserve {
     /// A fresh `ReservationId` (kernel mint), used only when a reservation is written.
     pub reservation: ReservationId,
+    /// (S4.18 T4-3f-2a) A fresh `StagingLeaseId` (kernel mint), recorded as RestoreRecord field 32 `record_lease` by a
+    /// start whose record carries none yet; a resume keeps the one recorded.
+    pub record_lease: nv_stx_types::id::StagingLeaseId,
 }
 
 /// What a [`release`] found.

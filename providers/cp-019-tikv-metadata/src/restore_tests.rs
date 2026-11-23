@@ -161,6 +161,7 @@ fn planned(r: u8) -> RestoreRecord {
         reservation_id: Vec::new(),
         // (S4.18 T4-3f) the plan's estimate, recorded with it
         reserve_estimate: Some(4096),
+        record_lease: Vec::new(),
     }
 }
 
@@ -622,6 +623,7 @@ fn started(
 fn reserve() -> crate::restore_quota::RestoreReserve {
     crate::restore_quota::RestoreReserve {
         reservation: nv_stx_types::id::ReservationId::from_bytes([0x5E; 16]).unwrap(),
+        record_lease: nv_stx_types::id::StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
     }
 }
 

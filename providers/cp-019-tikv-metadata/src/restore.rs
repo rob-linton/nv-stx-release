@@ -915,6 +915,11 @@ async fn stage_start<T: GuardedTxn, F: StartAudit>(
     if let Some(r) = crate::restore_quota::on_start(txn, n, restore, take).await? {
         record.reservation_id = r.as_bytes().to_vec();
     }
+    // SEAM-24 INV-BAK-12: (S4.18 T4-3f-2a, Q-S03-1) the restored records' staging lease, minted once and kept across
+    // every later start (g -> g + 1), in the same transaction as the reservation
+    if record.record_lease.is_empty() {
+        record.record_lease = reserve.record_lease.as_bytes().to_vec();
+    }
     record.state = RestoreRecordState::Staging as i32;
     record.stage_generation = generation.get();
     // SEAM-03 INV-MD-12: by compare-and-set at the revision read: two concurrent starts never both commit

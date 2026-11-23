@@ -1776,7 +1776,19 @@ pub(crate) fn start<O: RestoreOps>(
     // (S4.18 T4-3f) The estimate is not this route's: CP-019's start reads the record's `reserve_estimate` (field 31,
     // the verified manifest's `inventory.stored_bytes` that create recorded with the plan) in the transaction that
     // reserves, and refuses a record written without it. Only the fresh ID goes from here.
-    let reserve = RestoreReserve { reservation };
+    // (S4.18 T4-3f-2a, Q-S03-1) the restored data records' staging lease (RestoreRecord field 32), drawn now and
+    // recorded only by a start whose record carries none; a resume keeps the recorded one
+    let Ok(record_lease) = nv_stx_kernel::ids::mint::<
+        nv_stx_kernel::ids::Storage,
+        nv_stx_types::id::StagingLeaseKind,
+    >(entropy) else {
+        tracing::error!("SCC restore start: the kernel drew no record lease ID");
+        return refusal(err::ERR_INTERNAL, id);
+    };
+    let reserve = RestoreReserve {
+        reservation,
+        record_lease,
+    };
     let event = k.event(ops.node(), id, occurred_unix_ns, ids);
     let idem = k.idem(dispatch::OPERATION_RESTORES_START, occurred_unix_ns);
     match ops.start(

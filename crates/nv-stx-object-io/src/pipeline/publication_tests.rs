@@ -4170,6 +4170,45 @@ fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off()
     assert_eq!(set.head.null_version, vec![0x13; 16]);
 }
 
+/// S4.18 T4-3f-2a (nv-stx's Q-S05-2 ruling): a restore places its copies with the PUT's own pure `placement`, so the
+/// RecordDirectory `0x22` a restore stages (the source's snapshot body, filled with those placements) equals the one a
+/// PUT writes for the same receipts and the same current placement generation, at generation 1 and at a later one.
+#[test]
+fn ct_bak_20_t43f2_restored_0x22_equals_the_puts_for_the_same_receipt() {
+    for (generation, copies) in [(1, 0usize), (5, 0), (1, 2)] {
+        let r = receipt(0x71, 4096, 2);
+        let extra: Vec<DurabilityReceipt> = (0..copies)
+            .map(|i| {
+                let mut c = receipt(0x71, 4096, 2);
+                c.locator.pool_id = [0x60 + u8::try_from(i).unwrap(); 16];
+                c
+            })
+            .collect();
+        let put = directory_entry(&r, &extra, generation).unwrap();
+        // the backup carries the entry without its placements (a snapshot body), the restore fills it again
+        let snapshot = RecordDirectoryEntry {
+            placements: Vec::new(),
+            coverage: None,
+            stripe: None,
+            ..put.clone()
+        };
+        let placements = core::iter::once(&r)
+            .chain(&extra)
+            .map(|c| placement(c, generation))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let restored = snapshot.fill(placements).unwrap();
+        // SEAM-05 INV-IO-16: one placement rule for both writers
+        assert_eq!(
+            restored, put,
+            "generation {generation}, {copies} extra copies"
+        );
+    }
+    // pure: the same inputs place the same bytes twice
+    let r = receipt(0x72, 10, 2);
+    assert_eq!(placement(&r, 3).unwrap(), placement(&r, 3).unwrap());
+}
+
 // S6.28 L1: group publication (several PUTs in one transaction)
 #[path = "group_tests.rs"]
 mod group_tests;

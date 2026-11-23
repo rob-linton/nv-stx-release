@@ -89,6 +89,11 @@ message RestoreRecord {
   // recorded; an explicit 0 is a plan whose inventory lists no records (check_plan refuses records and stored bytes
   // that disagree). Absent on a record written before this field: its start is refused, never reserves 0.
   optional uint64 reserve_estimate = 31;
+  // S4.18 T4-3f-2a (no schema_version bump): the StagingLeaseId (16 B) the restored data records are written under,
+  // minted by the Validated -> Staging start when absent and kept across every later start (g -> g + 1). Empty before
+  // Staging. The reclaimer honours it only while the namespace's RestoreHead names this restore and the restore's
+  // driver holds it (SEAM-05 INV-IO-23): it never pins forever.
+  bytes record_lease = 32;
 }
 
 // RestoreHead v1 (0x0350): the namespace's one open restore.

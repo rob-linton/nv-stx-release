@@ -51,6 +51,7 @@ fn planned() -> RestoreRecord {
         restored_levels: Vec::new(),
         reservation_id: Vec::new(),
         reserve_estimate: None,
+        record_lease: Vec::new(),
     }
 }
 
@@ -797,6 +798,59 @@ fn t43e_reservation_id_rules_refused() {
         ),
     ];
     for (what, r) in cases {
+        assert!(encode_body(&r).is_err(), "{what}");
+    }
+}
+
+/// S4.18 T4-3f-2a ALLOW: field 32 `record_lease` round-trips from Staging on (kept after a fail or abort), and a body
+/// without it decodes as empty.
+#[test]
+fn t43f2_record_lease_stored_from_staging_on() {
+    let held = |r: RestoreRecord| RestoreRecord {
+        record_lease: vec![0x43; 16],
+        ..r
+    };
+    round_trip(&held(staging_with(0)));
+    round_trip(&held(staged_with(1)));
+    round_trip(&held(verified_with(vec![level(1, 5, 1)])));
+    round_trip(&held(RestoreRecord {
+        state: RestoreRecordState::Aborted as i32,
+        ..staging_with(0)
+    }));
+    let mut body = Vec::new();
+    staging_with(0).encode_body(&mut body).unwrap();
+    assert!(!body.windows(2).any(|w| w == [0x82, 0x02]), "no tag 32");
+    assert!(
+        RestoreRecord::decode_body(&body, RESTORE_SCHEMA_VERSION)
+            .unwrap()
+            .record_lease
+            .is_empty()
+    );
+}
+
+/// S4.18 T4-3f-2a DENY: field 32 before Staging, short, long or all zero is refused.
+#[test]
+fn t43f2_record_lease_rules_refused() {
+    let validated = RestoreRecord {
+        state: RestoreRecordState::Validated as i32,
+        ..planned()
+    };
+    for (what, r) in [
+        ("planned", planned(), vec![0x43; 16]),
+        ("validated", validated, vec![0x43; 16]),
+        ("short", staging_with(0), vec![0x43; 15]),
+        ("long", staging_with(0), vec![0x43; 17]),
+        ("all zero", staging_with(0), vec![0; 16]),
+    ]
+    .map(|(w, r, l)| {
+        (
+            w,
+            RestoreRecord {
+                record_lease: l,
+                ..r
+            },
+        )
+    }) {
         assert!(encode_body(&r).is_err(), "{what}");
     }
 }

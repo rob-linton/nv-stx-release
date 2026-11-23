@@ -376,7 +376,8 @@ impl RecordDirectoryEntry {
     }
 
     /// (S4.18 T4-3f-2a, the SEAM-24 owner's rulings Q-S24-2 and Q-S03-1) The row a restore stages for this snapshot
-    /// body: `placements` from the restored copies' receipts (each at placement generation 1), `stripe` none and
+    /// body: `placements` exactly as given (the restored copies' receipts placed by object-io's `placement`, the one
+    /// PUT uses, under the namespace's current placement generation: nv-stx's Q-S05-2 ruling), `stripe` none and
     /// `coverage` ALWAYS none (the carried value describes the source's placements; none means not covered, the S4.32
     /// pre-S5 meaning, to every reader). Every other field is kept, then the full [`Body::check`] (R11 included) runs.
     ///
@@ -385,13 +386,7 @@ impl RecordDirectoryEntry {
     pub fn fill(&self, placements: Vec<Placement>) -> Result<Self, MdCodecError> {
         // SEAM-03 INV-MD-38: coverage is never carried across clusters: unknown until the destination proves its own
         let filled = Self {
-            placements: placements
-                .into_iter()
-                .map(|p| Placement {
-                    placement_generation: 1,
-                    ..p
-                })
-                .collect(),
+            placements,
             stripe: None,
             coverage: None,
             ..self.clone()

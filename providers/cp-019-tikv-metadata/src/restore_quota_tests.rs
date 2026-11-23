@@ -249,12 +249,17 @@ fn t43e_allow_start_reserves_once_and_replay_or_resume_debit_nothing() {
     // a resume (a new key, g -> 2) keeps the one reservation, debits nothing more, even with another fresh ID
     let other = crate::restore_quota::RestoreReserve {
         reservation: ReservationId::from_bytes([0x5F; 16]).unwrap(),
+        record_lease: nv_stx_types::id::StagingLeaseId::from_bytes([0x44; 16]).unwrap(),
     };
+    let first_lease = record_of(&mem, &s, R).unwrap().record_lease;
+    assert_eq!(first_lease, vec![0x43; 16]);
     let w = started_with(&mem, &s, R, 5, &other, &Mutex::new(Vec::new())).unwrap();
     assert_eq!(w.stage_generation, 2);
     assert_eq!(reservations(&mem), 1);
     assert_eq!(counter(&mem, &s), (0, 60));
     assert_eq!(record_of(&mem, &s, R).unwrap().reservation_id, RES.to_vec());
+    // SEAM-24 INV-BAK-12: the record lease minted by the first start survives g -> g + 1, whatever the caller mints
+    assert_eq!(record_of(&mem, &s, R).unwrap().record_lease, first_lease);
 }
 
 /// S4.18 T4-3f ALLOW: the start reserves exactly the plan's recorded estimate (field 31), whatever the caller passes

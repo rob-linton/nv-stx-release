@@ -17,7 +17,8 @@
 //! data): empty unless `Verified`, `Failed` or `Aborted`, non-zero bucket IDs strictly ascending, at most
 //! [`MAX_RESTORED_LEVELS`]. S4.18 T4-3e adds field 30 `reservation_id` (V7), still `schema_version` 1: empty or a
 //! 16-byte non-zero id, never set before `Staging`. S4.18 T4-3f adds field 31 `reserve_estimate` (V7), still
-//! `schema_version` 1: present only with a plan. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
+//! `schema_version` 1: present only with a plan. S4.18 T4-3f-2a adds field 32 `record_lease`, still `schema_version` 1:
+//! empty or a 16-byte non-zero id, never set before `Staging`. Only a sealed (`allow_unsealed` false), namespace-scope restore is stored. The body refuses what v1 does not run rather than store a value nobody enforces.
 //! The tenant and namespace are the value header's (INV-MD-05). Only CP-019's restore create, abort, validate and start
 //! transactions write either row (`ScopePurpose::RestoreAdmin`), and (S4.18 T4-3a) its staging transactions
 //! (`ScopePurpose::RestoreStage`).
@@ -229,6 +230,12 @@ pub struct RestoreRecord {
     /// refuses rather than reserve 0.
     #[prost(uint64, optional, tag = "31")]
     pub reserve_estimate: Option<u64>,
+    /// (S4.18 T4-3f-2a, SEAM-24 owner's Q-S03-1, XO-confirmed field 32) The `StagingLeaseId` (16 B, never all zero) the
+    /// restored records are written under, minted by the `Validated → Staging` start when absent and kept across every
+    /// later start (`g → g + 1`); empty before `Staging`. The reclaimer honours it only while the namespace's head names
+    /// this restore and the restore's driver holds it (SEAM-05 INV-IO-23, nv-stx's condition (a)).
+    #[prost(bytes = "vec", tag = "32")]
+    pub record_lease: Vec<u8>,
 }
 
 /// RestoreHead v1 (`0x0350`), family `0xB0` kind `0x0D`, keyed `(kind 0x0D, id = the namespace's own NamespaceId)`.
@@ -487,6 +494,19 @@ impl Body for RestoreRecord {
         // SEAM-24 INV-BAK-12: (S4.18 T4-3f) the start's estimate comes only from a recorded plan
         if self.reserve_estimate.is_some() && self.plan_digest.is_empty() {
             return Err(bad("restore reserve_estimate set without a plan"));
+        }
+        // SEAM-24 INV-BAK-29: (S4.18 T4-3f-2a) the restored records' staging lease is minted at Validated -> Staging
+        if !self.record_lease.is_empty() {
+            id(
+                &self.record_lease,
+                "restore record_lease is not a 16-byte non-zero id",
+            )?;
+            if matches!(
+                state,
+                RestoreRecordState::Planned | RestoreRecordState::Validated
+            ) {
+                return Err(bad("restore record_lease set before Staging"));
+            }
         }
         let failed = state == RestoreRecordState::Failed;
         if failed != !self.failure_code.is_empty() || (failed && !code_shape(&self.failure_code)) {

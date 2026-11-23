@@ -2052,3 +2052,8 @@ async fn e2_chained_sweep(first_case: u16, part: bool) {
         "absent {absent}, whole {whole}, carrier write failed {unknown}"
     );
 }
+
+// S4.18 T4-3f-2a item 6: the reclaimer holds an open restore's record lease (CT-BAK-21), on this module's real pools
+#[cfg(feature = "data-path")]
+#[cfg(test)]
+mod restore_guard_tests;

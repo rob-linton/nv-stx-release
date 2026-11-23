@@ -2,7 +2,7 @@
 //! SEAM-24 owner's rulings Q-S24-2 and Q-S03-1 with nv-stx2's SEAM-03 conditions (a)-(c); nv-stx8's SEAM-21 I7
 //! condition). CT-BAK-20, CT-BAK-28.
 //!
-//! - item 5 ALLOW: a snapshot `0x22` row is staged filled (placements from its fill at generation 1, coverage none,
+//! - item 5 ALLOW: a snapshot `0x22` row is staged filled (placements exactly as filled, coverage none,
 //!   the value header and every other field verbatim), from a floor-3 source row (no field 16) and a floor-4 one (field
 //!   16 set) alike; the live read of the record misses and the staged read hits (nv-stx2 (a)).
 //! - item 5 DENY, nothing written and the cursor unchanged: a `0x22` row without a fill, a fill naming no row, the plain
@@ -194,7 +194,7 @@ fn ct_bak_20_t43f2_allow_fill_staged_verbatim_coverage_none_floor3_and_floor4() 
         // the value header verbatim (ruling Q1): the source's 0x30 header, owner stamp and revision
         let source = check_staged_value(&staged_at(row.0, &row.1), &row.2).unwrap();
         assert_eq!(v.header, source.header);
-        // SEAM-03 INV-MD-38: (Q-S24-2, nv-stx2 (b)) coverage none at every floor; placements the fill's at generation 1
+        // SEAM-03 INV-MD-38: (Q-S24-2, nv-stx2 (b)) coverage none at every floor; placements exactly the fill's
         let want = RecordDirectoryEntry {
             placements: vec![placement(node)],
             coverage: None,
