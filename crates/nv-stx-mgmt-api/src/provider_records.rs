@@ -245,6 +245,16 @@ pub struct CommitAnswer {
     /// The ack's partition `acked_order` after the commit, when the commit carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked_order: Option<u64>,
+    /// (S4.20 P3) A ROUTE commit of an Invoice `0x1C` row: the SEAM-18 `AuditRef` (its canonical protobuf bytes, hex) of
+    /// the T1 `audit.required` row storage wrote in the same transaction (`bil.invoice.drafted` or
+    /// `bil.invoice.finalized`), or, on a replay, of the one the first commit under the key wrote. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_ref: Option<String>,
+    /// (S4.20 P3) Present only when this ROUTE commit replayed an earlier one under the same `Idempotency-Key` and
+    /// binding (SEAM-20 §3.16; storage's namespace `0x0B` record): the 16-byte ID (hex) of the Invoice that commit
+    /// wrote. Nothing of this commit was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_resource: Option<String>,
 }
 
 /// (S4.20 P1b-3a) The read of a provider's own administrative rows (`records.read`).
@@ -333,6 +343,12 @@ pub struct RecordsReadAnswer {
     /// with the keys that follow it. Absent when the read is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// (S4.20 P3) A ROUTE read's storage trusted time, sampled before the read's snapshot opened, exactly as
+    /// [`ConsumerReadAnswer::read_time`] (present only for `Qualified` time, or the development test clock on a node in
+    /// development mode; never the wall clock). The invoice finalization's `finalized_at` comes from it. Absent on a
+    /// tick read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_time: Option<ConsumerReadTime>,
 }
 
 /// `bytes` as lowercase hex.
@@ -438,6 +454,7 @@ mod tests {
                 absent: false,
             }],
             next: None,
+            read_time: None,
         };
         assert_eq!(
             serde_json::to_string(&a).unwrap(),

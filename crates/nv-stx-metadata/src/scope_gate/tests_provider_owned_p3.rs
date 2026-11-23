@@ -240,3 +240,171 @@ fn p3_invoice_and_counter_rows_are_read_as_their_family_is_scoped() {
         "a write under purpose 50",
     );
 }
+
+/// (S4.20 P3) The ROUTE commit scope: purpose 47 naming the dispatch's actor.
+fn route_records(actor: [u8; 16]) -> MetadataScope {
+    MetadataScope::for_test_provider_owned_route_records(
+        ns_scope(),
+        CommitId::from_bytes([0x47; 16]).unwrap(),
+        OWN,
+        P3,
+        deadline(),
+        nv_stx_types::id::PrincipalId::from_bytes(actor).unwrap(),
+    )
+    .unwrap()
+}
+
+fn idem_row(s: &MetadataScope, actor: [u8; 16]) -> Vec<u8> {
+    crate::authority::IdempotencyRecordKey {
+        actor_id: actor,
+        idem_key: "0011223344556677".into(),
+    }
+    .encode(s)
+    .unwrap()
+}
+
+fn event_row(s: &MetadataScope, partition: u16) -> Vec<u8> {
+    crate::authority::OutboxEventKey {
+        partition,
+        commit_order: 1,
+        event: nv_stx_types::id::OutboxEventId::from_bytes([9; 16]).unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+
+fn audit_event() -> crate::records::outbox::OutboxEvent {
+    // a well-formed event (the gate reads its type from its encoded body)
+    crate::records::outbox::OutboxEvent {
+        id: vec![9; 16],
+        r#type: crate::records::outbox::event_type(EventClass::AuditRequired),
+        commit_order: 1,
+        policy_generation: 1,
+        ..Default::default()
+    }
+}
+
+/// (S4.20 P3) ALLOW: a ROUTE commit reads and inserts its own actor's 0x0B record, inserts its T1 `audit.required`
+/// event on partition 0 and moves partition 0's head by compare-and-set, beside its invoice insert.
+#[test]
+fn s420p3_a_route_commit_writes_its_own_idempotency_record_and_audit_row() {
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::outbox::OutboxPartitionHead;
+    let actor = [0xA1; 16];
+    let s = route_records(actor);
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.get::<IdempotencyRecord>(&idem_row(&s, actor)).unwrap();
+    g.put(
+        &invoice_row(AdminScope::Tenant(own_tenant()), 0x95),
+        &Invoice::new(vec![]),
+        Some(None),
+    )
+    .unwrap();
+    g.put(
+        &idem_row(&s, actor),
+        &IdempotencyRecord::default(),
+        Some(None),
+    )
+    .unwrap();
+    g.put(&event_row(&s, 0), &audit_event(), Some(None))
+        .unwrap();
+    let ph = crate::authority::OutboxPartitionHeadKey { partition: 0 }
+        .encode(&s)
+        .unwrap();
+    g.get::<OutboxPartitionHead>(&ph).unwrap();
+    g.put(&ph, &OutboxPartitionHead::default(), Some(Some(4)))
+        .unwrap();
+    g.put(&ph, &OutboxPartitionHead::default(), Some(None))
+        .unwrap();
+}
+
+/// (S4.20 P3) DENY: another actor's 0x0B (read or write), a 0x0B overwrite or compare-and-set, an event of another class
+/// or partition, a head of another partition or a plain head put; and the tick scope (no actor) writes none of them.
+#[test]
+fn s420p3_route_audit_rows_are_the_actors_own_and_a_tick_writes_none() {
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::outbox::{OutboxEvent, OutboxPartitionHead};
+    let actor = [0xA1; 16];
+    let s = route_records(actor);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let other = [0xA2; 16];
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem_row(&s, other)),
+        "another actor's record read",
+    );
+    scope_violation(
+        g.put(
+            &idem_row(&s, other),
+            &IdempotencyRecord::default(),
+            Some(None),
+        ),
+        "another actor's record written",
+    );
+    scope_violation(
+        g.put(
+            &idem_row(&s, actor),
+            &IdempotencyRecord::default(),
+            Some(Some(1)),
+        ),
+        "a 0x0B compare-and-set",
+    );
+    scope_violation(
+        g.put(&idem_row(&s, actor), &IdempotencyRecord::default(), None),
+        "a 0x0B plain put",
+    );
+    scope_violation(
+        g.put(&event_row(&s, 0), &OutboxEvent::default(), Some(None)),
+        "an event of no audit class",
+    );
+    // well-formed but of another class: refused for its class, not its shape
+    let job = OutboxEvent {
+        r#type: crate::records::outbox::event_type(EventClass::JobRequested),
+        ..audit_event()
+    };
+    scope_violation(
+        g.put(&event_row(&s, 0), &job, Some(None)),
+        "a job.requested event",
+    );
+    scope_violation(
+        g.put(&event_row(&s, 3), &audit_event(), Some(None)),
+        "an event on another partition",
+    );
+    let ph3 = crate::authority::OutboxPartitionHeadKey { partition: 3 }
+        .encode(&s)
+        .unwrap();
+    scope_violation(
+        g.put(&ph3, &OutboxPartitionHead::default(), Some(Some(1))),
+        "another partition's head",
+    );
+    let ph0 = crate::authority::OutboxPartitionHeadKey { partition: 0 }
+        .encode(&s)
+        .unwrap();
+    scope_violation(
+        g.put(&ph0, &OutboxPartitionHead::default(), None),
+        "a plain head put",
+    );
+    // the tick's scope (no actor): none of them, its cursor and head reads unchanged
+    let t = records(P3);
+    let mut tg = ScopeGate::new(&t).unwrap();
+    scope_violation(
+        tg.get::<IdempotencyRecord>(&idem_row(&t, actor)),
+        "a tick reading 0x0B",
+    );
+    scope_violation(
+        tg.put(
+            &idem_row(&t, actor),
+            &IdempotencyRecord::default(),
+            Some(None),
+        ),
+        "a tick writing 0x0B",
+    );
+    scope_violation(
+        tg.put(&event_row(&t, 0), &audit_event(), Some(None)),
+        "a tick writing an event",
+    );
+    scope_violation(
+        tg.put(&ph0, &OutboxPartitionHead::default(), Some(Some(1))),
+        "a tick moving a head",
+    );
+    tg.get::<OutboxPartitionHead>(&ph3).unwrap();
+}

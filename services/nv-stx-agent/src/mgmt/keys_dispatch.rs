@@ -513,6 +513,7 @@ impl KeysDispatch {
             }),
             // S5.8 slice 1: only a System row fills a query
             query: Vec::new(),
+            lent_ids: Vec::new(),
         };
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!(

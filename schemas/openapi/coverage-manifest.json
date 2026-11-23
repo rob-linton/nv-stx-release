@@ -1394,9 +1394,15 @@
         "S4.20 P2-6 (additive, SEAM-17 Q9): each row carries its interval's interval_state (from the IntervalStatus 0x17 rows read by key; absent = open), labels (gap and producer-silent with counts) and provisional (false only for closed or closed_with_gaps not labelled development_clock or time-unqualified);",
         "the view is provisional unless every interval of the window is final, and watermark_ms is the end of the leading run of production-closed intervals, never the wall clock;",
         "S4.20 P2-5 (additive, the SEAM-17 co-owner's corrections[] conditions): corrections lists the UsageCorrections (0x1B, read by the exact namespace ‖ interval prefix) of the production-closed intervals a page enters, on that page only, the namespace's own only, correction_id as uc_ text, at most 256 a page (corrections_truncated when one interval holds more);",
-        "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then."
+        "metering capture stays off in product builds until the metering default flip (P1b-3c2), so a product answer is empty until then.",
+        "Invoices (S4.20 P3, SEAM-25 §3.17 and §3.25): POST /v1/tenants/{tenant_id}/billing/invoices drafts one namespace's invoice for a closed period, rated by the built-in rating-v1 rate plan version from the closed IntervalUsage rows; GET .../billing/invoices/{invoice_id}?namespace_id= reads it; POST .../billing/invoices/{invoice_id}/finalize?namespace_id= finalizes it synchronously under If-Match with its gap-free number from the tenant's BillingSystem counter. ProductDispatch(ProductAdmin) (CP-023, Invoice 0x1C and BillingSystem 0x1F through storage's records.read and records.commit) at cluster authority only, for a system-home super administrator only (system.billing-admin is later);",
+        "deny tests: another tenant's or namespace's invoice concealed, a tenantless non-super-admin refused, a finalized invoice refusing a finalize under another key, an interval of the period not closed, an unresolved gap, a stale If-Match, a nested insert with an ID the agent did not lend;",
+        "allow: the super administrator's draft, its get, one finalize, the same-key replay of each, and a second invoice of the tenant numbered -000002."
       ],
       "operations": [
+        "tenants.billing.invoices.create",
+        "tenants.billing.invoices.finalize",
+        "tenants.billing.invoices.get",
         "tenants.billing.usage.get"
       ],
       "requirement_refs": [
