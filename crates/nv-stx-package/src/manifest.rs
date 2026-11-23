@@ -665,12 +665,14 @@ impl ArtifactManifest {
         if !self.build.records.is_empty() && self.build.toolchain_rustc.is_none() {
             return Err("build.toolchain_rustc missing".into());
         }
-        if let Some(r) = self
-            .build
-            .records
-            .iter()
-            .find(|r| !self.entrypoints.iter().any(|e| e.name == r.entrypoint))
-        {
+        if let Some(r) = self.build.records.iter().find(|r| {
+            !self.entrypoints.iter().any(|e| e.name == r.entrypoint)
+                    // SEAM-19 owner ruling (A) (nv-stx, 23 November 2026): a native-dependency has no entrypoint, so
+                    // its one (cdylib) record names the artifact; the verifier binds it to the one `lib/*.so`
+                    && !(self.artifact_kind == ArtifactKind::NativeDependency
+                        && self.entrypoints.is_empty()
+                        && r.entrypoint == self.name)
+        }) {
             return Err(format!("record for unknown entrypoint {}", r.entrypoint));
         }
         Ok(())
