@@ -308,7 +308,7 @@ pub(super) fn exec_err(e: ExecFail) -> S3Error {
         );
     }
     // S4.32 S5 (DESIGN §3.6 R1): storage's retry hint (a lone server's refusal carries 5 s) renders as Retry-After;
-    // SEAM-20 decides whether the code's kind shows it (CP-021 writes the header only for a known hint)
+    // the error registry's kind for the code decides whether it shows (CP-021 writes the header only for a known hint)
     if let Some(ms) = e.retry_after_ms {
         return S3Error::new(NvStxError::builder(e.code).retry_after(ms).build());
     }
