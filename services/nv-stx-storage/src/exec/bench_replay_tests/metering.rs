@@ -548,6 +548,18 @@ fn the_start_switch_warns_once_when_on_and_is_silent_when_off() {
     assert!(text.is_empty(), "{text}");
 }
 
+/// S4.20 (SEAM-25 §3.8): the DELETE arm's `metering.evidence` event ID is drawn only with metering on (DENY: off draws
+/// none, so the DELETE writes no evidence) and fresh per DELETE (ALLOW: two draws differ, so two DELETEs never share an
+/// outbox event).
+#[test]
+fn s420_a_delete_draws_its_evidence_id_only_with_metering_on() {
+    use crate::exec::route_put::metering_event_id;
+    assert_eq!(metering_event_id(Metering::Disabled), Ok(None));
+    let a = metering_event_id(Metering::Enabled).unwrap().unwrap();
+    let b = metering_event_id(Metering::Enabled).unwrap().unwrap();
+    assert_ne!(a, b);
+}
+
 // ---------------------------------------------------------------- the exec host's wiring (review MED-1)
 
 /// `src` with every comment removed (string and char literals copied whole, so a `//` inside one is kept), whitespace

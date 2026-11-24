@@ -111,6 +111,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             marker_generation: None,
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         },
     ))
     .map(|_| ())

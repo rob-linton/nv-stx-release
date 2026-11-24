@@ -527,6 +527,7 @@ fn s418_t51b_c3_an_export_read_context_is_refused_on_the_put_and_delete_paths() 
             marker_generation: None,
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         }
     }
     let md = Mem::default();

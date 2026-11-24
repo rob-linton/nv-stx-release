@@ -463,6 +463,7 @@ fn a_backup_writers_context_publishes_and_never_deletes() {
             withdraw_chunks: &[],
             removed_event_id: None,
             metered: false,
+            metering_event_id: None,
         },
     ))
     .unwrap_err();

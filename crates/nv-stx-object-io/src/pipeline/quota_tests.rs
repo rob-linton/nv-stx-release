@@ -678,6 +678,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             withdraw_chunks: &[],
             removed_event_id: None,
             metered: false,
+            metering_event_id: None,
         },
     ));
     assert!(out.is_ok(), "{out:?}");
@@ -862,6 +863,9 @@ fn delete_of(
             withdraw_chunks: &[],
             removed_event_id: None,
             metered,
+            // S4.20: a metered DELETE commits its evidence event, under an ID of its own
+            metering_event_id: metered
+                .then(|| nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x04; 16]).unwrap()),
         },
     ))
     .map(drop)
@@ -2735,6 +2739,7 @@ fn marker_delete_of(
             withdraw_chunks: &[],
             removed_event_id: None,
             metered: false,
+            metering_event_id: None,
         },
     ))
     .map(drop)
@@ -2772,3 +2777,6 @@ fn s420_f5_a_suspended_null_marker_frees_the_null_version_it_displaces() {
         "a versioned marker displaces nothing"
     );
 }
+
+#[path = "delete_metering_tests.rs"]
+mod delete_metering;

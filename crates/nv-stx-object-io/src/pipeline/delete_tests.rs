@@ -120,6 +120,7 @@ fn delete_full(
             marker_generation: marker.map(generation),
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         },
     ))
 }
@@ -851,6 +852,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             bypass_governance: false,
             removed_event_id: None,
             metered: false,
+            metering_event_id: None,
         },
     ));
     assert_eq!(current.unwrap_err().code(), err::ERR_INTERNAL);
@@ -1379,6 +1381,7 @@ fn delete_named_by(
             withdraw_ids: &[],
             withdraw_chunks: &[],
             metered: false,
+            metering_event_id: None,
         },
     ))
 }
@@ -2447,6 +2450,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             marker_generation: None,
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         },
     ))
     .unwrap();
@@ -2475,6 +2479,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             marker_generation: None,
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         },
     ))
     .unwrap();
@@ -2630,6 +2635,7 @@ fn job_delete(
             withdraw_ids: &[],
             withdraw_chunks: &[],
             metered: false,
+            metering_event_id: None,
         },
         JobDelete {
             job,
@@ -3049,6 +3055,7 @@ fn sweep_delete(md: &Mem, g: u8, job: &CursorJob) -> Result<DeleteOutcome, NvStx
             withdraw_ids: &[],
             withdraw_chunks: &[],
             metered: false,
+            metering_event_id: None,
         },
         JobDelete {
             job,

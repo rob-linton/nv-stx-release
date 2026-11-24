@@ -64,6 +64,7 @@ struct Job {
     marker_generation: Option<InternalGenerationId>,
     bypass_governance: bool,
     metered: bool,
+    metering_event_id: Option<OutboxEventId>,
     stamp: OrderStamp,
 }
 
@@ -93,6 +94,7 @@ impl Job {
             marker_generation: req.marker_generation,
             bypass_governance: req.bypass_governance,
             metered: req.metered,
+            metering_event_id: req.metering_event_id,
             stamp,
         })
     }
@@ -115,6 +117,7 @@ impl Job {
             marker_generation: self.marker_generation,
             bypass_governance: self.bypass_governance,
             metered: self.metered,
+            metering_event_id: self.metering_event_id,
         }
     }
 

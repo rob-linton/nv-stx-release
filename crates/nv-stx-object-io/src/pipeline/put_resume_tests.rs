@@ -400,6 +400,7 @@ mod answered {
                         marker_generation: None,
                         bypass_governance: false,
                         metered: false,
+                        metering_event_id: None,
                     },
                 ))
                 .unwrap();

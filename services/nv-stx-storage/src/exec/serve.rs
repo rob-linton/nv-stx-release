@@ -7758,6 +7758,11 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
         };
+        // S4.20 (SEAM-25 §3.8): with metering on, the DELETE's metering.evidence event commits with it, its ID drawn
+        // here (the storage kernel's, SEAM-02 0x0022); no ID refuses the DELETE rather than commit it unmetered
+        let Ok(metering_event_id) = super::route_put::metering_event_id(self.host.metering) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         // S4.6 slice 2: the installed version-lifecycle provider (none: Unversioned only), and the generation of the
         // delete marker it may decide on, kernel-minted by this storage worker (SEAM-02 0x0004)
         let versioning = super::versioning::object_policy();
@@ -7795,6 +7800,7 @@ impl<S: ExecSource> SessionExec<S> {
                 .ops
                 .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
             metered: super::route_put::metered(self.host.metering),
+            metering_event_id,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // S6.23 (the md.cleared_at gate): the one stamp-or-not decision, under the key writer fence taken above. A gate

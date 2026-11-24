@@ -53,6 +53,7 @@ fn req<'a>(
         marker_generation: versioning.map(|_| generation(0xA1 + i)),
         bypass_governance: false,
         metered: false,
+        metering_event_id: None,
     }
 }
 

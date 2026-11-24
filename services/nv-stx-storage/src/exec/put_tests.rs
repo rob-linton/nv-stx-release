@@ -13745,6 +13745,7 @@ mod bed_rerun {
                             marker_generation: None,
                             bypass_governance: false,
                             metered: false,
+                            metering_event_id: None,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -13870,6 +13871,7 @@ mod bed_rerun {
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
                         metered: false,
+                        metering_event_id: None,
                     },
                 )
                 .expect("the DELETE commits");
@@ -14069,6 +14071,7 @@ mod bed_rerun {
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
                         metered: false,
+                        metering_event_id: None,
                     },
                 )
                 .expect("the DELETE commits");
@@ -14307,6 +14310,7 @@ mod bed_rerun {
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
                         metered: false,
+                        metering_event_id: None,
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");

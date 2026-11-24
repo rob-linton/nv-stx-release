@@ -1857,6 +1857,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
                 metered: false,
+                metering_event_id: None,
             },
         )
     })
@@ -2298,6 +2299,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
                     metered: false,
+                    metering_event_id: None,
                 },
             )
         })
@@ -2432,6 +2434,7 @@ async fn mostly_dead_from(
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
                     metered: false,
+                    metering_event_id: None,
                 },
             )
         })
@@ -2551,6 +2554,7 @@ async fn s45_a_pool_past_high_water_compacts_below_the_mark_and_its_503_clears()
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
                     metered: false,
+                    metering_event_id: None,
                 },
             )
         })
@@ -4745,6 +4749,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
                 metered: false,
+                metering_event_id: None,
             },
         )
     })
@@ -6417,6 +6422,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
                 metered: false,
+                metering_event_id: None,
             },
         )
     })
@@ -11062,6 +11068,7 @@ async fn s412b_b2_a_mixed_object_of_one_stripe_multi_stripe_and_copied_parts_rea
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
                 metered: false,
+                metering_event_id: None,
             },
         )
     })

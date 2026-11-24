@@ -24,6 +24,13 @@
 //!
 //! S4.6 slice 3c: a DELETE whose context names a version (`versionId`) removes exactly that version and never writes a
 //! marker ([`delete_named`]); a removed current version's newest live predecessor becomes current.
+//!
+//! S4.20 (SEAM-25 §3.8; SEAM-05 §3.14 E6): with metering on, every DELETE that commits writes ONE `metering.evidence`
+//! event in its own transaction, beside the usage-counter move it makes, in the same `emit_all` as its other events
+//! ([`meter`]): a removed version is "version permanently deleted" (`−L`, versions `−1`, from the length it frees,
+//! [`remove_bytes`]); a marker that displaces nothing is "delete marker committed" (versions `+1`); a Suspended
+//! bucket's null marker that displaces the null version is a "null-version overwrite" by a zero-length version (`−L`,
+//! the bytes it frees, versions `0`). Metering off, nothing is built or written.
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
@@ -53,6 +60,7 @@ use super::removed_event;
 use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
 use super::withdrawn_audit;
 pub use super::withdrawn_audit::WithdrawActor;
+use nv_stx_kernel::resources::metering::{self, DeleteFacts, LifecycleDelta, Metering};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -104,6 +112,10 @@ pub struct DeleteRequest<'a> {
     /// bucket's removed bytes leave its metered counter ([`super::quota::free_metered_in`]). `false` (the default
     /// configuration) frees exactly as before ([`super::quota::free_in`]): no other usage read or write.
     pub metered: bool,
+    /// (S4.20, SEAM-25 §3.8) The ID of the `metering.evidence` outbox event the DELETE commits with while `metered`
+    /// (SEAM-02 0x0022), kernel-minted by the caller: required then (`ERR_INTERNAL` before any transaction otherwise)
+    /// and unused when not metered.
+    pub metering_event_id: Option<OutboxEventId>,
 }
 
 /// (S4.25 task 2; SEAM-16 §3.15 `MutationProposal::Delete`, INV-EXT-26/33) The job a proposed version delete runs
@@ -345,6 +357,71 @@ async fn free<T: GuardedTxn + Send>(
     }
 }
 
+/// (S4.20, SEAM-25 §3.8; SEAM-05 §3.14 E6) With metering on, the DELETE's `LifecycleDelta`, captured by the kernel
+/// (`capture`: one of `resources::metering`'s DELETE captures) from values this transaction already holds (the bucket
+/// owner from the BucketRecord it read with its fence, the context's actor, its own CommitId and time), queued as its
+/// `metering.evidence` event with its other events, in the object's partition: emitted in the same `emit_all`, so it
+/// commits exactly when the DELETE does and a rolled-back attempt leaves none (SEAM-25 §6). Metering off: nothing is
+/// built or written. An owner that is not a principal, a delta the kernel refuses, or a payload SEAM-25's codec refuses
+/// is `ERR_INTERNAL`: the DELETE never commits unattributed evidence, nor drops it.
+fn meter(
+    req: &DeleteRequest<'_>,
+    owner: &[u8],
+    events: &mut Vec<OutboxEventDraft>,
+    capture: impl FnOnce(Metering, &DeleteFacts<'_>) -> Option<LifecycleDelta>,
+) -> Result<(), NvStxError> {
+    if !req.metered {
+        return Ok(());
+    }
+    // SEAM-25 INV-BIL-23: the bucket owner pays; a record that names no principal is never billed to a guess
+    <[u8; 16]>::try_from(owner)
+        .ok()
+        .and_then(|b| nv_stx_types::id::PrincipalId::from_bytes(b).ok())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let facts = DeleteFacts {
+        bucket: req.bucket,
+        owner_principal: owner,
+        actor: req.ctx.principal().principal,
+        commit_id: req.commit_id,
+        at_ns: req.now_ns,
+    };
+    // SEAM-25 INV-BIL-05: one bounded record of values already held, inside the committing transaction
+    let d = capture(Metering::Enabled, &facts).ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let id = req
+        .metering_event_id
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let ev = super::metering_event::draft(
+        req.ctx,
+        id,
+        gc_handoff::partition(req.bucket, req.key),
+        req.now_ns,
+        &d,
+    )
+    .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    events.push(ev);
+    Ok(())
+}
+
+/// A version removed for good (a key DELETE in an unversioned bucket, a DELETE naming a version): its bytes leave the
+/// bucket's usage ([`free_or_defer`]) and, with metering on, its `LifecycleDelta` (SEAM-25 §3.8 "Version permanently
+/// deleted") is queued ([`meter`]), both from the one `logical_length` read in this transaction, so the evidence's byte
+/// delta is the counter's free byte for byte.
+async fn remove_bytes<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    version: &ObjectVersion,
+    acc: Option<&mut GroupAcc>,
+    owner: &[u8],
+    events: &mut Vec<OutboxEventDraft>,
+) -> Result<(), NvStxError> {
+    let len = version.logical_length;
+    // SEAM-25 INV-BIL-02: (S4.20) the evidence of the free below, in the same transaction, from the same length
+    meter(req, owner, events, |m, f| {
+        metering::capture_version_deleted(m, f, len)
+    })?;
+    free_or_defer(txn, req, version, acc).await
+}
+
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
 #[allow(
     clippy::too_many_arguments,
@@ -485,9 +562,17 @@ async fn attempt_key<T: GuardedTxn + Send>(
     mut acc: Option<&mut GroupAcc>,
 ) -> Result<Attempted, NvStxError> {
     if names_a_version(req) {
-        return delete_named(txn, req, head_key, version_key, stage, events, job, acc)
-            .await
-            .map(|root| (root, None));
+        return delete_named(
+            txn,
+            req,
+            (head_key, version_key),
+            stage,
+            events,
+            (bucket_record, job),
+            acc,
+        )
+        .await
+        .map(|root| (root, None));
     }
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
@@ -514,9 +599,17 @@ async fn attempt_key<T: GuardedTxn + Send>(
             return Err(refuse(io::IO_NOT_FOUND));
         }
         *stage = "marker_write";
-        return write_marker(txn, req, head_key, &head, kind, events, acc)
-            .await
-            .map(|m| (None, Some(m)));
+        return write_marker(
+            txn,
+            req,
+            head_key,
+            (&head, &bucket_record.owner_principal),
+            kind,
+            events,
+            acc,
+        )
+        .await
+        .map(|m| (None, Some(m)));
     }
     *stage = "version_lock";
     let version = txn
@@ -529,7 +622,15 @@ async fn attempt_key<T: GuardedTxn + Send>(
     // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
     // transaction (a bucket with no shard was never counted and writes nothing)
     *stage = "quota_free";
-    free_or_defer(txn, req, &version.record, acc.as_deref_mut()).await?;
+    remove_bytes(
+        txn,
+        req,
+        &version.record,
+        acc.as_deref_mut(),
+        &bucket_record.owner_principal,
+        events,
+    )
+    .await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // SEAM-05 INV-IO-45: S6.23 (XO ruling on Q4), the DELETE's order stamp, its transaction's PD TSO, so an answered
@@ -698,11 +799,10 @@ pub(crate) fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
 async fn delete_named<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
-    head_key: &ObjectHeadKey,
-    version_key: &ObjectVersionKey,
+    (head_key, version_key): (&ObjectHeadKey, &ObjectVersionKey),
     stage: &mut &'static str,
     events: &mut Vec<OutboxEventDraft>,
-    job: Option<&JobDelete<'_>>,
+    (bucket_record, job): (&BucketRecord, Option<&JobDelete<'_>>),
     acc: Option<&mut GroupAcc>,
 ) -> Result<Option<ManifestRootRef>, NvStxError> {
     *stage = "head_lock";
@@ -756,7 +856,15 @@ async fn delete_named<T: GuardedTxn + Send>(
     // a permanent version delete would leave its bytes counted for good (a marker's length is 0). q193 (b): in a group
     // transaction, freed with the other members' at the group's end, the shard locked once
     *stage = "quota_free";
-    free_or_defer(txn, req, &version.record, acc).await?;
+    remove_bytes(
+        txn,
+        req,
+        &version.record,
+        acc,
+        &bucket_record.owner_principal,
+        events,
+    )
+    .await?;
     let null_version = if named_null {
         Vec::new()
     } else {
@@ -989,7 +1097,7 @@ async fn write_marker<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
     head_key: &ObjectHeadKey,
-    head: &nv_stx_metadata::authority::Versioned<ObjectHead>,
+    (head, owner): (&nv_stx_metadata::authority::Versioned<ObjectHead>, &[u8]),
     kind: PublicVersion,
     events: &mut Vec<OutboxEventDraft>,
     acc: Option<&mut GroupAcc>,
@@ -1105,6 +1213,12 @@ async fn write_marker<T: GuardedTxn + Send>(
         // first (SEAM-03 R5 condition 3: its row read in this transaction; the head lock above serializes it with a
         // legal-hold write, which locks the head too)
         let displaced = null_version_gate(txn, req.versioning, req.bucket, req.key, prior).await?;
+        // SEAM-25 INV-BIL-02: (S4.20) the marker's evidence names the displaced version's length, the value freed
+        // below (an absent row displaces nothing billed: a marker committed, versions +1)
+        let freed = displaced.as_ref().map(|v| v.logical_length);
+        meter(req, owner, events, |m, f| {
+            metering::capture_delete_marker(m, f, freed)
+        })?;
         // SEAM-21 INV-ADM-03: (S4.20 finding 5) the displaced null version's bytes leave the bucket's usage with the
         // marker, through the DELETE's own free (reclamation never moves the counter); a displaced marker (length 0)
         // or an absent row frees nothing, so no shard is locked for it
@@ -1120,6 +1234,12 @@ async fn write_marker<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         // (S6.23 D2-2) queued, not emitted: the caller emits it with the withdrawals' audit events in one `emit_all`
         events.push(ev);
+    } else {
+        // SEAM-25 INV-BIL-02: (S4.20) a marker that displaces nothing (a versioned one, or a null one over no null
+        // version): one more version, no bytes; it moves no usage counter
+        meter(req, owner, events, |m, f| {
+            metering::capture_delete_marker(m, f, None)
+        })?;
     }
     Ok(WrittenMarker {
         generation,
@@ -1201,6 +1321,11 @@ fn precheck(req: &DeleteRequest<'_>) -> Result<MetadataScope, NvStxError> {
     }
     paired(req.withdraw, req.withdraw_ids)?;
     chunks_paired(req.withdraw, req.withdraw_chunks)?;
+    // SEAM-25 INV-BIL-02: (S4.20) a metered DELETE without its evidence event's ID is a wiring fault: refused before any
+    // transaction, never committed unmetered
+    if req.metered && req.metering_event_id.is_none() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)
 }

@@ -3021,7 +3021,7 @@ fn a_present_owner_refuses_the_publication_and_nothing_commits() {
 
 // S6.25 item 1(b): the version's metering.evidence event in the publication transaction (SEAM-25 §3.8)
 #[path = "metering_tests.rs"]
-mod metering_tests;
+pub(crate) mod metering_tests;
 
 // ---------------------------------------------------------------- WP-D2-05 slice 1: the job hook
 

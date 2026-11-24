@@ -72,7 +72,7 @@ use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::metering::Metering;
-use nv_stx_types::id::OutboxEventKind;
+use nv_stx_types::id::{OutboxEventId, OutboxEventKind};
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
 pub(crate) const CREDITS: u32 = 4;
@@ -292,6 +292,18 @@ pub(crate) fn metering_at_start(enabled: bool) -> Metering {
 /// then; XO ruling Q1). Kept here so `serve.rs` names no `Metering` constant (its host-wiring guard).
 pub(crate) fn metered(m: Metering) -> bool {
     m == Metering::Enabled
+}
+
+/// (S4.20, SEAM-25 §3.8) The `metering.evidence` event ID a DELETE commits with under `m`: a fresh kernel-drawn
+/// `OutboxEventId` (SEAM-02 0x0022) when metering is on, `None` when off. `Err` when the draw fails: the caller refuses
+/// the DELETE rather than commit it unmetered.
+pub(crate) fn metering_event_id(m: Metering) -> Result<Option<OutboxEventId>, ()> {
+    if !metered(m) {
+        return Ok(None);
+    }
+    ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+        .map(Some)
+        .map_err(drop)
 }
 
 impl<Md: MetadataAuthority> MdPublisher<'_, Md> {

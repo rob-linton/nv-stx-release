@@ -1033,6 +1033,7 @@ fn s4_a_stored_rec_part_is_never_deleted_or_overwritten_by_the_backup_writer() {
         marker_generation: None,
         bypass_governance: false,
         metered: false,
+        metering_event_id: None,
     };
     let refused = m
         .writer

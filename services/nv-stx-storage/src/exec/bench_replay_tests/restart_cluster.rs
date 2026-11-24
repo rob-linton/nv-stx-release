@@ -1651,6 +1651,7 @@ fn x_deletes(
                     versioning: None,
                     marker_generation: None,
                     metered: false,
+                    metering_event_id: None,
                 },
             )
             .expect("the key DELETE commits");
@@ -1994,6 +1995,7 @@ fn x_deletes_k1_and_k2(
             versioning: None,
             marker_generation: None,
             metered: false,
+            metering_event_id: None,
         },
         stamp,
         None,

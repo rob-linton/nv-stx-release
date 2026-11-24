@@ -355,6 +355,12 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
             // a job never bypasses GOVERNANCE
             bypass_governance: false,
             metered: self.metered,
+            // S4.20 (SEAM-25 §3.8): a metered job delete commits its evidence event too, its ID kernel-drawn here
+            metering_event_id: if self.metered {
+                Some(ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(mint)?)
+            } else {
+                None
+            },
         };
         let done = delete_job_version(
             self.meta.authority(),

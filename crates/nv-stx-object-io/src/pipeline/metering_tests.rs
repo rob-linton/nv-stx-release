@@ -46,7 +46,7 @@ fn publish_m(
 }
 
 /// Every committed `metering.evidence` row, as (partition, commit order, envelope), scanned from the double's rows.
-fn evidence_rows(md: &Mem, ctx: &RequestContext) -> Vec<(u16, u64, OutboxEvent)> {
+pub(crate) fn evidence_rows(md: &Mem, ctx: &RequestContext) -> Vec<(u16, u64, OutboxEvent)> {
     let ty = event_type(EventClass::MeteringEvidence);
     let s = md.0.lock().unwrap();
     let mut out = Vec::new();
@@ -64,7 +64,7 @@ fn evidence_rows(md: &Mem, ctx: &RequestContext) -> Vec<(u16, u64, OutboxEvent)>
 }
 
 /// The lifecycle body of an evidence row, through SEAM-25's own decoder (which also runs the payload rules).
-fn lifecycle(ev: &OutboxEvent) -> bil::LifecycleDelta {
+pub(crate) fn lifecycle(ev: &OutboxEvent) -> bil::LifecycleDelta {
     match bil::decode(&ev.data).unwrap().body {
         Some(bil::Body::Lifecycle(l)) => l,
         other => panic!("not a lifecycle body: {other:?}"),

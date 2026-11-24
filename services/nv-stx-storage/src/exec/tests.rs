@@ -6586,6 +6586,7 @@ mod delete_spans {
             marker_generation: None,
             bypass_governance: false,
             metered: false,
+            metering_event_id: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

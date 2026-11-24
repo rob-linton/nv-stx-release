@@ -36,6 +36,7 @@ fn req<'a>(ctx: &'a RequestContext, key: &'a ObjectKey, n: u8, bucket: u8) -> De
         marker_generation: None,
         bypass_governance: false,
         metered: false,
+        metering_event_id: None,
     }
 }
 
