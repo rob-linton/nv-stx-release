@@ -1158,12 +1158,21 @@ mod tests {
         // queue, in order: W1, N timing-out remote waiters, a timing-out local one, W2, more timing-out, W3
         let short = || Instant::now() + std::time::Duration::from_secs(1);
         let mut queued = 0;
+        // each live waiter records its name once it holds a permit, then keeps the permit until its own `done` sender
+        // fires: the record is then the order permits were TAKEN, whatever the scheduler does after the take (two
+        // permits are held at once, so recording after `acquire` returns and dropping at once let a later waiter's
+        // record overtake an earlier one under load: u2732, u2784, and 8 of 3,000 loops under 32 CPU hogs)
         let enqueue_live = |name: &'static str, live: &mut Vec<_>, queued: &mut u64| {
             let (p, pk, o) = (Arc::clone(&pool), Arc::clone(&peak), Arc::clone(&order));
-            live.push(std::thread::spawn(move || {
-                let _p = p.acquire(&pk, LoginChannel::Remote);
-                o.lock().unwrap().push(name);
-            }));
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            live.push((
+                tx,
+                std::thread::spawn(move || {
+                    let _p = p.acquire(&pk, LoginChannel::Remote);
+                    o.lock().unwrap().push(name);
+                    rx.recv().unwrap();
+                }),
+            ));
             *queued += 1;
             let q = *queued;
             wait_until("a live waiter queues", || pool.stats().waiting == q);
@@ -1208,10 +1217,29 @@ mod tests {
                 2
             ));
         }
-        for _ in 0..HASH_PERMITS {
-            release.send(()).unwrap();
+        // FIFO, one freed permit at a time: each freed permit goes to the oldest live ticket and to no other waiter
+        // (the other permit stays held, so only one take is possible per step; a take out of order is recorded here)
+        let taken_by = |n: usize, what: &str| {
+            wait_until(what, || order.lock().unwrap().len() == n);
+            order.lock().unwrap().clone()
+        };
+        release.send(()).unwrap();
+        assert_eq!(taken_by(1, "the first freed permit is taken"), ["w1"]);
+        release.send(()).unwrap();
+        assert_eq!(
+            taken_by(2, "the second freed permit is taken"),
+            ["w1", "w2"]
+        );
+        let mut live = live.into_iter();
+        let (w1_done, w1) = live.next().unwrap();
+        w1_done.send(()).unwrap();
+        w1.join().unwrap();
+        assert_eq!(taken_by(3, "w1's permit is taken"), ["w1", "w2", "w3"]);
+        for (d, h) in live {
+            d.send(()).unwrap();
+            h.join().unwrap();
         }
-        for h in holders.into_iter().chain(live) {
+        for h in holders {
             h.join().unwrap();
         }
         assert_eq!(*order.lock().unwrap(), ["w1", "w2", "w3"]);
