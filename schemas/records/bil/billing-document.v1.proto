@@ -9,7 +9,8 @@
 // PaymentRecordId 0x0098); (S4.20 P4b2) doc_kind 1 (an adjustment against a DRAFT invoice, `doc_id` an AdjustmentId
 // 0x0096) and doc_kind 4 (a reconciliation of one namespace, `doc_id` a ReconciliationId 0x009A, whose key's second ID
 // is its `namespace_id`: `4 ‖ namespace_id ‖ reconciliation_id`); kind 5 (export) is refused until it is defined.
-// Written only by CP-023's management ROUTE (records.commit, route origin), INSERT-ONLY: never a replace, a plain put or
+// Written only by CP-023's management ROUTE (records.commit, route origin) and (S4.20 P5a c3) its TICK for an
+// intake-made doc_kind 4 only, INSERT-ONLY: never a replace, a plain put or
 // a delete (append-only histories, INV-BIL-10; a mistake is a new document: a payment Reversal, a later credit note).
 // Rust: `nv_stx_billing::records` (hand-written from this file, prost).
 //
@@ -34,6 +35,12 @@
 //   `interval_end_ms` <= i64::MAX; at most 64 `proposals`, each of `storage.logical_retained` or `storage.staged`, a
 //   16-byte non-zero bucket, an interval start inside the range, `delta` = `adm_level` - `ledger_level` != 0, and no
 //   (meter, bucket) twice.
+// - (S4.20 P5a c3) an INTAKE-made doc_kind 4 (written by CP-023's TICK from a SEAM-21 ReconcileDelta, under a
+//   ReconciliationId the agent lent that tick) records its source: `source_reconciliation_id` and `source_bucket_id`
+//   16 non-zero bytes, `source_effective_ms` inside [`interval_start_ms`, `interval_end_ms`), `buckets_compared` 1,
+//   an empty `idempotency_key`, and each proposal of the source bucket at `interval_start_ms` with `delta` != 0 and
+//   `ledger_level` = `adm_level` = 0 (a drift proposal reads no level). A route-created doc_kind 4 has every source
+//   field empty or 0.
 syntax = "proto3";
 
 package nvstx.bil.v1;
@@ -73,6 +80,11 @@ message ReconciliationBody {
   uint64 corrections_seq = 6;                // (S4.20 P5a) the namespace's correction sequence (BillingSystem kind 1
                                              // `tenant ‖ "INV-UC" ‖ namespace`, 0 if absent) the create read; the accept
                                              // compare-and-sets that counter from exactly this value (0 in a P4b2 body)
+  bytes source_reconciliation_id = 7;        // (S4.20 P5a c3) intake-made only: the SEAM-21 QuotaReconciliationId
+                                             // (0x00B2) of the ReconcileDelta, 16 bytes; empty for a route-created one
+  uint64 source_generation = 8;              // (S4.20 P5a c3) the delta's reconciliation_generation
+  int64 source_effective_ms = 9;             // (S4.20 P5a c3) the delta's effective_ms, inside the interval
+  bytes source_bucket_id = 10;               // (S4.20 P5a c3) the delta's bucket, 16 bytes: every proposal's
 }
 
 message ProposedCorrection {

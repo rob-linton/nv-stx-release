@@ -276,8 +276,8 @@ fn read_all(ns: &NamespaceRun<'_>, family: u8) -> Result<Vec<RecordRow>, Halt> {
     Err(Halt::Failed("more rows than one closer pass reads"))
 }
 
-/// The namespace's GapRecords.
-fn read_gaps(ns: &NamespaceRun<'_>) -> Result<Vec<GapRecord>, Halt> {
+/// The namespace's GapRecords (also (S4.20 P5a c3) the intake's OD-BIL-24 check of a reconcile body).
+pub(super) fn read_gaps(ns: &NamespaceRun<'_>) -> Result<Vec<GapRecord>, Halt> {
     read_all(ns, FAMILY_GAP)?
         .iter()
         .map(|row| {

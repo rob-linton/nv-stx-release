@@ -189,6 +189,8 @@ fn reconciliation(rid: u8, b: &Binding, props: Vec<ProposedCorrection>) -> Billi
             // (S4.20 P5a) the correction sequence create read; storage checks the accept's sequence move against
             // the stored counter, not against this
             corrections_seq: 0,
+            // (S4.20 P5a c3) a route-created reconciliation: no ReconcileDelta source
+            ..ReconciliationBody::default()
         }),
     }
 }

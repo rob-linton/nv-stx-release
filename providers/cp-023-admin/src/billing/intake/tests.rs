@@ -32,6 +32,10 @@ use super::*;
 mod closer;
 // S4.20 P2-5: late evidence for a production-closed interval as UsageCorrections, over this file's fake storage
 mod corrections;
+// S4.20 P5a c3: a SEAM-21 ReconcileDelta becomes a Reconciliation proposal (CT-BIL-41 intake half)
+mod reconcile;
+// S4.20 P5a c3: the rows of a real intake-made reconciliation, the accept test's input
+pub(crate) use reconcile::intake_reconciliation_rows;
 // S4.20 P2-6: the closer run step by step, the usage route's watermark oracle
 pub(crate) use closer::closer_steps;
 // S4.20 P2-5: the rows of a real correction, the usage route's corrections oracle
@@ -605,6 +609,12 @@ fn commit(m: &mut Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::
         if w.family == 0x1F {
             // (S4.20 P5a) a namespaced BillingSystem key names the chain's namespace
             assert_eq!(system_key_namespace(&key), Some(n));
+        } else if w.family == 0x1E {
+            // (S4.20 P5a c3) storage's tick rule: an inserted reconciliation (doc_kind 4) keyed by the chain's namespace
+            let (_, mut kr) = read_header(&key).unwrap();
+            assert_eq!(kr.byte().unwrap(), 4, "the tick writes doc_kind 4 only");
+            assert_eq!(tuple_id(&key, "invoice_id").unwrap(), Some(n));
+            assert_eq!(w.kind, WriteKind::Insert);
         } else {
             assert_eq!(tuple_id(&key, "namespace_id").unwrap(), Some(n));
         }

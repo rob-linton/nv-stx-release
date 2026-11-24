@@ -345,7 +345,9 @@
 //! write (never a tick's scope, never a range), so storage judges each billing transition from the stored row in the
 //! same transaction; it writes BillingDocument `0x1E` rows only by insert-if-absent and only of `doc_kind` 2 (a credit
 //! note) or 3 (a payment record), under its own tenant header ((S4.20 P4b1) the key `doc_kind ‖ invoice_id ‖ doc_id`,
-//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only; and (nv-stx5's L1 on
+//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only ((S4.20 P5a c3) a TICK
+//! scope, no actor, writes one kind of `0x1E` row: an intake-made reconciliation, doc_kind 4, by insert-if-absent only,
+//! keyed `4 ‖ namespace_id ‖ reconciliation_id` with its own namespace); and (nv-stx5's L1 on
 //! #4059) its T1 emit is held as the
 //! ProtectionAudit arm's: one `audit.required` event on partition 0 at the order the head this transaction read gives
 //! next, the head moved once by compare-and-set at the revision read by exactly one order, and
@@ -3804,6 +3806,19 @@ impl ScopeGate {
         key.get(o.header.len().checked_add(1)?).copied()
     }
 
+    /// (S4.20 P5a c3) Whether `key` (a BillingDocument `0x1E` key already checked to be this scope's own tenant's row) is
+    /// one a TICK scope (purpose 47, no actor) may insert: an intake-made reconciliation, doc_kind 4, whose key names
+    /// the scope's own namespace (`4 ‖ namespace_id ‖ reconciliation_id`, the registry's `invoice_id` slot).
+    fn tick_reconciliation(&self, key: &[u8]) -> bool {
+        let Some(o) = self.owned.as_deref() else {
+            return false;
+        };
+        self.purpose == ScopePurpose::ProviderOwnedRecords
+            && self.profile_idem.is_none()
+            && self.billing_doc_kind(key) == Some(BILLING_DOC_RECONCILIATION)
+            && crate::families::tuple_id(key, "invoice_id").ok() == Some(Some(o.namespace))
+    }
+
     /// (S4.20 P4a, nv-stx5's L1 on #4059) Under a ROUTE scope: a write of `v` (`R`) at `key` (already checked by
     /// `route_audit_key`) that is the transaction's one T1 emit, held as [`Self::rows_lost_write`] holds the protection
     /// audit's: partition 0's head moved once by compare-and-set at the revision read, by exactly one order; one
@@ -4674,19 +4689,22 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-16: (S4.20 P4a) a BillingDocument 0x1E row is a ROUTE's only, inserted only (append-only
             // per INV-BIL-10 of SEAM-25), and only a credit note (doc_kind 2) or a payment record (doc_kind 3), (S4.20
-            // P4b2) an adjustment (doc_kind 1) or a reconciliation (doc_kind 4)
+            // P4b2) an adjustment (doc_kind 1) or a reconciliation (doc_kind 4). (S4.20 P5a c3; XO ruling 24 Nov (0x009A
+            // tick lend, ≤4)) A TICK scope (no actor) inserts only an intake-made reconciliation: doc_kind 4, insert-if-
+            // absent, its key's namespace (`4 ‖ namespace_id ‖ reconciliation_id`) the scope's own; never another kind,
+            // never a Replace or compare-and-set
+            let route_doc = self.route_scope()
+                && self.billing_doc_kind(key).is_some_and(|k| {
+                    matches!(
+                        k,
+                        BILLING_DOC_ADJUSTMENT
+                            | BILLING_DOC_CREDIT_NOTE
+                            | BILLING_DOC_PAYMENT_RECORD
+                            | BILLING_DOC_RECONCILIATION
+                    )
+                });
             if R::FAMILY == FAMILY_BILLING_DOCUMENT
-                && !(self.route_scope()
-                    && expected == Some(None)
-                    && self.billing_doc_kind(key).is_some_and(|k| {
-                        matches!(
-                            k,
-                            BILLING_DOC_ADJUSTMENT
-                                | BILLING_DOC_CREDIT_NOTE
-                                | BILLING_DOC_PAYMENT_RECORD
-                                | BILLING_DOC_RECONCILIATION
-                        )
-                    }))
+                && !(expected == Some(None) && (route_doc || self.tick_reconciliation(key)))
             {
                 return Err(violation());
             }

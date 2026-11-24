@@ -1371,8 +1371,10 @@ fn p1b1_deny_a_family_outside_the_table() {
         // reconciliation accept only (route_audit's accept rules)
         // (S4.20 P5a, XO G1/G2) and the BillingSystem 0x1F, which the tick writes too: only its namespace's correction
         // sequence counter and index rows, beside their corrections (correction_seq's rules)
+        // (S4.20 P5a c3) and the BillingDocument 0x1E, which the tick writes too: only an intake-made reconciliation
+        // (tick_reconciliation's rules)
         let route = matches!(r.family, 0x1B..=0x1F);
-        let tick = matches!(r.family, 0x14..=0x18 | 0x1A | 0x1B | 0x1F);
+        let tick = matches!(r.family, 0x14..=0x18 | 0x1A | 0x1B | 0x1E | 0x1F);
         assert_eq!(
             r.writers.contains(&Caller::Route),
             route,
@@ -1386,7 +1388,7 @@ fn p1b1_deny_a_family_outside_the_table() {
     assert_eq!(families_of("cp-005", Caller::Route), Vec::<u8>::new());
     assert_eq!(
         families_of("cp-023", Caller::Tick),
-        [0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1F]
+        [0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1E, 0x1F]
     );
     assert_eq!(
         families_of("cp-023", Caller::Route),
@@ -1829,3 +1831,7 @@ mod p4b2;
 // (S4.20 P5a) the UsageCorrection sequence, its index rows and the carries' fold (XO G1/G2), over this same store
 #[path = "tests_p5a.rs"]
 mod p5a;
+
+// (S4.20 P5a c3) the tick's intake-made reconciliations (BillingDocument 0x1E doc_kind 4), over this same store
+#[path = "tests_p5a_c3.rs"]
+mod p5a_c3;

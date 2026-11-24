@@ -23,9 +23,23 @@
 //!    audit path's, condition 2).
 //!
 //! **Gap IDs.** A GapRecord's ID is one of the tick's `lent_ids` (kind 0x009B), drawn by the host's kernel, never
-//! derived from the gap (SEAM-02 INV-DM-24). When a plan needs more than the lent IDs left, or carries a reconcile
-//! body (no `Reconciliation` document is written yet), the batch is cut before the event that needs it: the cursor
-//! stops before it and the next tick re-plans it with a fresh batch.
+//! derived from the gap (SEAM-02 INV-DM-24). When a plan needs more than the lent IDs left, the batch is cut before the
+//! event that needs it: the cursor stops before it and the next tick re-plans it with a fresh batch.
+//!
+//! **Reconciliations (S4.20 P5a c3, SEAM-25 §3.11 and §3.13, CT-BIL-41 intake half).** A SEAM-21 `ReconcileDelta`
+//! (reconcile body) changes no level and writes no `0x1B` row (INV-BIL-12): it becomes one Reconciliation document
+//! (BillingDocument `0x1E` doc_kind 4, key `tenant ‖ 0x1E ‖ 4 ‖ namespace_id ‖ reconciliation_id`) under one of the
+//! tick's lent ReconciliationIds (kind 0x009A, at most 4 per tick: XO ruling 24 Nov (0x009A tick lend, ≤4)), in the
+//! partition's group, so in the commit of the cursor CAS that applies its evidence position: a replay of the batch
+//! skips the event as applied and writes nothing new. The document records its source (the QuotaReconciliationId,
+//! generation, effective_ms and bucket), the read's trusted time (0 when unqualified) and the correction sequence as
+//! its commit leaves it (`corrections_seq`, XO G1), and proposes one correction per reconciled meter whose drift sums
+//! to non-zero: `(meter, bucket, the interval holding effective_ms, δ = drift)`, levels 0. A drift entry of any other
+//! meter is malformed evidence, refused by `evidence::decode` (the cursor stops, `BIL_EVIDENCE_REJECTED`). OD-BIL-24
+//! (b): when a restore-rebaseline gap of the namespace (stored, or in the same plan) starts after effective_ms, the
+//! document is written with no proposal. More reconcile bodies than the lent IDs left cut the batch before the first
+//! one past them, as a gap does (one INFO per partition), and the next tick takes them. The proposals apply only
+//! through the reconciliation accept, the same path as a route-created reconciliation's (disabled until M1).
 //!
 //! **Commits.** The plan becomes groups, one per cursor: the cursor's CAS row (replace at its read revision, or insert
 //! if absent), its UsageBatch inserts, its GapRecord inserts (a producer's gaps with that producer's cursors, the rest
@@ -77,17 +91,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_billing::Quantity;
+use nv_stx_billing::evidence::ReconcileDelta;
 use nv_stx_billing::ledger::{
     Batch, CheckpointCursor, Cursors, LedgerInterval, OutboxEvent, Plan, plan_batch,
 };
 use nv_stx_billing::meter::{Aggregation, MeterOrdinal, by_ordinal};
 use nv_stx_billing::records::{
-    self, BILLING_SYSTEM_KIND_CORRECTION_INDEX, BILLING_SYSTEM_KIND_INVOICE_NUMBER,
-    BILLING_SYSTEM_SCHEMA_ID, BillingSystem, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER,
-    CloserCursor, CorrectionIndexEntry, CursorKey, GAP_RECORD_SCHEMA_ID, GapRecord,
-    INTAKE_CURSOR_SCHEMA_ID, INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor,
-    IntervalStatus, IntervalUsage, USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageBatch,
-    UsageCorrection, UsageKey, correction_index_key, correction_sequence_key, interval_state,
+    self, BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingDocument, BillingSystem,
+    CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, CloserCursor, CorrectionIndexEntry, CursorKey,
+    DOC_KIND_RECONCILIATION, GAP_RECORD_SCHEMA_ID, GapRecord, INTAKE_CURSOR_SCHEMA_ID,
+    INTERVAL_STATUS_SCHEMA_ID, INTERVAL_USAGE_SCHEMA_ID, IntakeCursor, IntervalStatus,
+    IntervalUsage, MAX_RECONCILIATION_PROPOSALS, ProposedCorrection, ReconciliationBody,
+    USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageBatch, UsageCorrection, UsageKey,
+    correction_index_key, correction_sequence_key, gap_reason, interval_state,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
@@ -100,7 +117,9 @@ use nv_stx_mgmt_api::provider_records::{
     OPERATION_RECORDS_READ, PartitionPage, RecordRow, RecordWrite, RecordsCommit, RecordsRead,
     RecordsReadAnswer, TickBody, WriteKind, hex, unhex,
 };
-use nv_stx_types::id::{GapRecordKind, IdKind, ProducerId, UsageCorrectionKind};
+use nv_stx_types::id::{
+    GapRecordKind, IdKind, ProducerId, ReconciliationKind, UsageCorrectionKind,
+};
 use serde::de::DeserializeOwned;
 
 use crate::security_profile::{Forwarded, MetadataForward};
@@ -138,6 +157,47 @@ pub(super) const FAMILY_CORRECTION: u8 = 0x1B;
 /// (S4.20 P5a) BillingSystem (system scope): the namespace's correction sequence counter and index rows, written only
 /// beside their corrections by [`NamespaceRun::correction_inserts`].
 pub(super) const FAMILY_SYSTEM: u8 = super::invoice_route::FAMILY_SYSTEM;
+/// (S4.20 P5a c3) BillingDocument (tenant scope): the tick writes only intake-made reconciliations (doc_kind 4), each
+/// under a ReconciliationId lent to that tick.
+const FAMILY_DOCUMENT: u8 = 0x1E;
+
+/// (S4.20 P5a c3) What one intake-made Reconciliation document costs of [`COMMIT_BYTES`]: its key and body (two
+/// proposals at most), hex, with overhead.
+const RECONCILIATION_WRITE_BYTES: usize = 2048;
+/// (S4.20 P5a c3) The two meters a SEAM-21 `ReconcileDelta` drifts (SEAM-25 §3.13: `storage.versions` has no ADM
+/// counter).
+const RECONCILED_METERS: [&str; 2] = ["storage.logical_retained", "storage.staged"];
+
+/// The IDs the host's kernel lent this tick, by kind, shared by its namespaces in order; an ID is used once and an
+/// unused one is dropped with the tick (module docs).
+#[derive(Debug, Default)]
+pub(super) struct LentPools {
+    /// GapRecordIds (0x009B).
+    pub(super) gaps: Vec<[u8; 16]>,
+    /// (S4.20 P2-5) UsageCorrectionIds (0x009C).
+    corrections: Vec<[u8; 16]>,
+    /// (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4)) ReconciliationIds (0x009A), at most 4 per tick.
+    reconciliations: Vec<[u8; 16]>,
+}
+
+impl LentPools {
+    fn of(body: &[u8]) -> Self {
+        Self {
+            gaps: lent_gap_ids(body),
+            corrections: lent_ids(body, <UsageCorrectionKind as IdKind>::KIND_CODE),
+            reconciliations: lent_ids(body, <ReconciliationKind as IdKind>::KIND_CODE),
+        }
+    }
+
+    /// `(gaps, corrections, reconciliations)` left.
+    fn avail(&self) -> (usize, usize, usize) {
+        (
+            self.gaps.len(),
+            self.corrections.len(),
+            self.reconciliations.len(),
+        )
+    }
+}
 
 /// The intake's state across ticks: the namespace cursor and the interval.
 #[derive(Debug)]
@@ -182,8 +242,10 @@ pub struct TickReport {
     pub committed: u64,
     /// Namespaces stopped by a lost CAS or an unknown outcome.
     pub conflicts: u64,
-    /// Partitions whose batch was cut before a gap past the lent IDs or a reconcile body.
+    /// Partitions whose batch was cut before a gap, or (S4.20 P5a c3) a reconcile body, past the lent IDs.
     pub deferred: u64,
+    /// (S4.20 P5a c3) Reconciliation documents the intake wrote from SEAM-21 `ReconcileDelta` bodies.
+    pub reconciliations: u64,
     /// Partition pages answered with `feed_gap`, left open.
     pub feed_gaps: u64,
     /// Cursors the plans stopped (`BIL_EVIDENCE_*`).
@@ -231,9 +293,9 @@ pub fn tick(
     forward: &dyn MetadataForward,
 ) -> TickReport {
     let mut report = TickReport::default();
-    let mut gap_ids = lent_gap_ids(&request.body);
-    // (S4.20 P2-5) the tick's lent UsageCorrectionIds (kind 0x009C), shared by its namespaces like the gap IDs
-    let mut corr_ids = lent_ids(&request.body, <UsageCorrectionKind as IdKind>::KIND_CODE);
+    // the tick's lent GapRecordIds (0x009B), (S4.20 P2-5) UsageCorrectionIds (0x009C) and (S4.20 P5a c3)
+    // ReconciliationIds (0x009A), shared by its namespaces in order
+    let mut lent = LentPools::of(&request.body);
     let namespaces = match list(state, request, forward) {
         Ok(n) => n,
         Err(h) => {
@@ -255,9 +317,10 @@ pub fn tick(
             interval: state.interval,
             report: TickReport::default(),
             production: false,
+            read_ms: 0,
             held: BTreeMap::new(),
         };
-        let outcome = ns.run(&mut gap_ids, &mut corr_ids);
+        let outcome = ns.run(&mut lent);
         ns.warn_held();
         // an interval the closer closed before a later stop stays closed: it counts in every outcome
         report.closed = report.closed.saturating_add(ns.report.closed);
@@ -269,6 +332,9 @@ pub fn tick(
                 // namespace stops for this tick, counts nothing and is re-read from a fresh read next tick
                 report.conflicts = report.conflicts.saturating_add(1);
                 report.committed = report.committed.saturating_add(ns.report.committed);
+                report.reconciliations = report
+                    .reconciliations
+                    .saturating_add(ns.report.reconciliations);
                 report.held = report.held.saturating_add(ns.report.held);
                 tracing::warn!(
                     provider = "cp-023",
@@ -278,6 +344,9 @@ pub fn tick(
             }
             Err(h) => {
                 report.committed = report.committed.saturating_add(ns.report.committed);
+                report.reconciliations = report
+                    .reconciliations
+                    .saturating_add(ns.report.reconciliations);
                 report.held = report.held.saturating_add(ns.report.held);
                 tracing::warn!(
                     provider = "cp-023",
@@ -295,6 +364,7 @@ pub fn tick(
         committed = report.committed,
         conflicts = report.conflicts,
         deferred = report.deferred,
+        reconciliations = report.reconciliations,
         feed_gaps = report.feed_gaps,
         held = report.held,
         closed = report.closed,
@@ -309,6 +379,7 @@ fn merge(into: &mut TickReport, r: &TickReport) {
     into.events = into.events.saturating_add(r.events);
     into.committed = into.committed.saturating_add(r.committed);
     into.deferred = into.deferred.saturating_add(r.deferred);
+    into.reconciliations = into.reconciliations.saturating_add(r.reconciliations);
     into.feed_gaps = into.feed_gaps.saturating_add(r.feed_gaps);
     into.stopped = into.stopped.saturating_add(r.stopped);
     into.duplicates = into.duplicates.saturating_add(r.duplicates);
@@ -462,6 +533,9 @@ pub(super) struct NamespaceRun<'a> {
     /// The read answered a production read time (present, not development): a development-clock closure then counts
     /// as Open (module docs).
     production: bool,
+    /// (S4.20 P5a c3) Storage's trusted time of the outbox read, Unix ms (0: the read answered no qualified time), an
+    /// intake-made reconciliation's `created_at_ms`.
+    read_ms: i64,
     /// Held intervals (`interval_start_ms`) and the events held behind each, for one WARN each at the end.
     held: BTreeMap<u64, u64>,
 }
@@ -484,6 +558,7 @@ impl<'a> NamespaceRun<'a> {
             interval: LedgerInterval::RELEASE,
             report: TickReport::default(),
             production: false,
+            read_ms: 0,
             held: BTreeMap::new(),
         }
     }
@@ -498,7 +573,7 @@ pub(super) struct StatusRow {
 /// A page's plan after the cut (module docs).
 struct Cut {
     plan: Plan,
-    /// Cut before a gap past the lent IDs or a reconcile body.
+    /// Cut before a gap, or (S4.20 P5a c3) a reconcile body, past the lent IDs.
     deferred: bool,
     /// The closed intervals the cut holds, and how many events of the page it keeps in the outbox.
     held: Vec<u64>,
@@ -598,6 +673,9 @@ struct Group {
     /// (S4.20 P5a) Its UsageCorrections: written at commit through [`NamespaceRun::correction_inserts`], with their index
     /// rows and the sequence move from the value that commit reads.
     corrections: Vec<UsageCorrection>,
+    /// (S4.20 P5a c3) Its intake-made Reconciliation documents, each under its lent ReconciliationId: inserted at commit
+    /// with the correction sequence that commit reads (`corrections_seq`).
+    reconciliations: Vec<BillingDocument>,
 }
 
 /// (S4.20 P5a) What one UsageCorrection costs of [`COMMIT_BYTES`]: its own row and its index row, hex, with overhead.
@@ -627,6 +705,20 @@ impl Group {
             0 => 0,
             n => n.saturating_mul(2).saturating_add(1),
         }
+    }
+
+    /// (S4.20 P5a c3) Adds reconciliation `d`, costed as its one insert.
+    fn push_reconciliation(&mut self, d: BillingDocument) {
+        self.bytes = self.bytes.saturating_add(RECONCILIATION_WRITE_BYTES);
+        self.reconciliations.push(d);
+    }
+
+    /// Whether it writes or acks nothing.
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+            && self.ack.is_none()
+            && self.corrections.is_empty()
+            && self.reconciliations.is_empty()
     }
 }
 
@@ -1062,11 +1154,7 @@ impl NamespaceRun<'_> {
         }
     }
 
-    fn run(
-        &mut self,
-        gap_ids: &mut Vec<[u8; 16]>,
-        corr_ids: &mut Vec<[u8; 16]>,
-    ) -> Result<(), Halt> {
+    fn run(&mut self, lent: &mut LentPools) -> Result<(), Halt> {
         let stored = self.read_cursors()?;
         let read = ConsumerRead {
             consumer: CONSUMER.to_owned(),
@@ -1080,8 +1168,12 @@ impl NamespaceRun<'_> {
         // production re-entry; an absent one (time not qualified) is not production, so a development-clock closure
         // still holds. The closer (P2-4) decodes the whole read time through SEAM-06's ReadTime::from_wire
         self.production = answer.read_time.as_ref().is_some_and(|t| !t.development);
+        // (S4.20 P5a c3) an intake-made reconciliation's created_at_ms: the read's trusted time, decoded only through
+        // the ReadTime::from_wire of SEAM-06; 0 when storage answered no qualified time (the document still records
+        // its source's effective_ms), so an unqualified clock never holds a reconcile body
+        self.read_ms = super::document_route::read_ms(answer.read_time.as_ref()).unwrap_or(0);
         for page in &answer.partitions {
-            self.partition(page, &stored, gap_ids, corr_ids)?;
+            self.partition(page, &stored, lent)?;
         }
         // SEAM-25 INV-BIL-33: (S4.20 P2-4) the closer runs only on a read that covered every partition and applied all
         // of it: nothing past a bound, no feed gap, no stopped cursor, no deferral and no held event
@@ -1091,7 +1183,7 @@ impl NamespaceRun<'_> {
             && self.report.deferred == 0
             && self.report.held == 0
             && self.report.feed_gaps == 0;
-        super::closer::run(self, covered, answer.read_time.as_ref(), gap_ids)
+        super::closer::run(self, covered, answer.read_time.as_ref(), &mut lent.gaps)
     }
 
     /// Every cursor row of the namespace, with its revision.
@@ -1174,8 +1266,7 @@ impl NamespaceRun<'_> {
         &mut self,
         page: &PartitionPage,
         stored: &StoredCursors,
-        gap_ids: &mut Vec<[u8; 16]>,
-        corr_ids: &mut Vec<[u8; 16]>,
+        lent: &mut LentPools,
     ) -> Result<(), Halt> {
         let part = page.partition;
         if page.feed_gap {
@@ -1214,13 +1305,7 @@ impl NamespaceRun<'_> {
             .report
             .events
             .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
-        let cut = self.plan(
-            part,
-            page.through,
-            &events,
-            &stored.cursors,
-            (gap_ids.len(), corr_ids.len()),
-        )?;
+        let cut = self.plan(part, page.through, &events, &stored.cursors, lent.avail())?;
         if cut.deferred {
             self.report.deferred = self.report.deferred.saturating_add(1);
         }
@@ -1249,18 +1334,19 @@ impl NamespaceRun<'_> {
         if plan.partitions.is_empty() && plan.producers.is_empty() {
             return Ok(());
         }
-        self.commit_plan(part, &plan, stored, gap_ids, corr_ids, &corrected)
+        self.commit_plan(part, &plan, stored, lent, &corrected)
     }
 
-    /// The plan of one partition's `events` up to `through`, cut before the first event whose plan needs more gap IDs
-    /// or correction IDs than `(avail, avail_corr)`, a reconcile body or a held closed interval (module docs).
+    /// The plan of one partition's `events` up to `through`, cut before the first event whose plan needs more gap,
+    /// correction or (S4.20 P5a c3) reconciliation IDs than `(avail, avail_corr, avail_rec)`, or a held closed interval
+    /// (module docs).
     fn plan(
         &self,
         part: u16,
         through: u64,
         events: &[OutboxEvent],
         cursors: &Cursors,
-        (avail, avail_corr): (usize, usize),
+        (avail, avail_corr, avail_rec): (usize, usize, usize),
     ) -> Result<Cut, Halt> {
         let cur = cursors.partitions.get(&part).copied().unwrap_or(0);
         let batch_of = |k: usize| -> Batch {
@@ -1295,9 +1381,11 @@ impl NamespaceRun<'_> {
         // interval (δ × LEDGER_INTERVAL_MS each) and the open interval's opening level, which a correction of the closed
         // interval alone would lose. It stays held (the page cut before its whole event, the cursor and the ack below
         // it, one WARN per interval) until the carry propagation lands (P3); counter-only evidence is corrected
+        // SEAM-02 INV-DM-24: (S4.20 P5a c3) each reconcile body takes one lent ReconciliationId; past them the page is cut
+        // before the body, as for a gap past the lent IDs
         let fits = |p: &Plan| {
             p.gaps.len() <= avail
-                && p.reconciliations.is_empty()
+                && p.reconciliations.len() <= avail_rec
                 && p.intervals.keys().all(|i| !closed.contains(i))
                 && level_late(p, &corrected).is_empty()
                 && corrections_needed(p, &corrected) <= avail_corr
@@ -1314,15 +1402,20 @@ impl NamespaceRun<'_> {
         // SEAM-02 INV-DM-24: (S4.20 P2-5) a correction with no lent ID left holds its interval until the next tick's
         // batch, as a hold (one WARN per interval), never a derived ID
         let short = corrections_needed(&full, &corrected) > avail_corr;
-        let deferred = full.gaps.len() > avail || !full.reconciliations.is_empty();
-        if !full.reconciliations.is_empty() {
-            tracing::warn!(
+        let deferred = full.gaps.len() > avail || full.reconciliations.len() > avail_rec;
+        if full.reconciliations.len() > avail_rec {
+            // SEAM-02 INV-DM-24: (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4)) at most 4 reconcile bodies per
+            // tick: the rest defer to the next tick's batch, one INFO per partition, and the partition never stalls
+            tracing::info!(
                 provider = "cp-023",
                 namespace = %hex(&self.namespace),
                 partition = part,
-                "billing intake: a reconcile body waits: no Reconciliation document is written yet (open)"
+                reconciliations = full.reconciliations.len(),
+                lent = avail_rec,
+                "billing intake: a reconcile body past the lent ReconciliationIds defers to the next tick"
             );
-        } else if full.gaps.len() > avail {
+        }
+        if full.gaps.len() > avail {
             // SEAM-02 INV-DM-24: (nv-stx's SEAM-02 YES) a gap with no lent ID left defers to the next tick's batch
             tracing::info!(
                 provider = "cp-023",
@@ -1504,9 +1597,14 @@ impl NamespaceRun<'_> {
         part: u16,
         plan: &Plan,
         stored: &StoredCursors,
-        (gap_ids, corr_ids): (&mut Vec<[u8; 16]>, &mut Vec<[u8; 16]>),
+        lent: &mut LentPools,
         corrected: &BTreeSet<u64>,
     ) -> Result<Vec<Group>, Halt> {
+        let LentPools {
+            gaps: gap_ids,
+            corrections: corr_ids,
+            reconciliations: rec_ids,
+        } = lent;
         let mut by_producer: BTreeMap<ProducerId, Group> = BTreeMap::new();
         let mut tail = Group::default();
         for (&(producer, epoch), c) in &plan.producers {
@@ -1631,9 +1729,149 @@ impl NamespaceRun<'_> {
                 None => tail.push(w),
             }
         }
+        if !plan.reconciliations.is_empty() {
+            // SEAM-25 OD-BIL-24: (b) a ReconcileDelta whose snapshot precedes a restore-rebaseline (a gap of that
+            // reason, stored or in this plan, starting after its effective_ms) is kept without a proposal
+            let restores: Vec<i64> = super::closer::read_gaps(self)?
+                .iter()
+                .chain(&plan.gaps)
+                .filter(|g| g.reason == gap_reason::RESTORE_REBASELINE)
+                .map(|g| g.from_ms)
+                .collect();
+            for r in &plan.reconciliations {
+                // SEAM-02 INV-DM-24: (XO ruling 24 Nov (0x009A tick lend, ≤4)) the reconciliation's ID is one the host's
+                // kernel lent to this tick, never derived; the cut left one for each body
+                if rec_ids.is_empty() {
+                    return Err(Halt::Failed("a reconcile body without a lent ID"));
+                }
+                let id = rec_ids.remove(0);
+                let rebaselined = restores.iter().any(|from| *from > r.effective_ms);
+                // SEAM-25 INV-BIL-03: (S4.20 P5a c3) in the partition's group, the commit of its cursor's CAS: applied
+                // with the evidence position that carries it, exactly once
+                tail.push_reconciliation(self.intake_reconciliation(id, r, rebaselined)?);
+            }
+        }
         let mut out: Vec<Group> = by_producer.into_values().collect();
         out.push(tail);
         Ok(out)
+    }
+
+    /// (S4.20 P5a c3, CT-BIL-41 intake half) The Reconciliation document (BillingDocument `0x1E` doc_kind 4) the intake
+    /// appends for the SEAM-21 reconcile body `r` under the lent ReconciliationId `id`: its source (the
+    /// QuotaReconciliationId, generation, effective_ms and bucket) and one proposal per reconciled meter whose drift sums
+    /// to non-zero, `(meter, bucket, the interval holding effective_ms, δ = drift)`, none when `rebaselined` (OD-BIL-24
+    /// (b)). Its `corrections_seq` is set at commit, from the sequence that commit reads.
+    fn intake_reconciliation(
+        &self,
+        id: [u8; 16],
+        r: &ReconcileDelta,
+        rebaselined: bool,
+    ) -> Result<BillingDocument, Halt> {
+        let (t0, t1) = self.interval.bounds(r.effective_ms).ok_or(Halt::Failed(
+            "a reconcile body's effective_ms outside the ledger",
+        ))?;
+        let mut drift: BTreeMap<u16, i64> = BTreeMap::new();
+        for d in &r.drift {
+            let m = u16::try_from(d.meter_ordinal)
+                .ok()
+                .and_then(|o| by_ordinal(MeterOrdinal(o)))
+                .filter(|m| RECONCILED_METERS.contains(&m.id.as_str()))
+                // SEAM-25 INV-BIL-12: (S4.20 P5a c3) a drift entry of another meter is malformed evidence:
+                // `evidence::decode` already refused it (the cursor stops, BIL_EVIDENCE_REJECTED), so this only fails
+                // closed, nothing written
+                .ok_or(Halt::Failed(
+                    "a reconcile drift of a meter ADM does not map",
+                ))?;
+            let e = drift.entry(m.ordinal.0).or_insert(0);
+            *e = e
+                .checked_add(d.delta)
+                .ok_or(Halt::Failed("a reconcile drift sum past i64"))?;
+        }
+        let proposals: Vec<ProposedCorrection> = if rebaselined {
+            Vec::new()
+        } else {
+            let start = u64::try_from(t0).map_err(|_| Halt::Failed("an interval start"))?;
+            drift
+                .into_iter()
+                .filter(|(_, delta)| *delta != 0)
+                .map(|(m, delta)| ProposedCorrection {
+                    meter_ordinal: u32::from(m),
+                    bucket_id: r.bucket_id.clone(),
+                    interval_start_ms: start,
+                    delta,
+                    // a drift proposal reads no level: δ is SEAM-21's drift itself
+                    ledger_level: 0,
+                    adm_level: 0,
+                })
+                .collect()
+        };
+        // SEAM-25 INV-BIL-12: (as the create route) a body past the bound is refused with nothing written; two meters
+        // per delta keep the intake far below it
+        if proposals.len() > MAX_RECONCILIATION_PROPOSALS {
+            return Err(Halt::Failed("more proposals than a reconciliation holds"));
+        }
+        if rebaselined {
+            tracing::info!(
+                provider = "cp-023",
+                namespace = %hex(&self.namespace),
+                generation = r.reconciliation_generation,
+                "billing intake: a reconcile body precedes a restore-rebaseline; kept without a proposal (OD-BIL-24 (b))"
+            );
+        }
+        let actor = self
+            .request
+            .principal
+            .as_ref()
+            .map(|p| p.principal_id.clone())
+            .filter(|p| p.len() == 16 && p.iter().any(|b| *b != 0))
+            .ok_or(Halt::Failed("a tick principal without its ID"))?;
+        Ok(BillingDocument {
+            doc_kind: DOC_KIND_RECONCILIATION,
+            tenant_id: self.tenant.to_vec(),
+            doc_id: id.to_vec(),
+            namespace_id: self.namespace.to_vec(),
+            actor,
+            // no client request made it: no key fingerprint (records::check_billing_document)
+            idempotency_key: String::new(),
+            reconciliation: Some(ReconciliationBody {
+                interval_start_ms: u64::try_from(t0)
+                    .map_err(|_| Halt::Failed("an interval start"))?,
+                interval_end_ms: u64::try_from(t1).map_err(|_| Halt::Failed("an interval end"))?,
+                buckets_compared: 1,
+                proposals,
+                created_at_ms: self.read_ms,
+                corrections_seq: 0,
+                source_reconciliation_id: r.reconciliation_id.clone(),
+                source_generation: r.reconciliation_generation,
+                source_effective_ms: r.effective_ms,
+                source_bucket_id: r.bucket_id.clone(),
+            }),
+            ..BillingDocument::default()
+        })
+    }
+
+    /// (S4.20 P5a c3) The insert of intake-made reconciliation `d` under `tenant ‖ 0x1E ‖ 4 ‖ namespace_id ‖ doc_id`.
+    fn reconciliation_write(&self, d: &BillingDocument) -> Result<RecordWrite, Halt> {
+        let id = <[u8; 16]>::try_from(d.doc_id.as_slice())
+            .map_err(|_| Halt::Failed("a reconciliation ID"))?;
+        let kind = u8::try_from(DOC_KIND_RECONCILIATION)
+            .map_err(|_| Halt::Failed("a BillingDocument kind"))?;
+        let ns = self.namespace;
+        let key = self.key(FAMILY_DOCUMENT, |k| {
+            let bad = |_| Halt::Failed("a reconciliation key ID");
+            k.u8(kind).id(&ns).map_err(bad)?.id(&id).map_err(bad)?;
+            Ok(())
+        })?;
+        let body = records::encode_billing_document(d)
+            .map_err(|_| Halt::Failed("a reconciliation its own check refuses"))?;
+        // SEAM-25 INV-BIL-10: inserted once, never replaced
+        Self::write(
+            &key,
+            BILLING_DOCUMENT_SCHEMA_ID,
+            &body,
+            WriteKind::Insert,
+            None,
+        )
     }
 
     /// The plan's commits (module docs).
@@ -1642,16 +1880,15 @@ impl NamespaceRun<'_> {
         part: u16,
         plan: &Plan,
         stored: &StoredCursors,
-        gap_ids: &mut Vec<[u8; 16]>,
-        corr_ids: &mut Vec<[u8; 16]>,
+        lent: &mut LentPools,
         corrected: &BTreeSet<u64>,
     ) -> Result<(), Halt> {
-        let groups = self.groups(part, plan, stored, (gap_ids, corr_ids), corrected)?;
+        let groups = self.groups(part, plan, stored, lent, corrected)?;
         // pack in order: a group never splits, and the last (the partition's, with the ack) closes the last commit
         let mut commits: Vec<Group> = Vec::new();
         let mut open = Group::default();
         for g in groups {
-            if g.writes.is_empty() && g.ack.is_none() && g.corrections.is_empty() {
+            if g.is_empty() {
                 continue;
             }
             let fits = |into: &Group, g: &Group| {
@@ -1674,7 +1911,9 @@ impl NamespaceRun<'_> {
                 } else {
                     (2 * n + 1, SEQUENCE_WRITE_BYTES)
                 };
-                into.writes.len() + g.writes.len() + rows + seq_writes <= MAX_COMMIT_WRITES
+                // (S4.20 P5a c3) and one insert per reconciliation (its bytes are in the groups')
+                let recs = into.reconciliations.len() + g.reconciliations.len();
+                into.writes.len() + g.writes.len() + rows + seq_writes + recs <= MAX_COMMIT_WRITES
                     && into.bytes + g.bytes + rows * USAGE_WRITE_BYTES + seq_bytes <= COMMIT_BYTES
             };
             if !fits(&Group::default(), &g) {
@@ -1687,6 +1926,7 @@ impl NamespaceRun<'_> {
             open.writes.extend(g.writes);
             open.corrected.extend(g.corrected);
             open.corrections.extend(g.corrections);
+            open.reconciliations.extend(g.reconciliations);
             for (k, (q, l)) in g.usage {
                 add_usage(&mut open.usage, k, q, l)?;
             }
@@ -1694,12 +1934,14 @@ impl NamespaceRun<'_> {
                 open.ack = g.ack;
             }
         }
-        if !open.writes.is_empty() || open.ack.is_some() || !open.corrections.is_empty() {
+        if !open.is_empty() {
             commits.push(open);
         }
         for c in commits {
+            let recs = u64::try_from(c.reconciliations.len()).unwrap_or(u64::MAX);
             self.commit(c, &plan.intervals)?;
             self.report.committed = self.report.committed.saturating_add(1);
+            self.report.reconciliations = self.report.reconciliations.saturating_add(recs);
         }
         Ok(())
     }
@@ -1712,7 +1954,7 @@ impl NamespaceRun<'_> {
         // SEAM-25 INV-BIL-32: (S4.20 P5a, XO G1/G2) the commit's corrections through the ONE writer, with their index
         // rows and the sequence move from the value read now: a concurrent accept or tick that moved it since makes
         // this commit lose its compare-and-set (MD_CONFLICT), nothing applied, and the next tick re-plans
-        if !c.corrections.is_empty() {
+        if !c.corrections.is_empty() || !c.reconciliations.is_empty() {
             let seq = self.read_sequence()?;
             let rows = self.correction_inserts(&c.corrections, seq)?;
             if rows.len() != extra {
@@ -1721,6 +1963,19 @@ impl NamespaceRun<'_> {
                 ));
             }
             writes.extend(rows);
+            // SEAM-25 INV-BIL-12: (S4.20 P5a c3, XO G1) an intake-made reconciliation records the correction sequence
+            // as this commit leaves it (the value read plus this commit's own corrections): the accept compare-and-sets
+            // from exactly it, so a correction appended after this commit makes its proposals stale, refused at accept
+            let after = u64::try_from(c.corrections.len())
+                .ok()
+                .and_then(|n| seq.value.checked_add(n))
+                .ok_or(Halt::Failed("a correction sequence past u64"))?;
+            for mut d in c.reconciliations {
+                if let Some(r) = d.reconciliation.as_mut() {
+                    r.corrections_seq = after;
+                }
+                writes.push(self.reconciliation_write(&d)?);
+            }
         }
         let keys: Vec<(UsageKey, Vec<u8>)> = c
             .usage

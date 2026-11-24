@@ -242,7 +242,9 @@ fn s420p4b2_the_rows_map_to_their_catalogue_actions_and_cp023s_names() {
 /// The static lend table: the adjustment create lends one 0x0096 and the reconciliation create one 0x009A, each for
 /// family 0x1E's `doc_id`; the accept lends sixteen 0x009C for family 0x1B's `correction_id`; no get lends anything. The
 /// production draw serves both new kinds with fresh non-zero IDs. DENY: the draw serves no other BIL kind (here
-/// 0x0090 `BillingAccountId` and 0x0099 `BillingExportId`), and the provider tick ceiling lends neither new kind.
+/// 0x0090 `BillingAccountId` and 0x0099 `BillingExportId`), and the provider tick ceiling never lends an adjustment
+/// ID, and lends a reconciliation ID only on the CP-023 row, once, at most 4, for family 0x1E's `doc_id` (S4.20 P5a
+/// c3, XO ruling 24 Nov (0x009A tick lend, ≤4); before it no tick was lent 0x009A at all).
 #[test]
 fn s420p4b2_the_route_lend_table_lends_each_create_one_id_and_the_accept_sixteen() {
     for (op, kind, count, family, component) in [
@@ -294,10 +296,25 @@ fn s420p4b2_the_route_lend_table_lends_each_create_one_id_and_the_accept_sixteen
     assert_eq!(os_lend(0x0099), None, "BillingExportId is never lent");
     for row in &provider_tick::TICK_CEILING {
         assert!(
-            row.lend
-                .iter()
-                .all(|l| l.kind != ADJUSTMENT_KIND && l.kind != RECONCILIATION_KIND),
-            "{}: a tick is never lent an adjustment or reconciliation ID",
+            row.lend.iter().all(|l| l.kind != ADJUSTMENT_KIND),
+            "{}: a tick is never lent an adjustment ID",
+            row.instance
+        );
+        let recs: Vec<_> = row
+            .lend
+            .iter()
+            .filter(|l| l.kind == RECONCILIATION_KIND)
+            .map(|l| (l.count, l.family, l.component))
+            .collect();
+        let expected: &[(usize, u8, &str)] = if row.instance == "cp-023" {
+            &[(4, FAMILY, "doc_id")]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            recs.as_slice(),
+            expected,
+            "{}: a reconciliation ID is lent only to CP-023's tick, at most 4, for 0x1E doc_id",
             row.instance
         );
     }

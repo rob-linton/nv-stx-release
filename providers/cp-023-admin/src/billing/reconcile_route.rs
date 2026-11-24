@@ -24,6 +24,9 @@
 //!   (`corrections_seq`). A proposal is never a correction row until accepted. (S4.20 P5a, XO interim ruling of 24
 //!   November 2026) A reconciliation is ADVISORY until the M1 barrier read lands: its ADM levels and its ledger levels
 //!   are not read at one barrier, so its proposals are a report to look at, and its accept is disabled (below).
+//! - (S4.20 P5a c3) **Intake-made.** The billing intake also writes reconciliations, one per SEAM-21 `ReconcileDelta`
+//!   (`super::intake`, module docs "Reconciliations"): same family, key and doc_kind, with its source recorded, drift
+//!   proposals (levels 0) and no idempotency key. Get and Accept below treat both kinds alike.
 //! - **Get** (200; ETag `"r1"`, `"r2"` once accepted): the reconciliation by key; another tenant's or namespace's, or
 //!   none, is the concealed not-found.
 //! - **Accept** (200; If-Match `"r1"`, Idempotency-Key). (S4.20 P5a, XO interim ruling) DISABLED: refused
@@ -619,6 +622,11 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
             created_at_ms: now_ms,
             // SEAM-25 INV-BIL-12: (XO G1) the accept's compare-and-set base
             corrections_seq: seq.value,
+            // (S4.20 P5a c3) a route-created reconciliation has no ReconcileDelta source (the intake's do)
+            source_reconciliation_id: Vec::new(),
+            source_generation: 0,
+            source_effective_ms: 0,
+            source_bucket_id: Vec::new(),
         }),
         ..BillingDocument::default()
     };

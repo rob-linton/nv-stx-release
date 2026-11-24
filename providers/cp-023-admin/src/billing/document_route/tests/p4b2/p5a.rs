@@ -478,3 +478,94 @@ fn s420p5a_deny_more_unfolded_corrections_than_the_bound_is_limit_exceeded() {
         vec![(LR.to_owned(), "2577".into(), "17423".into(), "20000".into())]
     );
 }
+
+/// (S4.20 P5a c3, CT-BIL-41; SEAM-25 INV-BIL-12) An INTAKE-made reconciliation (the real intake's rows for one
+/// ReconcileDelta of bucket B1 drifting `storage.logical_retained` by -4096 and `storage.staged` by +512, at P0 + 1 s)
+/// goes through the same accept as a route-created one. DENY: the shipped interim refusal holds for it too,
+/// `ERR_FAILED_PREREQUISITE`, nothing written. ALLOW (past it, the test seam): the accept writes exactly its two
+/// proposals as UsageCorrections (level only, no quantity, source kind 4, its reconciliation named, at P0), their index
+/// rows, the sequence move and the marker, in one commit, and the get answers it accepted.
+#[test]
+fn s420p5a_c3_an_intake_reconciliation_is_accepted_through_the_same_path() {
+    let s = Stand::default();
+    *s.read_time.lock().unwrap() = Some(rt(NOW));
+    close_production(&s, P0);
+    let id = rn(9);
+    let rows = crate::billing::intake::tests::intake_reconciliation_rows(
+        TA,
+        NS3,
+        P0 + 1_000,
+        &[(1, -4096), (2, 512)],
+        id,
+    );
+    assert_eq!(rows.len(), 1);
+    for (k, b) in rows {
+        s.put(k, b);
+    }
+    let before = s.snapshot();
+    let r = run(&s, &accept_req(0x90, id, 1));
+    refused_nothing_written(
+        &s,
+        &r,
+        err::ERR_FAILED_PREREQUISITE,
+        &before,
+        "the interim refusal",
+    );
+    let _accept = reconcile_route::test_seam::AcceptOn::new();
+    let a = run(&s, &accept_req(0x91, id, 1));
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(json(&a)["accepted"], true);
+    let w = s.writing_commits(accept_rid(0x91));
+    assert_eq!(w.len(), 1, "one commit");
+    /// meter, bucket, level delta, quantity, source cursor kind, reconciliation ID, interval start.
+    type Written = (u32, Vec<u8>, i64, String, u32, Vec<u8>, u64);
+    let got: Vec<Written> = w[0]
+        .writes
+        .iter()
+        .filter(|x| x.family == FAMILY_CORRECTION)
+        .map(|x| {
+            let key = unhex(&x.key).unwrap();
+            let (kh, _) = validate_key(&key).unwrap();
+            let v = decode_value(&kh, &unhex(&x.value).unwrap(), &[]).unwrap();
+            let c = records::decode_usage_correction(&v.body).unwrap();
+            (
+                c.meter_ordinal,
+                c.bucket_id,
+                c.level_delta,
+                c.quantity,
+                c.source_cursor_kind,
+                c.reconciliation_id,
+                c.interval_start_ms,
+            )
+        })
+        .collect();
+    let p0 = u64::try_from(P0).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (
+                1,
+                vec![0xB1; 16],
+                -4096,
+                "0".to_owned(),
+                records::CORRECTION_SOURCE_RECONCILIATION,
+                id.to_vec(),
+                p0
+            ),
+            (
+                2,
+                vec![0xB1; 16],
+                512,
+                "0".to_owned(),
+                records::CORRECTION_SOURCE_RECONCILIATION,
+                id.to_vec(),
+                p0
+            ),
+        ]
+    );
+    assert_eq!(
+        w[0].writes.len(),
+        6,
+        "two corrections, their index rows, the sequence and the marker"
+    );
+}

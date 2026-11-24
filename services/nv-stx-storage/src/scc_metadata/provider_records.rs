@@ -329,7 +329,9 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
     // doc_kind ‖ invoice_id ‖ doc_id`, names no namespace), written by CP-023's management ROUTE only, INSERT-ONLY
     // (append-only credit notes and payment records, SEAM-25 INV-BIL-10; the gate also admits doc_kind 2 and 3 only);
     // the value names its key's tenant, doc_kind, invoice_id and doc_id, and its namespace is checked against the chain
-    // by `route_audit`
+    // by `route_audit`. (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4)) The TICK writes it too, but only an
+    // intake-made reconciliation (doc_kind 4) of the chain's namespace with its ReconcileDelta source
+    // (`tick_reconciliation`); its ID is one the agent's relay checked was lent to that tick
     FamilyRow {
         family: 0x1E,
         provider: super::CP_023,
@@ -339,7 +341,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(billing_document_names_key),
         body_tenant: Some(billing_document_tenant),
-        writers: &[Caller::Route],
+        writers: &[Caller::Tick, Caller::Route],
         key_tenant: None,
     },
     // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
@@ -885,6 +887,9 @@ pub(crate) enum Refusal {
     /// disagree, an index row that does not match its correction, a sequence moved from another value than the stored
     /// one, or a carry whose `corrections_seq` goes backwards or past the sequence ([`correction_seq`]).
     CorrectionSequence,
+    /// (S4.20 P5a c3) A tick commit's BillingDocument `0x1E` write that is not an intake-made reconciliation: another
+    /// doc_kind, no ReconcileDelta source, or a body whose proposals are not its source's drift ([`tick_reconciliation`]).
+    TickReconciliation,
 }
 
 impl Refusal {
@@ -917,6 +922,7 @@ impl Refusal {
             Self::Unaudited => "route_commit_unaudited",
             Self::StoredState => "route_stored_state",
             Self::CorrectionSequence => "correction_sequence",
+            Self::TickReconciliation => "tick_reconciliation",
         }
     }
 
@@ -947,7 +953,8 @@ impl Refusal {
             | Self::PrefixNotExact
             | Self::Unaudited
             | Self::StoredState
-            | Self::CorrectionSequence => md::MD_SCOPE_VIOLATION,
+            | Self::CorrectionSequence
+            | Self::TickReconciliation => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -1201,6 +1208,10 @@ pub(crate) fn check_commit(
     // SEAM-25 INV-BIL-32: (S4.20 P5a, XO G1/G2) the commit's UsageCorrection inserts, its correction sequence move and
     // its index rows agree, before any grant; the move's base is judged again in the transaction
     correction_seq::check_shape(caller, ns, &writes)?;
+    // SEAM-25 INV-BIL-12: (S4.20 P5a c3) a tick commit's 0x1E writes are intake-made reconciliations of this namespace
+    if caller == Caller::Tick {
+        tick_reconciliation::check(ns, &writes)?;
+    }
     let ack = c
         .ack
         .as_ref()
@@ -2556,6 +2567,9 @@ mod route_audit;
 
 // (S4.20 P5a) the namespace's UsageCorrection sequence, its index rows and the carries' fold
 mod correction_seq;
+
+// (S4.20 P5a c3) the tick's intake-made reconciliations (BillingDocument 0x1E doc_kind 4)
+mod tick_reconciliation;
 
 // (S4.20 P4b2) the reconciliation create's mapped ADM levels (purpose 9)
 pub(crate) mod metering_levels;

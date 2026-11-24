@@ -20,8 +20,9 @@
 //!   kept nowhere), the instance's own service principal ([`tick_principal`]: `ServiceIdentity`, no tenant home, node
 //!   authority), no target chain and no idempotency binding. Only host method `0x0101` is listed inside it.
 //! - **Lent IDs.** (S4.20 P1b-3b2; SEAM-02 owner nv-stx's, SEAM-01 owner nv-stx's and SEAM-16 owner nv-stx6's YES of 19
-//!   November 2026) A [`TICK_CEILING`] row's lend set (static agent code; cp-023: 16 of kind 0x009B and, S4.20 P2-5,
-//!   16 of kind 0x009C per tick) is drawn fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`,
+//!   November 2026) A [`TICK_CEILING`] row's lend set (static agent code; cp-023: 16 of kind 0x009B, S4.20 P2-5 16 of
+//!   kind 0x009C and, S4.20 P5a c3 (XO ruling 24 Nov (0x009A tick lend, ≤4)), 4 of kind 0x009A on family 0x1E's
+//!   `doc_id` per tick) is drawn fresh for every tick by the agent's kernel (`ids::mint::<Agent, K>`,
 //!   [`os_lend`]) and carried in the tick body as `lent_ids: [{kind, ids[]}]`. The relay refuses a nested
 //!   `records.commit` write of the row's family whose key component is not one of THIS tick's lent IDs of the row's
 //!   kind, or names one twice in the commit, or names one an earlier relayed commit of the tick already carried
@@ -57,7 +58,9 @@ use nv_stx_mgmt_api::provider_records::{
 };
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::extension::manifest::{ExtensionManifest, TICK_CAPABILITIES};
-use nv_stx_types::id::{GapRecordKind, IdKind, NodeId, RequestId, UsageCorrectionKind};
+use nv_stx_types::id::{
+    GapRecordKind, IdKind, NodeId, ReconciliationKind, RequestId, UsageCorrectionKind,
+};
 use prost::Message as _;
 
 use super::cluster_session::{SccFailure, StorageScc};
@@ -109,6 +112,16 @@ pub(crate) const TICK_CEILING: [CeilingRow; 1] = [CeilingRow {
             count: 16,
             family: 0x1B,
             component: "correction_id",
+        },
+        // (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4)) 4 ReconciliationIds (SEAM-02 0x009A) per tick, the
+        // only doc_id a nested write of the ADMINISTRATIVE BillingDocument family 0x1E may carry: one per intake-made
+        // reconciliation (a SEAM-21 ReconcileDelta), so at most 4 per tick; relay-checked exactly like 0x009B and
+        // 0x009C (`check_lent`); storage and the kernel gate admit only a doc_kind 4 insert there
+        Lend {
+            kind: <ReconciliationKind as IdKind>::KIND_CODE,
+            count: 4,
+            family: 0x1E,
+            component: "doc_id",
         },
     ],
 }];
@@ -231,8 +244,8 @@ pub(crate) fn tick_principal(instance: &str, digest: &[u8; 32], node: NodeId) ->
 pub(crate) type Lent = Vec<(Lend, Vec<[u8; 16]>)>;
 
 /// The production lend draw: one fresh ID of `kind` from the agent's kernel (`ids::mint::<Agent, K>` over the OS
-/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C; S4.20 P3/P4a/P4b2: 0x0095, 0x0097, 0x0098, 0x0096 and
-/// 0x009A to a route); `None` for any other
+/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C and, S4.20 P5a c3, 0x009A to a tick; S4.20
+/// P3/P4a/P4b2: 0x0095, 0x0097, 0x0098, 0x0096 and 0x009A to a route); `None` for any other
 /// kind or a failed draw.
 pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
     // SEAM-02 INV-DM-24: a lent ID is drawn by the host's kernel from the CSPRNG, never derived (nv-stx's SEAM-02 YES)
@@ -390,6 +403,16 @@ fn check_lent(
         serde_json::from_slice(body).map_err(|_| "a commit body that does not decode")?;
     let mut used: BTreeSet<(u16, [u8; 16])> = BTreeSet::new();
     for w in &commit.writes {
+        // SEAM-16 INV-EXT-14: (S4.20 P5a c3) a family some ceiling row lends IDs for (0x1A, 0x1B, 0x1E) is written only
+        // under an ID THIS tick lent for it: a tick that lent none of it (another provider's, or one without the row)
+        // writes none of it
+        let lent_here = lent.iter().any(|(row, _)| row.family == w.family);
+        let lend_family = TICK_CEILING
+            .iter()
+            .any(|r| r.lend.iter().any(|l| l.family == w.family));
+        if lend_family && !lent_here {
+            return Err("a lent family written in a tick that lent none of it");
+        }
         for (row, ids) in lent.iter().filter(|(row, _)| row.family == w.family) {
             let key = unhex(&w.key).ok_or("a key that is not hex")?;
             match nv_stx_metadata::families::tuple_id(&key, row.component) {
@@ -479,7 +502,9 @@ pub(crate) fn tick_relay<'a>(
         }
         // SEAM-16 INV-EXT-14: (nv-stx6's lent_ids (1), (3)) a nested commit's write of a lend row's family carries an
         // ID lent in THIS tick: another tick's (stale) or a fabricated one is refused and nothing is forwarded
-        if request.operation == OPERATION_RECORDS_COMMIT && !own.lent.is_empty() {
+        // (S4.20 P5a c3) every tick's commit, also one of a tick that lent nothing (`check_lent` then refuses any write of
+        // a lent family)
+        if request.operation == OPERATION_RECORDS_COMMIT {
             // SEAM-16 INV-EXT-14: (nv-stx6's Q8 (4)/(5)) a lent ID is consumed at the first commit relayed with it,
             // whatever that commit's outcome (fail closed), and refused for the rest of the tick; a refused commit
             // consumes nothing. Checked and consumed under one lock

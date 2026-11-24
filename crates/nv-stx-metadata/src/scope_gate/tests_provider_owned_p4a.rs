@@ -376,6 +376,117 @@ fn s420p4b2_adjustments_and_reconciliations_are_a_routes_inserts() {
     );
 }
 
+/// (S4.20 P5a c3) A tick scope of storage's `families_of(cp-023, Tick)` with BillingDocument 0x1E (intake-made
+/// reconciliations).
+fn tick_with_documents() -> MetadataScope {
+    MetadataScope::for_test_provider_owned_records(
+        scope_of(own_tenant(), 2),
+        CommitId::from_bytes([0x47; 16]).unwrap(),
+        OWN,
+        &[0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1E, 0x1F],
+        deadline(),
+    )
+    .unwrap()
+}
+
+/// A reconciliation's key: `kind ‖ namespace_id ‖ doc_id` (doc_kind 4 names its namespace in the second ID).
+fn rec_row(scope: AdminScope, kind: u8, n: u8, id: u8) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(scope, 0x1E).unwrap();
+    k.u8(kind)
+        .id(ns(n).as_bytes())
+        .unwrap()
+        .id(&[id; 16])
+        .unwrap();
+    k.finish().unwrap()
+}
+
+/// (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4); SEAM-25 INV-BIL-10/12) ALLOW: a tick scope inserts (if
+/// absent) an intake-made reconciliation, doc_kind 4 keyed by its own namespace. DENY: a tick's doc_kind 1, 2 or 3
+/// insert (keyed by its own namespace or by an invoice), a Replace (compare-and-set at a revision) or plain put of a
+/// doc_kind 4, a doc_kind 4 keyed by another namespace, another tenant's or the system header, and a delete; and a tick
+/// scope whose table row lacks 0x1E inserts none.
+#[test]
+fn s420p5a_c3_a_tick_inserts_only_its_namespaces_reconciliation() {
+    let own = AdminScope::Tenant(own_tenant());
+    let s = tick_with_documents();
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.put(
+        &rec_row(own, 4, 2, 0x9A),
+        &Document::new(vec![]),
+        Some(None),
+    )
+    .unwrap();
+    for kind in [1u8, 2, 3] {
+        scope_violation(
+            g.put(
+                &rec_row(own, kind, 2, 0x9B),
+                &Document::new(vec![]),
+                Some(None),
+            ),
+            "a tick's doc_kind 1, 2 or 3 under its namespace",
+        );
+        scope_violation(
+            g.put(
+                &doc_row(own, kind, 0x9B),
+                &Document::new(vec![]),
+                Some(None),
+            ),
+            "a tick's doc_kind 1, 2 or 3 against an invoice",
+        );
+    }
+    scope_violation(
+        g.put(
+            &rec_row(own, 4, 2, 0x9A),
+            &Document::new(vec![]),
+            Some(Some(1)),
+        ),
+        "a tick's doc_kind 4 Replace",
+    );
+    scope_violation(
+        g.put(&rec_row(own, 4, 2, 0x9C), &Document::new(vec![]), None),
+        "a tick's doc_kind 4 plain put",
+    );
+    scope_violation(
+        g.put(
+            &rec_row(own, 4, 3, 0x9D),
+            &Document::new(vec![]),
+            Some(None),
+        ),
+        "a tick's doc_kind 4 of another namespace",
+    );
+    scope_violation(
+        g.put(
+            &rec_row(AdminScope::Tenant([0x99; 16]), 4, 2, 0x9D),
+            &Document::new(vec![]),
+            Some(None),
+        ),
+        "a tick's doc_kind 4 of another tenant",
+    );
+    scope_violation(
+        g.put(
+            &rec_row(AdminScope::System, 4, 2, 0x9D),
+            &Document::new(vec![]),
+            Some(None),
+        ),
+        "a tick's doc_kind 4 under the system header",
+    );
+    scope_violation(
+        g.delete::<Document>(&rec_row(own, 4, 2, 0x9A)),
+        "a tick's delete",
+    );
+    // the table row bounds it: a tick scope without 0x1E inserts no document at all
+    let s = tick_with_sequence();
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        g.put(
+            &rec_row(own, 4, 2, 0x9E),
+            &Document::new(vec![]),
+            Some(None),
+        ),
+        "a tick scope whose table row lacks 0x1E",
+    );
+}
+
 type Carry = ProviderOwnedBody<0x18, 0x1906>;
 type Status = ProviderOwnedBody<0x17, 0x1905>;
 

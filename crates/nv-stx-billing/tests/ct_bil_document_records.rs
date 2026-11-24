@@ -268,9 +268,146 @@ fn reconciliation() -> BillingDocument {
             }],
             created_at_ms: 1_795_000_000_000,
             corrections_seq: 2,
+            ..ReconciliationBody::default()
         }),
         ..credit_note()
     }
+}
+
+/// (S4.20 P5a c3) An intake-made reconciliation of the ReconcileDelta `[0xB2; 16]` (generation 5) of bucket `0xB1` at
+/// `effective_ms` inside the hour `I`: one drift proposal per drifted meter, no levels, no idempotency key.
+fn intake_reconciliation() -> BillingDocument {
+    const I: u64 = 1_790_812_800_000;
+    BillingDocument {
+        idempotency_key: String::new(),
+        reconciliation: Some(ReconciliationBody {
+            interval_start_ms: I,
+            interval_end_ms: I + 3_600_000,
+            buckets_compared: 1,
+            proposals: vec![
+                ProposedCorrection {
+                    meter_ordinal: 1,
+                    bucket_id: vec![0xB1; 16],
+                    interval_start_ms: I,
+                    delta: -4096,
+                    ledger_level: 0,
+                    adm_level: 0,
+                },
+                ProposedCorrection {
+                    meter_ordinal: 2,
+                    bucket_id: vec![0xB1; 16],
+                    interval_start_ms: I,
+                    delta: 512,
+                    ledger_level: 0,
+                    adm_level: 0,
+                },
+            ],
+            created_at_ms: 1_795_000_000_000,
+            corrections_seq: 3,
+            source_reconciliation_id: vec![0xB2; 16],
+            source_generation: 5,
+            source_effective_ms: 1_790_814_000_000,
+            source_bucket_id: vec![0xB1; 16],
+        }),
+        ..reconciliation()
+    }
+}
+
+/// (S4.20 P5a c3, SEAM-25 §3.13, CT-BIL-41 intake half, unit part) ALLOW: an intake-made reconciliation records its
+/// ReconcileDelta source and round-trips. DENY (each a defect of the body): an idempotency key on it, a zero source
+/// id or bucket, an effective_ms outside its interval, more than one bucket compared, a proposal of another bucket or
+/// interval, one carrying a level or a zero δ, and on a route-created body (no source id) any source field set.
+#[test]
+fn s420p5a_c3_an_intake_reconciliation_keeps_its_source_rules() {
+    let d = intake_reconciliation();
+    let back = decode_billing_document(&encode_billing_document(&d).unwrap()).unwrap();
+    assert_eq!(back, d);
+    assert!(back.reconciliation.unwrap().has_source());
+    assert!(!reconciliation().reconciliation.unwrap().has_source());
+    let with = |f: &dyn Fn(&mut BillingDocument)| {
+        let mut d = intake_reconciliation();
+        f(&mut d);
+        d
+    };
+    let body = |f: &dyn Fn(&mut ReconciliationBody)| {
+        with(&|d| {
+            if let Some(r) = d.reconciliation.as_mut() {
+                f(r);
+            }
+        })
+    };
+    refused(
+        &with(&|d| d.idempotency_key = "0011223344556677".into()),
+        "an idempotency key on an intake-made reconciliation",
+    );
+    refused(
+        &body(&|r| r.source_reconciliation_id = vec![0; 16]),
+        "a zero source id",
+    );
+    refused(
+        &body(&|r| r.source_reconciliation_id = vec![0xB2; 8]),
+        "a short source id",
+    );
+    refused(
+        &body(&|r| r.source_bucket_id = Vec::new()),
+        "no source bucket",
+    );
+    refused(
+        &body(&|r| r.source_effective_ms = 1_790_816_400_000),
+        "effective_ms past the interval",
+    );
+    refused(
+        &body(&|r| r.source_effective_ms = -1),
+        "a negative effective_ms",
+    );
+    refused(&body(&|r| r.buckets_compared = 2), "two buckets compared");
+    refused(
+        &body(&|r| r.proposals[1].bucket_id = vec![0xB9; 16]),
+        "a proposal of another bucket",
+    );
+    refused(
+        &body(&|r| r.proposals[1].interval_start_ms = 1_790_812_860_000),
+        "a proposal of another interval start",
+    );
+    refused(
+        &body(&|r| {
+            r.proposals[0].ledger_level = 10;
+            r.proposals[0].adm_level = 10 - 4096;
+        }),
+        "a drift proposal carrying levels",
+    );
+    refused(&body(&|r| r.proposals[0].delta = 0), "a zero drift");
+    refused(
+        &body(&|r| r.proposals[0].meter_ordinal = 3),
+        "a meter ADM does not map",
+    );
+    // a route-created body carries no source field
+    let route = |f: &dyn Fn(&mut ReconciliationBody)| {
+        let mut d = reconciliation();
+        if let Some(r) = d.reconciliation.as_mut() {
+            f(r);
+        }
+        d
+    };
+    refused(
+        &route(&|r| r.source_bucket_id = vec![0xB1; 16]),
+        "a source bucket without a source",
+    );
+    refused(
+        &route(&|r| r.source_generation = 5),
+        "a generation without a source",
+    );
+    refused(
+        &route(&|r| r.source_effective_ms = 1_790_814_000_000),
+        "an effective_ms without a source",
+    );
+    // and a route-created body still needs its key fingerprint
+    let mut keyless = reconciliation();
+    keyless.idempotency_key = String::new();
+    refused(
+        &keyless,
+        "a route-created reconciliation without its key fingerprint",
+    );
 }
 
 /// (S4.20 P5a, SEAM-25 §3.13, CT-BIL-41 unit part; XO G1) ALLOW: a reconciliation records the correction sequence its
