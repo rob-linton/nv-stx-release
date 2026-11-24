@@ -242,7 +242,9 @@ fn s432_s5a_no_writer_sets_coverage() {
     );
     // S4.32 S5e part 3 (nv-stx7 condition (i)): exactly two non-test paths outside the owner: the storage EC write path
     // BUILDS field 16 (behind coverage_writable / stripe_coverage_writable, after the W6 re-check), and the publication
-    // passes it through into the row, never computing one
+    // passes it through into the row, never computing one. S4.32 S6e (the reprotect steps, SEAM-03 ruling of 24 November
+    // 2026): the EC rebuild and the copies conversion also BUILD a stripe row's field 16, each only behind
+    // stripe_coverage_writable(protocol_floor) (floor >= 5), as the PUT path does
     assert_eq!(
         named,
         BTreeMap::from([
@@ -258,9 +260,13 @@ fn s432_s5a_no_writer_sets_coverage() {
             ),
             (
                 "nv-stx-storage".to_string(),
-                BTreeSet::from(["services/nv-stx-storage/src/exec/ec.rs".to_string()])
+                BTreeSet::from([
+                    "services/nv-stx-storage/src/exec/ec.rs".to_string(),
+                    "services/nv-stx-storage/src/exec/reprotect/convert.rs".to_string(),
+                    "services/nv-stx-storage/src/exec/reprotect/ec_rebuild.rs".to_string(),
+                ])
             ),
         ]),
-        "field 16 named outside its three places: only exec/ec.rs builds it, publication.rs only passes it through"
+        "field 16 named outside its places: exec/ec.rs and the S6e reprotect steps build it, publication.rs only passes it through"
     );
 }
