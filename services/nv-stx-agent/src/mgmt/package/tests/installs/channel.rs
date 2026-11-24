@@ -763,6 +763,66 @@ fn a_binding_reads_and_updates_only_its_own_installations() {
     }
 }
 
+/// EX-D0-04 configure through the binding (nv-stx6 (f), SEAM-17 INV-MGT-09). DENY: another binding's config PATCH (a
+/// set and `{}`) of an existing installation is byte for byte an absent one's concealed 404, nothing journalled.
+/// ALLOW: the owning binding's `{}` is the accepted no-op at the current revision.
+#[test]
+fn a_binding_configures_only_its_own_installations() {
+    let d = tmp("chan-install-config");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (mine, _) = bound_install(&h, &d.0, BINDING);
+    drop(helper);
+    let absent = InstallationId::from_bytes([0x5e; 16]).unwrap().to_text();
+    let before = journal_frames(&h).len();
+    let set = serde_json::to_vec(&serde_json::json!({"config": {"changes": [
+        {"op": "set", "path": "/label", "value": "x"}]}}))
+    .unwrap();
+    let noop = serde_json::to_vec(&serde_json::json!({"config": {}})).unwrap();
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let (m, a, s, n) = (mine.clone(), absent.clone(), set.clone(), noop.clone());
+    let other = session(&h, &d.0, OTHER, &groups, |mut c| async move {
+        let mut out = Vec::new();
+        for (k, body) in [(0, &s), (1, &n)] {
+            for (j, id) in [&m, &a].into_iter().enumerate() {
+                let r = c.request(
+                    HttpMethod::Patch,
+                    format!("{INSTALLATIONS_PATH}/{id}"),
+                    ActionGroup::Installations,
+                    Some(&format!("ik_chan_install_cfg_{k}{j}")),
+                    Some("\"r2\""),
+                    body.clone(),
+                );
+                out.push(c.ask(r).await);
+            }
+        }
+        (c, out)
+    });
+    // DENY: the set and the {} on another binding's installation look exactly like an absent one's
+    same_bytes(&other[0], &other[1]);
+    same_bytes(&other[2], &other[3]);
+    assert_eq!(journal_frames(&h).len(), before);
+    // ALLOW: the owner's {} is accepted, a no-op at revision 2
+    let m = mine.clone();
+    let own = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let r = c.request(
+            HttpMethod::Patch,
+            format!("{INSTALLATIONS_PATH}/{m}"),
+            ActionGroup::Installations,
+            Some("ik_chan_install_cfg_own"),
+            Some("\"r2\""),
+            noop,
+        );
+        let out = c.ask(r).await;
+        (c, out)
+    });
+    assert_eq!((own.http_status, code(&own)), (202, None), "{own:?}");
+    let v: serde_json::Value = serde_json::from_slice(own.body.bytes()).unwrap();
+    assert_eq!(v["revision"], "2", "{v}");
+    assert_eq!(journal_frames(&h).len(), before);
+}
+
 /// GET operations/{id} through the binding (SEAM-17 INV-MGT-09). ALLOW: a binding reads the create operation of its
 /// own installation. DENY: the node administrator's create operation (which exists) is byte for byte the answer to
 /// an absent ID, as is a malformed one; another binding gets that same answer for the first binding's operation; a

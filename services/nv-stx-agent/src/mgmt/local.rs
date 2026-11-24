@@ -37,6 +37,7 @@
 //! served; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2). A clean
 //! stop writes the refusal fold's outstanding counts ([`ClaimHost::flush_refusals`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -1305,7 +1306,9 @@ pub(crate) enum Refusal {
     Problem {
         code: ErrorCode,
         status: Option<u16>,
-        field: Option<&'static str>,
+        /// The refused field: a request member's name (`release.artifact_digest`), or (EX-D0-04 configure) a JSON
+        /// Pointer the caller sent, built at run time by [`Refusal::pointer`] and so owned. Never a value.
+        field: Option<Cow<'static, str>>,
         /// The identity to reconcile by, chosen by the call site that knows the batch; `None` for every code whose
         /// effect is not `unknown`.
         reconcile: Option<ProblemReconcile>,
@@ -1335,7 +1338,17 @@ impl Refusal {
         Self::Problem {
             code: mgt::MGT_FIELD_INVALID,
             status: None,
-            field: Some(name),
+            field: Some(Cow::Borrowed(name)),
+            reconcile: None,
+        }
+    }
+    /// `code` naming the request's own JSON Pointer `pointer` (EX-D0-04 configure; SEAM-17 §3.8, the coordinator's
+    /// terms of 24 November 2026): [`problem_pointer`]'s form of it, never a value.
+    pub(crate) fn pointer(code: ErrorCode, pointer: &str) -> Self {
+        Self::Problem {
+            code,
+            status: None,
+            field: Some(Cow::Owned(problem_pointer(pointer))),
             reconcile: None,
         }
     }
@@ -1625,7 +1638,7 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
             status,
             field,
             reconcile,
-        }) => problem(code, status, field, &rq.to_text(), reconcile),
+        }) => problem(code, status, field.as_deref(), &rq.to_text(), reconcile),
     };
     if let Some(b) = bytes {
         let _ = s.write_all(&b).await;
@@ -2060,7 +2073,7 @@ pub(crate) fn reason(status: u16) -> &'static str {
 fn problem(
     code: ErrorCode,
     status: Option<u16>,
-    field: Option<&'static str>,
+    field: Option<&str>,
     request_id: &str,
     reconcile: Option<ProblemReconcile>,
 ) -> Option<Vec<u8>> {
@@ -2093,7 +2106,7 @@ pub(crate) fn management_kind(entry: &registry::CodeEntry) -> ErrorKind {
 pub(crate) fn problem_body(
     code: ErrorCode,
     status: Option<u16>,
-    field: Option<&'static str>,
+    field: Option<&str>,
     request_id: &str,
     after_ms: Option<u64>,
 ) -> Option<(u16, Vec<u8>)> {
@@ -2104,7 +2117,7 @@ pub(crate) fn problem_body(
 pub(crate) fn problem_body_with(
     code: ErrorCode,
     status: Option<u16>,
-    field: Option<&'static str>,
+    field: Option<&str>,
     request_id: &str,
     after_ms: Option<u64>,
     params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
@@ -2113,11 +2126,13 @@ pub(crate) fn problem_body_with(
 }
 
 /// [`problem_body_with`] with the `reconcile` reference the call site chose (SEAM-20 INV-ERR-13). A code whose effect is
-/// `unknown` renders only with one; without it the document fails `Problem::check` and nothing is rendered.
+/// `unknown` renders only with one; without it the document fails `Problem::check` and nothing is rendered. A `field`
+/// that starts with `/` is a JSON Pointer ([`Refusal::pointer`]): its `field_id` and `pointer` are the pointer itself,
+/// serialized as any JSON string; every other `field` is a member name, rendered as before.
 pub(crate) fn problem_body_reconciled(
     code: ErrorCode,
     status: Option<u16>,
-    field: Option<&'static str>,
+    field: Option<&str>,
     request_id: &str,
     after_ms: Option<u64>,
     params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
@@ -2218,6 +2233,12 @@ pub(crate) fn problem_body_reconciled(
                             "1-16384 bytes of text: no control character but tab, line feed and carriage return"
                                 .to_owned()
                         }
+                        // EX-D0-04 configure: a JSON Pointer field (Refusal::pointer) names a setting of the
+                        // installation's release descriptor; the rule is the descriptor's, never the value
+                        p if p.starts_with('/') => {
+                            "a setting the release descriptor's system scope declares, with a value its schema admits"
+                                .to_owned()
+                        }
                         // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
                         _ => nv_stx_telemetry::export::sink::field_constraint(f)
                             .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
@@ -2238,13 +2259,46 @@ pub(crate) fn problem_body_reconciled(
 /// The RFC 6901 pointer of a refused field: `/<field>`, for an indexed path such as `sinks[3].endpoint` (WP-D3-22
 /// task 3) `/sinks/3/endpoint`, and for a member path such as `release.artifact_digest` `/release/artifact_digest`.
 fn field_pointer(f: &str) -> String {
-    if f.contains('[') {
+    // EX-D0-04 configure: a field that is already a JSON Pointer (Refusal::pointer) is its own pointer
+    if f.starts_with('/') {
+        f.to_owned()
+    } else if f.contains('[') {
         format!(
             "/{}",
             f.replace('[', "/").replace("].", "/").replace(']', "")
         )
     } else {
         format!("/{}", f.replace('.', "/"))
+    }
+}
+
+/// The longest JSON Pointer a problem's `field` carries, in bytes (the coordinator's term (b) of 24 November 2026; the
+/// same bound as a changed path of `ext.installation.configured`).
+pub(crate) const MAX_FIELD_POINTER_BYTES: usize = 256;
+
+/// What a problem's `field` carries instead of a pointer it may not echo (terms (b) and (c)): a fixed text, itself a
+/// valid JSON Pointer that names no setting (the lint's property names are `[a-z][a-z0-9_]*`).
+pub(crate) const FIELD_POINTER_PLACEHOLDER: &str = "/…";
+
+/// The `field` of a problem naming the request's own JSON Pointer `p` (EX-D0-04 configure; the coordinator's terms of
+/// 24 November 2026): `p` itself when it is a valid RFC 6901 pointer naming a member (it starts with `/`, every `~` is
+/// followed by `0` or `1`) of at most [`MAX_FIELD_POINTER_BYTES`] bytes with no control character; otherwise
+/// [`FIELD_POINTER_PLACEHOLDER`], whole, never `p` cut short. The caller passes only a path the request sent (a declared
+/// key or the undeclared path itself), never a value, a default or another installation's key; the problem document
+/// then serializes it as any JSON string (quotes and backslashes escaped).
+pub(crate) fn problem_pointer(p: &str) -> String {
+    let b = p.as_bytes();
+    let valid = p.len() <= MAX_FIELD_POINTER_BYTES
+        && b.first() == Some(&b'/')
+        && !p.chars().any(char::is_control)
+        && b.iter()
+            .enumerate()
+            .filter(|(_, c)| **c == b'~')
+            .all(|(i, _)| matches!(b.get(i + 1), Some(b'0' | b'1')));
+    if valid {
+        p.to_owned()
+    } else {
+        FIELD_POINTER_PLACEHOLDER.to_owned()
     }
 }
 

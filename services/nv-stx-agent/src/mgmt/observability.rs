@@ -171,7 +171,7 @@ pub(crate) fn refused(route: &'static str, r: DocRefusal) -> Answer {
             return Answer::Refused(Refusal::Problem {
                 code: err::ERR_FEATURE_PLANNED,
                 status: None,
-                field: Some(path),
+                field: Some(path.into()),
                 reconcile: None,
             });
         }
@@ -186,7 +186,7 @@ pub(crate) fn refused(route: &'static str, r: DocRefusal) -> Answer {
         SinkRefusal::Unqualified { .. } => Refusal::Problem {
             code: tel::TEL_AUDIT_SINK_UNQUALIFIED,
             status: None,
-            field: Some(r.path()),
+            field: Some(r.path().into()),
             reconcile: None,
         },
         SinkRefusal::FieldInvalid { path } => Refusal::field(path),

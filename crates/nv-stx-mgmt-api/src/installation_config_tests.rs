@@ -227,6 +227,105 @@ fn changed_paths_are_capped_at_32() {
     };
     assert_eq!(changed_paths.len(), MAX_CHANGED_PATHS);
     assert!(truncated);
+    // nv-stx3's SEAM-18 bounds: sorted whatever the request's order, and the first 32 of that order are named
+    let reversed: Vec<Change> = changes.into_iter().rev().collect();
+    let Ok(Configured::Settings {
+        changed_paths: from_reversed,
+        truncated,
+        ..
+    }) = run(&d, None, &reversed)
+    else {
+        panic!("not stored")
+    };
+    assert!(truncated);
+    assert_eq!(from_reversed, changed_paths);
+    let want: Vec<String> = (0..32).map(|i| format!("/b{i:02}")).collect();
+    assert_eq!(changed_paths, want);
+    // exactly 32 changed: named, not truncated
+    let exact: Vec<Change> = (0..32)
+        .rev()
+        .map(|i| set(&format!("/b{i:02}"), json!(true)))
+        .collect();
+    let Ok(Configured::Settings {
+        changed_paths,
+        truncated,
+        ..
+    }) = run(&d, None, &exact)
+    else {
+        panic!("not stored")
+    };
+    assert!(!truncated);
+    assert_eq!(changed_paths, want);
+}
+
+/// DENY (nv-stx3's SEAM-18 bounds): a changed path over 256 bytes is ERR_LIMIT_EXCEEDED naming it (never cut short in
+/// the audit record), and changed paths over 4 KiB in all are ERR_LIMIT_EXCEEDED; ALLOW: a path of exactly 256 bytes.
+#[test]
+fn changed_paths_past_the_audit_bounds_are_refused() {
+    // a nested declared setting whose pointer is 4 segments of 63 or 64 bytes
+    let name = |c: char, n: usize| std::iter::repeat_n(c, n).collect::<String>();
+    let schema = |leaf: &str| {
+        let mut node = json!({"type": "boolean"});
+        let mut names = vec![name('a', 63), name('b', 63), name('c', 63), leaf.to_owned()];
+        names.reverse();
+        for n in names {
+            node =
+                json!({"type": "object", "additionalProperties": false, "properties": {n: node}});
+        }
+        node
+    };
+    let pointer = |leaf: &str| {
+        format!(
+            "/{}/{}/{}/{leaf}",
+            name('a', 63),
+            name('b', 63),
+            name('c', 63)
+        )
+    };
+    let fits = name('d', 63);
+    assert_eq!(pointer(&fits).len(), MAX_CHANGED_PATH_BYTES);
+    let d = desc(schema(&fits), false);
+    assert!(run(&d, None, &[set(&pointer(&fits), json!(true))]).is_ok());
+    let over = name('d', 64);
+    assert_eq!(pointer(&over).len(), MAX_CHANGED_PATH_BYTES + 1);
+    let d = desc(schema(&over), false);
+    assert_eq!(
+        run(&d, None, &[set(&pointer(&over), json!(true))]),
+        refused(err::ERR_LIMIT_EXCEEDED, Some(&pointer(&over)))
+    );
+    // 32 paths of 200 bytes: each within the bound, 6.4 KiB in all
+    let long: Vec<String> = (0..32)
+        .map(|i| format!("{}{i:02}", name('p', 62)))
+        .collect();
+    let props: Map<String, Value> = long
+        .iter()
+        .map(|n| {
+            (
+                n.clone(),
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    name('q', 63): {"type": "object", "additionalProperties": false, "properties": {
+                        name('r', 63): {"type": "boolean"}}}}}),
+            )
+        })
+        .collect();
+    let d = desc(
+        json!({"type": "object", "additionalProperties": false, "properties": props}),
+        false,
+    );
+    let changes: Vec<Change> = long
+        .iter()
+        .map(|n| {
+            set(
+                &format!("/{n}/{}/{}", name('q', 63), name('r', 63)),
+                json!(true),
+            )
+        })
+        .collect();
+    assert!(changes.iter().all(|c| match c {
+        Change::Set { path, .. } | Change::Unset { path } => path.len() <= MAX_CHANGED_PATH_BYTES,
+    }));
+    let r = run(&d, None, &changes);
+    assert_eq!(r.map_err(|e| e.code), Err(err::ERR_LIMIT_EXCEEDED));
 }
 
 /// The wire: `{}` and `{"changes":[]}` are no change; set and unset read; an op of any other shape (a set without a

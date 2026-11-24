@@ -3266,10 +3266,7 @@ mod tests {
                 with(&|c| c.schema_digest = Vec::new()),
                 "details.schema_digest",
             ),
-            (
-                with(&|c| c.artifact = vec![0x40; 31]),
-                "details.artifact",
-            ),
+            (with(&|c| c.artifact = vec![0x40; 31]), "details.artifact"),
             (
                 with(&|c| {
                     c.old_revision = 0;

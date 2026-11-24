@@ -66,6 +66,21 @@
 //!   installation's `0x8032` records) records the desired state only, in one batch ([`accept_update`]). The record's
 //!   `state` is the effective one: it follows the provider unit and never claims what the node does not have (ADMIN
 //!   §3 L103; SEAM-16 owner ruling). The unit edge is the next slice.
+//! - **The configure** (EX-D0-04 "configure", the storage half; owner conditions of 24 November 2026: nv-stx (1)-(8),
+//!   nv-stx3 (SEAM-18), nv-stx6 (a)-(f)): `PATCH …/{installation_id}` with `config` (SEAM-17 `ConfigChanges`) and the
+//!   create's `initial_config` ([`initial_settings`]). The release descriptor is read through `staged_view` outside
+//!   the store transaction (it takes the store lock), then [`accept_config`] decides under one hold, `If-Match`
+//!   included, so a racing PATCH is 412, never a lost update. `nv_stx_mgmt_api::installation_config::configure_system`
+//!   checks the complete candidate against the release's `system` scope; a refusal is all or nothing (nothing
+//!   journalled, the ETag unchanged) and its problem names the request's JSON Pointer through `Refusal::pointer`, never
+//!   a value. An accepted change journals the `0x8032` version-6 record (the revision, and so the ETag, moves), its `succeeded` operation and `ext.installation.configured` (0x00080019, action 74; nv-stx3's grant)
+//!   in one batch; a create's settings ride its own batch with `ext.installation.configured` (action 73) beside
+//!   `ext.installation.installed`. `{}`, and a change that leaves the settings as they are, is an accepted no-op: no
+//!   record, no audit, the same ETag, the 202 of the latest operation. The view reads `config`, `config_digest`,
+//!   `config_schema_digest` and `config_applied: false` (stored, never delivered: no provider receives settings in this
+//!   slice). A provider's release takes no settings (version 6 is a plugin record's only): cp-023's configless
+//!   descriptor refuses any key, and settings another provider would accept are `unsupported_feature`. No log field
+//!   carries a settings value or the request body; a refusal logs the path and code only.
 //! - **The view** (S2.2 task 5b): `GET …/{installation_id}` ([`view`]) answers the installation, effective and desired
 //!   state and its revision as the `ETag`. The SEAM-17 owner's view-only ruling (16 November 2026): `state` and
 //!   `desired_state` keep the record's truth, and two derived fields say whether the run set selects it: `current`
@@ -187,7 +202,8 @@ use nv_stx_config::helper::{
     self, ActivationTarget, HelperAction, HelperRequest, HostedInstance, Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::{
-    self as irec, DesiredState, InstallationRecord, InstallationState, Instance, Removal, Teardown,
+    self as irec, DesiredState, InstallationRecord, InstallationState, Instance, Removal, Settings,
+    Teardown,
 };
 use nv_stx_config::provider_run;
 use nv_stx_config::staged_artifact::StagedArtifactRecord;
@@ -200,13 +216,15 @@ use nv_stx_mgmt_api::installation::{
     InstallationCreate, InstallationList, InstallationPatch, InstallationRemoved,
     InstallationRevoked, InstallationView, LIST_CURSOR_DOMAIN, PatchChange, REVOKE_SUFFIX,
     RevokeRequest, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING, STATE_REASON_PENDING_UNIT_EDGE,
-    STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path,
-    plugin_change_warning,
+    STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, digest_text,
+    installation_path, plugin_change_warning,
 };
+use nv_stx_mgmt_api::installation_config::{ConfigRefusal, Configured, configure_system};
 use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
     self as mop, Operation, OperationKind, OperationRecord, OperationState, Origin,
 };
+use nv_stx_mgmt_api::pcfg::settings::Change as ConfigChange;
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
     audit_outcome::Outcome as AuditOutcome, audit_source::Source, mode_stamp::Mode,
@@ -219,7 +237,7 @@ use tokio::io::AsyncRead;
 
 use super::audit_read::{self, QueryError};
 use super::listener::OsEntropy;
-use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
+use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, problem_pointer};
 use super::operations::{self as ops, Entry, OPERATIONS_PATH};
 use super::package::{InstallTxn, PackageHost, eligible, idempotency_key};
 use super::session::{Answer, Head, read_body};
@@ -461,11 +479,8 @@ pub(crate) async fn create(
         Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
         Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
     }
-    // EX-D0-04 configure: `{}` is no change and installs as before; a change is not journalled until its audit kind is
-    // registered (nv-stx3 / the XO register), so it stays unsupported_feature, nothing journalled
-    if req.initial_changes().is_some_and(|c| !c.is_empty()) {
-        return refuse(unsupported("initial_config"));
-    }
+    // EX-D0-04 configure: `{}` (no change) installs as before; `check` read the list, so it is there
+    let initial = req.initial_changes().unwrap_or_default();
     // S2.7 3e B1 (nv-stx3's SEAM-17 ruling, 15 November 2026): target_instance is required exactly when the staged
     // release is a provider; a plugin's must be absent. The kind is the verified staged record's, never the request's
     let kind = p
@@ -477,6 +492,13 @@ pub(crate) async fn create(
         if kind == Some(ArtifactKind::Provider) || origin == Origin::Recovery {
             return refuse(Refusal::field(TARGET_INSTANCE_FIELD));
         }
+        // EX-D0-04 configure: a non-empty initial_config is checked as the complete candidate against the staged
+        // release's system scope before anything is journalled; a refusal journals nothing and names the request's
+        // pointer, never its value
+        let initial = match initial_settings(p, &req.release.artifact_digest, &initial) {
+            Ok(s) => s,
+            Err(r) => return refuse(r),
+        };
         let ask = PluginAsk {
             owner,
             origin,
@@ -484,6 +506,7 @@ pub(crate) async fn create(
             key,
             artifact: req.release.artifact_digest,
             expected: req.expected_generation.get(),
+            initial: initial.as_ref(),
         };
         return create_plugin(p, &ask, kind, &fp);
     };
@@ -495,6 +518,14 @@ pub(crate) async fn create(
     let Ok(instance) = HostedInstance::from_str(target) else {
         return refuse(Refusal::field(TARGET_INSTANCE_FIELD));
     };
+    // EX-D0-04 configure: a provider's release is checked the same way (cp-023 is configless: any key is
+    // MGT_PATCH_PATH_INVALID naming it); settings it would accept are not stored, since the 0x8032 version-6 record is a
+    // plugin's only (SEAM-19, part 1): unsupported_feature naming initial_config, nothing journalled
+    match initial_settings(p, &req.release.artifact_digest, &initial) {
+        Ok(None) => {}
+        Ok(Some(_)) => return refuse(unsupported("initial_config")),
+        Err(r) => return refuse(r),
+    }
     // S2.2 M3 (the XO's fail-closed ruling), and S2.2 task 5d-b-3 for a removal's drain: a revoke or removal drain
     // pending on the instance stops its provider before this installation journals anything, while the revoked or
     // removed record still decides; otherwise the newer record would make the helper refuse that Stop as superseded and
@@ -608,8 +639,117 @@ fn unsupported(field: &'static str) -> Refusal {
     Refusal::Problem {
         code: err::ERR_UNSUPPORTED,
         status: None,
-        field: Some(field),
+        field: Some(field.into()),
         reconcile: None,
+    }
+}
+
+/// A staged release's configuration descriptor, as the configure check takes it (EX-D0-04 configure).
+struct ReleaseDescriptor {
+    /// The packed descriptor, read and re-checked by [`PackageHost::staged_view`].
+    value: serde_json::Value,
+    /// Its serialized length (the lint's size bound).
+    byte_len: usize,
+    /// The release's package name (the descriptor's `package_id`).
+    package: String,
+}
+
+/// The descriptor of staged release `artifact` (EX-D0-04 configure). Read through [`PackageHost::staged_view`], which
+/// takes the store lock, so never inside [`PackageHost::install_txn`] (part 1's finding): the caller reads it first
+/// and re-checks the installation's revision under the transaction. `missing` answers a release that is no longer
+/// staged (the create's concealed 404; an update's `ERR_FAILED_PREREQUISITE`); a descriptor that fails its re-check is
+/// `ERR_INTERNAL`, nothing journalled (fail closed).
+fn release_descriptor(
+    p: &PackageHost,
+    artifact: &ArtifactDigest,
+    missing: ErrorCode,
+) -> Result<ReleaseDescriptor, Refusal> {
+    let view = p.staged_view(&artifact.to_string()).map_err(|code| {
+        if code == err::ERR_CONCEALED_NOT_FOUND {
+            Refusal::problem(missing)
+        } else {
+            Refusal::problem(code)
+        }
+    })?;
+    let byte_len = serde_json::to_vec(&view.config.descriptor)
+        .map_err(|_| Refusal::problem(err::ERR_INTERNAL))?
+        .len();
+    Ok(ReleaseDescriptor {
+        value: view.config.descriptor,
+        byte_len,
+        package: view.release.package_id,
+    })
+}
+
+/// The pointer a configuration change names (never its value: `ConfigChange`'s `Debug` would print the value, so it
+/// is never logged).
+fn change_path(c: &ConfigChange) -> &str {
+    match c {
+        ConfigChange::Set { path, .. } | ConfigChange::Unset { path } => path,
+    }
+}
+
+/// The problem of a refused configure (SEAM-17 §3.8, INV-MGT-13; the coordinator's field terms (a)-(d) of 24 November
+/// 2026): its registered code, naming the refused field's pointer, or (a refusal of the whole candidate: a size, a
+/// secret-bearing descriptor, a scope the descriptor lacks) the request's first path. Only a path the request sent or
+/// the descriptor declares, through [`problem_pointer`]'s bound; never a value. nv-stx3: the refusal logs that path and
+/// the code only.
+fn config_refusal(r: &ConfigRefusal, changes: &[ConfigChange]) -> Refusal {
+    let path = r
+        .pointer
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .or_else(|| changes.first().map(change_path))
+        .unwrap_or_default();
+    tracing::info!(
+        f.path = %problem_pointer(path),
+        f.code = r.code.name().unwrap_or("?"),
+        "installations: configure refused"
+    );
+    Refusal::pointer(r.code, path)
+}
+
+/// An accepted configure's audit facts (`ext.installation.configured`; nv-stx3's SEAM-18 bounds): never a value.
+#[derive(Debug)]
+struct ConfigAudit {
+    /// The installation's revision before (0 on a create).
+    old_revision: u64,
+    /// The settings digest before (`None`: no settings).
+    old_digest: Option<[u8; 32]>,
+    /// The settings stored (their `Debug` shows the digests and the length only).
+    settings: Settings,
+    /// The changed paths, sorted and de-duplicated, at most 32.
+    changed_paths: Vec<String>,
+    /// More than 32 paths changed.
+    truncated: bool,
+}
+
+/// A create's `initial_config` (EX-D0-04 configure): `None` when it changes nothing (`{}`, or changes that leave `{}`);
+/// otherwise the settings checked as the complete candidate against staged release `artifact`'s `system` scope
+/// ([`configure_system`] on `{}`), read outside the store transaction ([`release_descriptor`]).
+fn initial_settings(
+    p: &PackageHost,
+    artifact: &ArtifactDigest,
+    changes: &[ConfigChange],
+) -> Result<Option<ConfigAudit>, Refusal> {
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let d = release_descriptor(p, artifact, err::ERR_CONCEALED_NOT_FOUND)?;
+    match configure_system(&d.value, d.byte_len, &d.package, None, changes) {
+        Ok(Configured::NoOp) => Ok(None),
+        Ok(Configured::Settings {
+            settings,
+            changed_paths,
+            truncated,
+        }) => Ok(Some(ConfigAudit {
+            old_revision: 0,
+            old_digest: None,
+            settings,
+            changed_paths,
+            truncated,
+        })),
+        Err(r) => Err(config_refusal(&r, changes)),
     }
 }
 
@@ -866,10 +1006,11 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
 /// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
 /// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it, at the next
 /// start or at a `DELETE` of that installation: S4.22): its
-/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation while it is
-/// `installed` (its PATCH and revoke are refused before anything is journalled; only a withdrawing removal journals
-/// one, beside its `removed` record, after which the record is no longer `installed`), so the newest operation on its
-/// path is its create's. One rule for [`in_flight`], the view's
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation while its create's is
+/// pending (its desired-state PATCH and revoke are refused; a configure, EX-D0-04, is refused while the latest
+/// operation is not terminal and journals its own `succeeded` operation only after; a withdrawing removal journals
+/// one beside its `removed` record, after which the record is no longer `installed`), so while pending the newest
+/// operation on its path is its create's. One rule for [`in_flight`], the view's
 /// [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1) and the removal's pending refusal.
 fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
     latest.instance.is_plugin()
@@ -912,6 +1053,8 @@ struct PluginAsk<'a> {
     key: &'a str,
     artifact: ArtifactDigest,
     expected: u64,
+    /// EX-D0-04 configure: the settings a non-empty `initial_config` stores (checked before the transaction).
+    initial: Option<&'a ConfigAudit>,
 }
 
 /// The plugin form of `POST /v1/system/plugin-installations` (S2.7 3e B1; nv-stx3's SEAM-17 and SEAM-19 rulings of
@@ -987,7 +1130,13 @@ fn accept_plugin(
             .strip_prefix(INSTALLATIONS_PATH)
             .and_then(|t| t.strip_prefix('/'))
             .and_then(|t| InstallationId::parse_text(t).ok());
+        // EX-D0-04 configure: the same initial_config too: the create batch's record holds the settings it stored
+        let frames = t.journal.frames();
+        let stored = first_frame(frames, &first.operation_id)
+            .and_then(|at| batch_settings(frames, at))
+            .map(|(_, s)| s.map(|s| s.digest()));
         let same = a.expected == PLUGIN_GENERATION - 1
+            && stored == Some(a.initial.map(|c| c.settings.digest()))
             && id.is_some_and(|id| {
                 records.iter().any(|r| {
                     r.installation_id == id
@@ -1092,11 +1241,16 @@ fn accept_plugin(
     };
     // nv-stx3's SEAM-18 allocation (16 November 2026): the create row's audit_code with its own kind,
     // ext.installation.installed (a plugin is never activating), in this batch with the record it audits
-    let batch = vec![
-        record_entry(&record)?,
+    // EX-D0-04 configure: settings from initial_config make the record version 6, and nv-stx3's
+    // ext.installation.configured (0x00080019) joins this batch beside ext.installation.installed (A1, J1)
+    let mut batch = vec![
+        record_entry_with(&record, a.initial.map(|c| &c.settings))?,
         op_entry(&op)?,
         audit_entry(&started, t.now_unix_ms, Change::Installed)?,
     ];
+    if let Some(c) = a.initial {
+        batch.push(audit_entry(&started, t.now_unix_ms, Change::Configured(c))?);
+    }
     // SEAM-17 INV-MGT-07: the 201 is answered only after this batch's fdatasync
     // SEAM-19 INV-DEP-09: one change is one batch, so the record, the operation and the audit land together
     t.journal.append_batch(&batch).map_err(|e| {
@@ -1164,9 +1318,8 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
     };
     let change = match req.check() {
         Ok(PatchChange::Desired(c)) => c,
-        // EX-D0-04 configure: the settings write waits on its audit kind (nv-stx3 / the XO register): unsupported_feature
-        // naming config, nothing journalled, as before
-        Ok(PatchChange::Config(_)) => return refuse(unsupported("config")),
+        // EX-D0-04 configure: the settings change (module doc, "The configure")
+        Ok(PatchChange::Config(changes)) => return configure_installation(p, a, id, &changes, &fp),
         Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
         Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
     };
@@ -1183,6 +1336,294 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
         Err(code) if code == err::ERR_UNSUPPORTED => refuse(unsupported("desired_state")),
         Err(code) => refuse(store_refusal(code, &fp)),
     }
+}
+
+/// `PATCH …/{installation_id}` with `config` (EX-D0-04 configure; module doc, "The configure"), once the key, `If-Match`
+/// and body are read. A non-empty change list first reads the installation's release ([`release_of`], under the
+/// transaction, ownership first) and then its descriptor outside it ([`release_descriptor`]: `staged_view` takes the
+/// store lock); [`accept_config`] then decides everything again under one hold, `If-Match` included, so a racing
+/// PATCH is 412 and never a lost update. `{}` reads no descriptor.
+fn configure_installation(
+    p: &Arc<PackageHost>,
+    a: &PatchAsk<'_>,
+    id: InstallationId,
+    changes: &[ConfigChange],
+    fp: &[u8; 8],
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    let descriptor = if changes.is_empty() {
+        None
+    } else {
+        let artifact = match p.install_txn(|t| release_of(&t, a, id)) {
+            Ok(artifact) => artifact,
+            Err(code) => return refuse(store_refusal(code, fp)),
+        };
+        match release_descriptor(p, &artifact, err::ERR_FAILED_PREREQUISITE) {
+            Ok(d) => Some(d),
+            Err(r) => return refuse(r),
+        }
+    };
+    let patched = p.install_txn(|t| accept_config(t, a, id, changes, descriptor.as_ref()));
+    if matches!(patched, Ok(Ok(Patched::New(..)))) {
+        reconcile_after_append(p);
+    }
+    match patched {
+        Ok(Ok(Patched::Replay(body))) => Answer::Replayed(202, body),
+        Ok(Ok(Patched::New(body, location) | Patched::Unchanged(body, location))) => {
+            Answer::Located(202, body, location)
+        }
+        Ok(Err(r)) => refuse(config_refusal(&r, changes)),
+        // settings a provider's release would accept: not stored (version 6 is a plugin record's only)
+        Err(code) if code == err::ERR_UNSUPPORTED => refuse(unsupported("config")),
+        Err(code) => refuse(store_refusal(code, fp)),
+    }
+}
+
+/// The release of installation `id` for a configure (read only): a console delegate's ownership first, then the
+/// installation's latest record (SEAM-17 INV-MGT-09: another binding's, an unknown and a removed-from-the-journal ID
+/// are the same concealed 404).
+fn release_of(
+    t: &InstallTxn<'_>,
+    a: &PatchAsk<'_>,
+    id: InstallationId,
+) -> Result<ArtifactDigest, ErrorCode> {
+    if t.ops.unreadable() {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    let frames = t.journal.frames();
+    if !a.admin && !created_by(frames, a.owner, &id) {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    indexed_records(frames)?
+        .into_iter()
+        .rev()
+        .find(|(_, r)| r.installation_id == id)
+        .map(|(_, r)| ArtifactDigest(r.artifact))
+        .ok_or(err::ERR_CONCEALED_NOT_FOUND)
+}
+
+/// The `0x8032` record the batch of the operation frame at `at` journalled, with the settings it carries: the frame
+/// right before it ([`batch_record`]), decoded with its version-6 keys.
+fn batch_settings(frames: &[Frame], at: usize) -> Option<(InstallationRecord, Option<Settings>)> {
+    let first = frames.get(at)?;
+    let prev = frames.get(at.checked_sub(1)?)?;
+    if prev.record_type != irec::RECORD_TYPE || prev.seq.checked_add(1) != Some(first.seq) {
+        return None;
+    }
+    irec::decode_with_settings(&prev.payload, prev.payload_version).ok()
+}
+
+/// The settings the record at frame index `i` carries (`None`: none, or the frame does not decode with them).
+fn settings_at(frames: &[Frame], i: usize) -> Option<Settings> {
+    let f = frames.get(i)?;
+    irec::decode_with_settings(&f.payload, f.payload_version)
+        .ok()
+        .and_then(|(_, s)| s)
+}
+
+/// The store step of a configure (EX-D0-04 configure; module doc, "The configure"), in the update's order:
+/// 1. a key this principal already used replays its first answer when that was a configure of the same installation
+///    whose changes, applied to the settings before it, stored the same settings; otherwise `ERR_IDEMPOTENCY_KEY_REUSED`
+///    (a desired-state or create key included). A replay is not re-checked against `If-Match`;
+/// 2. a console delegate configures only an installation its own binding created ([`created_by`]), before it is read;
+/// 3. an unknown installation is the concealed 404;
+/// 4. `If-Match` must be its current revision's ETag (`ERR_REVISION_CONFLICT`): the descriptor was read outside this
+///    hold, so this is the check that a racing change refuses rather than overwrites;
+/// 5. `{}` (no change): an accepted no-op, nothing journalled, the 202 of the latest operation at the same revision;
+/// 6. while an install of it is pending (`activating`, or its latest operation not terminal): `DEP_GENERATION_CONFLICT`;
+///    a removed installation `ERR_FAILED_PREREQUISITE`, a revoked one `DEP_ARTIFACT_REVOKED`, a failed plugin
+///    installation `ERR_FAILED_PREREQUISITE`;
+/// 7. [`configure_system`] against the current settings: a refusal is the inner `Err` (all or nothing, nothing
+///    journalled); a candidate equal to the stored settings is the no-op of step 5; settings a provider's release would
+///    accept are `ERR_UNSUPPORTED` (version 6 is a plugin record's only);
+/// 8. one batch: the `0x8032` version-6 record (the latest record with the new settings), the `plugin_installation`
+///    operation already `succeeded` and `ext.installation.configured` (action 74, the old and new revision and settings
+///    digest, the changed paths). The 202, with revision `n + 1`, follows its `fdatasync` (SEAM-17 INV-MGT-07).
+fn accept_config(
+    t: InstallTxn<'_>,
+    a: &PatchAsk<'_>,
+    id: InstallationId,
+    changes: &[ConfigChange],
+    descriptor: Option<&ReleaseDescriptor>,
+) -> Result<Result<Patched, ConfigRefusal>, ErrorCode> {
+    // S6-R18b: an unreadable store is never appended to
+    if t.ops.unreadable() {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    let records = indexed_records(t.journal.frames())?;
+    let frames = t.journal.frames();
+    let target = installation_path(&id);
+    let configure = |current: Option<&Settings>| match descriptor {
+        Some(d) => configure_system(&d.value, d.byte_len, &d.package, current, changes),
+        None => Ok(Configured::NoOp),
+    };
+    // 1. SEAM-20 §3.17: the key is this principal's on these routes; a replay never applies again
+    let used = t
+        .ops
+        .newest()
+        .into_iter()
+        .find(|r| {
+            r.kind == OperationKind::PluginInstallation
+                && r.initiated_by == a.owner
+                && r.idempotency_key.as_deref() == Some(a.key)
+        })
+        .cloned();
+    if let Some(first) = used {
+        let at = first_frame(frames, &first.operation_id);
+        let stored = at.and_then(|at| batch_settings(frames, at));
+        let same = match (at, stored) {
+            (Some(at), Some((rec, Some(s))))
+                if first.target == target
+                    && first.rev == 1
+                    && first.state == OperationState::Succeeded
+                    && rec.installation_id == id =>
+            {
+                // the settings before that batch's record: its installation's previous record
+                let before = records
+                    .iter()
+                    .rev()
+                    .find(|(i, r)| *i + 1 < at && r.installation_id == id)
+                    .and_then(|(i, _)| settings_at(frames, *i));
+                matches!(
+                    configure(before.as_ref()),
+                    Ok(Configured::Settings { settings, .. }) if settings.digest() == s.digest()
+                )
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(err::ERR_IDEMPOTENCY_KEY_REUSED);
+        }
+        let at = at.ok_or(err::ERR_INTERNAL)?;
+        return accepted_body(id, &first, revision_before(&records, &id, at))
+            .map(|b| Ok(Patched::Replay(b)))
+            .ok_or(err::ERR_INTERNAL);
+    }
+    // 2. SEAM-17 INV-MGT-09: the delegate's ownership is checked before the installation is read
+    if !a.admin && !created_by(frames, a.owner, &id) {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    }
+    // 3. SEAM-17 INV-MGT-09: an unknown installation is the concealed 404
+    let Some((latest_at, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id)
+    else {
+        return Err(err::ERR_CONCEALED_NOT_FOUND);
+    };
+    // 4. SEAM-17 INV-MGT-11: a stale revision is 412, with nothing journalled
+    let revision = revision_before(&records, &id, frames.len());
+    if etag(revision).as_deref() != Some(a.if_match) {
+        return Err(err::ERR_REVISION_CONFLICT);
+    }
+    let last_op = latest_op(frames, &target);
+    let unchanged =
+        |op: Option<OperationRecord>| -> Result<Result<Patched, ConfigRefusal>, ErrorCode> {
+            let op = op.ok_or(err::ERR_INTERNAL)?;
+            let body = accepted_body(id, &op, revision).ok_or(err::ERR_INTERNAL)?;
+            Ok(Ok(Patched::Unchanged(
+                body,
+                format!("{OPERATIONS_PATH}/{}", op.operation_id.to_text()),
+            )))
+        };
+    // 5. the {} decision (XO, 24 November 2026): no change is an accepted no-op on every installation
+    if changes.is_empty() {
+        return unchanged(last_op);
+    }
+    // 6. no change while an install of it is pending, and none to a removed, revoked or failed installation
+    if latest.state == InstallationState::Activating
+        || last_op.as_ref().is_some_and(|o| !o.state.is_terminal())
+    {
+        return Err(dep::DEP_GENERATION_CONFLICT);
+    }
+    match latest.state {
+        InstallationState::Removed => return Err(err::ERR_FAILED_PREREQUISITE),
+        InstallationState::Revoked => return Err(dep::DEP_ARTIFACT_REVOKED),
+        InstallationState::Failed if latest.instance.is_plugin() => {
+            return Err(err::ERR_FAILED_PREREQUISITE);
+        }
+        _ => {}
+    }
+    // 7. the complete candidate against the release's system scope, on the current settings
+    let current = settings_at(frames, *latest_at);
+    let (settings, changed_paths, truncated) = match configure(current.as_ref()) {
+        Err(r) => return Ok(Err(r)),
+        Ok(Configured::NoOp) => return unchanged(last_op),
+        Ok(Configured::Settings {
+            settings,
+            changed_paths,
+            truncated,
+        }) => (settings, changed_paths, truncated),
+    };
+    if !latest.instance.is_plugin() {
+        return Err(err::ERR_UNSUPPORTED);
+    }
+    let node = t
+        .journal
+        .node_id()
+        .and_then(|n| NodeId::from_bytes(n).ok())
+        .ok_or(err::ERR_INTERNAL)?;
+    let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let op = OperationRecord {
+        operation_id,
+        kind: OperationKind::PluginInstallation,
+        state: OperationState::Succeeded,
+        target,
+        initiated_by: a.owner,
+        origin: a.origin,
+        idempotency_key: Some(a.key.to_owned()),
+        development_epoch: t.mode.epoch,
+        accepted_unix_ms: t.now_unix_ms,
+        finished_unix_ms: Some(t.now_unix_ms),
+        error_detail_code: None,
+        rev: 1,
+    };
+    let audited = Started {
+        installation_id: id,
+        operation_id,
+        owner: a.owner,
+        node,
+        instance: latest.instance,
+        artifact: ArtifactDigest(latest.artifact),
+        // the audit's generation is `from + 1`: the record's own, kept
+        from: latest.generation.saturating_sub(1),
+        epoch: t.mode.epoch,
+        seq: 0,
+        action: ACTION_PLUGIN_INSTALLATION_UPDATE,
+        origin_flags: origin_flags(a.origin),
+    };
+    let audit = ConfigAudit {
+        old_revision: revision,
+        old_digest: current.as_ref().map(Settings::digest),
+        settings,
+        changed_paths,
+        truncated,
+    };
+    // SEAM-19 INV-DEP-09, SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02: the version-6 record, its operation and its audit
+    // record land in one batch, and the 202 follows its fdatasync
+    let batch = vec![
+        record_entry_with(latest, Some(&audit.settings))?,
+        op_entry(&op)?,
+        audit_entry(&audited, t.now_unix_ms, Change::Configured(&audit))?,
+    ];
+    t.journal.append_batch(&batch).map_err(|e| {
+        tracing::warn!(error = %e, "installations: the configure batch was not journalled");
+        e.code(PersistPhase::Append)
+    })?;
+    t.ops.apply(op.clone());
+    // nv-stx3: no settings value and no request body in a log field; the paths' count and the digests only
+    tracing::info!(
+        f.installation_id = %id.to_text(),
+        f.operation_id = %operation_id.to_text(),
+        f.revision = revision.saturating_add(1),
+        f.changed = audit.changed_paths.len(),
+        f.truncated = audit.truncated,
+        f.settings_digest = %digest_text(&audit.settings.digest()),
+        "plugin installation settings recorded (not delivered)"
+    );
+    let body = accepted_body(id, &op, revision.saturating_add(1)).ok_or(err::ERR_INTERNAL)?;
+    Ok(Ok(Patched::New(
+        body,
+        format!("{OPERATIONS_PATH}/{}", operation_id.to_text()),
+    )))
 }
 
 /// The 202 body of operation `op` on installation `id` at `revision`: the installation, the operation as it stands,
@@ -1252,7 +1693,12 @@ pub(crate) fn created_ids(
     principal: PrincipalId,
 ) -> impl Iterator<Item = InstallationId> + '_ {
     op_frames(frames).filter_map(move |(at, r)| {
-        if r.initiated_by != principal || r.kind != OperationKind::PluginInstallation || r.rev != 1
+        // a create's first rev is `running`; a configure's (EX-D0-04), batched after a plugin record that is still
+        // `installed`, is written `succeeded` and creates nothing
+        if r.initiated_by != principal
+            || r.kind != OperationKind::PluginInstallation
+            || r.rev != 1
+            || r.state != OperationState::Running
         {
             return None;
         }
@@ -1783,7 +2229,8 @@ fn item_view(
     id: InstallationId,
     named: &dyn Fn(&InstallationId) -> bool,
 ) -> Result<Option<(InstallationView, u64)>, ErrorCode> {
-    let Some((_, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id) else {
+    let Some((latest_at, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id)
+    else {
         return Ok(None);
     };
     let revision = revision_before(records, &id, end);
@@ -1822,6 +2269,13 @@ fn item_view(
             (false, None)
         }
     };
+    // EX-D0-04 configure: the latest record's version-6 settings, read back as stored (a configless installation's
+    // view is unchanged: PRESERVE)
+    let settings = settings_at(frames, *latest_at);
+    let config = match &settings {
+        Some(s) => Some(serde_json::from_str(s.json()).map_err(|_| err::ERR_INTERNAL)?),
+        None => None,
+    };
     let view = InstallationView {
         installation_id: id,
         // S2.7 3e B1: a plugin installation names no hosted instance
@@ -1844,11 +2298,11 @@ fn item_view(
         revocation_floor: latest.floor.map(DesiredGeneration::new),
         // key 25 of a version-4 revoked record, exactly as stored (a removal carries none)
         reason: latest.reason.clone(),
-        // EX-D0-04 configure: no writer emits a version-6 record yet, so no view carries settings (PRESERVE)
-        config: None,
-        config_digest: None,
-        config_schema_digest: None,
-        config_applied: None,
+        config,
+        config_digest: settings.as_ref().map(|s| digest_text(&s.digest())),
+        config_schema_digest: settings.as_ref().map(|s| digest_text(&s.schema_digest())),
+        // nv-stx's condition (7), the XO's scope (A): stored and validated, never delivered in this slice
+        config_applied: settings.as_ref().map(|_| false),
     };
     Ok(Some((view, revision)))
 }
@@ -3104,6 +3558,19 @@ fn record_entry(r: &InstallationRecord) -> Result<Entry, ErrorCode> {
     Ok((irec::RECORD_TYPE, r.payload_version(), payload))
 }
 
+/// [`record_entry`] with `settings` (EX-D0-04 configure): version 6 when there are settings (a plugin's `installed` or
+/// `failed` record only; anything else is refused by the codec and journals nothing), else [`record_entry`]'s.
+fn record_entry_with(
+    r: &InstallationRecord,
+    settings: Option<&Settings>,
+) -> Result<Entry, ErrorCode> {
+    let (version, payload) = irec::encode_with_settings(r, settings).map_err(|e| {
+        tracing::warn!(error = e.class(), "installations: no 0x8032 record");
+        err::ERR_INTERNAL
+    })?;
+    Ok((irec::RECORD_TYPE, version, payload))
+}
+
 fn op_entry(op: &OperationRecord) -> Result<Entry, ErrorCode> {
     ops::entry(op).map_err(|e| {
         tracing::warn!(f.operation_id = %op.operation_id.to_text(), error = %e, "installations: no 0x0040 record");
@@ -3139,6 +3606,9 @@ enum Change<'a> {
         floor: u64,
         mode: Teardown,
     },
+    /// EX-D0-04 configure: the batch's version-6 record stored new settings (`ext.installation.configured`, nv-stx3's
+    /// grant: digests, revisions and paths, never a value).
+    Configured(&'a ConfigAudit),
 }
 
 /// The J1 audit event of `s` reaching `c` (SEAM-18 `ext.installation.*`, node stream, A1): the installation is the
@@ -3242,6 +3712,25 @@ fn audit_event(
                     Teardown::Drain => proto::ExtTeardownMode::Drain,
                     Teardown::Cancel => proto::ExtTeardownMode::Cancel,
                 } as i32,
+            }),
+        ),
+        // nv-stx3's SEAM-18 bounds: the installation, its release and generation, the old and new revision and settings
+        // digest, the schema digest, the changed paths (sorted, unique, at most 32, LF-packed) and the truncated flag;
+        // never a value
+        Change::Configured(c) => (
+            kinds::EXT_INSTALLATION_CONFIGURED,
+            AuditOutcome::Succeeded(proto::Succeeded {}),
+            Details::ExtInstallationConfigured(proto::ExtInstallationConfigured {
+                installation_id: s.installation_id.as_bytes().to_vec(),
+                artifact: s.artifact.0.to_vec(),
+                generation: s.from.saturating_add(1),
+                old_revision: c.old_revision,
+                new_revision: c.old_revision.saturating_add(1),
+                old_settings_digest: c.old_digest.map(|d| d.to_vec()).unwrap_or_default(),
+                new_settings_digest: c.settings.digest().to_vec(),
+                schema_digest: c.settings.schema_digest().to_vec(),
+                changed_paths: c.changed_paths.join("\n"),
+                paths_truncated: c.truncated,
             }),
         ),
     };
@@ -3393,8 +3882,16 @@ fn finish_plugin(p: &PackageHost, s: &Started, step: Step) -> bool {
                     removal: None,
                     reason: None,
                 };
+                // EX-D0-04 configure: the failed record keeps the settings its installation stored (version 6 takes
+                // a failed plugin record), so the view never loses them
+                let frames = t.journal.frames();
+                let settings = indexed_records(frames)?
+                    .iter()
+                    .rev()
+                    .find(|(_, r)| r.installation_id == s.installation_id)
+                    .and_then(|(i, _)| settings_at(frames, *i));
                 let batch = vec![
-                    record_entry(&record)?,
+                    record_entry_with(&record, settings.as_ref())?,
                     op_entry(&op)?,
                     audit_entry(s, t.now_unix_ms, Change::Failed(code))?,
                 ];

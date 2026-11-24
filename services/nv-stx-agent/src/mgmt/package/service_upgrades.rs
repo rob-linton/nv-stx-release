@@ -245,7 +245,7 @@ fn unsupported(field: &'static str) -> Refusal {
     Refusal::Problem {
         code: err::ERR_UNSUPPORTED,
         status: None,
-        field: Some(field),
+        field: Some(field.into()),
         reconcile: None,
     }
 }
