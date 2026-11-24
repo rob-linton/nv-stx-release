@@ -1449,6 +1449,32 @@ fn put_local_preference_is_off_unless_the_file_turns_it_on() {
     );
 }
 
+/// S6.27 lever (e) D1: `md5_self_requeue`, in every build. Absent is off (main's pool behaviour until the A/B), `true`
+/// and `false` are both accepted and carried, and a value that is not a boolean is refused.
+#[test]
+fn md5_self_requeue_is_off_unless_the_file_turns_it_on() {
+    let c = parse_mapped(&file(values("msr-absent"), ROLE)).expect("valid");
+    assert!(!c.md5_self_requeue, "absent: off");
+    for on in [false, true] {
+        let mut v = values(&format!("msr-{on}"));
+        v["md5_self_requeue"] = json!(on);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("md5_self_requeue")
+                .md5_self_requeue,
+            on
+        );
+    }
+    for wrong in [json!("on"), json!(1)] {
+        let mut v = values("msr-wrong");
+        v["md5_self_requeue"] = wrong.clone();
+        assert!(
+            parse_mapped(&file(v, ROLE)).is_err(),
+            "DENY: {wrong} is not a boolean"
+        );
+    }
+}
+
 /// A canonical `tp_` text (an independent spelling: SEAM-02's text form of fixed bytes).
 #[cfg(feature = "bed-file-identity")]
 fn producer_text() -> String {
