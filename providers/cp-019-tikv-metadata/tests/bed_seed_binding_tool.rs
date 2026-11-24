@@ -675,3 +675,144 @@ fn a_flag_of_another_verb_is_a_usage_error() {
     let (code, _, err) = run_with(a, &rec);
     assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
 }
+
+/// s39cp8 step 8: `--output-grant` through the tool (SEAM-03 owner condition 7).
+mod output_grant {
+    use super::*;
+    use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+    use nv_stx_metadata::authority::{DestinationGrantKey, Record as _};
+    use nv_stx_metadata::records::destination_grant::{
+        ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    };
+    use nv_stx_types::id::DestinationGrantId;
+
+    const GRANT: &str = "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8";
+
+    /// Stores an active grant `[0xD8; 16]` of `owner` covering an output of the run's release into `bucket()`.
+    fn plant(rec: &Recording, owner: &NamespaceScope) {
+        let body = DestinationGrant {
+            grant_id: vec![0xD8; 16],
+            bucket: bucket().as_bytes().to_vec(),
+            release_digest: vec![0xAA; 32],
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![ACTION_DERIVED_CREATE.to_string()],
+            granted_by: vec![0x94; 16],
+            created_ms: 1,
+            expires_at_ms: 0,
+            generation: 1,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
+        };
+        let k = DestinationGrantKey {
+            grant: DestinationGrantId::from_bytes([0xD8; 16]).unwrap(),
+        }
+        .encode_in(owner)
+        .unwrap();
+        let v = encode_owned(owner, &k, &body).unwrap();
+        rec.store.lock().unwrap().insert(k, v);
+    }
+
+    fn head_key() -> Vec<u8> {
+        PluginBindingKey::head(bucket())
+            .encode_in(&scope())
+            .unwrap()
+    }
+
+    /// DENY: an all-zero grant ID and malformed hex (short, long, upper case, non-hex) are usage errors, refused before
+    /// the writer is called: nothing is written and the bucket has no binding.
+    #[test]
+    fn deny_all_zero_and_malformed_hex_are_refused_before_any_write() {
+        let rec = Recording::seeded();
+        plant(&rec, &scope());
+        let before = rec.snapshot();
+        let i = inputs("outgrant-usage", "dev-t1");
+        let zero = "0".repeat(32);
+        let short = &GRANT[..31];
+        let long = format!("{GRANT}d");
+        let even_short = &GRANT[..30];
+        let upper = GRANT.to_uppercase();
+        let non_hex = format!("{}g", &GRANT[..31]);
+        for bad in [
+            zero.as_str(),
+            short,
+            long.as_str(),
+            even_short,
+            upper.as_str(),
+            non_hex.as_str(),
+            "",
+        ] {
+            let (code, out, err) = run_with(argv(&i, &[("--output-grant", bad)]), &rec);
+            assert_eq!(code, seed::EXIT_USAGE, "{bad:?}: {err}");
+            assert!(err.contains("--output-grant"), "{bad:?}: {err}");
+            assert!(out.is_empty(), "{bad:?}");
+        }
+        assert_eq!(rec.calls(), 0, "a malformed grant reached the writer");
+        assert_eq!(rec.snapshot(), before);
+        assert!(!rec.snapshot().contains_key(&head_key()));
+        // enable and disable take no --output-grant
+        let (code, _, err) = run_with(
+            verb_args(
+                &i,
+                "enable",
+                &[("--binding", "bd_x"), ("--output-grant", GRANT)],
+            ),
+            &rec,
+        );
+        assert_eq!(code, seed::EXIT_USAGE, "{err}");
+        assert!(
+            err.contains("--output-grant is not a flag of enable"),
+            "{err}"
+        );
+    }
+
+    /// DENY: another namespace's grant under the same ID is refused by the store step, nothing written; ALLOW: once
+    /// the binding's own namespace holds the grant, the same arguments write the binding with that output.
+    #[test]
+    fn a_foreign_grant_is_refused_and_a_same_namespace_grant_is_written() {
+        let rec = Recording::seeded();
+        let other = NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x9C; 16]).unwrap(),
+            ..scope()
+        };
+        plant(&rec, &other);
+        let before = rec.snapshot();
+        let i = inputs("outgrant", "dev-t1");
+        let args = || argv(&i, &[("--output-grant", GRANT)]);
+        // DENY
+        let (code, out, err) = run_with(args(), &rec);
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(
+            err.contains("no DestinationGrant of this namespace"),
+            "{err}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(rec.snapshot(), before, "the refused run wrote");
+        assert!(!rec.snapshot().contains_key(&head_key()));
+        // ALLOW
+        plant(&rec, &scope());
+        let (code, out, err) = run_with(args(), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+        let r = report(&out);
+        assert_eq!(r["output_grant"], GRANT);
+        let id: BindingId = r["binding"].as_str().unwrap().parse().unwrap();
+        let kb = PluginBindingKey::binding(bucket(), id, 1)
+            .unwrap()
+            .encode_in(&scope())
+            .unwrap();
+        let (kh, _) = nv_stx_metadata::families::validate_key(&kb).unwrap();
+        let v = nv_stx_metadata::value::decode_value(&kh, &rec.snapshot()[&kb], &[0x0008]).unwrap();
+        let b = PluginBinding::decode_body(&v.body, v.header.schema_version).unwrap();
+        assert_eq!(
+            b.output.unwrap().grant().unwrap(),
+            DestinationGrantId::from_bytes([0xD8; 16]).unwrap()
+        );
+        // PRESERVE: a run without the flag reports no output grant
+        let rec = Recording::seeded();
+        let (code, out, err) = run_with(argv(&i, &[]), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+        assert!(report(&out)["output_grant"].is_null());
+    }
+}

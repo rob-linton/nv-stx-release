@@ -95,6 +95,7 @@ fn seed(bucket: BucketId) -> BindingSeed {
             },
         ],
         settings: None,
+        output: None,
     }
 }
 
@@ -227,6 +228,201 @@ fn an_absent_bucket_or_a_refused_binding_writes_nothing() {
     assert!(t.reads.is_empty() && t.inserts.is_empty());
     drop(t);
     assert_eq!(store, snapshot);
+}
+
+/// s39cp8 step 8 (SEAM-03 owner conditions 7 and 8): the seed's `output` names a DestinationGrant `0x44` of the
+/// binding's own namespace, read in the seed's transaction before any write.
+mod output_grant {
+    use super::support::{MemTxn, Stored, block_on};
+    use super::{bucket, event, run, scope, seed, seeded};
+    use nv_stx_cp_019_tikv_metadata::bed_source::{
+        BindingSeed, BindingSeedOutcome, seed_binding_in,
+    };
+    use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+    use nv_stx_metadata::authority::{DestinationGrantKey, NamespaceKey, PluginBindingKey, Record};
+    use nv_stx_metadata::records::destination_grant::{
+        ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    };
+    use nv_stx_metadata::records::plugin_binding::PluginBinding;
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{BindingId, DestinationGrantId, NamespaceId};
+
+    fn gid(g: u8) -> DestinationGrantId {
+        DestinationGrantId::from_bytes([g; 16]).unwrap()
+    }
+
+    /// Another namespace of `scope()`'s tenant.
+    fn other() -> NamespaceScope {
+        NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x8C; 16]).unwrap(),
+            ..scope()
+        }
+    }
+
+    /// An active grant `g` covering an output of `seed(bucket())`'s release into `bucket()`, named by no binding.
+    fn grant(g: u8) -> DestinationGrant {
+        DestinationGrant {
+            grant_id: vec![g; 16],
+            bucket: bucket().as_bytes().to_vec(),
+            release_digest: vec![0xAA; 32],
+            binding_id: Vec::new(),
+            binding_generation: 0,
+            actions: vec![ACTION_DERIVED_CREATE.to_string()],
+            granted_by: vec![0x84; 16],
+            created_ms: 1,
+            expires_at_ms: 0,
+            generation: 1,
+            state: u32::from(GrantState::Active.code()),
+            revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
+        }
+    }
+
+    /// Stores `body` as `owner`'s DestinationGrant row.
+    fn plant(store: &mut Stored, owner: &NamespaceScope, body: &DestinationGrant) {
+        let g = DestinationGrantId::from_bytes(body.grant_id.clone().try_into().unwrap()).unwrap();
+        let k = DestinationGrantKey { grant: g }.encode_in(owner).unwrap();
+        let v = encode_owned(owner, &k, body).unwrap();
+        store.insert(k, v);
+    }
+
+    fn with_output(g: u8) -> BindingSeed {
+        BindingSeed {
+            output: Some(gid(g)),
+            ..seed(bucket())
+        }
+    }
+
+    /// The binding row's key and the bucket's head row key in `scope()`.
+    fn binding_keys() -> (Vec<u8>, Vec<u8>) {
+        let kb = PluginBindingKey::binding(bucket(), BindingId::from_bytes([0x88; 16]).unwrap(), 1)
+            .unwrap()
+            .encode_in(&scope())
+            .unwrap();
+        let kh = PluginBindingKey::head(bucket())
+            .encode_in(&scope())
+            .unwrap();
+        (kb, kh)
+    }
+
+    /// Runs `s` over `store`, which must refuse with `want` and write nothing: no insert attempted, the store
+    /// unchanged, and the binding key and the bucket's head row key read back absent.
+    fn refused(store: &mut Stored, s: &BindingSeed, want: BindingSeedOutcome) {
+        let before = store.clone();
+        assert_eq!(run(store, s), (want, 0));
+        assert_eq!(*store, before, "a refused seed wrote");
+        let (kb, kh) = binding_keys();
+        assert!(!store.contains_key(&kb), "the refused binding is stored");
+        assert!(
+            !store.contains_key(&kh),
+            "the refused binding's head row is stored"
+        );
+    }
+
+    /// ALLOW: a grant of the binding's own namespace is written as the binding's output (field 17, `md.binding-output`
+    /// 0x0008 in the header) and reads back as that grant through nv-stx-metadata's decoder; the grant was read.
+    #[test]
+    fn allow_a_same_namespace_grant_is_written_and_read_back_as_the_output() {
+        use nv_stx_metadata::families::validate_key;
+        use nv_stx_metadata::value::decode_value;
+        let mut store = seeded();
+        plant(&mut store, &scope(), &grant(0xD8));
+        let mut t = MemTxn::new(&mut store);
+        assert_eq!(
+            block_on(seed_binding_in(&mut t, &with_output(0xD8), event())).unwrap(),
+            BindingSeedOutcome::Written
+        );
+        let gk = DestinationGrantKey { grant: gid(0xD8) }
+            .encode_in(&scope())
+            .unwrap();
+        assert!(t.reads.contains(&gk), "the grant was never read");
+        t.commit();
+        let (kb, _) = binding_keys();
+        let (kh, _) = validate_key(&kb).unwrap();
+        let v = decode_value(&kh, &store[&kb], &[0x0008]).unwrap();
+        assert_eq!(v.header.required_caps, vec![0x0008]);
+        let b = PluginBinding::decode_body(&v.body, v.header.schema_version).unwrap();
+        assert_eq!(b.output.unwrap().grant().unwrap(), gid(0xD8));
+        // a reader that predates field 17 refuses the binding, never reading it as one without output
+        assert!(decode_value(&kh, &store[&kb], &[]).is_err());
+    }
+
+    /// DENY (tenancy): a grant of another namespace, under the same grant ID and for the same bucket ID and release,
+    /// is never found under the binding's namespace, so the seed is refused and nothing is written. A copy of that
+    /// grant's value under this namespace's key fails the owner check, also with nothing written.
+    #[test]
+    fn deny_another_namespace_s_grant_is_refused_and_nothing_written() {
+        let mut store = seeded();
+        plant(&mut store, &other(), &grant(0xD8));
+        refused(
+            &mut store,
+            &with_output(0xD8),
+            BindingSeedOutcome::GrantAbsent,
+        );
+        // the foreign value planted under this namespace's key
+        let foreign = DestinationGrantKey { grant: gid(0xD8) }
+            .encode_in(&other())
+            .unwrap();
+        let here = DestinationGrantKey { grant: gid(0xD8) }
+            .encode_in(&scope())
+            .unwrap();
+        let v = store[&foreign].clone();
+        store.insert(here, v);
+        let before = store.clone();
+        let mut t = MemTxn::new(&mut store);
+        assert!(block_on(seed_binding_in(&mut t, &with_output(0xD8), event())).is_err());
+        assert!(t.inserts.is_empty());
+        drop(t);
+        assert_eq!(store, before);
+        let (kb, _) = binding_keys();
+        assert!(!store.contains_key(&kb));
+    }
+
+    /// DENY: a grant ID that exists nowhere (no namespace holds it) is refused and nothing is written.
+    #[test]
+    fn deny_a_grant_that_exists_nowhere_is_refused_and_nothing_written() {
+        let mut store = seeded();
+        refused(
+            &mut store,
+            &with_output(0xD7),
+            BindingSeedOutcome::GrantAbsent,
+        );
+    }
+
+    /// DENY: a grant of this namespace that does not cover the binding (another bucket, another release, revoked) or
+    /// that is tied to a binding is refused, as the product create refuses it, and nothing is written.
+    #[test]
+    fn deny_a_same_namespace_grant_that_does_not_cover_the_binding() {
+        let revoked = DestinationGrant {
+            state: u32::from(GrantState::Revoked.code()),
+            revoked_ms: 2,
+            ..grant(0xE1)
+        };
+        let other_bucket = DestinationGrant {
+            bucket: vec![0x8F; 16],
+            ..grant(0xE2)
+        };
+        let other_release = DestinationGrant {
+            release_digest: vec![0xAB; 32],
+            ..grant(0xE3)
+        };
+        let tied = DestinationGrant {
+            binding_id: vec![0x99; 16],
+            binding_generation: 1,
+            ..grant(0xE4)
+        };
+        for body in [revoked, other_bucket, other_release, tied] {
+            let mut store = seeded();
+            plant(&mut store, &scope(), &body);
+            let g = body.grant_id[0];
+            refused(
+                &mut store,
+                &with_output(g),
+                BindingSeedOutcome::GrantNotCovering,
+            );
+        }
+    }
 }
 
 /// The rows of `seed(bucket())`, as `(key, schema_id, body)` for the write-set rule.

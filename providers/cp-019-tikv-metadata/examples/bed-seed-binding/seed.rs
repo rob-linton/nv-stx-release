@@ -16,8 +16,10 @@
 //!    (sync, `--deadline-ms`, required unless `--gate optional`) and `object.committed` (async), default both;
 //!    `--schema-digest` (64 hex) defaults to all zero (a bed release has no settings schema); `--settings <file>`
 //!    (C2) holds the binding's settings values, one canonical JSON object under a `--schema-digest` that has settings,
-//!    checked before any connection and written as PluginBinding field 32 with capability `md.binding-settings`. A
-//!    flag of another verb is a usage error.
+//!    checked before any connection and written as PluginBinding field 32 with capability `md.binding-settings`;
+//!    `--output-grant` (s39cp8 step 8) names the DestinationGrant the binding's derived output publishes under, 32
+//!    lower-case hex digits, not all zero (the storage `[dev_gate] output_grant` form), written as PluginBinding field
+//!    17 with capability `md.binding-output`. A flag of another verb is a usage error.
 //! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
 //!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
 //!    the verified domain; it is a second check, never the gate.
@@ -25,7 +27,9 @@
 //!    (the same known limit as `bed-seed-bucket`: the TiKV client reopens the key by path).
 //! 4. **Records.** `create` draws the binding and installation IDs from the OS random source.
 //! 5. **TiKV.** One transaction. The bucket must be a bucket of the namespace. `create` needs a never-bound bucket (no
-//!    head row); `enable`/`disable` need the binding. Otherwise nothing is written. Every write set passes CP-019's
+//!    head row) and, with `--output-grant`, a grant of the same namespace that covers an output of the release into
+//!    the bucket and names no binding (the product create's rule); `enable`/`disable` need the binding. Otherwise
+//!    nothing is written. Every write set passes CP-019's
 //!    R22/R23 write-set rule first.
 //! 6. **Report.** It prints one JSON line of IDs and generations.
 //!
@@ -50,7 +54,9 @@ use nv_stx_metadata::records::plugin_binding::{
     DisableMode, HookMode, MAX_DEADLINE_MS, Subscription,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, OutboxEventId, TenantId};
+use nv_stx_types::id::{
+    BindingId, BucketId, DestinationGrantId, InstallationId, NamespaceId, OutboxEventId, TenantId,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
@@ -73,6 +79,7 @@ pub(crate) const FLAGS: &[&str] = &[
     "--trust-domain",
     "--meta-link",
     "--settings",
+    "--output-grant",
 ];
 
 /// The flags only `create` takes.
@@ -83,10 +90,11 @@ const CREATE_FLAGS: &[&str] = &[
     "--gate",
     "--deadline-ms",
     "--settings",
+    "--output-grant",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-binding [create] <common> --release-digest <64 hex> \
-[--schema-digest <64 hex>] [--settings <file: one canonical JSON object>] \
+[--schema-digest <64 hex>] [--settings <file: one canonical JSON object>] [--output-grant <32 hex>] \
 [--hooks put.admit,object.committed] [--gate required|optional] \
 [--deadline-ms <1..=30000, default 5000>]\n       bed-seed-binding enable <common> --binding <bd_…>\n       \
 bed-seed-binding disable <common> --binding <bd_…> [--disable-mode drain|cancel]\n  <common>: --pd <host:port> \
@@ -121,6 +129,8 @@ pub(crate) enum Op {
         subscriptions: Vec<Subscription>,
         /// `--settings`: the file holding the binding's settings values (C2), read and checked before any write.
         settings: Option<PathBuf>,
+        /// `--output-grant`: the DestinationGrant the binding's derived output publishes under (PluginBinding field 17).
+        output: Option<DestinationGrantId>,
     },
     /// One binding's desired state.
     Change {
@@ -145,8 +155,18 @@ pub(crate) struct Args {
 
 /// 64 lower-case hex digits, the storage `[dev_gate]` form.
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
+    lower_hex(s)
+}
+
+/// 32 lower-case hex digits naming a DestinationGrant (not all zero), the storage `[dev_gate] output_grant` form.
+pub(crate) fn grant_id(s: &str) -> Option<DestinationGrantId> {
+    DestinationGrantId::from_bytes(lower_hex(s)?).ok()
+}
+
+/// Exactly `2 * N` lower-case hex digits.
+fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let b = s.as_bytes();
-    if b.len() != 64 {
+    if b.len() != 2 * N {
         return None;
     }
     let nib = |c: u8| match c {
@@ -154,7 +174,7 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     let (pairs, _) = b.as_chunks::<2>();
     for (o, &[hi, lo]) in out.iter_mut().zip(pairs) {
         *o = (nib(hi)? << 4) | nib(lo)?;
@@ -231,6 +251,11 @@ fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
         schema_digest,
         subscriptions: subscriptions(&hooks, required, deadline_ms)?,
         settings: opt("--settings").map(PathBuf::from),
+        output: opt("--output-grant")
+            .map(|s| {
+                grant_id(&s).ok_or("--output-grant is not 32 lower-case hex digits naming a grant")
+            })
+            .transpose()?,
     })
 }
 
@@ -523,6 +548,7 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
             schema_digest,
             subscriptions,
             settings,
+            output,
         } => {
             let settings = settings
                 .as_deref()
@@ -535,7 +561,10 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
                 *release_digest,
                 *schema_digest,
                 subscriptions,
-                settings,
+                Optional {
+                    settings,
+                    output: *output,
+                },
             )
         }
         Op::Change { binding, change } => {
@@ -592,6 +621,14 @@ fn read_settings(path: &Path, schema_digest: &[u8; 32]) -> Result<Vec<u8>, Strin
     Ok(bytes)
 }
 
+/// `create`'s optional binding fields, read and checked before any connection.
+struct Optional {
+    /// The settings values (C2, field 32).
+    settings: Option<Vec<u8>>,
+    /// The output grant (field 17), checked against the store in the write's transaction.
+    output: Option<DestinationGrantId>,
+}
+
 fn create(
     a: &Args,
     writer: &dyn BindingWriter,
@@ -599,8 +636,9 @@ fn create(
     release_digest: [u8; 32],
     schema_digest: [u8; 32],
     subscriptions: &[Subscription],
-    settings: Option<Vec<u8>>,
+    optional: Optional,
 ) -> Result<String, String> {
+    let Optional { settings, output } = optional;
     // 4. the records
     let rng = SystemRandom::new();
     let s = BindingSeed {
@@ -612,6 +650,7 @@ fn create(
         schema_digest,
         subscriptions: subscriptions.to_vec(),
         settings,
+        output,
     };
     let event = draw_event(&rng)?;
     // 5. TiKV
@@ -627,6 +666,19 @@ fn create(
         BindingSeedOutcome::BucketAbsent => {
             return Err(
                 "the namespace has no such bucket: seed it with bed-seed-bucket first; nothing written"
+                    .into(),
+            );
+        }
+        BindingSeedOutcome::GrantAbsent => {
+            return Err(
+                "--output-grant names no DestinationGrant of this namespace; nothing written"
+                    .into(),
+            );
+        }
+        BindingSeedOutcome::GrantNotCovering => {
+            return Err(
+                "--output-grant does not cover this binding (revoked, expired, another bucket or release, no \
+                 nvstx:derived.create, or tied to a binding); nothing written"
                     .into(),
             );
         }
@@ -653,6 +705,7 @@ fn create(
         "event": event.id.to_text(),
         "release_digest": hex(&release_digest),
         "hooks": hooks,
+        "output_grant": output.map(|g| hex(g.as_bytes())),
         "trust_domain": domain,
     })
     .to_string())

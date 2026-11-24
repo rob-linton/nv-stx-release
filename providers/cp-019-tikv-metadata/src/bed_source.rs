@@ -969,6 +969,10 @@ pub struct BindingSeed {
     /// The binding's settings values (C2, PluginBinding field 32): canonical JSON of one object under a schema that
     /// has settings, or `None` for a configless binding. Written with capability `md.binding-settings`.
     pub settings: Option<Vec<u8>>,
+    /// (s39cp8 step 8) The binding's derived output (PluginBinding field 17): a DestinationGrant `0x44` of `scope` that
+    /// covers an output of `release_digest` into `bucket` and names no binding, checked in the seed's transaction;
+    /// `None` publishes no derived output. Written with capability `md.binding-output`.
+    pub output: Option<nv_stx_types::id::DestinationGrantId>,
 }
 
 /// What the binding seed did. Only `Written` wrote anything.
@@ -981,6 +985,12 @@ pub enum BindingSeedOutcome {
     AlreadyBound,
     /// The namespace has no such bucket; nothing was written.
     BucketAbsent,
+    /// The seed's output grant is not a DestinationGrant of the namespace (absent, or another namespace's, whose key
+    /// this scope cannot build); nothing was written.
+    GrantAbsent,
+    /// The namespace's output grant does not cover the binding (revoked, expired, another bucket or release, no
+    /// `nvstx:derived.create`) or is tied to a binding; nothing was written.
+    GrantNotCovering,
 }
 
 /// The two rows of a bucket's first binding, `(key, value)`, owned by its namespace, checked by CP-019's own
@@ -993,7 +1003,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
     use crate::authority::{BindingWrite, check_plugin_binding_coupling};
     use nv_stx_metadata::authority::{PluginBindingKey, Record};
     use nv_stx_metadata::records::plugin_binding::{
-        BindingSetHead, DesiredState, EffectiveState, PluginBinding,
+        BindingOutput, BindingSetHead, DesiredState, EffectiveState, PluginBinding,
     };
     let s = &seed.scope;
     let binding = PluginBinding {
@@ -1010,7 +1020,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
-        output: None,
+        output: seed.output.map(BindingOutput::of),
         // a bed seed is written by the operator's tool, not by a verified session: no creator
         created_by: None,
         settings: seed.settings.clone(),
@@ -1139,6 +1149,42 @@ async fn emit_binding_changed<T: BindingChangeTxn>(
     Ok(())
 }
 
+/// The binding seed's output grant check (the product create's rule, `plugin_binding::output_grant`): `grant`'s
+/// DestinationGrant `0x44` row, read under the seed's own namespace, must exist, pass the §3.5 owner check, cover an
+/// output of the seed's release into its bucket at the event's time and name no binding. Answers the refusal outcome,
+/// or `None` when the grant may be named.
+async fn seed_output_grant<T: SeedTxn>(
+    txn: &mut T,
+    seed: &BindingSeed,
+    grant: nv_stx_types::id::DestinationGrantId,
+    event: BindingEvent,
+) -> Result<Option<BindingSeedOutcome>, MdError> {
+    use nv_stx_metadata::authority::DestinationGrantKey;
+    use nv_stx_metadata::records::destination_grant::DestinationGrant;
+    let gk = DestinationGrantKey { grant }.encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-03: the key is built under the binding's namespace, so another namespace's grant is never found
+    let Some(v) = txn.get(&gk).await? else {
+        tracing::info!("bed binding seed refused: the output grant is not this namespace's");
+        return Ok(Some(BindingSeedOutcome::GrantAbsent));
+    };
+    // SEAM-03 INV-MD-05: the value's owner stamp must be the key's namespace (a copied foreign value is refused)
+    let row = crate::authority::decode_record::<DestinationGrant>(&gk, &v)?;
+    let now_ms = u64::try_from(event.time_ns / 1_000_000).unwrap_or(0);
+    // SEAM-14 INV-AUZ-36: a seeded binding names only a grant that covers its own bucket and release
+    if let Err(why) = row
+        .record
+        .covers(seed.bucket.as_bytes(), &seed.release_digest, now_ms)
+    {
+        tracing::info!(why = ?why, "bed binding seed refused: the output grant does not cover this binding");
+        return Ok(Some(BindingSeedOutcome::GrantNotCovering));
+    }
+    if !row.record.binding_id.is_empty() {
+        tracing::info!("bed binding seed refused: the output grant is tied to another binding");
+        return Ok(Some(BindingSeedOutcome::GrantNotCovering));
+    }
+    Ok(None)
+}
+
 /// [`seed_binding`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
 ///
 /// # Errors
@@ -1171,6 +1217,12 @@ pub async fn seed_binding_in<T: BindingChangeTxn>(
     if let Some(v) = txn.get(&hk).await? {
         crate::authority::decode_record::<BindingSetHead>(&hk, &v)?;
         return Ok(BindingSeedOutcome::AlreadyBound);
+    }
+    if let Some(grant) = seed.output {
+        let refused = seed_output_grant(txn, seed, grant, event).await?;
+        if let Some(outcome) = refused {
+            return Ok(outcome);
+        }
     }
     for (k, v) in rows {
         txn.insert(k, v).await?;
