@@ -355,9 +355,16 @@ fn a_missing_pool_root_is_not_created_at_start() {
     } else {
         ""
     };
+    // S4.32 S5m: a data-path build names its cross-server PUT counters before `data=`, every one zero at a fresh start
+    let counters = if cfg!(feature = "data-path") {
+        "; counters={\"nvstx_io_peer_breaker_opens_total\":{},\"nvstx_io_put_layout_total\":{\"E6\":0,\"E3\":0,\
+         \"C3\":0,\"D2\":0,\"U\":0,\"local-dev\":0,\"R\":0},\"nvstx_io_put_slots_replaced_total\":0}"
+    } else {
+        ""
+    };
     assert!(
         status.contains(&format!(
-            "; mode=production epoch=1; time=unqualified test_clock=false time_policy=none{feed}; data="
+            "; mode=production epoch=1; time=unqualified test_clock=false time_policy=none{feed}{counters}; data="
         )),
         "{status}"
     );
