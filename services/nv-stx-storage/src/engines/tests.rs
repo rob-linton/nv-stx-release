@@ -480,6 +480,31 @@ fn the_status_text_shows_the_data_readiness() {
     assert_eq!(status_text("base", &DataReady::Ready), "base; data=ready");
 }
 
+/// S4.32 S5m PRESERVE: the cross-server counters part (`exec::protection_metrics`) changes nothing the agent reads from
+/// the STATUS line: the advisories and the last `;` part (`data=`) are the same with it as without it, and the line,
+/// composed as `serve`'s `send_status` composes it, stays inside the notifier's limit.
+#[cfg(feature = "data-path")]
+#[test]
+fn s432_s5m_the_counters_part_keeps_the_agents_reading() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    use nv_stx_runtime::notify::MAX_STATUS_BYTES;
+    let base = "product nvrpc/1 acceptor; time=synced; advisories: protection_rows_lost";
+    for now in [DataReady::Ready, not_ready(&[ReasonCode::PoolsNotOpen])] {
+        let without = status_text(base, &now);
+        let part = crate::exec::protection_metrics::snapshot()
+            .status_part(MAX_STATUS_BYTES - without.len());
+        assert!(part.starts_with("; counters={"), "{part}");
+        assert!(!part[1..].contains(';'), "one part: {part}");
+        let with = status_text(&format!("{base}{part}"), &now);
+        assert_eq!(
+            AdvisoryCode::from_status(&with),
+            AdvisoryCode::from_status(&without)
+        );
+        assert_eq!(with.rsplit(';').next(), without.rsplit(';').next());
+        assert!(with.len() <= MAX_STATUS_BYTES);
+    }
+}
+
 /// The change log names each path and, when it is not ready, its stage and reason (the aggregate `ReasonCode`
 /// carries neither, SEAM-19 0.37); a ready path reads `ready`, and no hosted engine reads `none`.
 #[test]

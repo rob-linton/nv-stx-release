@@ -304,6 +304,8 @@ pub(crate) fn copier_missing_count() -> u64 {
 /// DESIGN §3.6 reporting: one ERROR on entering R, one WARN on leaving it, never one line per PUT. `outcome` is the
 /// W1 pin's result.
 pub(crate) fn report_level(outcome: &Result<ResolvedPlacement, RefusedPlacement>) {
+    // S4.32 S5m: one `nvstx_io_put_layout_total{case}` count per PUT the pin resolved or refused (R)
+    super::protection_metrics::PUT_LAYOUT_COUNTS.record(outcome);
     let now = if outcome.is_err() { 2 } else { 1 };
     let was = LEVEL.swap(now, Ordering::AcqRel);
     match outcome {

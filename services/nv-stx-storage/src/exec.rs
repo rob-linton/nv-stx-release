@@ -284,6 +284,9 @@ pub(crate) mod peer_client;
 // S4.32 slice S5: one PUT's cross-server placement at its W1 pin (C3, D2, R, U, local-dev) and its W6 re-check
 #[cfg(feature = "data-path")]
 pub(crate) mod cross_server;
+// S4.32 S5m: the breaker-open, W1 layout and re-placed slot counters, read from the STATUS line (saturation arm 7)
+#[cfg(feature = "data-path")]
+pub(crate) mod protection_metrics;
 // S4.32 slice S5 part 2: the cross-server copier (each bound copies PUT's peer slots staged over C4 through a
 // `DynDriveIo` beside the node's own drives, and its W6 re-check)
 #[cfg(feature = "data-path")]
