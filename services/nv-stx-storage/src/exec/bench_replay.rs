@@ -632,6 +632,10 @@ pub(crate) struct Replayed {
     /// S6.23 (XO design B): release-era answered PUTs held because their key's head was emptied by a DELETE with no
     /// order stamp (never published over it, never dropped): the FINAL's `held_unresolved`.
     pub(crate) held_unresolved: u64,
+    /// S6.21 gap 3e: conditional carriers (`If-None-Match: *`, decided absent at their answer) whose key now holds a
+    /// current object version: a fence hole, each with an ERROR alarm (`bench_ack::condition_refused_alarm`); never
+    /// published, left unpublished and given up to their key's DELETE (counted `refused` too).
+    pub(crate) condition_refused: u64,
 }
 
 /// S6.23 (XO design B, reconcile on return): what this start knows of its node's last release, read once per start
@@ -1678,6 +1682,21 @@ fn replay_one(
         e
     };
     let n = named(&m).map_err(own)?;
+    // S6.21 gap 3e (SEAM-05 owner condition 4): a conditional carrier is published only under the guard its condition
+    // names. This binary writes `ExpectAbsent` only; an `ExpectEtag` carrier has no guard here, so it is the record's
+    // own refusal (kept, quarantined on consecutive starts), never published without its condition
+    let conditional = match &m.condition {
+        None => false,
+        Some(nv_stx_format::object_meta::MetaCondition::ExpectAbsent) => true,
+        Some(nv_stx_format::object_meta::MetaCondition::ExpectEtag(_)) => {
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                commit_id = %hex16(&m.commit_id),
+                "BENCH REPLAY: a carrier records an If-Match condition this binary cannot guard; never published"
+            );
+            return Err(own(integrity()));
+        }
+    };
     // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
     // is refused there (concealed) and the meta is never published
     let ctx = match mint_recovery_context(
@@ -1762,6 +1781,14 @@ fn replay_one(
         && m.complete.is_none()
         && live.versioned.contains(&n.bucket);
     let decision = if newer_head {
+        Decision::Publish
+    } else {
+        decision
+    };
+    // SEAM-05 INV-IO-07: S6.21 gap 3e, a conditional carrier was decided absent at its answer, so any head that is not
+    // its own is decided by its marker, then by its guarded publication (`IfNoneMatchAnyOlderThan`): a current object
+    // is the fence-hole alarm, a later DELETE's stamp supersedes it as an unconditional answer's
+    let decision = if conditional && decision == Decision::Superseded {
         Decision::Publish
     } else {
         decision
@@ -1863,7 +1890,11 @@ fn replay_one(
                     key: n.key,
                     len: m.logical_length,
                     // S6.23 (XO design B, M1): a release-era carrier asks the strict guard (`settle_with` keeps it)
-                    conditional: if release_era {
+                    // S6.21 gap 3e: a conditional carrier asks its condition (`bench_ack::answered_guard`), first: it
+                    // was answered on a single-holder node, never as a released node's held write
+                    conditional: if conditional {
+                        PutCondition::IfNoneMatchAny
+                    } else if release_era {
                         PutCondition::HeadOrderedBefore {
                             at: m.committed_at_ns,
                             // S6.23 (b2): this carrier's own bound (members added under the floor after it left out)
@@ -2053,6 +2084,18 @@ fn replay_one(
                         }
                         // S6.23 (XO design B): an emptied head with no DELETE order stamp (an older binary's DELETE):
                         // never published over it, never dropped; its record kept, its own segments off the floor
+                        // SEAM-05 INV-IO-07: S6.21 gap 3e (owner condition 3), a conditional carrier whose key holds a
+                        // current object version it was not decided against: never published (nothing was written,
+                        // the marker stays absent), the fence-hole alarm and its count; left unpublished (its segments
+                        // off the floor) and given up to its key's DELETE on this node, as a lock-refused carrier is
+                        Ok(super::bench_ack::Published::ConditionRefused) => {
+                            super::bench_ack::condition_refused_alarm(&job, "replay");
+                            out.condition_refused = out.condition_refused.saturating_add(1);
+                            out.refused = out.refused.saturating_add(1);
+                            port.left_unpublished(job.put.bucket);
+                            port.kept(&job);
+                            return Ok(());
+                        }
                         Ok(super::bench_ack::Published::Unordered) => {
                             tracing::warn!(
                                 namespace = %live.scope.namespace,

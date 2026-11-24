@@ -1083,6 +1083,17 @@ where
         };
         let cap = *binding.attempt.as_bytes();
         let store_scope = data.write_scope(&ctx, cap).map_err(|r| r.code())?;
+        // SEAM-05 INV-IO-45: (S6.21 gap 3e fence audit, HIGH) a repository object is a key writer: fenced as a client PUT
+        // on the normal path is, before its commit time, and held until its publication ended, so it never publishes
+        // over (or ahead of) an answered, unpublished one-sync PUT of its key, and no PUT of the key is answered early
+        // meanwhile. A fence that does not clear within the bound refuses retryably (nothing written)
+        let _fence = super::bench_ack::fence_key_writer(
+            self.bench.as_ref(),
+            bucket,
+            key.as_bytes(),
+            ctx.deadline(),
+        )
+        .map_err(|e| e.code())?;
         let ordered = self.bench.as_ref().is_some_and(|b| b.object_meta());
         let committed_at_ns = if ordered {
             match self.reads.fresh_ts(&scope).await {

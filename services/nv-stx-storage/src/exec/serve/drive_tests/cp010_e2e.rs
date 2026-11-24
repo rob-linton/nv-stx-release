@@ -819,6 +819,7 @@ async fn cp010_e2e_s621_a_one_sync_compressed_put_replays_to_the_version_it_publ
             complete: None,
             earlier: held.earlier().to_vec(),
             chain: None,
+            condition: None,
         };
         let id = nv_stx_types::id::RecordId::from_bytes([0xE0 + n; 16]).unwrap();
         let rc = held.write(id, Some(meta.encode().unwrap())).await.unwrap();
