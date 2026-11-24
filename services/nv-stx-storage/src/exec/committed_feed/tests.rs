@@ -3205,6 +3205,116 @@ mod derived_output {
         }
     }
 
+    /// (S3.9 P5, SEAM-16 owner nv-stx6's ruling) A VERSIONED source key's versions, delivered in reverse order: the feed
+    /// fills each delivery's version from that version's own row (version 2 then version 1, both `versioned`), and each
+    /// proposal names its own source generation and public versionId (the product's, never the worker's), so CP-008's
+    /// per-version keys (`…/v2…`, `…/v1…`) each name their own source.
+    /// - DENY: a delete marker on the key (`object.delete-marker`) is consumed and never delivered: no output.
+    /// - DENY: a version whose row is gone when its event is read (deleted before the job) is proposed with no source
+    ///   version, which the sink refuses (`IO_NOT_FOUND`, `derived::tests::s39p5_the_output_names_*`): never the key's
+    ///   current version in its place.
+    #[test]
+    fn s39p5_a_versioned_keys_versions_each_name_their_own_source_in_reverse_order() {
+        use nv_stx_metadata::authority::{ObjectVersionKey, Record, RecordKey};
+        use nv_stx_metadata::records::publication::{
+            EntryKind, ManifestRootRef, ObjectVersion, Representation,
+        };
+        use nv_stx_types::version::{PublicVersionId, VersionToken};
+        let (mem, c) = (Mem::default(), ctx());
+        let event = |commit: u8, seq: u64| Committed {
+            version_seq: seq,
+            ..committed(b"k1", commit, 5)
+        };
+        // two PUTs of k1 in an Enabled bucket, as their publications wrote them: version 1 (commit 0x21) and version 2
+        // (commit 0x22), each `versioned` (public_version 2)
+        for (commit, seq) in [(0x21, 1), (0x22, 2)] {
+            let v = ObjectVersion {
+                generation: event(commit, seq).generation.as_bytes().to_vec(),
+                version_seq: seq,
+                public_version: 2,
+                kind: EntryKind::Object as i32,
+                commit_id: vec![commit; 16],
+                committed_at_ns: 1,
+                logical_length: 5,
+                etag: b"\"e\"".to_vec(),
+                manifest_root: Some(ManifestRootRef {
+                    manifest_id: vec![0x34; 16],
+                    page_count: 1,
+                    root_digest: vec![0x35; 32],
+                    page_format_version: 1,
+                }),
+                representation: Some(Representation {
+                    encryption_profile: vec![0x36; 16],
+                    pipeline_digest_alg: 1,
+                    pipeline_digest: vec![0x37; 32],
+                    record_format_version: 1,
+                }),
+                policy_generation: 4,
+                owner_principal: vec![0x0C; 16],
+                ..ObjectVersion::default()
+            };
+            let mut body = Vec::new();
+            v.encode_body(&mut body).unwrap();
+            let k = ObjectVersionKey {
+                bucket: bucket(),
+                key: ObjectKey::from_wire_bytes(b"k1").unwrap(),
+                generation: event(commit, seq).generation,
+            };
+            mem.rows
+                .lock()
+                .unwrap()
+                .insert(k.encode(&scope(&c)).unwrap(), (1, body));
+        }
+        // delivered in REVERSE order: version 2's event, a delete marker on k1, version 1's event, then version 3's
+        // (commit 0x23), whose row is gone (deleted before the job)
+        let data = |commit: u8, seq: u64| event(commit, seq).encode().unwrap();
+        emitted(&mem, P, 1, EventClass::ObjectCommitted, data(0x22, 2));
+        emitted(&mem, P, 2, EventClass::ObjectDeleteMarker, vec![1; 8]);
+        emitted(&mem, P, 3, EventClass::ObjectCommitted, data(0x21, 1));
+        emitted(&mem, P, 4, EventClass::ObjectCommitted, data(0x23, 3));
+        let sink = Arc::new(Sink::default());
+        let (f, s) = feed();
+        let f = f
+            .with_jobs(Jobs::with_holder([0xA1; 16], now))
+            .with_sink(sink.clone());
+        s.outputs
+            .lock()
+            .unwrap()
+            .extend([output(), output(), output()]);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 3, "the delete marker is never delivered");
+        assert_eq!(acked(&mem, &c), 4);
+        // the feed filled each delivery from its own version row (the third: the event's sequence, kind unknown)
+        let versions: Vec<(u64, u32)> = s
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.version_seq, e.version_kind))
+            .collect();
+        assert_eq!(versions, vec![(2, 2), (1, 2), (3, 0)]);
+        // ALLOW: each proposal names its own source version, in the order delivered
+        let token =
+            |commit: u8| PublicVersionId::Versioned(VersionToken::of(event(commit, 1).generation));
+        let seen: Vec<([u8; 16], Option<PublicVersionId>)> = sink
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| (p.source_generation, p.source_version))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (*event(0x22, 2).generation.as_bytes(), Some(token(0x22))),
+                (*event(0x21, 1).generation.as_bytes(), Some(token(0x21))),
+                // DENY: deleted before the job: no source version, never another version's
+                (*event(0x23, 3).generation.as_bytes(), None),
+            ]
+        );
+    }
+
     /// DENY: an output the sink refuses (here the grant: `EXT_CAPABILITY_DENIED`) dead-letters its job with that code,
     /// never `Done`; with no sink at all every output is refused the same way.
     #[test]
