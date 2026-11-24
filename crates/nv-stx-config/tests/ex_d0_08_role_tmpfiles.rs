@@ -27,6 +27,11 @@ const STORAGE_FRAGMENT: &[u8] =
     include_bytes!("../../../packaging/storage/tmpfiles.d/nv-stx-storage.conf");
 /// The shipped lb fragment, byte for byte.
 const LB_FRAGMENT: &[u8] = include_bytes!("../../../packaging/lb/tmpfiles.d/nv-stx-lb.conf");
+/// The shipped TiKV and PD fragment (TPR first install), byte for byte: both members' releases carry it.
+const META_FRAGMENT: &[u8] = include_bytes!("../../../packaging/meta/tmpfiles.d/nv-stx-meta.conf");
+
+/// The TiKV and PD units, which share [`META_LINES`].
+const META_UNITS: [&str; 2] = ["nv-stx-tikv.service", "nv-stx-pd.service"];
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
@@ -95,6 +100,32 @@ const LB_LINES: [Line; 6] = {
     ]
 };
 
+/// The TiKV and PD row (SEAM-19 §3.9 `tikv/ pd/` and `keys/tikv/` the account's 0700, Q2 each member's services
+/// directory the agent's 2750 in the account's group), written out likewise.
+const META_LINES: [Line; 5] = {
+    use RoleTmpfilesType::Dir;
+    let t = "nvstx-tikv";
+    [
+        (Dir, "/var/lib/nv-stx/tikv", 0o700, t, t),
+        (Dir, "/var/lib/nv-stx/pd", 0o700, t, t),
+        (Dir, "/var/lib/nv-stx/keys/tikv", 0o700, t, t),
+        (
+            Dir,
+            "/var/lib/nv-stx/services/metadata-tikv",
+            0o2750,
+            "nvstx-agent",
+            t,
+        ),
+        (
+            Dir,
+            "/var/lib/nv-stx/services/metadata-pd",
+            0o2750,
+            "nvstx-agent",
+            t,
+        ),
+    ]
+};
+
 fn compiled(row: &RoleTmpfilesRow) -> Vec<Line> {
     row.lines
         .iter()
@@ -107,7 +138,7 @@ fn compiled(row: &RoleTmpfilesRow) -> Vec<Line> {
 #[test]
 fn ex_d0_08_the_role_tmpfiles_rows_are_the_rulings_and_the_role_account_units() {
     assert_eq!(RELEASE_ROLE_TMPFILES, "share/tmpfiles.d/nv-stx-role.conf");
-    assert_eq!(ROLE_TMPFILES.len(), 2);
+    assert_eq!(ROLE_TMPFILES.len(), 4);
     assert_eq!(
         (storage().unit, storage().account),
         ("nv-stx-storage.service", "nvstx-storage")
@@ -115,6 +146,11 @@ fn ex_d0_08_the_role_tmpfiles_rows_are_the_rulings_and_the_role_account_units() 
     assert_eq!((lb().unit, lb().account), ("nv-stx-lb.service", "nvstx-lb"));
     assert_eq!(compiled(storage()), STORAGE_LINES);
     assert_eq!(compiled(lb()), LB_LINES);
+    for unit in META_UNITS {
+        let row = role_tmpfiles(unit).unwrap();
+        assert_eq!((row.unit, row.account), (unit, "nvstx-tikv"));
+        assert_eq!(compiled(row), META_LINES, "{unit}");
+    }
     let accounts: Vec<_> = ROLE_ACCOUNTS.iter().map(|r| (r.unit, r.account)).collect();
     let tmpfiles: Vec<_> = ROLE_TMPFILES.iter().map(|r| (r.unit, r.account)).collect();
     assert_eq!(tmpfiles, accounts);
@@ -146,6 +182,29 @@ fn ex_d0_08_the_shipped_storage_and_lb_fragments_validate_and_cover_their_rows()
     // each fragment is its own row's: storage's first line (/srv) is on no lb line, and lb's on no storage line
     refuses(lb(), &text(STORAGE_FRAGMENT), 6, FragmentRule::NotOnRow);
     refuses(storage(), &text(LB_FRAGMENT), 6, FragmentRule::NotOnRow);
+}
+
+/// TPR first install. ALLOW: the shipped TiKV and PD fragment, byte for byte, validates under both members' rows and
+/// parses to exactly their lines in file order. DENY: it is refused under the storage and lb rows (its first line, the
+/// TiKV data directory, is on neither), and the storage fragment is refused under a member's row (its `/srv` line).
+#[test]
+fn tpr_the_shipped_meta_fragment_validates_under_both_member_rows_only() {
+    for unit in META_UNITS {
+        let got: Vec<Line> = parse_role_tmpfiles(META_FRAGMENT, role_tmpfiles(unit).unwrap())
+            .unwrap()
+            .iter()
+            .map(|e| (e.kind, e.path, e.mode, e.user, e.group))
+            .collect();
+        assert_eq!(got, META_LINES, "{unit}");
+        refuses(
+            role_tmpfiles(unit).unwrap(),
+            &text(STORAGE_FRAGMENT),
+            6,
+            FragmentRule::NotOnRow,
+        );
+    }
+    refuses(storage(), &text(META_FRAGMENT), 5, FragmentRule::NotOnRow);
+    refuses(lb(), &text(META_FRAGMENT), 5, FragmentRule::NotOnRow);
 }
 
 /// ALLOW: the order of the lines is free, and spacing, tabs, comments and blank lines are not part of a line.

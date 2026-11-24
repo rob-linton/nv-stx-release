@@ -13,8 +13,11 @@
 //!   `units[]` naming exactly that member's unit (`nv-stx-tikv.service` or `nv-stx-pd.service`), packed byte for byte
 //!   from `packaging/meta/systemd/`. These are `nv-stx-helper`'s `ROLE_UNITS` rows (kind, class, entrypoint and unit,
 //!   spelled out in the tests: xtask may not link the agent, SEAM-01 INV-WS-56), so the release the helper's
-//!   InstallRelease takes is the one its role activation accepts. Beside them: the configless descriptor, a minimal
-//!   CycloneDX SBOM of the binary, and the interim upstream build record.
+//!   InstallRelease takes is the one its role activation accepts. Beside them: the members' shared account and
+//!   directory fragments (TPR first install), byte for byte `packaging/meta/sysusers.d/nv-stx-tikv.conf` and
+//!   `packaging/meta/tmpfiles.d/nv-stx-meta.conf`, packed 0444 at the role fragment paths `package-service` uses, which
+//!   the helper's InstallRelease holds to its compiled `ROLE_ACCOUNTS` and `ROLE_TMPFILES` rows and applies; the
+//!   configless descriptor, a minimal CycloneDX SBOM of the binary, and the interim upstream build record.
 //! - **The build record (OD-DEP-30, open).** SEAM-01's `build-record.v1` is cargo-shaped and SEAM-01's sibling
 //!   upstream-build record does not exist, so `build.records` is empty and there is no `toolchain_rustc` (SEAM-19
 //!   §3.14 `build` row: "until SEAM-01 defines it they carry no record"). The interim record is
@@ -34,6 +37,7 @@
 
 use crate::core_nvx::{Identities, NvxOpts, PackFile};
 use crate::provider_nvx::file_name;
+use crate::service_nvx::{ROLE_SYSUSERS_PATH, ROLE_TMPFILES_PATH};
 use crate::util::{Findings, run_capture, sha256_hex};
 use anyhow::{Context, Result, bail};
 use nv_stx_package::ArtifactManifest;
@@ -174,6 +178,14 @@ pub const RUNTIMES: [Runtime; 2] = [
 
 /// Where the unit file sits in the release (as `package-service`'s).
 pub const UNIT_DIR: &str = "units";
+/// The members' one `sysusers.d` fragment (`nvstx-tikv`, SEAM-19 §3.4), byte for byte, packed at
+/// [`ROLE_SYSUSERS_PATH`] in both releases (TPR first install).
+pub const META_SYSUSERS: &[u8] =
+    include_bytes!("../../../packaging/meta/sysusers.d/nv-stx-tikv.conf");
+/// The members' one `tmpfiles.d` fragment (SEAM-19 §3.9), byte for byte, packed at [`ROLE_TMPFILES_PATH`] in both
+/// releases (TPR first install).
+pub const META_TMPFILES: &[u8] =
+    include_bytes!("../../../packaging/meta/tmpfiles.d/nv-stx-meta.conf");
 /// The configless descriptor, as `package-core` packs it.
 pub const CONFIG_PATH: &str = "share/config.schema.json";
 const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
@@ -439,6 +451,18 @@ pub fn assemble(
     let files = vec![
         (entry_path, FileMode::Executable, binary.to_vec()),
         (unit_path, FileMode::ReadOnly, unit_text.to_vec()),
+        // SEAM-19 INV-DEP-12: the members' account and directories, 0444, which the helper's InstallRelease checks line
+        // by line against its compiled rows before it applies them (TPR first install)
+        (
+            ROLE_SYSUSERS_PATH.to_owned(),
+            FileMode::ReadOnly,
+            META_SYSUSERS.to_vec(),
+        ),
+        (
+            ROLE_TMPFILES_PATH.to_owned(),
+            FileMode::ReadOnly,
+            META_TMPFILES.to_vec(),
+        ),
         (
             CONFIG_PATH.to_owned(),
             FileMode::ReadOnly,

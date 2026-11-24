@@ -141,6 +141,26 @@ fn seam_slice(stem: &str) -> String {
         .to_owned()
 }
 
+/// TPR first install: the shipped sysusers fragment is the one `nv-stx-helper`'s InstallRelease applies from each
+/// member's release, so it passes the helper's grammar (`parse_role_sysusers`) under both members' compiled
+/// `ROLE_ACCOUNTS` rows: the seam's account, no membership, no group created. DENY: it is refused under the storage
+/// row (another account), so the rows and the file stay in step.
+#[test]
+fn tpr_the_shipped_sysusers_fragment_passes_both_member_rows() {
+    use nv_stx_config::core_layout::{parse_role_sysusers, role_account};
+    let bytes = read("sysusers.d/nv-stx-tikv.conf");
+    for (unit, ..) in UNITS {
+        let row = role_account(unit).unwrap_or_else(|| panic!("{unit}: no ROLE_ACCOUNTS row"));
+        assert_eq!(row.account, seam_account(unit), "{unit}");
+        assert!(row.member_of.is_empty() && row.creates.is_empty(), "{unit}");
+        let (account, created) = parse_role_sysusers(bytes.as_bytes(), row).unwrap();
+        assert_eq!(account.name, seam_account(unit));
+        assert!(account.groups.is_empty() && created.is_empty(), "{unit}");
+    }
+    let storage = role_account("nv-stx-storage.service").unwrap();
+    assert!(parse_role_sysusers(bytes.as_bytes(), storage).is_err());
+}
+
 /// Each unit runs as the account and in the slice SEAM-19 names for it (§3.2 table, §3.5 tree), never root, and that
 /// account is exactly the sysusers fragment's one `u` line, with a system-allocated id and no group or membership.
 #[test]
@@ -177,7 +197,8 @@ fn ct_dep_meta_role_units_run_as_the_seam_account_in_the_seam_slice() {
 }
 
 /// The §3.5 role-unit rules: the kms unit's hardening, no capability, no core dumps, IP accounting, budgets only in the
-/// preset drop-in, ordering only between roles, never enabled, and the ExecStart below the role's admitted release.
+/// preset drop-in, ordering only between roles, enabled only by the helper after activation (one
+/// `WantedBy=multi-user.target`), and the ExecStart below the role's admitted release.
 #[test]
 fn ct_dep_meta_role_units_are_hardened_role_units_without_a_budget() {
     for (unit, role, entrypoint, _, config) in UNITS {
@@ -248,16 +269,36 @@ fn ct_dep_meta_role_units_are_hardened_role_units_without_a_budget() {
                 "{unit}: {key} must not be set in the base unit"
             );
         }
-        // DENY: ordering only between roles (INV-DEP-23), and never enabled by preset or install (INV-DEP-01)
+        // DENY: ordering only between roles (INV-DEP-23)
         for key in ["Requires", "BindsTo", "Wants", "Requisite"] {
             assert!(
                 !lines.iter().any(|(_, k, _)| k == key),
                 "{unit}: {key}= between roles"
             );
         }
+        // TPR first install (XO ruling of 24 November 2026: the member returns after a reboot): the [Install] section
+        // is exactly one WantedBy=multi-user.target, read only by the helper's enable after the role's generation is
+        // activated; DENY any other install key (Alias=, Also=, RequiredBy=, DefaultInstance=) or target
+        let install: Vec<(&str, &str)> = lines
+            .iter()
+            .filter(|(s, ..)| s == "Install")
+            .map(|(_, k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            install,
+            [("WantedBy", "multi-user.target")],
+            "{unit}: the [Install] section"
+        );
+        // the unit keeps the reason it is installed disabled: enabled only by the helper after its activation
+        let text = read(&format!("systemd/{unit}"));
+        let prose = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
-            !lines.iter().any(|(s, ..)| s == "Install"),
-            "{unit}: an [Install] section would let a preset enable it"
+            prose.contains("enabled only by the helper after its generation is activated"),
+            "{unit}: the installed-disabled comment"
         );
         let start_limits: Vec<(&str, &str)> = lines
             .iter()

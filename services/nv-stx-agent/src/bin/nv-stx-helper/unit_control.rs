@@ -327,6 +327,10 @@ pub(crate) enum Call {
     StartRole(&'static RoleUnit),
     RestartRole(&'static RoleUnit),
     StopRole(&'static RoleUnit),
+    /// (TPR first install) `systemctl enable` of a TiKV or PD member unit (its `[Install]` `WantedBy=
+    /// multi-user.target`), only after an `ActivateGeneration` of its role succeeded, so the member returns after a
+    /// reboot; never at InstallRelease, so no member starts on boot before its generation is activated.
+    EnableRole(&'static RoleUnit),
     /// (CP-001 / S4.23 T2 (b) P2) `systemctl start` of one of [`STORAGE_WORKER_UNITS`], a compiled name.
     StartWorkerUnit(&'static str),
     /// (S5.8 slice 9) `systemctl reload nv-stx-frontend.service`: HAProxy re-reads its configuration.
@@ -361,6 +365,7 @@ impl Call {
             Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
             Self::RestartRole(u) => v(&[SYSTEMCTL, "restart", u.unit]),
             Self::StopRole(u) => v(&[SYSTEMCTL, "stop", u.unit]),
+            Self::EnableRole(u) => v(&[SYSTEMCTL, "enable", u.unit]),
             Self::StartWorkerUnit(u) => v(&[SYSTEMCTL, "start", u]),
             Self::ReloadFrontend => v(&[SYSTEMCTL, "reload", FRONTEND_UNIT]),
             Self::Sysusers(d) => vec![
@@ -2391,7 +2396,7 @@ fn act(
             .and_then(|_| epoch_current(req, journal))
             .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
             .and_then(|(row, next, standing_g1)| {
-                install::activate_role(
+                let detail = install::activate_role(
                     &h.root,
                     &owners,
                     row,
@@ -2400,7 +2405,17 @@ fn act(
                     next,
                     standing_g1.as_ref(),
                     ports,
-                )
+                )?;
+                if row.kind != ArtifactKind::ThirdPartyRuntime {
+                    return Ok(detail);
+                }
+                // TPR first install (XO ruling, 24 November 2026): the member unit is enabled only here, after its
+                // generation is active (a re-run of an active generation enables it again, so a crash between the
+                // generation write and this call is finished by the re-run); a refused activation returned above
+                // and enabled nothing
+                let call = Call::EnableRole(row);
+                ran(sys.run(call), call)?;
+                Ok(format!("{detail}; {} enabled", row.unit))
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),
