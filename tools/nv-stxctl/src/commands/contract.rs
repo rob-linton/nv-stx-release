@@ -244,6 +244,48 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
          a later slice",
     ),
+    // S4.20 P4b2: a draft's adjustments and the usage reconciliations (SEAM-25 §3.13, §3.17, §3.25), cluster authority
+    // only, reachable through `api call --authority cluster` until a later slice adds the `billing` verbs
+    allow(
+        Registry,
+        "tenants.billing.adjustments.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.adjustments.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.reconciliations.create",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.reconciliations.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
+    allow(
+        Registry,
+        "tenants.billing.reconciliations.accept",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` only; its nv-stxctl command comes in \
+         a later slice",
+    ),
     allow(
         Registry,
         "namespaces.imports.create",

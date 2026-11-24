@@ -91,7 +91,7 @@ impl fmt::Debug for AccountFound {
 }
 
 /// The codes of a fault confined to one stored row: answered as a miss, never as a store failure.
-const RECORD_FAULTS: [ErrorCode; 4] = [
+pub(crate) const RECORD_FAULTS: [ErrorCode; 4] = [
     md::MD_VALUE_MALFORMED,
     md::MD_SCHEMA_TOO_NEW,
     md::MD_OWNERSHIP_MISMATCH,
@@ -110,8 +110,9 @@ fn alarm(op: &'static str, family: &'static str, reason: &str) {
     );
 }
 
-/// One point read's answer with a record fault concealed as absent, every other error passed on.
-fn concealed<R>(
+/// One point read's answer with a record fault concealed as absent, every other error passed on (also (S4.10 P2 (a))
+/// `credential_reset`'s).
+pub(crate) fn concealed<R>(
     op: &'static str,
     family: &'static str,
     got: Result<Option<R>, MdError>,

@@ -1367,8 +1367,18 @@ fn p1b1_deny_a_family_outside_the_table() {
         // (S4.20 P3 prerequisite) the route writes exactly the invoice families, (S4.20 P4a) and the BillingDocument,
         // the tick every other
         // (S4.20 P4b1) and the InvoiceInputPage
-        let route = matches!(r.family, 0x1C..=0x1F);
-        assert_eq!(r.writer == Caller::Route, route, "{:#04x}", r.family);
+        // (S4.20 P4b2) and the UsageCorrection 0x1B, which both write: the tick from intake, the route from a
+        // reconciliation accept only (route_audit's accept rules)
+        let route = matches!(r.family, 0x1B..=0x1F);
+        let tick = matches!(r.family, 0x14..=0x18 | 0x1A | 0x1B);
+        assert_eq!(
+            r.writers.contains(&Caller::Route),
+            route,
+            "{:#04x}",
+            r.family
+        );
+        assert_eq!(r.writers.contains(&Caller::Tick), tick, "{:#04x}", r.family);
+        assert!(!r.writers.is_empty(), "{:#04x}", r.family);
     }
     assert_eq!(families_of("cp-005", Caller::Tick), Vec::<u8>::new());
     assert_eq!(families_of("cp-005", Caller::Route), Vec::<u8>::new());
@@ -1378,7 +1388,7 @@ fn p1b1_deny_a_family_outside_the_table() {
     );
     assert_eq!(
         families_of("cp-023", Caller::Route),
-        [0x1C, 0x1D, 0x1E, 0x1F]
+        [0x1B, 0x1C, 0x1D, 0x1E, 0x1F]
     );
     let r = call(
         &d,
@@ -1808,3 +1818,8 @@ mod p4a;
 // LOW-2's cross-tenant document and marker denies, over this same store
 #[path = "tests_p4b1.rs"]
 mod p4b1;
+
+// (S4.20 P4b2) adjustments, reconciliations and their accept, #4091 M1/M2/L2 and records.metering_levels, over this same
+// store
+#[path = "tests_p4b2.rs"]
+mod p4b2;

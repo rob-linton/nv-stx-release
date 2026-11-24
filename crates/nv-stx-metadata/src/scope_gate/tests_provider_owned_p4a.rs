@@ -146,14 +146,16 @@ fn s420p4a_documents_are_a_routes_inserts_only() {
         g.put(&doc_row(own, 2, 0x97), &Document::new(vec![]), None),
         "a 0x1E plain put",
     );
-    for kind in [0u8, 1, 4, 5, 0xFF] {
+    // (S4.20 P4b2) kinds 1 (an adjustment) and 4 (a reconciliation) are a route's inserts now
+    // (`s420p4b2_adjustments_and_reconciliations_are_a_routes_inserts`); every kind outside 1..=4 stays refused
+    for kind in [0u8, 5, 0xFF] {
         scope_violation(
             g.put(
                 &doc_row(own, kind, 0x97),
                 &Document::new(vec![]),
                 Some(None),
             ),
-            "a doc_kind other than 2 or 3",
+            "a doc_kind outside 1..=4",
         );
     }
     scope_violation(
@@ -299,4 +301,76 @@ fn s420p4a_l2_audit_rows_under_another_header_are_refused() {
     let g = ScopeGate::new(&s).unwrap();
     let foreign = head_row(&route_at(own_tenant(), 3));
     assert!(g.get::<OutboxPartitionHead>(&foreign).is_err());
+}
+
+type Correction = ProviderOwnedBody<0x1B, 0x1907>;
+
+/// (S4.20 P4b2) A route scope whose table row also writes UsageCorrection 0x1B (storage's `families_of(cp-023,
+/// Route)` now).
+fn route_with_corrections() -> MetadataScope {
+    MetadataScope::for_test_provider_owned_route_records(
+        scope_of(own_tenant(), 2),
+        CommitId::from_bytes([0x47; 16]).unwrap(),
+        OWN,
+        &[0x1B, 0x1C, 0x1D, 0x1E, 0x1F],
+        deadline(),
+        nv_stx_types::id::PrincipalId::from_bytes(ACTOR).unwrap(),
+    )
+    .unwrap()
+}
+
+fn correction_row(scope: AdminScope, n: u8) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(scope, 0x1B).unwrap();
+    k.id(ns(n).as_bytes()).unwrap().u64(3_600_000);
+    k.id(&[0x9C; 16]).unwrap();
+    k.finish().unwrap()
+}
+
+/// (S4.20 P4b2) ALLOW: a ROUTE commit inserts its own tenant's adjustment (doc_kind 1) and reconciliation (doc_kind 4),
+/// and a UsageCorrection 0x1B of its own namespace (a reconciliation accept's; storage's `route_audit` ties which).
+/// DENY: either kind as a Replace; a 0x1B of another namespace or as a Replace; a 0x1B from a route scope whose table
+/// row does not list it.
+#[test]
+fn s420p4b2_adjustments_and_reconciliations_are_a_routes_inserts() {
+    let s = route_with_corrections();
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = AdminScope::Tenant(own_tenant());
+    g.put(&doc_row(own, 1, 0x96), &Document::new(vec![]), Some(None))
+        .unwrap();
+    g.put(&doc_row(own, 4, 0x9A), &Document::new(vec![]), Some(None))
+        .unwrap();
+    g.put(
+        &correction_row(own, 2),
+        &Correction::new(vec![]),
+        Some(None),
+    )
+    .unwrap();
+    for kind in [1u8, 4] {
+        scope_violation(
+            g.put(
+                &doc_row(own, kind, 0x96),
+                &Document::new(vec![]),
+                Some(Some(1)),
+            ),
+            "an adjustment or reconciliation Replace",
+        );
+    }
+    scope_violation(
+        g.put(
+            &correction_row(own, 3),
+            &Correction::new(vec![]),
+            Some(None),
+        ),
+        "a correction of another namespace",
+    );
+    let s = route();
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        g.put(
+            &correction_row(own, 2),
+            &Correction::new(vec![]),
+            Some(None),
+        ),
+        "a correction outside the scope's table row",
+    );
 }

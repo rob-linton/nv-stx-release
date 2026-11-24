@@ -169,8 +169,10 @@ pub(crate) struct FamilyRow {
     /// tenant (its key's header carries it); `None` for any other.
     pub(crate) body_tenant: Option<BodyNamespace>,
     /// (S4.20 P3 prerequisite; XO ruling of 23 November 2026) The one [`Caller`] whose `records.commit` writes the
-    /// family: the TICK the intake and closure families, a ROUTE the invoice families. The other never does.
-    pub(crate) writer: Caller,
+    /// family: the TICK the intake and closure families, a ROUTE the invoice families. The other never does; (S4.20
+    /// P4b2) the one exception is UsageCorrection 0x1B, which a reconciliation accept's ROUTE commit also inserts
+    /// (`route_audit` ties those inserts to the stored proposals).
+    pub(crate) writers: &'static [Caller],
     /// (S4.20 P3; XO tenancy ruling of 23 November 2026) For a system-scope family whose key is nonetheless one
     /// tenant's: the tenant its whole key names, which must be the dispatch chain's on write and on read by key;
     /// `None` for any other (a tenant- or namespace-scope key's header already carries it).
@@ -210,7 +212,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     FamilyRow {
@@ -222,7 +224,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     FamilyRow {
@@ -234,7 +236,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     // (S4.20 P2-2; SEAM-03 owner nv-stx5's Q2) the interval closure rows: insert-if-absent and compare-and-set only, no
@@ -248,7 +250,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: Some(interval_status_namespace),
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     FamilyRow {
@@ -260,7 +262,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: Some(level_carry_namespace),
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     FamilyRow {
@@ -272,7 +274,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: None,
         body_tenant: None,
-        writer: Caller::Tick,
+        writers: &[Caller::Tick],
         key_tenant: None,
     },
     // (S4.20 P2-5; SEAM-03 owner nv-stx5's Q4) the ADMINISTRATIVE UsageCorrection (not the namespace-domain 0x1B
@@ -286,7 +288,9 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: Some(usage_correction_namespace),
         body_key: Some(usage_correction_names_key),
         body_tenant: None,
-        writer: Caller::Tick,
+        // (S4.20 P4b2) and a reconciliation accept's ROUTE commit, only as `route_audit` ties it: exactly the stored
+        // proposals' rows, one for one, with the accept marker
+        writers: &[Caller::Tick, Caller::Route],
         key_tenant: None,
     },
     // (S4.20 P3 prerequisite; XO ruling of 23 November 2026; SEAM-03 co-owner read: nv-stx5) the invoice families,
@@ -302,7 +306,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(invoice_names_key),
         body_tenant: Some(invoice_tenant),
-        writer: Caller::Route,
+        writers: &[Caller::Route],
         key_tenant: None,
     },
     // (S4.20 P4b1) InvoiceInputPage: TENANT scope (its key `01 20 01 ‖ tenant ‖ 0x1D ‖ invoice_id ‖ page:u32`),
@@ -318,7 +322,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(invoice_input_page_names_key),
         body_tenant: Some(invoice_input_page_tenant),
-        writer: Caller::Route,
+        writers: &[Caller::Route],
         key_tenant: None,
     },
     // (S4.20 P4a) BillingDocument: TENANT scope (its key, (S4.20 P4b1) per invoice, `01 20 01 ‖ tenant ‖ 0x1E ‖
@@ -335,7 +339,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(billing_document_names_key),
         body_tenant: Some(billing_document_tenant),
-        writer: Caller::Route,
+        writers: &[Caller::Route],
         key_tenant: None,
     },
     // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
@@ -352,7 +356,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(billing_system_names_key),
         body_tenant: Some(billing_system_tenant),
-        writer: Caller::Route,
+        writers: &[Caller::Route],
         key_tenant: Some(billing_system_key_tenant),
     },
 ];
@@ -635,7 +639,7 @@ fn decode_gap_record(b: &[u8]) -> Result<(), &'static str> {
 fn families_of(provider: &str, caller: Caller) -> Vec<u8> {
     FAMILIES
         .iter()
-        .filter(|r| r.provider == provider && r.writer == caller)
+        .filter(|r| r.provider == provider && r.writers.contains(&caller))
         .map(|r| r.family)
         .collect()
 }
@@ -706,11 +710,12 @@ pub(crate) const READS: &[ReadRow] = &[
     // prefix begins with the chain tenant's id (XO tenancy ruling of 23 November 2026; `check_key_tenant`); (S4.20 P4a)
     // the credit-note and payment routes' BillingDocument rows by key or as the whole of the route tenant's family,
     // (S4.20 P4b1) or as one invoice's documents of one kind (exactly `doc_kind ‖ invoice_id`), and the invoice get's
-    // InvoiceInputPage rows by key only
+    // InvoiceInputPage rows by key only; (S4.20 P4b2) the reconciliation create's LevelCarry rows (its namespace's
+    // closing ledger levels) in any shape
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Route,
-        families: &[0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F],
+        families: &[0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F],
         keys_only: &[0x17, 0x1D, 0x1F],
         exact_prefix: &[],
         prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
@@ -1058,7 +1063,7 @@ fn check_write(
     // prerequisite) and a row the caller writes: the tick never an invoice family, a route only those
     let row = FAMILIES
         .iter()
-        .find(|r| r.family == w.family && r.provider == provider && r.writer == caller)
+        .find(|r| r.family == w.family && r.provider == provider && r.writers.contains(&caller))
         .ok_or(Refusal::FamilyNotOwned)?;
     let expected = match (w.kind, w.expected_revision) {
         (WriteKind::Put, _) => return Err(Refusal::PlainPut),
@@ -2097,10 +2102,11 @@ pub(crate) fn check_records_read(
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
             // SEAM-03 INV-MD-07: (S4.20 P4b1) a BillingDocument range may also be exactly one invoice's documents of one
             // kind, `doc_kind ‖ invoice_id` (17 bytes, a v1 kind, a non-zero invoice): the per-invoice scan, never a
-            // narrower or other prefix
+            // narrower or other prefix; (S4.20 P4b2) kind 1, an invoice's adjustments, too (kind 4, a namespace's
+            // reconciliation, is read by key only)
             let invoice_prefix = r.family == 0x1E
                 && prefix.len() == BillingDocumentKey::PREFIX_LEN
-                && prefix.first().is_some_and(|k| matches!(k, 2 | 3))
+                && prefix.first().is_some_and(|k| matches!(k, 1..=3))
                 && prefix.get(1..).is_some_and(|i| i.iter().any(|b| *b != 0));
             if !prefix.is_empty() && !invoice_prefix {
                 return Err(Refusal::PrefixNotExact);
@@ -2500,6 +2506,10 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
 
 // (S4.20 P3) a ROUTE commit's audit and idempotency rows
 mod route_audit;
+
+// (S4.20 P4b2) the reconciliation create's mapped ADM levels (purpose 9)
+pub(crate) mod metering_levels;
+pub(crate) use metering_levels::{OP_METERING_LEVELS, answer_metering_levels};
 
 #[cfg(test)]
 mod tests;

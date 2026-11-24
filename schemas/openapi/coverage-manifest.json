@@ -1404,9 +1404,14 @@
         "allow: the super administrator's credit note, payment record, refund and reversal, their gets, the same-key replay of each, and the finalized invoice's derived amount_due and payment_status.",
         "Discard and input pages (S4.20 P4b1, SEAM-25 §3.17): POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard?namespace_id= moves a draft to discarded (If-Match, Idempotency-Key); a finalization writes the invoice's lines past 256, per-meter roll-ups and interval row digests as InvoiceInputPage 0x1D rows in its own commit, read back by GET ...?page=; the documents are keyed per invoice and their gets take the invoice_id query word;",
         "deny tests: a discard of a finalized invoice, of another tenant's invoice (concealed), by a tenant principal or a non-super-admin; a discarded invoice refusing a finalize, a credit note and a payment; forged 0x1D commits refused at storage;",
-        "allow: the super administrator's discard of a draft and its replay, a finalize of a draft over 256 lines writing its pages and the get reading them back."
+        "allow: the super administrator's discard of a draft and its replay, a finalize of a draft over 256 lines writing its pages and the get reading them back.",
+        "Adjustments and reconciliation (S4.20 P4b2, SEAM-25 §3.13 and §3.18): POST /v1/tenants/{tenant_id}/billing/adjustments adjusts a draft invoice (charge, credit, estimate, accept_gap, reversal) and re-rates it in the same transaction; GET .../billing/adjustments/{adjustment_id}?namespace_id=&invoice_id= reads it; POST .../billing/reconciliations compares a namespace's closing ledger levels with the mapped ADM counters (storage's records.metering_levels under the MeteringReconcile purpose) and stores the proposed corrections; GET .../reconciliations/{reconciliation_id}?namespace_id= reads it; POST .../reconciliations/{reconciliation_id}/accept?namespace_id= appends its corrections as UsageCorrection 0x1B rows (at most 16, If-Match, Idempotency-Key);",
+        "deny tests: a tenant principal, a non-super-admin, another tenant (concealed); an adjustment of a finalized or discarded invoice; a gap of another tenant or outside the period; a double reversal; a second accept; more than 16 corrections; forged storage commits (a 0x1B not matching the proposals or outside an accept, an adjustment of a finalized invoice, a reconciliation outside its create); the lend of the three new ID kinds to another caller;",
+        "allow: an accept_gap covering a gap so the finalize succeeds with its zero line, a priced estimate line, and an injected ADM-vs-ledger difference proposing the right delta whose accept writes exactly those rows."
       ],
       "operations": [
+        "tenants.billing.adjustments.create",
+        "tenants.billing.adjustments.get",
         "tenants.billing.credit_notes.create",
         "tenants.billing.credit_notes.get",
         "tenants.billing.invoices.create",
@@ -1415,6 +1420,9 @@
         "tenants.billing.invoices.get",
         "tenants.billing.payment_records.create",
         "tenants.billing.payment_records.get",
+        "tenants.billing.reconciliations.accept",
+        "tenants.billing.reconciliations.create",
+        "tenants.billing.reconciliations.get",
         "tenants.billing.usage.get"
       ],
       "requirement_refs": [

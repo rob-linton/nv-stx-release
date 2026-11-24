@@ -65,6 +65,11 @@ mod windows_get_tests;
 #[path = "catalog_tests.rs"]
 mod catalog_tests;
 
+// S3.10 slice 3: the lb-side isolation probes from the put.admit gate worker, reusing these helpers
+#[cfg(feature = "dev-worker")]
+#[path = "s310_lb_gate_tests.rs"]
+mod s310_lb_gate_tests;
+
 const T: [u8; 16] = [0x11; 16];
 /// The namespace the endpoint binds.
 const A: [u8; 16] = [0x22; 16];

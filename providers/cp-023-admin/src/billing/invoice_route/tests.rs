@@ -233,7 +233,8 @@ impl Stand {
         }
         // (S4.20 P4a) the get of a finalized invoice scans its BillingDocuments: (S4.20 P4b1) the invoice's own prefix
         // `doc_kind ‖ invoice_id` (storage's rule for 0x1E)
-        let doc_prefix = |p: &[u8]| p.len() == 17 && matches!(p[0], 2 | 3) && p[1..] != [0; 16];
+        // (S4.20 P4b2) kind 1 too: a draft's re-rating reads its adjustments
+        let doc_prefix = |p: &[u8]| p.len() == 17 && matches!(p[0], 1..=3) && p[1..] != [0; 16];
         assert!(
             matches!(b.family, FAMILY_USAGE | FAMILY_GAP)
                 || (b.family == FAMILY_DOCUMENT
@@ -1272,6 +1273,7 @@ fn s420p3_deny_a_finalized_invoice_is_never_changed() {
     let adj = AdjustmentInput {
         id: AdjustmentId::from_bytes([0xAD; 16]).unwrap(),
         amount: Money::parse_amount(inv.currency, "-0.1").unwrap(),
+        estimate: false,
     };
     let e = model::invoice::adjust(&tenant, &inv, &inputs, adj).unwrap_err();
     assert_eq!(
@@ -1282,11 +1284,47 @@ fn s420p3_deny_a_finalized_invoice_is_never_changed() {
 }
 
 /// DENY 10 (CT-BIL-17 preconditions 3 and 4, INV-BIL-09): an hour with no IntervalStatus row, or one OPEN, refuses the
-/// draft BIL_INTERVAL_NOT_CLOSED; a GapRecord overlapping the period (with its interval CLOSED_WITH_GAPS, or CLOSED)
-/// refuses it BIL_UNRESOLVED_GAP; nothing is written. The ALLOW pair: a gap outside the period drafts.
+/// draft BIL_INTERVAL_NOT_CLOSED, nothing written; (S4.20 P4b2) a GapRecord overlapping the period (with its interval
+/// CLOSED_WITH_GAPS, or CLOSED) no longer refuses the draft, which an `estimate` or `accept_gap` adjustment then
+/// resolves: the draft is written and its FINALIZE refuses BIL_UNRESOLVED_GAP with nothing written (precondition 4
+/// moved to the finalize). The ALLOW pair: a gap outside the period drafts and finalizes.
 #[test]
 fn s420p3_deny_an_open_interval_or_an_unresolved_gap_refuses_the_draft() {
-    let cases: [(&str, Setup, &str); 4] = [
+    // (S4.20 P4b2) the gap cases: the draft lands, the finalize refuses and writes nothing
+    let gaps: [(&str, Setup); 2] = [
+        ("a CLOSED_WITH_GAPS interval with its gap", |s| {
+            put_status(
+                s,
+                NS,
+                &status(NS, P0, interval_state::CLOSED_WITH_GAPS, true),
+                P0,
+            );
+            put_gap(s, NS, 0x61, P0 + 600_000, P0 + 1_200_000);
+        }),
+        ("an open-ended gap overlapping the period", |s| {
+            put_gap(s, NS, 0x62, P0 + H + 1, 0)
+        }),
+    ];
+    for (what, setup) in gaps {
+        let s = Stand::new();
+        seed_closed(&s, NS, true);
+        setup(&s);
+        drafted(&s, IA, 1);
+        test_clock(&s);
+        s.clear_log();
+        let before = s.snapshot();
+        let f = run(&s, &finalize_req(TA, NS, IA, Some(1), 2, 2));
+        assert_eq!(
+            f.status,
+            409,
+            "{what}: {}",
+            String::from_utf8_lossy(&f.body)
+        );
+        assert_eq!(detail_code(&f), "BIL_UNRESOLVED_GAP", "{what}");
+        assert_eq!(commit_count(&s), 0, "{what}: nothing committed");
+        assert_eq!(s.snapshot(), before, "{what}");
+    }
+    let cases: [(&str, Setup, &str); 2] = [
         (
             "no IntervalStatus row",
             |s| {
@@ -1305,24 +1343,6 @@ fn s420p3_deny_an_open_interval_or_an_unresolved_gap_refuses_the_draft() {
                 )
             },
             "BIL_INTERVAL_NOT_CLOSED",
-        ),
-        (
-            "a CLOSED_WITH_GAPS interval with its gap",
-            |s| {
-                put_status(
-                    s,
-                    NS,
-                    &status(NS, P0, interval_state::CLOSED_WITH_GAPS, true),
-                    P0,
-                );
-                put_gap(s, NS, 0x61, P0 + 600_000, P0 + 1_200_000);
-            },
-            "BIL_UNRESOLVED_GAP",
-        ),
-        (
-            "an open-ended gap overlapping the period",
-            |s| put_gap(s, NS, 0x62, P0 + H + 1, 0),
-            "BIL_UNRESOLVED_GAP",
         ),
     ];
     for (what, setup, code) in cases {
@@ -1347,6 +1367,9 @@ fn s420p3_deny_an_open_interval_or_an_unresolved_gap_refuses_the_draft() {
     put_gap(&s, NS, 0x63, P0 - 2 * H, P0 - H);
     put_gap(&s, NS2, 0x64, P0, 0);
     assert_eq!(run(&s, &create_req(TA, NS, IA, 1, 1)).status, 201);
+    test_clock(&s);
+    let f = run(&s, &finalize_req(TA, NS, IA, Some(1), 2, 2));
+    assert_eq!(f.status, 200, "{}", String::from_utf8_lossy(&f.body));
 }
 
 /// DENY 11 (CT-BIL-18 concurrency, OD-BIL-10): A's finalize loses its first commit to B's, which finalizes completely

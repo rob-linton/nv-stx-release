@@ -57,6 +57,7 @@ fn uc_body(namespace: &NamespaceId, interval: u64, id: u8) -> Vec<u8> {
         seq: 2,
         partition: 0,
         development_interval: false,
+        reconciliation_id: Vec::new(),
     })
     .unwrap()
 }

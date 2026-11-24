@@ -10,8 +10,9 @@
 )] // an integration-test file; SEAM-01 §3.11
 
 use nv_stx_billing::records::{
-    CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, MAX_VALUE_BYTES, USAGE_CORRECTION_SCHEMA_ID,
-    UsageCorrection, UsageCorrectionKey, decode_usage_correction, encode_usage_correction,
+    CORRECTION_SOURCE_RECONCILIATION, CURSOR_KIND_PARTITION, CURSOR_KIND_PRODUCER, MAX_VALUE_BYTES,
+    USAGE_CORRECTION_SCHEMA_ID, UsageCorrection, UsageCorrectionKey, decode_usage_correction,
+    encode_usage_correction,
 };
 use nv_stx_types::id::{NamespaceId, UsageCorrectionId};
 use prost::Message as _;
@@ -45,6 +46,7 @@ fn producer_correction() -> UsageCorrection {
         seq: 1,
         partition: 0,
         development_interval: true,
+        reconciliation_id: Vec::new(),
     }
 }
 
@@ -161,4 +163,65 @@ fn ct_bil_11_every_broken_rule_is_refused_value_malformed() {
     // garbage and oversize bytes
     assert!(decode_usage_correction(&[0xFF, 0xFF]).is_err());
     assert!(decode_usage_correction(&vec![0; MAX_VALUE_BYTES + 1]).is_err());
+}
+
+/// (S4.20 P4b2, SEAM-25 §3.13 "Resolution", INV-BIL-12) An accepted reconciliation's correction: source kind 4, its
+/// document's ReconciliationId, no producer, epoch or partition, its proposal's 1-based index as `seq`. ALLOW: it
+/// round-trips. DENY: a reconciliation ID on an intake correction, none on a reconciliation's, and evidence position
+/// fields on one.
+#[test]
+fn s420p4b2_a_reconciliation_correction_names_its_document() {
+    let rc = UsageCorrection {
+        source_cursor_kind: CORRECTION_SOURCE_RECONCILIATION,
+        producer_id: Vec::new(),
+        boot_epoch: 0,
+        partition: 0,
+        seq: 1,
+        reconciliation_id: vec![0x9A; 16],
+        ..partition_correction()
+    };
+    let bytes = encode_usage_correction(&rc).unwrap();
+    assert_eq!(decode_usage_correction(&bytes).unwrap(), rc);
+    let refused = |c: UsageCorrection, what: &str| {
+        assert_eq!(
+            encode_usage_correction(&c).expect_err(what).code(),
+            "MD_VALUE_MALFORMED",
+            "{what}"
+        );
+    };
+    refused(
+        UsageCorrection {
+            reconciliation_id: Vec::new(),
+            ..rc.clone()
+        },
+        "no reconciliation ID",
+    );
+    refused(
+        UsageCorrection {
+            reconciliation_id: vec![0; 16],
+            ..rc.clone()
+        },
+        "a zero reconciliation ID",
+    );
+    refused(
+        UsageCorrection {
+            producer_id: PRODUCER.to_vec(),
+            ..rc.clone()
+        },
+        "a producer on a reconciliation's correction",
+    );
+    refused(
+        UsageCorrection {
+            partition: 3,
+            ..rc.clone()
+        },
+        "a partition on a reconciliation's correction",
+    );
+    refused(
+        UsageCorrection {
+            reconciliation_id: vec![0x9A; 16],
+            ..partition_correction()
+        },
+        "a reconciliation ID on an intake correction",
+    );
 }
