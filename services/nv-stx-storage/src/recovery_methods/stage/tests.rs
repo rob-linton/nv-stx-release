@@ -4,7 +4,13 @@
 //!
 //! - ALLOW: an admitted session's `BeginStage` → `StageMetadata` × n → `CompleteStage` stages every batch of every
 //!   listed part in order, reading only the seal, manifest, descriptor and listed parts (each part once) and reaches
-//!   `Staged`; a replay of the last batch writes nothing; a handle sealed before a ring rotation still opens.
+//!   `Staged`, then (d2) `Verified` in a separate verify; a replay of the last batch writes nothing; a handle sealed
+//!   before a ring rotation still opens.
+//! - d2 (rulings M2, L1, Q-4): a `CompleteStage` replayed after `Verified` answers `Verified` and writes nothing; a
+//!   verify that does not complete leaves `Staged` committed and the lease kept, and a replayed `CompleteStage`
+//!   verifies; a verification refusal fails the restore (step 3); a re-adopting `BeginStage` (a fresh handle, or a new
+//!   start's generation) keeps the batch bases, reads no part again for them, and the completion check still refuses
+//!   until every part is staged; bases are never kept over other verified parts.
 //! - DENY, each staging nothing: a stage method without a session admission; a lease of another session epoch; no
 //!   clock or an unsynced one (`LK_TIME_UNQUALIFIED`); an expired handle (upper bound at its expiry); a tampered handle,
 //!   another namespace's, another restore's; a ring member past its `not_after_ms` (no handle) or retired; a record
@@ -26,7 +32,7 @@ use nv_stx_backup::restore_stage::{Admit, batch_digest};
 use nv_stx_backup::verify::{self, P256_SPKI_PREFIX};
 use nv_stx_backup::{families, snapshot, wire};
 use nv_stx_cp_019_tikv_metadata::token_seal::RingKey;
-use nv_stx_errors::ErrorCode;
+use nv_stx_errors::{ErrorCode, md};
 use nv_stx_locks::time::TimeEvidenceId;
 use nv_stx_types::generation::TimePolicyGeneration;
 use nv_stx_types::id::{CheckpointId, NamespaceId, NodeId, TenantId};
@@ -282,6 +288,12 @@ struct Script {
     reads: Mutex<Vec<String>>,
     staged: Mutex<Vec<u32>>,
     fails: Mutex<Vec<(ErrorCode, FailStep)>>,
+    /// (d2) The verify's scripted answers, consumed in order (empty: `Verified`).
+    verify_script: Mutex<Vec<Result<Option<ErrorCode>, ErrorCode>>>,
+    /// (d2) The order the CP-019 completion and verify calls came in.
+    calls: Mutex<Vec<&'static str>>,
+    /// (d2) A transient refusal of the batch at this index, once (nothing written).
+    stage_fault: Mutex<Option<(u32, ErrorCode)>>,
 }
 
 fn written(r: &RestoreRecord, replayed: bool) -> StageWritten {
@@ -332,6 +344,15 @@ impl StagePort for Arc<Script> {
         if !fenced(&r, fence, RestoreRecordState::Staging) {
             return Err(bak::BAK_RESTORE_STATE_CONFLICT);
         }
+        {
+            let mut f = self.stage_fault.lock().unwrap();
+            if let Some((at, code)) = *f
+                && at == index
+            {
+                *f = None;
+                return Err(code);
+            }
+        }
         let c = cursor_of(&r).unwrap();
         let digest = batch_digest(frames);
         self.staged.lock().unwrap().push(index);
@@ -355,9 +376,14 @@ impl StagePort for Arc<Script> {
         fence: &StageFence,
         report: &CompleteReport,
     ) -> Result<StageWritten, ErrorCode> {
+        self.calls.lock().unwrap().push("complete");
         let mut r = self.record.lock().unwrap();
         let matches = report.matches(&cursor_of(&r).unwrap());
-        if fenced(&r, fence, RestoreRecordState::Staged) && matches {
+        // ruling M2: CP-019's replay answers on Staged and on Verified alike
+        if (fenced(&r, fence, RestoreRecordState::Staged)
+            || fenced(&r, fence, RestoreRecordState::Verified))
+            && matches
+        {
             return Ok(written(&r, true));
         }
         if !fenced(&r, fence, RestoreRecordState::Staging) || !matches {
@@ -365,6 +391,41 @@ impl StagePort for Arc<Script> {
         }
         r.state = RestoreRecordState::Staged as i32;
         Ok(written(&r, false))
+    }
+    fn verify(&self, _: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode> {
+        self.calls.lock().unwrap().push("verify");
+        let mut r = self.record.lock().unwrap();
+        if fenced(&r, fence, RestoreRecordState::Verified) {
+            return Ok(Verification {
+                state: RestoreRecordState::Verified,
+                refused: None,
+            });
+        }
+        if !fenced(&r, fence, RestoreRecordState::Staged) {
+            return Err(bak::BAK_RESTORE_STATE_CONFLICT);
+        }
+        let next = {
+            let mut s = self.verify_script.lock().unwrap();
+            if s.is_empty() { Ok(None) } else { s.remove(0) }
+        };
+        match next? {
+            None => {
+                r.state = RestoreRecordState::Verified as i32;
+                Ok(Verification {
+                    state: RestoreRecordState::Verified,
+                    refused: None,
+                })
+            }
+            Some(code) => {
+                r.state = RestoreRecordState::Failed as i32;
+                r.failure_code = code.name().unwrap().to_owned();
+                self.fails.lock().unwrap().push((code, FailStep::Verify));
+                Ok(Verification {
+                    state: RestoreRecordState::Failed,
+                    refused: Some(code),
+                })
+            }
+        }
     }
     fn fail(
         &self,
@@ -441,6 +502,9 @@ fn env(rows: &[usize]) -> Env {
         reads: Mutex::new(Vec::new()),
         staged: Mutex::new(Vec::new()),
         fails: Mutex::new(Vec::new()),
+        verify_script: Mutex::new(Vec::new()),
+        calls: Mutex::new(Vec::new()),
+        stage_fault: Mutex::new(None),
     });
     let clock = Arc::new(TestClock(Mutex::new(Some((LOWER, LOWER + WIDTH)))));
     let stages = Arc::new(OpenStages::default());
@@ -550,8 +614,10 @@ fn ct_bak_20_t43d_allow_begin_stage_complete_reaches_staged() {
     assert_eq!((a2.rows, a2.next_part, a2.done), (10, 2, true));
     assert_eq!(staged(&e), vec![0, 1, 2]);
     let c = complete(&e, &t, cursor(&e)).unwrap();
-    assert_eq!(c.state, RestoreRecordState::Staged as u32);
+    // d2 (ruling L1): Staged commits first, then the verify in its own call moves it to Verified
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
     assert_eq!(c.stage_generation, 1);
+    assert_eq!(*e.script.calls.lock().unwrap(), vec!["complete", "verify"]);
     let reads = e.script.reads.lock().unwrap().clone();
     assert_eq!(
         reads,
@@ -888,7 +954,7 @@ fn ct_bak_20_t43d_deny_a_completion_before_every_part_is_staged() {
     let a2 = stage(&e, &t, 2, 1).unwrap();
     assert!(a2.done);
     let c = complete(&e, &t, cursor(&e)).unwrap();
-    assert_eq!(c.state, RestoreRecordState::Staged as u32);
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
 }
 
 #[test]
@@ -908,6 +974,215 @@ fn ct_bak_20_t43d_deny_a_report_other_than_the_cursor_fails_the_staging() {
         RestoreRecordState::Failed
     );
 }
+
+/// Stages every batch of `e`'s restore at `t` (parts of `rows` rows: batches in order).
+fn stage_through(e: &Env, t: &StageTicket, batches: &[(u32, u32)]) {
+    for (b, p) in batches {
+        stage(e, t, *b, *p).unwrap();
+    }
+}
+
+fn reads_since(e: &Env, from: usize) -> Vec<String> {
+    e.script.reads.lock().unwrap()[from..].to_vec()
+}
+
+fn state(e: &Env) -> RestoreRecordState {
+    e.script.record.lock().unwrap().state()
+}
+
+/// d2 ruling M2 ALLOW: Staged committed and its verify did not answer; the verify then lands (Verified) without the
+/// kernel's answer reaching the session; the replayed `CompleteStage` answers `Verified` through CP-019's replay and
+/// writes nothing (no verify again, no failure); the lease is then forgotten.
+#[test]
+fn ct_bak_20_t43d2_allow_complete_replayed_after_verified_answers_verified() {
+    let e = env(&[300, 10]);
+    let t = begin(&e);
+    stage_through(&e, &t, &[(0, 0), (1, 0), (2, 1)]);
+    e.script
+        .verify_script
+        .lock()
+        .unwrap()
+        .push(Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    // the verify's transaction lands after all (its answer lost)
+    e.script.record.lock().unwrap().state = RestoreRecordState::Verified as i32;
+    let before = cursor(&e);
+    let c = complete(&e, &t, cursor(&e)).unwrap();
+    assert_eq!(
+        (c.state, c.stage_generation),
+        (RestoreRecordState::Verified as u32, 1)
+    );
+    assert_eq!(
+        *e.script.calls.lock().unwrap(),
+        vec!["complete", "verify", "complete"],
+        "a Verified replay runs no verify again"
+    );
+    assert_eq!(cursor(&e), before);
+    assert!(e.script.fails.lock().unwrap().is_empty());
+    assert_eq!(
+        complete(&e, &t, cursor(&e)),
+        Err(err::ERR_CONCEALED_NOT_FOUND),
+        "the completion forgot the lease"
+    );
+}
+
+/// d2 ruling L1: the completion commits Staged before the verify, in separate calls; a verify that does not complete
+/// never loses Staged and keeps the lease (DENY: no Verified, no failure); the replayed `CompleteStage` replays the
+/// completion and verifies (ALLOW).
+#[test]
+fn ct_bak_20_t43d2_l1_a_verify_that_does_not_complete_keeps_staged_and_a_replay_verifies() {
+    let e = env(&[10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    e.script
+        .verify_script
+        .lock()
+        .unwrap()
+        .push(Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(complete(&e, &t, cursor(&e)), Err(md::MD_QUORUM_UNAVAILABLE));
+    assert_eq!(state(&e), RestoreRecordState::Staged);
+    assert!(e.script.fails.lock().unwrap().is_empty());
+    let c = complete(&e, &t, cursor(&e)).unwrap();
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
+    assert_eq!(state(&e), RestoreRecordState::Verified);
+    assert_eq!(
+        *e.script.calls.lock().unwrap(),
+        vec!["complete", "verify", "complete", "verify"]
+    );
+}
+
+/// d2 CT-BAK-28 DENY: a verification refusal is CP-019's Failed{code} with `bak.restore.stage_failed` step 3; the
+/// completion answers that code and forgets the lease, so nothing more is staged.
+#[test]
+fn ct_bak_28_t43d2_deny_a_verification_refusal_fails_the_restore_at_step_3() {
+    let e = env(&[10]);
+    let t = begin(&e);
+    stage(&e, &t, 0, 0).unwrap();
+    e.script
+        .verify_script
+        .lock()
+        .unwrap()
+        .push(Ok(Some(bak::BAK_SCHEMA_UNSUPPORTED)));
+    assert_eq!(
+        complete(&e, &t, cursor(&e)),
+        Err(bak::BAK_SCHEMA_UNSUPPORTED)
+    );
+    assert_eq!(state(&e), RestoreRecordState::Failed);
+    assert_eq!(
+        *e.script.fails.lock().unwrap(),
+        vec![(bak::BAK_SCHEMA_UNSUPPORTED, FailStep::Verify)]
+    );
+    assert_eq!(stage(&e, &t, 0, 0), Err(err::ERR_CONCEALED_NOT_FOUND));
+}
+
+/// d2 (rulings Q-4, Q-9; d1's HIGH fix): a re-adopting `BeginStage` keeps the batch bases: a fresh handle at the same
+/// generation (as CP-005's stager asks for one before `CompleteStage`), and a new start's generation 2 resuming at the
+/// cursor. Neither reads part 0 again for its bases (ALLOW), and the completion check still refuses until the last
+/// part's batch is staged (DENY), then completes.
+#[test]
+fn ct_bak_20_t43d2_re_adoption_keeps_the_bases_and_the_completion_check() {
+    // 300 rows: batches 0-1 of part 0; 10 rows: batch 2 of part 1
+    let part = |i| verify::snapshot_part_key(SEQ, &ck(), i);
+    let e = env(&[300, 10]);
+    let t1 = begin(&e);
+    stage_through(&e, &t1, &[(0, 0), (1, 0)]);
+    // a fresh handle, same generation: the bases [0, 2] are kept; only part 1 is read, to place cursor 2
+    let n = e.script.reads.lock().unwrap().len();
+    let t2 = begin(&e);
+    assert_eq!(t2.resume_part, 1);
+    let read = reads_since(&e, n);
+    assert!(!read.contains(&part(0)), "part 0 read again: {read:?}");
+    assert_eq!(read.last(), Some(&part(1)));
+    assert_eq!(
+        complete(&e, &t2, cursor(&e)),
+        Err(bak::BAK_RESTORE_STATE_CONFLICT),
+        "part 1 is not staged"
+    );
+    assert_eq!(state(&e), RestoreRecordState::Staging);
+    stage(&e, &t2, 2, 1).unwrap();
+    // the stager's last BeginStage: every base known, no part read
+    let n = e.script.reads.lock().unwrap().len();
+    let t3 = begin(&e);
+    assert_eq!(t3.resume_part, 2);
+    assert!(
+        reads_since(&e, n)
+            .iter()
+            .all(|k| *k != part(0) && *k != part(1)),
+        "a completed plan reads no part"
+    );
+    let c = complete(&e, &t3, cursor(&e)).unwrap();
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
+
+    // a new start's generation 2 carries the bases of generation 1's lease
+    let e = env(&[300, 10]);
+    let t1 = begin(&e);
+    stage_through(&e, &t1, &[(0, 0), (1, 0)]);
+    e.script.record.lock().unwrap().stage_generation = 2;
+    assert!(e.methods.stages.kernel_started(
+        home(),
+        rd(),
+        NonZeroU64::new(2).unwrap(),
+        requester()
+    ));
+    // an older generation's start never replaces the newer lease
+    assert!(!e.methods.stages.kernel_started(
+        home(),
+        rd(),
+        NonZeroU64::new(1).unwrap(),
+        requester()
+    ));
+    let n = e.script.reads.lock().unwrap().len();
+    let t2 = begin_g(&e, &e.adm, 2).unwrap();
+    assert_eq!(
+        (t2.resume_part, t2.cursor.as_ref().unwrap().batches),
+        (1, 2)
+    );
+    assert!(!reads_since(&e, n).contains(&part(0)));
+    assert_eq!(
+        complete(&e, &t2, cursor(&e)),
+        Err(bak::BAK_RESTORE_STATE_CONFLICT)
+    );
+    stage(&e, &t2, 2, 1).unwrap();
+    let c = complete(&e, &t2, cursor(&e)).unwrap();
+    assert_eq!(
+        (c.state, c.stage_generation),
+        (RestoreRecordState::Verified as u32, 2)
+    );
+}
+
+/// d2 DENY: bases are never kept over other verified parts: a restore whose verified manifest now lists other parts
+/// (here, a re-signed repository under the same restore) recomputes them from part 0, and its cursor places by the new
+/// parts.
+#[test]
+fn ct_bak_20_t43d2_deny_bases_are_not_kept_over_other_parts() {
+    let part = |i| verify::snapshot_part_key(SEQ, &ck(), i);
+    let e = env(&[300, 10]);
+    let t1 = begin(&e);
+    stage_through(&e, &t1, &[(0, 0), (1, 0)]);
+    // other parts: three parts of 100 rows (one batch each), under a new signer the record now names
+    let other = env(&[100, 100, 100]);
+    {
+        let o = other.script.record.lock().unwrap();
+        let mut r = e.script.record.lock().unwrap();
+        r.trust_anchor_spki.clone_from(&o.trust_anchor_spki);
+        r.manifest_digest.clone_from(&o.manifest_digest);
+    }
+    let objects = other.script.objects.lock().unwrap().clone();
+    *e.script.objects.lock().unwrap() = objects;
+    let n = e.script.reads.lock().unwrap().len();
+    let t2 = begin(&e);
+    // cursor 2 is part 2's batch under the new parts; parts 0 and 1 were read again to place it
+    assert_eq!(t2.resume_part, 2);
+    let read = reads_since(&e, n);
+    assert!(
+        read.contains(&part(0)) && read.contains(&part(1)),
+        "{read:?}"
+    );
+}
+
+// S4.18 T4-3d d2: the restore start through CP-005's real stager over a real session socket
+mod e2e;
 
 // S4.18 T4-3d d1b: the product restore read path (the backup read mint is a backup-loopback build's only)
 #[cfg(feature = "backup-loopback")]
