@@ -3648,7 +3648,7 @@
               "additionalProperties": false,
               "required": ["invoice_line", "amount"],
               "properties": {
-                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,2})$" },
+                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$" },
                 "amount": { "type": "string", "maxLength": 64 }
               }
             }
@@ -3678,7 +3678,7 @@
               "additionalProperties": false,
               "required": ["invoice_line", "amount"],
               "properties": {
-                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,2})$" },
+                "invoice_line": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})$" },
                 "amount": { "type": "string", "maxLength": 64 }
               }
             }
@@ -3720,6 +3720,96 @@
           "recorded_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
           "external_reference": { "type": "string", "maxLength": 256 },
           "reverses": { "type": "string", "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BillingAdjustmentCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/adjustments (S4.20 P4b2; SEAM-25 §3.18): an adjustment of a draft invoice. amount is a canonical exact decimal string in the invoice's currency (charge > 0, credit < 0, estimate >= 0), absent for accept_gap (zero) and reversal (the reversed adjustment's negated). gap_ids exactly for estimate and accept_gap (1..16 distinct GapRecordIds overlapping the invoice's period); estimate_basis exactly for estimate; reverses exactly for reversal. reason_text is 1 byte to 1 KiB and never logged. Any other field is 400",
+        "required": ["namespace_id", "invoice_id", "kind", "currency", "reason_code", "reason_text"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": { "type": "string", "enum": ["charge", "credit", "estimate", "accept_gap", "reversal"] },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "amount": { "type": "string", "maxLength": 64 },
+          "reason_code": { "type": "string", "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"] },
+          "reason_text": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "gap_ids": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$" } },
+          "estimate_basis": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "reverses": { "type": "string", "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BillingAdjustmentView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One adjustment of a draft invoice (S4.20 P4b2; SEAM-25 §3.18), the same bytes from the create and the get; insert-only. amount is a canonical exact decimal string in currency, never a number; created_at_ms is epoch milliseconds as a decimal string. gap_ids, estimate_basis and reverses are present only for the kinds that carry them",
+        "required": ["adjustment_id", "tenant_id", "namespace_id", "invoice_id", "kind", "currency", "amount", "reason_code", "reason_text", "created_at_ms"],
+        "properties": {
+          "adjustment_id": { "type": "string", "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "invoice_id": { "type": "string", "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": { "type": "string", "enum": ["charge", "credit", "estimate", "accept_gap", "reversal"] },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+          "amount": { "type": "string", "maxLength": 64 },
+          "reason_code": { "type": "string", "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"] },
+          "reason_text": { "type": "string", "maxLength": 1024 },
+          "gap_ids": { "type": "array", "items": { "type": "string", "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$" } },
+          "estimate_basis": { "type": "string", "maxLength": 1024 },
+          "reverses": { "type": "string", "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$" },
+          "created_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" }
+        }
+      },
+      "BillingReconciliationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/reconciliations (S4.20 P4b2; SEAM-25 §3.13): the namespace and the range [interval_start_ms, interval_end_ms) as decimal epoch milliseconds aligned to the ledger interval. Any other field is 400",
+        "required": ["namespace_id", "interval_start_ms", "interval_end_ms"],
+        "properties": {
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "interval_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "interval_end_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" }
+        }
+      },
+      "BillingReconciliationAccept": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}/accept (S4.20 P4b2): the empty object {}; the reconciliation and its revision come from the path and If-Match. Any field is 400",
+        "properties": {}
+      },
+      "BillingReconciliationView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One usage reconciliation of a namespace (S4.20 P4b2; SEAM-25 §3.13): the range, how many buckets were compared, and each proposed correction (meter storage.logical_retained or storage.staged, bucket, the range's last interval start, delta = adm_level - ledger_level, all integers as decimal strings). discrepancy is false when there is no proposal; accepted is true once its corrections were appended (ETag \"r2\", else \"r1\")",
+        "required": ["reconciliation_id", "tenant_id", "namespace_id", "interval_start_ms", "interval_end_ms", "buckets_compared", "discrepancy", "proposals", "accepted", "created_at_ms"],
+        "properties": {
+          "reconciliation_id": { "type": "string", "pattern": "^rn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+          "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+          "interval_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "interval_end_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+          "buckets_compared": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,9})$" },
+          "discrepancy": { "type": "boolean" },
+          "proposals": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["meter", "bucket_id", "interval_start_ms", "delta", "ledger_level", "adm_level"],
+              "properties": {
+                "meter": { "type": "string", "enum": ["storage.logical_retained", "storage.staged"] },
+                "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+                "interval_start_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" },
+                "delta": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+                "ledger_level": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,18})$" },
+                "adm_level": { "type": "string", "pattern": "^-?(0|[1-9][0-9]{0,18})$" }
+              }
+            }
+          },
+          "accepted": { "type": "boolean" },
+          "created_at_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,15})$" }
         }
       },
       "RacksSnapshot": {

@@ -365,6 +365,12 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
     const PAYMENT_CREATE: &str = "mgmt:tenants.billing.payment_records.create";
     const PAYMENT_GET: &str = "mgmt:tenants.billing.payment_records.get";
     const INVOICE_DISCARD: &str = "mgmt:tenants.billing.invoices.discard";
+    // (S4.20 P4b2) the adjustments and the usage reconciliations, super-admin's alone
+    const ADJUSTMENT_CREATE: &str = "mgmt:tenants.billing.adjustments.create";
+    const ADJUSTMENT_GET: &str = "mgmt:tenants.billing.adjustments.get";
+    const RECONCILIATION_CREATE: &str = "mgmt:tenants.billing.reconciliations.create";
+    const RECONCILIATION_GET: &str = "mgmt:tenants.billing.reconciliations.get";
+    const RECONCILIATION_ACCEPT: &str = "mgmt:tenants.billing.reconciliations.accept";
     const INGRESS_READ: &str = "mgmt:system.ingress_groups.read";
     const INGRESS_WRITE: &str = "mgmt:system.ingress_groups.write";
     const TENANTS_CREATE: &str = "mgmt:tenants.create";
@@ -395,6 +401,11 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             PAYMENT_CREATE,
             PAYMENT_GET,
             INVOICE_DISCARD,
+            ADJUSTMENT_CREATE,
+            ADJUSTMENT_GET,
+            RECONCILIATION_CREATE,
+            RECONCILIATION_GET,
+            RECONCILIATION_ACCEPT,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -433,6 +444,11 @@ fn s42b_system_super_admin_is_row_1_with_the_tenant_limits_action_only() {
             PAYMENT_CREATE,
             PAYMENT_GET,
             INVOICE_DISCARD,
+            ADJUSTMENT_CREATE,
+            ADJUSTMENT_GET,
+            RECONCILIATION_CREATE,
+            RECONCILIATION_GET,
+            RECONCILIATION_ACCEPT,
             INGRESS_READ,
             INGRESS_WRITE,
             TP_READ,
@@ -1046,6 +1062,32 @@ fn s420p3_the_invoice_actions_are_the_registry_operations_and_only_super_admin_h
             "POST",
             "/v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard",
             catalogue::ACTION_TENANTS_BILLING_INVOICES_DISCARD,
+        ),
+        // (S4.20 P4b2) the adjustments and the usage reconciliations, as the discard
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/adjustments",
+            catalogue::ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE,
+        ),
+        (
+            "GET",
+            "/v1/tenants/{tenant_id}/billing/adjustments/{adjustment_id}",
+            catalogue::ACTION_TENANTS_BILLING_ADJUSTMENTS_GET,
+        ),
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/reconciliations",
+            catalogue::ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE,
+        ),
+        (
+            "GET",
+            "/v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}",
+            catalogue::ACTION_TENANTS_BILLING_RECONCILIATIONS_GET,
+        ),
+        (
+            "POST",
+            "/v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}/accept",
+            catalogue::ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT,
         ),
     ] {
         let row = routes

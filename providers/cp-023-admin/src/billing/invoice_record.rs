@@ -647,6 +647,7 @@ mod tests {
                 adjustments: vec![AdjustmentInput {
                     id: adjustment,
                     amount: Money::parse_amount(usd(), "-0.1").unwrap(),
+                    estimate: false,
                 }],
             },
             intervals: vec![interval(0), interval(1)],

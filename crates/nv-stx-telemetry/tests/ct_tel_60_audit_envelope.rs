@@ -1165,6 +1165,45 @@ impl Flat {
                     f.u(&format!("{p}revision"), x.revision);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
+                Some(Details::BilAdjustmentCreated(x)) => {
+                    let p = f.m("details.bil_adjustment_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}adjustment_id"), &x.adjustment_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}adjustment_kind"), u64::from(x.adjustment_kind));
+                    f.u(&format!("{p}gap_count"), u64::from(x.gap_count));
+                    f.b(&format!("{p}reverses"), &x.reverses);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BilReconciliationCreated(x)) => {
+                    let p = f.m("details.bil_reconciliation_created");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}reconciliation_id"), &x.reconciliation_id);
+                    f.u(&format!("{p}interval_start_ms"), x.interval_start_ms);
+                    f.u(&format!("{p}interval_end_ms"), x.interval_end_ms);
+                    f.u(
+                        &format!("{p}buckets_compared"),
+                        u64::from(x.buckets_compared),
+                    );
+                    f.u(&format!("{p}proposals"), u64::from(x.proposals));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BilReconciliationAccepted(x)) => {
+                    let p = f.m("details.bil_reconciliation_accepted");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}reconciliation_id"), &x.reconciliation_id);
+                    f.b(&format!("{p}correction_ids"), &x.correction_ids);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");
                     if let Some(c) = &x.common {
