@@ -37,7 +37,7 @@ name = "b"
 [[not_available]]
 case    = "old-capability-after-reassignment"
 missing = "a stale owner_gen completion, notice or window release cannot be presented over S3; unit: crates/nv-stx-kernel/src/resources/buffers/tests.rs:130, services/nv-stx-lb/src/session/relay.rs:508, crates/nv-stx-transport/src/mint.rs:167,211"
-deny    = "b-reads-a-only"
+deny    = "a-x-deleted"
 
 # the same key, 4 MiB in A, 1000 bytes in B; another key the other way round
 [[step]]

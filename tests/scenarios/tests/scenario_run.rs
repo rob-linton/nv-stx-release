@@ -5669,20 +5669,28 @@ fn s511_not_available_cell_is_counted_apart_never_a_pass() {
         .find(|s| s.id.as_deref() == Some("a-presigned-on-b"))
         .unwrap();
     assert_eq!(step.observed_status, Some(501));
-    // the scenario's other presigned deny is named by no entry: graded as before
+    // the scenario's other presigned deny (on the signer's own endpoint) is named by its own entry: also no isolation
+    // proof, so neither presigned refusal counts as a pass
     let own = cells
         .iter()
         .find(|c| c["deny"] == "a-presigned-own")
         .unwrap();
-    assert_eq!(own["cell"], run::CELL_PASS, "{own}");
+    assert_eq!(own["cell"], run::CELL_NOT_AVAILABLE, "{own}");
+    assert!(
+        own["why"]
+            .as_str()
+            .unwrap()
+            .contains("presigned-url-own-endpoint"),
+        "{own}"
+    );
     assert_eq!(
         raw["cell_counts"],
-        serde_json::json!({ "pass": 1, "not_available": 1, "fail": 0, "no_data": 0 })
+        serde_json::json!({ "pass": 0, "not_available": 2, "fail": 0, "no_data": 0 })
     );
     let counts = run::CellCounts::of(&o.cells);
     assert_eq!(
         counts.to_string(),
-        "cells: pass 1, not-available 1, fail 0, no-data 0"
+        "cells: pass 0, not-available 2, fail 0, no-data 0"
     );
     let o = s511_run(
         name,

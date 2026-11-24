@@ -1673,7 +1673,7 @@ fn s511_the_isolation_steps_and_scenarios_parse() {
     assert_eq!(sc.not_available[0].deny, "a-presigned");
     for (name, not_available) in [
         ("s3/two-namespace-forged-scope", 0),
-        ("s3/two-namespace-presigned-replay", 1),
+        ("s3/two-namespace-presigned-replay", 2),
         ("s3/two-namespace-continuation-replay", 0),
         ("lk/two-namespace-lock-token-replay", 0),
         ("adm/two-namespace-quota", 2),

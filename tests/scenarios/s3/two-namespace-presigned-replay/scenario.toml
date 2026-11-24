@@ -37,6 +37,11 @@ case    = "presigned-url-replay"
 missing = "presigned authentication is DEV-1 (SEAM-07 3.6.1, INV-S3-22): providers/cp-021-s3/src/sigv4/mod.rs:248-258 refuses every presigned request before any lookup; unit: providers/cp-021-s3/tests/ct_s3_49_adapter.rs:860, providers/cp-021-s3/tests/ct_s3_02_sigv4_verify.rs:233"
 deny    = "a-presigned-on-b"
 
+[[not_available]]
+case    = "presigned-url-own-endpoint"
+missing = "presigned authentication is DEV-1 (SEAM-07 3.6.1, INV-S3-22): providers/cp-021-s3/src/sigv4/mod.rs:248-258 refuses every presigned request before any lookup, so a presigned GET on the signer's own endpoint is refused too and proves no isolation; unit: providers/cp-021-s3/tests/ct_s3_49_adapter.rs:860"
+deny    = "a-presigned-own"
+
 [[step]]
 actor = "a"
 op    = "put"
