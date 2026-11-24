@@ -567,6 +567,7 @@ fn bound_store() -> Mem {
                 [0xAE; 16],
             ))
         },
+        claim_audit: None,
     };
     let bidem = CreateIdempotency {
         actor: actor(OWNER),

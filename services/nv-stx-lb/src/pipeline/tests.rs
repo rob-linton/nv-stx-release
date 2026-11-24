@@ -14919,6 +14919,51 @@ fn s35_a_source_is_decided_as_the_callers_own_get_object_version() {
     }
 }
 
+/// CT-AUZ-34 (operator Q11), lineage across buckets (SEAM-16 CT-EXT-32): a derived output published into bucket `own`
+/// (the grant's second bucket) from a source in `own2` (the source bucket of the same namespace) carries that source.
+/// ALLOW: the owner, who may read the source in `own2`, is served the output's GET and HEAD in `own`. DENY: a reader
+/// who may read `own` but not the source's bucket (`GET_ONLY_KEY`, restricted to `own`) is refused both, 403
+/// `EXT_LINEAGE_DENIED`, with no object byte and no source named.
+#[test]
+fn ct_auz_34_a_reader_who_cannot_read_the_source_bucket_is_denied_the_output_in_the_second_bucket()
+{
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let from_source_bucket = || vec![lineage_source(b"own2", "src/a.jpg", None)];
+    // ALLOW: the owner reads the source's bucket
+    let (a, _, written) = one_served_get_on(
+        "ctauz34-owner-get",
+        lineage_world(from_source_bucket()),
+        w(),
+        signed("GET", "/own/k", &[]),
+    );
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    let (a, _) = one(
+        "ctauz34-owner-head",
+        lineage_world(from_source_bucket()),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(
+        &a,
+        "ALLOW the owner's HEAD of the output in the second bucket",
+    );
+    // DENY: a reader of the output's bucket only
+    let (a, _, written) = one_served_get_on(
+        "ctauz34-reader-get",
+        lineage_world(from_source_bucket()),
+        w(),
+        signed_at("GET", NAME, "/own/k", &[], GET_ONLY_KEY, SECRET, 0),
+    );
+    assert_lineage_denied_quietly(&a, "a reader without the source bucket: GET");
+    assert!(!written.ends_with(SERVED_BYTES), "no object byte");
+    let (a, _) = one(
+        "ctauz34-reader-head",
+        lineage_world(from_source_bucket()),
+        signed_at("HEAD", NAME, "/own/k", &[], GET_ONLY_KEY, SECRET, 0),
+    );
+    assert_lineage_denied_quietly(&a, "a reader without the source bucket: HEAD");
+}
+
 /// DENY: a source whose bucket name now names another bucket (the id the plan carries is not the one the name answers)
 /// is refused, though the caller owns the named bucket.
 #[test]

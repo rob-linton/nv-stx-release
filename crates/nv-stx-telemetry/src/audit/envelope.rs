@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::AUZ_PRINCIPAL_CREATED, &MGT_MEMBER),
         (kinds::AUZ_S3_CREDENTIAL_CREATED, &MGT_MEMBER),
         (kinds::AUZ_S3_CREDENTIAL_REVOKED, &MGT_MEMBER),
+        (kinds::AUZ_DESTINATION_GRANT_CLAIMED, &LEAF),
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
@@ -481,6 +482,7 @@ fn member_number(d: &Details) -> u32 {
         Details::AuzPrincipalCreated(_) => kinds::AUZ_PRINCIPAL_CREATED,
         Details::AuzS3CredentialCreated(_) => kinds::AUZ_S3_CREDENTIAL_CREATED,
         Details::AuzS3CredentialRevoked(_) => kinds::AUZ_S3_CREDENTIAL_REVOKED,
+        Details::AuzDestinationGrantClaimed(_) => kinds::AUZ_DESTINATION_GRANT_CLAIMED,
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
@@ -2047,6 +2049,15 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 access_key_id_text(&m.access_key_id),
                 "details.access_key_id",
             )
+        }
+        Details::AuzDestinationGrantClaimed(m) => {
+            // SEAM-18 INV-TEL-43: (S3.9 CT-AUZ-34 1a) the claimed grant, the claiming binding, its bucket and the actor
+            // by their 16-byte IDs, and the binding's generation (>= 1); IDs only
+            ensure(id16(&m.grant_id), "details.grant_id")?;
+            ensure(id16(&m.binding_id), "details.binding_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(m.binding_generation >= 1, "details.binding_generation")?;
+            ensure(id16(&m.actor_principal_id), "details.actor_principal_id")
         }
         Details::MgtSystemRoleBindingCreated(m) => {
             common_ok(m.common.as_ref())?;

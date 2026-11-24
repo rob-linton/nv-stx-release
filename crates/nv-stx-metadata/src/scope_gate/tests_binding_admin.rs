@@ -299,6 +299,148 @@ fn s35b_binding_admin_reads_one_destination_grant_of_its_own_namespace() {
     scope_violation(g.scan_of::<DestinationGrant>(), "a grant range");
 }
 
+/// CT-AUZ-34 (the SEAM-16 owner's claim-at-bind ruling). ALLOW: the one 0x44 write a BindingAdmin gate admits is the
+/// claim of the unclaimed, Active row this transaction read: the same row naming one binding at binding generation 1,
+/// generation + 1, by compare-and-set at the revision read. DENY: a write with no read first; a stale or absent
+/// revision; a claim of a row already naming a binding (first claim wins, never re-claimed); a revoked row; a claim
+/// that changes anything else (the bucket, the state, the generation step); an all-zero binding.
+#[test]
+fn ct_auz_34_binding_admin_writes_a_grant_only_as_its_first_claim() {
+    use crate::authority::DestinationGrantKey;
+    use crate::records::destination_grant::{ACTION_DERIVED_CREATE, DestinationGrant, GrantState};
+    let s = binding_scope();
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0x6D; 16]).unwrap();
+    let own = DestinationGrantKey { grant }.encode(&s).unwrap();
+    let unclaimed = DestinationGrant {
+        grant_id: vec![0x6D; 16],
+        bucket: vec![0x31; 16],
+        release_digest: vec![0xD1; 32],
+        binding_id: Vec::new(),
+        binding_generation: 0,
+        actions: vec![ACTION_DERIVED_CREATE.into()],
+        granted_by: vec![0x08; 16],
+        created_ms: 1_000,
+        expires_at_ms: 0,
+        generation: 1,
+        state: u32::from(GrantState::Active.code()),
+        revoked_ms: 0,
+        // (S3.9 1b) issued for the scope's bucket as its source, to the scope's actor
+        source_bucket: vec![3; 16],
+        grantee: ACTOR.to_vec(),
+    };
+    let claim = |g: &DestinationGrant, binding: [u8; 16]| DestinationGrant {
+        binding_id: binding.to_vec(),
+        binding_generation: 1,
+        generation: g.generation + 1,
+        ..g.clone()
+    };
+    let read = |row: &DestinationGrant| {
+        let mut g = ScopeGate::new(&s).unwrap();
+        g.get::<DestinationGrant>(&own).unwrap();
+        g.read::<DestinationGrant>(
+            &own,
+            Some(&Versioned {
+                record: row.clone(),
+                revision: 4,
+            }),
+        );
+        g
+    };
+    // ALLOW
+    let mut g = read(&unclaimed);
+    g.put(&own, &claim(&unclaimed, [0xB1; 16]), Some(Some(4)))
+        .unwrap();
+    // DENY: no read first
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(
+        g.put(&own, &claim(&unclaimed, [0xB1; 16]), Some(Some(4))),
+        "a claim with no read",
+    );
+    // DENY: a stale revision, an insert, a plain put
+    for expected in [Some(Some(3)), Some(None), None] {
+        let mut g = read(&unclaimed);
+        scope_violation(
+            g.put(&own, &claim(&unclaimed, [0xB1; 16]), expected),
+            "another revision",
+        );
+    }
+    // DENY: already claimed (by another binding, or the same one again)
+    let taken = claim(&unclaimed, [0xB1; 16]);
+    for binding in [[0xB2; 16], [0xB1; 16]] {
+        let mut g = read(&taken);
+        scope_violation(
+            g.put(&own, &claim(&taken, binding), Some(Some(4))),
+            "a second claim",
+        );
+    }
+    // DENY: a revoked row
+    let revoked = DestinationGrant {
+        state: u32::from(GrantState::Revoked.code()),
+        revoked_ms: 2_000,
+        generation: 2,
+        ..unclaimed.clone()
+    };
+    let mut g = read(&revoked);
+    scope_violation(
+        g.put(&own, &claim(&revoked, [0xB1; 16]), Some(Some(4))),
+        "a revoked grant",
+    );
+    // DENY: anything else changed, or an all-zero binding
+    let moved = DestinationGrant {
+        bucket: vec![0x32; 16],
+        ..claim(&unclaimed, [0xB1; 16])
+    };
+    let skipped = DestinationGrant {
+        generation: 3,
+        ..claim(&unclaimed, [0xB1; 16])
+    };
+    for (bad, why) in [
+        (moved, "another bucket"),
+        (skipped, "a generation jump"),
+        (claim(&unclaimed, [0; 16]), "an all-zero binding"),
+    ] {
+        let mut g = read(&unclaimed);
+        scope_violation(g.put(&own, &bad, Some(Some(4))), why);
+    }
+}
+
+/// CT-AUZ-34 1a (nv-stx7's live-grantee rule): a BindingAdmin scope point-reads exactly its own actor's principal
+/// mirror (the claim's liveness read). DENY: another principal's mirror, another stripe of the namespace, and a range
+/// read of the stripes.
+#[test]
+fn ct_auz_34_binding_admin_reads_only_its_own_actors_principal_mirror() {
+    use crate::authority::{PolicyStripeKey, PrincipalMirrorKey, StripeScope};
+    use crate::records::principal_mirror::PrincipalMirror;
+    let s = binding_scope();
+    let g = ScopeGate::new(&s).unwrap();
+    let own = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes(ACTOR).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    g.get::<PrincipalMirror>(&own).unwrap();
+    let other = PrincipalMirrorKey {
+        principal: PrincipalId::from_bytes([0xA2; 16]).unwrap(),
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.get::<PrincipalMirror>(&other),
+        "another principal's mirror",
+    );
+    let stripe = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.get::<crate::records::publication::PolicyStripe>(&stripe),
+        "the namespace policy stripe",
+    );
+    scope_violation(g.scan(FAMILY_POLICY_STRIPE), "a stripe range read");
+}
+
 /// DENY other families: an object version, a job, a namespace profile, and a BindingAdmin scope with no bucket (the
 /// table's grant-test form) names no binding row at all.
 #[test]

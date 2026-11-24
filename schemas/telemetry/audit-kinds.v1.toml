@@ -379,6 +379,24 @@ details_schema = "audit-event.v1.proto#AuzS3CredentialRevoked"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 §3.21 (credential revocation is audited, the secret never)"
 
+# S3.9 CT-AUZ-34 1a (nv-stx7 SEAM-14, XO grant 23 Nov 2026; operator Q11): a plugin binding's create claimed a second
+# bucket's DestinationGrant 0x44 (CP-008 output into another bucket of the same namespace). Claim at bind: the grant's
+# empty binding field takes the creating binding's ID, first claim wins, never released by a disable or delete.
+# Written by CP-019 as an `audit.required` outbox event of the bind's own transaction (T1, outbox partition 0, the
+# namespace of both buckets), beside that transaction's `ext.binding.created` record, so the claim and its record commit
+# together or not at all; a refused claim writes nothing. Never sampled. Actor the dispatch's principal (the binding
+# bucket's owner, checked first in the same transaction), target the grant (resource kind `destination_grant`), `action`
+# 107, the plugin-binding create route's MGT audit_code (the claim is a step of that transaction, no action of its own).
+# Details: IDs only, the grant, the claiming binding, the binding's bucket, the binding generation and the actor.
+[[kind]]
+code           = 0x0001000A
+name           = "auz.destination_grant.claimed"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#AuzDestinationGrantClaimed"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-14 CT-AUZ-34 (a DestinationGrant claimed at bind; nv-stx7 SEAM-14, XO grant 23 Nov 2026)"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.
