@@ -831,15 +831,23 @@ enum Shown {
     EpochMoved,
     /// (e) its pools not Active (Failed).
     PoolsDown,
+    /// (f) (#4127 review M1, XO MAJOR) gone from the snapshot: neither the node nor its pools are named, so its server
+    /// is unknown.
+    Forgotten,
+    /// (f') only the LAST lost node is gone from the snapshot (the first one shown as it is): two lost, the second
+    /// one's node missing.
+    SecondForgotten,
 }
 
-const SHOWN: [Shown; 6] = [
+const SHOWN: [Shown; 8] = [
     Shown::AsIs,
     Shown::NotReady,
     Shown::Released,
     Shown::Fenced,
     Shown::EpochMoved,
     Shown::PoolsDown,
+    Shown::Forgotten,
+    Shown::SecondForgotten,
 ];
 
 impl Facts {
@@ -847,8 +855,13 @@ impl Facts {
     /// pass's.
     fn shown(&self, lost: &[[u8; 16]], how: Shown, commit: bool) -> Facts {
         let mut snapshot = self.snapshot.clone();
-        for n in lost {
+        for (j, n) in lost.iter().enumerate() {
             let n = node(*n);
+            if how == Shown::Forgotten || (how == Shown::SecondForgotten && j + 1 == lost.len()) {
+                snapshot.nodes.retain(|x| x.node != n);
+                snapshot.pools.retain(|p| p.node != n);
+                continue;
+            }
             let v = snapshot.nodes.iter_mut().find(|x| x.node == n).unwrap();
             match how {
                 Shown::AsIs => {}
@@ -864,6 +877,7 @@ impl Facts {
                     .iter_mut()
                     .filter(|p| p.node == n)
                     .for_each(|p| p.state = PoolState::Failed),
+                Shown::Forgotten | Shown::SecondForgotten => {}
             }
         }
         Facts {
@@ -1031,7 +1045,7 @@ fn two_lost_all(
 /// ALLOW (M2, the XO: a stripe that lost 2 members is the most exposed one): the node holding data members 2 and 3 (a
 /// two-member server, the cap-2 case) is lost, no new server: the owner rebuilds both, one step each, onto the two
 /// one-member survivors (2, 2, 2), whatever the lost node shows in the views (still a ready Member, not ready, released,
-/// fenced, at a moved placement epoch, or with failed pools). After the first step field 16 counts the 5 members that
+/// fenced, at a moved placement epoch, with failed pools, or gone from the snapshot). After the first step field 16 counts the 5 members that
 /// hold bytes (3 servers, tolerating 0, below policy), after the second 2, 2, 2 (3, tolerating 1).
 #[test]
 fn s432_s6e_allow_two_lost_on_one_server_rebuild_both_however_the_lost_node_shows() {
@@ -1069,6 +1083,26 @@ fn s432_s6e_allow_two_lost_on_two_servers_rebuild_both() {
         },
         ((true, 3, 0), (false, 3, 1)),
     );
+}
+
+/// ALLOW (#4127 review M1, XO MAJOR: S6e does not tick without it): two members lost on two servers, the SECOND lost
+/// node gone from the snapshot (its server unknown), the first shown as it is. Re-protection must not sit idle: both
+/// members are rebuilt, one step each, sha256-equal to the originals, within the caps, field 16 from the holding
+/// members (2, 2, 1: 3 servers, tolerating 0; then 2, 2, 2: 3, tolerating 1). Before the fix the rebuild refused (the
+/// other lost member's server unknown) while ConvertToCopies saw a rebuild target, so neither step acted.
+#[test]
+fn s432_s6e_allow_two_lost_the_second_node_missing_from_the_snapshot_rebuilds_both() {
+    two_lost(
+        "s6e-2l2f",
+        true,
+        |b| {
+            let (x, y) = singles(b);
+            vec![x, y]
+        },
+        Shown::SecondForgotten,
+        ((true, 3, 0), (false, 3, 1)),
+    )
+    .unwrap();
 }
 
 /// DENY (M2's bound, SEAM-11 INV-TOP-41): with two members lost (the lost node released), the commit-time re-check

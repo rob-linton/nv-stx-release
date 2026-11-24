@@ -533,7 +533,16 @@ pub(super) async fn stage_member(
         } else {
             PieceSlot {
                 node: x.node,
-                server: x.server.ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                server: match x.server {
+                    Some(s) => s,
+                    // (#4127 review M1) a lost member whose node the snapshot no longer names holds nothing on any
+                    // live server: for the plan's caps it sits alone on a stand-in server of its own (its node's
+                    // bytes). The slot is never staged, and the commit-time re-check and field 16 count only the
+                    // members that hold bytes; a stand-in equal to a real server could only over-count (refuse)
+                    None if !x.live => ServerId::from_bytes(*x.node.as_bytes())
+                        .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                    None => return Err(refuse(err::ERR_INTERNAL)),
+                },
                 pool: x.pool,
                 allocation: x.allocation,
             }
@@ -717,11 +726,13 @@ impl EcRebuild {
     fn plan(&self, unit: &Unit, view: &ReprotectView<'_>) -> Option<Plan> {
         let (k, m, cap, members) = stripe_members(self.policy, unit, view)?;
         let lost = members.iter().position(|x| !x.live)?;
-        // SEAM-11 INV-TOP-04: every other member's server is known, or the caps cannot be counted
+        // SEAM-11 INV-TOP-04: every other LIVE member's server is known, or the caps cannot be counted. A lost member
+        // holds no bytes on any live server, so one whose node the snapshot no longer names (its server unknown) never
+        // stops the rebuild (#4127 review M1, XO MAJOR: two lost, the second one's node gone from the snapshot)
         if members
             .iter()
             .enumerate()
-            .any(|(i, x)| i != lost && x.server.is_none())
+            .any(|(i, x)| i != lost && x.live && x.server.is_none())
         {
             return None;
         }
