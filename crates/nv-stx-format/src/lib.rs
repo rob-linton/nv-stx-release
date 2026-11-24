@@ -23,6 +23,9 @@ pub mod manifest;
 /// Option (A)'s `OBJECT_META` TLV (cargo feature `object-meta`, enabled by storage's data path `bed-config-source`).
 #[cfg(feature = "object-meta")]
 pub mod object_meta;
+/// S6.21 3f(i) B (cargo feature `object-meta`): the `OBJECT_META_SEALED` TLV, an encrypted record's object metadata.
+#[cfg(feature = "object-meta")]
+pub mod object_meta_sealed;
 pub mod record;
 /// Option (A)'s replay floor (cargo feature `object-meta`): the settled segments the start's crash-replay scan skips.
 #[cfg(feature = "object-meta")]

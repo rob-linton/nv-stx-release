@@ -389,6 +389,14 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
                 (crate::object_meta::CHUNK_LINK_FIXED..=crate::object_meta::MAX_CHUNK_LINK_LEN)
                     .contains(&t.value.len()),
             ),
+            // S6.21 3f(i) B: an encrypted record's sealed OBJECT_META; critical and NOT in the AAD (its value carries its
+            // own AEAD); without the feature an unknown critical TLV, so an older reader refuses it, never ignores it
+            #[cfg(feature = "object-meta")]
+            crate::object_meta_sealed::TLV_OBJECT_META_SEALED => (
+                true,
+                false,
+                crate::object_meta_sealed::value_len_ok(t.value.len()),
+            ),
             0x8000..=0x8FFF if critical => {
                 // SEAM-04 INV-PF-26: confidential-layer context is never stripped or ignored by a baseline reader
                 return Err(FormatError::ProfileUnsupported(
@@ -442,6 +450,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             "CHUNK_LINK duplicated, on a non-data record or beside OBJECT_META",
         ));
     }
+    #[cfg(feature = "object-meta")]
+    check_sealed_meta(h, encrypted)?;
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
     let pc = first(h, TLV_PROFILE_CONTEXT).ok_or(malformed("PROFILE_CONTEXT missing"))?;
     check_profile_context(&pc.value)?;
@@ -470,6 +480,45 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
     {
         return Err(malformed(
             "MANIFEST_BINDING manifest_id zero or reserved bytes set",
+        ));
+    }
+    Ok(())
+}
+
+/// S6.21 3f(i) B (the SEAM-05 owner's condition B(1), 23 November 2026): `OBJECT_META_SEALED` is the only meta form of an
+/// encrypted record. The sealed TLV sits at most once, on an encrypted `DataChunk` record only (KEY_CONTEXT,
+/// AEAD_PARAMS and WRAPPED_DEK all present), never beside a plain `OBJECT_META` or a `CHUNK_LINK`; and a plain
+/// `OBJECT_META`, which IN_AAD only authenticates, never sits on an encrypted record, where it would be plaintext on disk.
+#[cfg(feature = "object-meta")]
+fn check_sealed_meta(h: &RecordHeaderV1, encrypted: bool) -> Result<(), FormatError> {
+    use crate::object_meta::{TLV_CHUNK_LINK, TLV_OBJECT_META};
+    use crate::object_meta_sealed::TLV_OBJECT_META_SEALED;
+    let plain = first(h, TLV_OBJECT_META).is_some();
+    // SEAM-04 INV-PF-05: an encrypted record's metadata is sealed, never a plaintext OBJECT_META beside its ciphertext
+    if encrypted && plain {
+        return Err(malformed("plain OBJECT_META on an encrypted record"));
+    }
+    if first(h, TLV_OBJECT_META_SEALED).is_none() {
+        return Ok(());
+    }
+    if count(h, TLV_OBJECT_META_SEALED) > 1 || h.kind != RecordKind::DataChunk {
+        return Err(malformed(
+            "OBJECT_META_SEALED duplicated or on a non-data record",
+        ));
+    }
+    // SEAM-04 INV-PF-25: the sealed form needs the record's envelope (its K_meta derives from the record's DEK)
+    if !encrypted
+        || [TLV_KEY_CONTEXT, TLV_AEAD_PARAMS, TLV_WRAPPED_DEK]
+            .iter()
+            .any(|t| first(h, *t).is_none())
+    {
+        return Err(malformed(
+            "OBJECT_META_SEALED on a record that is not encrypted",
+        ));
+    }
+    if plain || first(h, TLV_CHUNK_LINK).is_some() {
+        return Err(malformed(
+            "OBJECT_META_SEALED beside OBJECT_META or CHUNK_LINK",
         ));
     }
     Ok(())
