@@ -383,6 +383,82 @@ fn s432_s6e_applies_only_to_a_decodable_stripe_with_a_target() {
     );
 }
 
+/// (#4113 review M1) `exec::copier::local_copy` writes any record to any local pool, so it is reachable only through
+/// [`super::LocalCopyKey`], whose field is private to `ec_rebuild` (the compiler refuses a key built anywhere else). This
+/// holds the parts the compiler cannot: the key's field stays private (a `pub` field would let any module build one),
+/// the key is built only in `ec_rebuild.rs` (its `of`, from the pin `stage_local` holds), and outside it only copier.rs
+/// (the definition) names `local_copy` at all. Code only: `//` comments are dropped, and a name counts only as a whole
+/// identifier; this file is skipped (its literals spell the needles).
+#[test]
+fn local_copy_key_is_minted_only_by_stage_local() {
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let names = |code: &str, name: &str| {
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        code.match_indices(name).any(|(i, _)| {
+            !code[..i].chars().next_back().is_some_and(ident)
+                && !code[i + name.len()..].chars().next().is_some_and(ident)
+        })
+    };
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&src, &mut files);
+    let (mut users, mut builders) = (BTreeSet::new(), BTreeSet::new());
+    for f in &files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
+        // this file spells the needles in its own literals
+        if rel == "exec/reprotect/ec_rebuild/tests.rs" {
+            continue;
+        }
+        let code: String = std::fs::read_to_string(f)
+            .unwrap()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if names(&code, "local_copy") {
+            users.insert(rel.clone());
+        }
+        if code.contains("LocalCopyKey(") || code.contains("LocalCopyKey::of(") {
+            builders.insert(rel);
+        }
+    }
+    assert!(files.len() > 100, "the scan found the crate's sources");
+    assert_eq!(
+        users,
+        BTreeSet::from([
+            "exec/copier.rs".to_string(),
+            "exec/reprotect/ec_rebuild.rs".to_string()
+        ]),
+        "only copier.rs (its definition) and ec_rebuild.rs (stage_local) name local_copy"
+    );
+    assert_eq!(
+        builders,
+        BTreeSet::from(["exec/reprotect/ec_rebuild.rs".to_string()]),
+        "only ec_rebuild.rs builds a LocalCopyKey"
+    );
+    let own = std::fs::read_to_string(src.join("exec/reprotect/ec_rebuild.rs")).unwrap();
+    assert!(
+        own.contains(
+            "pub(crate) struct LocalCopyKey<'p>(std::marker::PhantomData<&'p RecordPin>);"
+        ),
+        "the key's one field stays private (no `pub` on it)"
+    );
+    assert_eq!(
+        own.matches("LocalCopyKey::of(").count(),
+        1,
+        "the key is built once, in stage_local"
+    );
+}
+
 /// ALLOW (#4127 two-lost review M2, XO MAJOR: both steps make progress): `ec4p2-server2` (one member per server) over
 /// servers 1..6, a seventh node on server 6. Members 4 (node 5) and 5 (node 6) are lost. Member 4 has no target: every
 /// other server holds a member (server 6 counts the lost member 5 where it is), while member 5 has one (node 7, on its
