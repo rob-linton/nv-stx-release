@@ -674,7 +674,14 @@ impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 /// single-kind rows naming the agent's kernel are owed in the docs PR. 0x009B and 0x009C only; no other BIL kind
 /// (0x0090-0x009F). (S4.20 P3 prerequisite; XO ruling of 23 November 2026) And 0x0095 `InvoiceId`, which the agent's
 /// kernel is to draw for a CP-023 management ROUTE that creates a draft invoice and lend to it (the route-side lend,
-/// with its static ceiling and relay check, is not built yet: no route draws it today).
+/// with its static ceiling and relay check, is not built yet: no route draws it today). (S4.20 P4a; XO ruling of 24
+/// November 2026, mint 0x0097/0x0098: the 0x0095 ruling's shape and guards, BIL CP-023 documents only) And 0x0097
+/// `CreditNoteId` and 0x0098 `PaymentRecordId`, which the agent's kernel draws for a CP-023 credit-note create ROUTE
+/// dispatch (three, one per retry attempt) or a payment-record create (one) and lends to it (the agent's static
+/// `ROUTE_LEND` rows, relay-checked: each used once, at most one per commit). (S4.20 P4b2; XO ruling 24 Nov (mint
+/// 0x0096/0x009A/0x009C route)) And 0x0096 `AdjustmentId` and 0x009A `ReconciliationId`, one per CP-023 adjustment or
+/// reconciliation create dispatch, lent the same way (0x009C `UsageCorrectionId` is also lent to the reconciliation
+/// accept route, at most 16 per accept, from this same list).
 ///
 /// DENY: the agent marker still refuses another BIL kind, here 0x0090 `BillingAccountId`:
 ///
@@ -731,8 +738,22 @@ pub const AGENT_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::GapRecordKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::UsageCorrectionKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::InvoiceKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::CreditNoteKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::PaymentRecordKind as IdKind>::KIND_CODE,
+    // (S4.20 P4b2; XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route)) the AdjustmentIds and ReconciliationIds the
+    // agent lends to the CP-023 adjustment and reconciliation create routes (static ROUTE_LEND rows, relay-checked)
+    <nv_stx_types::id::AdjustmentKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ReconciliationKind as IdKind>::KIND_CODE,
 ];
 
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::AdjustmentKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::AdjustmentKind {}
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::ReconciliationKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::ReconciliationKind {}
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::CreditNoteKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::CreditNoteKind {}
+impl sealed::IssuedBy<Agent> for nv_stx_types::id::PaymentRecordKind {}
+impl IssuedBy<Agent> for nv_stx_types::id::PaymentRecordKind {}
 impl sealed::IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
 impl IssuedBy<Agent> for nv_stx_types::id::GapRecordKind {}
 impl sealed::IssuedBy<Agent> for nv_stx_types::id::UsageCorrectionKind {}
@@ -976,12 +997,35 @@ mod tests {
             mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
-        assert_eq!(AGENT_PILOT_ISSUED, &[0x009B, 0x009C, 0x0095]);
+        // (S4.20 P4a) and the CreditNoteIds (`cd`) and PaymentRecordIds (`py`), distinct
+        let c1 = mint::<Agent, nv_stx_types::id::CreditNoteKind>(&mut e).unwrap();
+        let c2 = mint::<Agent, nv_stx_types::id::CreditNoteKind>(&mut e).unwrap();
+        assert_ne!(c1.as_bytes(), c2.as_bytes());
+        assert!(c1.to_text().starts_with("cd_"), "{}", c1.to_text());
+        let p1 = mint::<Agent, nv_stx_types::id::PaymentRecordKind>(&mut e).unwrap();
+        assert!(p1.to_text().starts_with("py_"), "{}", p1.to_text());
+        assert_eq!(
+            mint::<Agent, nv_stx_types::id::PaymentRecordKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+        // (S4.20 P4b2) and the AdjustmentIds (`aj`) and ReconciliationIds (`rn`)
+        let a1 = mint::<Agent, nv_stx_types::id::AdjustmentKind>(&mut e).unwrap();
+        assert!(a1.to_text().starts_with("aj_"), "{}", a1.to_text());
+        let r1 = mint::<Agent, nv_stx_types::id::ReconciliationKind>(&mut e).unwrap();
+        assert!(r1.to_text().starts_with("rn_"), "{}", r1.to_text());
+        assert_eq!(
+            mint::<Agent, nv_stx_types::id::ReconciliationKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+        assert_eq!(
+            AGENT_PILOT_ISSUED,
+            &[0x009B, 0x009C, 0x0095, 0x0097, 0x0098, 0x0096, 0x009A]
+        );
         let agent = ISSUED_BY
             .iter()
             .find(|(p, _)| *p == "nv-stx-agent")
             .unwrap();
-        for k in [0x009B, 0x009C, 0x0095] {
+        for k in [0x009B, 0x009C, 0x0095, 0x0097, 0x0098, 0x0096, 0x009A] {
             assert!(!KERNEL_ISSUED.contains(&k));
             assert!(!agent.1.contains(&k));
         }

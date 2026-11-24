@@ -2025,6 +2025,64 @@ async fn c8b_every_chunk_boundary_of_a_chained_8_mib_part_leaves_it_whole_or_abs
     e2_chained_sweep(2000, true).await;
 }
 
+/// S6.21 gap 3d' (SEAM-05 owner condition 2 and 6): the 8 MiB body of
+/// [`q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent`] held as a multi-record
+/// one-sync UploadPart (its last record's v5-shaped value carries the part section; no chain), at 4 MiB records (one
+/// earlier record) and 1 MiB (seven), over two real CP-014 pools. Every fault before every record, fdatasync and
+/// carrier step leaves the part's records, reopened from disk and read back with the replay's own reader, whole or
+/// absent, never short: an answered part is always whole, one that failed before its carrier always absent, so its
+/// carrier is never written before every earlier record is durable.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s621_3d_every_record_boundary_of_an_8_mib_multi_record_part_leaves_it_whole_or_absent() {
+    /// `hashlib.sha256(bytes(((i % 251) ^ (i >> 20)) & 0xff for i in range(8 << 20)))`
+    const SHA_ALL: &str = "b4099d13545ce6a46251ef46fb9a206b67734f89bd9ef224cc373315a2314e08";
+    let body: Vec<u8> = (0..8usize << 20)
+        .map(|i| ((i % 251) ^ (i >> 20)) as u8)
+        .collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(hex(digest.as_ref()), SHA_ALL, "harness: the body");
+    let faults = [
+        E2Fault::Sync(0),
+        E2Fault::Sync(1),
+        E2Fault::Torn(0),
+        E2Fault::Torn(1),
+        E2Fault::Crash,
+    ];
+    // case numbers past the chained part's, so no two cases share a pool directory
+    let mut case = 3000u16;
+    for rs in [4usize << 20, 1 << 20] {
+        case += 1;
+        let (answered, _, _, left) =
+            e2_case_with(case, rs, 10, E2Fault::Crash, &body, None, true).await;
+        assert!(answered && left == E2Left::Whole, "rs {rs}: the clean part");
+        let (mut absent, mut whole) = (0, 0);
+        for step in 0..10 {
+            for fault in faults {
+                case += 1;
+                let (answered, failed_early, _, left) =
+                    e2_case_with(case, rs, step, fault, &body, None, true).await;
+                let at = format!("case {case}: part, rs {rs}, {fault:?} before step {step}");
+                if answered {
+                    assert_eq!(left, E2Left::Whole, "{at}: an answered part is whole");
+                }
+                if failed_early {
+                    assert_eq!(left, E2Left::Absent, "{at}: no carrier was written");
+                }
+                match left {
+                    E2Left::Absent => absent += 1,
+                    E2Left::Whole => whole += 1,
+                }
+            }
+        }
+        assert!(
+            absent > 0 && whole > 0,
+            "rs {rs}: absent {absent}, whole {whole}"
+        );
+    }
+}
+
 /// The chained E2 sweep (q79 C6, and C8b's part with `part`): the clean case, then every fault before every step.
 #[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
 async fn e2_chained_sweep(first_case: u16, part: bool) {

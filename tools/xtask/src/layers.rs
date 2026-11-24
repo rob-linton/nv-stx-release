@@ -11861,12 +11861,15 @@ mod tests {
             // S4.20 P1b-3b2 (pilot; nv-stx's SEAM-01/02 YES of 19 November 2026): the agent's row also holds the kinds
             // of its kernel's AGENT_PILOT_ISSUED list (read from ids.rs, resolved through the DM registry), whose
             // §3.2 row is owed in the docs PR; that list is exactly GapRecordId 0x009B and (S4.20 P2-5, nv-stx's Q8b YES)
-            // UsageCorrectionId 0x009C, and (S4.20 P3 prerequisite, XO ruling of 23 November 2026) InvoiceId 0x0095
+            // UsageCorrectionId 0x009C, and (S4.20 P3 prerequisite, XO ruling of 23 November 2026) InvoiceId 0x0095,
+            // and (S4.20 P4a, XO ruling of 24 November 2026) CreditNoteId 0x0097 and PaymentRecordId 0x0098 for the
+            // route lend, and (S4.20 P4b2, XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route)) AdjustmentId 0x0096
+            // and ReconciliationId 0x009A
             if pkg == "nv-stx-agent" {
                 let pilot = agent_pilot_issued(ids_rs, &l);
                 assert_eq!(
                     pilot,
-                    BTreeSet::from([0x009B, 0x009C, 0x0095]),
+                    BTreeSet::from([0x009B, 0x009C, 0x0095, 0x0097, 0x0098, 0x0096, 0x009A]),
                     "AGENT_PILOT_ISSUED"
                 );
                 want.extend(pilot);
@@ -12176,8 +12179,16 @@ mod tests {
             "outside its [mint.kernel-kinds]",
         );
         // S4.20 P1b-3b2 (nv-stx's SEAM-01 YES): the agent draws the GapRecordIds it lends to a tick and (S4.20 P2-5,
-        // nv-stx's Q8b YES) the UsageCorrectionIds, and no other BIL kind
-        for lent in ["GapRecordKind", "UsageCorrectionKind"] {
+        // nv-stx's Q8b YES) the UsageCorrectionIds, (S4.20 P4b2, XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route))
+        // the AdjustmentIds and ReconciliationIds it lends to a route, and no other BIL kind: ReconciliationKind moves
+        // from the deny list to the pass list, and BillingExportKind (0x0099) and PlanAssignmentKind (0x0094) take its
+        // place as the refused BIL kinds
+        for lent in [
+            "GapRecordKind",
+            "UsageCorrectionKind",
+            "AdjustmentKind",
+            "ReconciliationKind",
+        ] {
             pass(
                 "nv-stx-agent",
                 &format!("let g = ids::mint::<Agent, {lent}>(&mut e)?;"),
@@ -12185,7 +12196,8 @@ mod tests {
         }
         for other in [
             "BillingAccountKind",
-            "ReconciliationKind",
+            "BillingExportKind",
+            "PlanAssignmentKind",
             "EntitlementKind",
             "BillingContactKind",
         ] {

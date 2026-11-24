@@ -397,6 +397,9 @@ pub(crate) struct BenchAck {
     /// q79 C4: whether a PutObject of more than 16 records is held one-sync as a chain (`object_meta_one_sync_chained`,
     /// set at start; off until the start's replay reads v6 carriers, C5, review HIGH on C4).
     chained: std::sync::atomic::AtomicBool,
+    /// S6.21 gap 3d': whether an UploadPart of 2..=16 records is held one-sync too (`object_meta_one_sync_multipart_parts`,
+    /// set at start; off by default).
+    multipart_parts: std::sync::atomic::AtomicBool,
     /// S4.32 S9: the cluster's `protection.ack_mode` (0 `two-sync`, the default; 1 `one-sync-holders`), set by the
     /// start from the bed source or the signed catalog ([`Self::set_ack_mode`]) and read by every PUT at its W1 pin
     /// ([`Self::ack_mode_two_sync`]), so a change applies to the next PUT.
@@ -863,8 +866,11 @@ impl BenchAck {
         if on {
             tracing::warn!(
                 key = crate::config::OBJECT_META_ONE_SYNC_MULTI_RECORD_KEY,
+                parts_key = crate::config::OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY,
                 "q79: a PutObject of 2 to 16 records is answered one-sync, its last record carrying the OBJECT_META v5 \
-                 once every earlier record is durable; the start's replay checks each earlier record's SHA-256"
+                 once every earlier record is durable; the start's replay checks each earlier record's SHA-256. An \
+                 UploadPart of 2 to 16 records is one-sync only with object_meta_one_sync_multipart_parts on, otherwise \
+                 two-sync"
             );
         }
     }
@@ -890,6 +896,25 @@ impl BenchAck {
     /// q79 C4: whether the start turned chained one-sync on (with multi-record one-sync).
     pub(crate) fn chained(&self) -> bool {
         self.multi_record() && self.chained.load(Ordering::Relaxed)
+    }
+
+    /// S6.21 gap 3d': turns multi-record one-sync for an UploadPart on or off (`object_meta_one_sync_multipart_parts`,
+    /// read at start; off by default); one WARN when on.
+    pub(crate) fn set_multipart_parts(&self, on: bool) {
+        self.multipart_parts.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_MULTIPART_PARTS_KEY,
+                "S6.21 gap 3d': an UploadPart of 2 to 16 records is answered one-sync, its last record carrying the \
+                 OBJECT_META v5 with the part section once every earlier record is durable"
+            );
+        }
+    }
+
+    /// S6.21 gap 3d': whether the start turned multi-record one-sync for parts on (with one-sync and multi-record
+    /// one-sync).
+    pub(crate) fn multipart_parts(&self) -> bool {
+        self.multi_record() && self.multipart_parts.load(Ordering::Relaxed)
     }
 }
 

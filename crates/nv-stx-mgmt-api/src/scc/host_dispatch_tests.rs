@@ -245,6 +245,7 @@ fn kms2e_ii_a2_one_session_serves_dispatches_and_forwards_byte_for_byte() {
         provider_code: crate::scc::HOST_METHOD_METADATA_DISPATCH,
         provider: "cp-023".to_owned(),
         release_digest: vec![5; 32],
+        route_operation: String::new(),
     };
     let r = s
         .forward(HandlerRole::Metadata, &ID, &encoded, origin.clone())

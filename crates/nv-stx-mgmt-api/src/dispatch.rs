@@ -943,7 +943,8 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     }
     // (S4.20 P3) field 16's bounds: at most MAX_LENT_KINDS distinct non-zero u16 kinds, each with 1..=MAX_LENT_IDS IDs of
     // 16 non-zero bytes
-    let mut kinds = Vec::with_capacity(r.lent_ids.len());
+    // (S4.20 P4a, nv-stx6's SEAM-16 L1) sized by the bound, never by the request's own count
+    let mut kinds = Vec::with_capacity(r.lent_ids.len().min(MAX_LENT_KINDS));
     for l in &r.lent_ids {
         let ok = l.kind != 0
             && u16::try_from(l.kind).is_ok()
