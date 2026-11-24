@@ -2294,7 +2294,7 @@ pub(crate) fn problem_pointer(p: &str) -> String {
         && b.iter()
             .enumerate()
             .filter(|(_, c)| **c == b'~')
-            .all(|(i, _)| matches!(b.get(i + 1), Some(b'0' | b'1')));
+            .all(|(i, _)| matches!(b.get(i..).and_then(|t| t.get(1)), Some(b'0' | b'1')));
     if valid {
         p.to_owned()
     } else {

@@ -279,7 +279,10 @@ pub fn configure_system(
     changed.truncate(MAX_CHANGED_PATHS);
     // the packed text (LF-separated) stays inside the audit record's 6 KiB details bound: 32 paths of 256 bytes would
     // not, so a change set past MAX_CHANGED_PATHS_TEXT is refused, never truncated past the flag's meaning
-    if changed.iter().map(|p| p.len() + 1).sum::<usize>() > MAX_CHANGED_PATHS_TEXT {
+    let text = changed
+        .iter()
+        .fold(0_usize, |n, p| n.saturating_add(p.len()).saturating_add(1));
+    if text > MAX_CHANGED_PATHS_TEXT {
         return Err(ConfigRefusal {
             code: err::ERR_LIMIT_EXCEEDED,
             pointer: changed.first().cloned(),

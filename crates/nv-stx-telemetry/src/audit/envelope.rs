@@ -1276,7 +1276,7 @@ fn configured_path_ok(p: &str) -> bool {
         && b.iter()
             .enumerate()
             .filter(|(_, c)| **c == b'~')
-            .all(|(i, _)| matches!(b.get(i + 1), Some(b'0' | b'1')))
+            .all(|(i, _)| matches!(b.get(i..).and_then(|t| t.get(1)), Some(b'0' | b'1')))
 }
 
 /// `ExtInstallationConfigured` (EX-D0-04 configure; nv-stx3's SEAM-18 bounds of 24 November 2026): the installation ID
