@@ -122,6 +122,16 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-worker")]
     #[serde(default)]
     dev_worker: Option<DevWorkerValues>,
+    /// (s39cp8) The bed binding resolver ([`DevResolverValues`]). Only a bed build with `dev-failpoints` and
+    /// `dev-worker` accepts it; every other build refuses it as an unknown key (exit 78).
+    #[cfg(all(
+        feature = "dev-failpoints",
+        feature = "dev-worker",
+        feature = "dev-gate",
+        feature = "bed-config-source"
+    ))]
+    #[serde(default)]
+    dev_resolver: Option<DevResolverValues>,
     /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WebhookEgressValues`]); only a `data-path` build
     /// accepts it (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
@@ -1841,6 +1851,104 @@ fn dev_worker_grant(
     ))
 }
 
+/// (s39cp8) `[dev_resolver]` (bed only): bucket bindings resolve to their release's worker, read from the release trees
+/// a kit staged under `releases` and run as a local child of this process under its own uid, each in its own directory
+/// under `scratch` (local launch, not isolation evidence). Exclusive with `[dev_gate]` and `[dev_worker]`.
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevResolverValues {
+    /// The bed's release state directory (`releases/<hex>/` beneath it); absolute.
+    releases: String,
+    /// The workers' scratch root; absolute.
+    scratch: String,
+    /// The operator's grant: a worker gets the capabilities its release requests that are named here.
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// The key path of the bed resolver's table.
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+pub(crate) const DEV_RESOLVER_KEY: &str = "dev_resolver";
+
+/// The validated `[dev_resolver]` table.
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevResolverConfig {
+    /// The bed's release state directory.
+    pub(crate) releases: PathBuf,
+    /// The workers' scratch root.
+    pub(crate) scratch: PathBuf,
+    /// The operator's grant, each a supervised worker's capability other than the webhook egress; none twice.
+    pub(crate) capabilities: Vec<String>,
+}
+
+/// The validated `[dev_resolver]` table; `other_gate` is whether `[dev_gate]` or `[dev_worker]` is present (refused).
+/// DENY (exit 78): beside either, a relative path, a capability outside `UNIT_PLATFORM_CAPABILITIES` or the webhook
+/// egress (a local launch has none), a capability twice, an unknown key.
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+fn dev_resolver(
+    v: Option<&DevResolverValues>,
+    other_gate: bool,
+) -> Result<Option<DevResolverConfig>, StorageConfigError> {
+    use nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES;
+    let Some(v) = v else { return Ok(None) };
+    if other_gate {
+        return Err(field(
+            DEV_RESOLVER_KEY,
+            "dev_resolver is exclusive with dev_gate and dev_worker",
+        ));
+    }
+    let (releases, scratch) = (PathBuf::from(&v.releases), PathBuf::from(&v.scratch));
+    if !releases.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            DEV_RESOLVER_KEY,
+            "releases and scratch must be absolute paths",
+        ));
+    }
+    // SEAM-16 INV-EXT-14: the operator's list only narrows a release's requests, and never names the egress
+    if v.capabilities.iter().any(|c| {
+        c == crate::exec::resolver::EGRESS_CAPABILITY
+            || !UNIT_PLATFORM_CAPABILITIES.contains(&c.as_str())
+    }) {
+        return Err(field(
+            DEV_RESOLVER_KEY,
+            "capabilities: each must be one a supervised worker implements, other than the webhook egress",
+        ));
+    }
+    let mut seen = v.capabilities.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != v.capabilities.len() {
+        return Err(field(DEV_RESOLVER_KEY, "capabilities: names one twice"));
+    }
+    Ok(Some(DevResolverConfig {
+        releases,
+        scratch,
+        capabilities: v.capabilities.clone(),
+    }))
+}
+
 /// S4.23 piece B (slice 1c: shared with the product's `[webhook_egress]`): the webhook destinations of table `key`.
 /// DENY (exit 78): a destination without trust anchors, a relative path, a namespace that is not an `ns_` ID, or two
 /// destinations of one name. No destination: `None`.
@@ -2604,6 +2712,14 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 task 2 t2b: the supervised local-development worker ([`DEV_WORKER_KEY`]); `None`: none.
     #[cfg(feature = "dev-worker")]
     pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// (s39cp8) The bed binding resolver ([`DEV_RESOLVER_KEY`]); `None`: bound buckets resolve to no worker.
+    #[cfg(all(
+        feature = "dev-failpoints",
+        feature = "dev-worker",
+        feature = "dev-gate",
+        feature = "bed-config-source"
+    ))]
+    pub(crate) dev_resolver: Option<DevResolverConfig>,
     /// S4.23 task 5 slice 1c: the product's webhook destinations ([`WEBHOOK_EGRESS_KEY`]); `None`: no worker egress.
     #[cfg(feature = "data-path")]
     pub(crate) webhook_egress: Option<DevWebhooks>,
@@ -3403,6 +3519,16 @@ fn parse_inner(
         dev_gate_buckets: dev_gate_buckets(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-worker")]
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
+        #[cfg(all(
+            feature = "dev-failpoints",
+            feature = "dev-worker",
+            feature = "dev-gate",
+            feature = "bed-config-source"
+        ))]
+        dev_resolver: dev_resolver(
+            v.dev_resolver.as_ref(),
+            v.dev_gate.is_some() || v.dev_worker.is_some(),
+        )?,
         #[cfg(feature = "data-path")]
         webhook_egress: match &v.webhook_egress {
             None => None,
