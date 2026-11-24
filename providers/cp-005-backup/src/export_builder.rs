@@ -1,6 +1,7 @@
 //! S4.18 T5-1: CP-005's namespace export builder, its answer to the kernel's `Export` `DISPATCH`
-//! ([`EXPORT`], SEAM-24 §3.6 `nv-stx.recovery.v1`, §3.16) on the `nvpv` session with nv-stx-storage. Every other
-//! method goes to the checkpoint builder's session ([`crate::builder::RecoverySession`]) unchanged.
+//! ([`EXPORT`], SEAM-24 §3.6 `nv-stx.recovery.v1`, §3.16) on the `nvpv` session with nv-stx-storage. (S4.18 T4-3d d2)
+//! The kernel's `StageRestore` goes to the restore stager ([`crate::stager`]); every other method goes to the checkpoint
+//! builder's session ([`crate::builder::RecoverySession`]) unchanged.
 //!
 //! Inside the open `DISPATCH`, through the session's [`Requester`] (host methods nested in it, each with a bounded
 //! wait), in this order:
@@ -85,7 +86,11 @@ fn transport(e: &RequestError) -> &'static str {
 }
 
 /// One host method answered `""`: its body; a refusal or no answer is the code.
-fn call_ok(host: &dyn RecoveryCalls, method: u16, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn call_ok(
+    host: &dyn RecoveryCalls,
+    method: u16,
+    body: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     match host.call(method, body) {
         Ok(r) if r.status.is_empty() => Ok(r.body),
         Ok(r) => Err(registered(&r.status)),
@@ -93,7 +98,7 @@ fn call_ok(host: &dyn RecoveryCalls, method: u16, body: &[u8]) -> Result<Vec<u8>
     }
 }
 
-fn id16(b: &[u8]) -> Result<[u8; 16], &'static str> {
+pub(crate) fn id16(b: &[u8]) -> Result<[u8; 16], &'static str> {
     <[u8; 16]>::try_from(b).map_err(|_| MALFORMED)
 }
 
@@ -371,8 +376,8 @@ impl RecoveryCalls for HostCalls<'_> {
     }
 }
 
-/// CP-005's side of one `nvpv` session with its host: the export builder for [`EXPORT`], the checkpoint builder's
-/// [`RecoverySession`] for everything else.
+/// CP-005's side of one `nvpv` session with its host: (S4.18 T4-3d d2) the restore stager for `StageRestore`, the
+/// export builder for [`EXPORT`], the checkpoint builder's [`RecoverySession`] for everything else.
 #[derive(Debug)]
 pub struct ExportingSession {
     inner: RecoverySession,
@@ -398,7 +403,10 @@ impl nvpv::Session for ExportingSession {
             requester: &self.requester,
             family,
         };
-        match dispatch_export(method, body, self.release, &host) {
+        // S4.18 T4-3d d2: the kernel's StageRestore runs the stager, Export the export builder
+        match crate::stager::dispatch_stage(method, body, &host)
+            .or_else(|| dispatch_export(method, body, self.release, &host))
+        {
             Some(r) => r,
             None => self.inner.dispatch(family, method, body),
         }

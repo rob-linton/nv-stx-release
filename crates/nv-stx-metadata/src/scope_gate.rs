@@ -341,6 +341,16 @@
 //! Its commit is self-marked (no `0x16`); locking ahead, guards, fenced reads, `resolve` and read snapshots are
 //! refused.
 //!
+//! (S4.20 P4a) A ROUTE scope (one naming the dispatch's actor) also point-reads exactly the administrative rows it may
+//! write (never a tick's scope, never a range), so storage judges each billing transition from the stored row in the
+//! same transaction; it writes BillingDocument `0x1E` rows only by insert-if-absent and only of `doc_kind` 2 (a credit
+//! note) or 3 (a payment record), under its own tenant header ((S4.20 P4b1) the key `doc_kind ‖ invoice_id ‖ doc_id`,
+//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only; and (nv-stx5's L1 on
+//! #4059) its T1 emit is held as the
+//! ProtectionAudit arm's: one `audit.required` event on partition 0 at the order the head this transaction read gives
+//! next, the head moved once by compare-and-set at the revision read by exactly one order, and
+//! [`ScopeGate::at_commit`] refuses a commit that wrote one without the other.
+//!
 //! (S4.20 P1b-3a; SEAM-03 owner nv-stx5's YES of 19 November 2026, C1-C6) [`ScopePurpose::ProviderOwnedRead`] (50),
 //! one forwarded provider dispatch's read, reaches the administrative rows of the families its scope's (provider,
 //! origin) row lists, under the scope's own tenant header, and nothing else: a point get of exactly one row whose
@@ -455,6 +465,7 @@ use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_BUDGET_GRANT;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
+use crate::authority::FAMILY_CREDENTIAL_RESET;
 use crate::authority::FAMILY_DESTINATION;
 use crate::authority::FAMILY_DESTINATION_GRANT;
 use crate::authority::FAMILY_GRANT_INSTANCE;
@@ -566,6 +577,21 @@ const STREAM_T1: u8 = 1;
 /// family in every build; only an `ec-provisional` build has a record type to read it with.
 const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
 
+/// (S4.20 P4a) SEAM-25 §3.24 BillingDocument `0x1E` (administrative, tenant scope, (S4.20 P4b1) `doc_kind:u8 ‖
+/// invoice_id ‖ doc_id`): a ROUTE commit inserts its credit notes and payment records, nothing else of the family.
+const FAMILY_BILLING_DOCUMENT: u8 = 0x1E;
+/// (S4.20 P4b1) SEAM-25 §3.24 InvoiceInputPage `0x1D` (administrative, tenant scope, `invoice_id ‖ page:u32`): a ROUTE
+/// commit inserts it, never replaces it.
+const FAMILY_INVOICE_INPUT_PAGE: u8 = 0x1D;
+/// (S4.20 P4b2) BillingDocument `doc_kind` 1, an adjustment of a draft invoice.
+const BILLING_DOC_ADJUSTMENT: u8 = 1;
+/// (S4.20 P4a) BillingDocument `doc_kind` 2, a credit note.
+const BILLING_DOC_CREDIT_NOTE: u8 = 2;
+/// (S4.20 P4a) BillingDocument `doc_kind` 3, a payment record.
+const BILLING_DOC_PAYMENT_RECORD: u8 = 3;
+/// (S4.20 P4b2) BillingDocument `doc_kind` 4, a usage reconciliation (its key `4 ‖ namespace_id ‖ reconciliation_id`).
+const BILLING_DOC_RECONCILIATION: u8 = 4;
+
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
 /// they share the owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
@@ -636,6 +662,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::ClusterSessionRead
             | ScopePurpose::ClusterSessionRevoke
+            | ScopePurpose::CredentialReset
             | ScopePurpose::FeedDelivery
             | ScopePurpose::HeldKeyMarker
             | ScopePurpose::ImportAdmit
@@ -714,6 +741,8 @@ pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
                 | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                 | FAMILY_SYSTEM_ROOT
         ),
+        // (S4.10 P2 (a)) a redeem's PrincipalByLoginName 0x05 is a System row, as the bootstrap's is
+        ScopePurpose::CredentialReset => family == FAMILY_PRINCIPAL_BY_LOGIN_NAME,
         // (S3.6 slice 1a) the TenantCreate scope writes its new tenant's 0x01 and root 0x04 under that tenant, and its
         // system-scope rows (the name index, its actor's AdminIdempotency and the system T2 event and head) all-zero
         ScopePurpose::TenantCreate => matches!(
@@ -885,6 +914,21 @@ pub fn family_admitted(
                 (family, op),
                 (FAMILY_LOCAL_CREDENTIAL | FAMILY_PRINCIPAL, Get)
                     | (FAMILY_SESSION | FAMILY_CREDENTIAL_HASH_INDEX, Put)
+            );
+    }
+    if purpose == ScopePurpose::CredentialReset {
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) the target's principal read; its credentials read, range-read (its own
+        // prefix, `ScopeGate::scan_range`) and written; the tenant's resets read and written; System login names read
+        // and written (`ScopeGate::put` narrows every write to insert-if-absent or compare-and-set); no delete
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_PRINCIPAL, Get)
+                    | (FAMILY_LOCAL_CREDENTIAL, Get | Scan | Put)
+                    | (
+                        FAMILY_CREDENTIAL_RESET | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+                        Get | Put
+                    )
             );
     }
     if purpose == ScopePurpose::ClusterSessionRevoke {
@@ -1156,8 +1200,9 @@ pub fn family_admitted(
     if purpose == ScopePurpose::ProviderOwnedRecords {
         return match domain {
             // SEAM-03 INV-MD-02: (S4.20 P1b-1, nv-stx5's B2, B5) its table's administrative families, written only;
-            // `ScopeGate::put` narrows the family, the key and the write kind
-            DomainClass::Administrative => op == Put,
+            // `ScopeGate::put` narrows the family, the key and the write kind; (S4.20 P4a) a ROUTE scope also point-reads
+            // them (`ScopeGate::get` refuses a tick's), never a range
+            DomainClass::Administrative => matches!(op, Put | Get),
             // SEAM-03 INV-MD-30: (nv-stx5's A2) its own consumer's cursor rows (get, compare-and-set forward) and the
             // partition heads it reads the last committed order from; (S4.20 P3) a ROUTE scope's (one with an actor)
             // own actor's Idempotency 0x0B rows (get, insert-if-absent), and its T1 audit row on partition 0 (the event
@@ -1447,6 +1492,9 @@ fn violation() -> MdError {
 #[derive(Debug)]
 pub struct ScopeGate {
     purpose: ScopePurpose,
+    /// (S4.10 P2 (a)) `CredentialReset`: its tenant and its target principal, to which every key is pinned (boxed: the
+    /// gate lives in every transaction future).
+    reset_target: Option<Box<([u8; 16], [u8; 16])>>,
     /// The scope's own namespace key header (`key_format, 0x30, tenant, namespace`): under a grant purpose every key
     /// must be `header ‖ R::FAMILY ‖ …`, whatever its `RecordKey` impl claims.
     header: Vec<u8>,
@@ -1818,6 +1866,13 @@ impl ScopeGate {
         // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
         // system audit header, so it is refused outright (only a test can build one)
         if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) a CredentialReset scope is always one tenant's Administrative scope with a
+        // target and a self-marked commit: any other shape opens no transaction (only a test can build one)
+        let reset_target = crate::authority::reset_target(scope)
+            .map(|(t, p)| Box::new((*t.as_bytes(), *p.as_bytes())));
+        if scope.purpose() == ScopePurpose::CredentialReset && reset_target.is_none() {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C2) a TenantInventoryRead scope is
@@ -2473,6 +2528,7 @@ impl ScopeGate {
             stage,
             namespace_create,
             purpose: scope.purpose(),
+            reset_target,
             header,
             limits_namespace,
             own_cursor,
@@ -3020,6 +3076,12 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        if self.purpose == ScopePurpose::CredentialReset {
+            return match self.reset_target.as_deref() {
+                Some((t, p)) if exact_reset_key(t, p, family, key) => Ok(()),
+                _ => Err(violation()),
+            };
         }
         // SEAM-03 INV-MD-02: (S85, nv-stx5's ruling) a BindingState scope names only its own binding's 0x85 rows and its
         // own binding's 0x80 rows in its bucket; another binding's, bucket's or namespace's key is refused
@@ -3628,6 +3690,17 @@ impl ScopeGate {
         {
             self.route_audit_key(R::FAMILY, key, false)?;
         }
+        // SEAM-03 INV-MD-02: (S4.20 P4a, P3's storage MED) a ROUTE commit point-reads exactly the rows it may write (one
+        // row of its own families under its own tenant or the system header), so storage judges each transition from
+        // the stored row in the same transaction; a tick's commit reads none
+        if self.purpose == ScopePurpose::ProviderOwnedRecords
+            && R::DOMAIN == DomainClass::Administrative
+        {
+            if !self.route_scope() {
+                return Err(violation());
+            }
+            return self.owned_admin_key(R::FAMILY, key);
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -3712,6 +3785,67 @@ impl ScopeGate {
                     || !at_head
                     || !outbox_of(v)
                         .is_some_and(|e| Some(e.commit_order) == next && rows_lost_event(&e))
+                {
+                    return Err(violation());
+                }
+                self.rows_lost_mut().event = true;
+                Ok(())
+            }
+            _ => Err(violation()),
+        }
+    }
+
+    /// (S4.20 P3) Whether this is a ROUTE commit's scope: `ProviderOwnedRecords` naming the dispatch's actor (its own
+    /// 0x0B prefix is set only then).
+    fn route_scope(&self) -> bool {
+        self.purpose == ScopePurpose::ProviderOwnedRecords && self.profile_idem.is_some()
+    }
+
+    /// (S4.20 P4a) The `doc_kind` byte of a BillingDocument `0x1E` `key` already checked to be this scope's own row
+    /// (`owned_admin_key`): the byte after its tenant header and family.
+    fn billing_doc_kind(&self, key: &[u8]) -> Option<u8> {
+        let o = self.owned.as_deref()?;
+        key.get(o.header.len().checked_add(1)?).copied()
+    }
+
+    /// (S4.20 P4a, nv-stx5's L1 on #4059) Under a ROUTE scope: a write of `v` (`R`) at `key` (already checked by
+    /// `route_audit_key`) that is the transaction's one T1 emit, held as [`Self::rows_lost_write`] holds the protection
+    /// audit's: partition 0's head moved once by compare-and-set at the revision read, by exactly one order; one
+    /// `audit.required` event inserted into partition 0 at the order that head read gives next, in key and body alike.
+    fn route_emit_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        let done = self.rows_lost.as_deref().copied().unwrap_or_default();
+        match R::FAMILY {
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                let advanced = match (done.head_read, head_of(v)) {
+                    (Some(Some((was, revision))), Some(new)) => {
+                        expected == Some(revision) && was.checked_add(1) == Some(new.next_order)
+                    }
+                    _ => false,
+                };
+                if !advanced || !self.partition_zero(R::FAMILY, key) || done.head {
+                    return Err(violation());
+                }
+                self.rows_lost_mut().head = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                let next = match done.head_read {
+                    Some(Some((next, _))) => Some(next),
+                    _ => None,
+                };
+                let at_head = next.is_some_and(|n| self.event_order(key) == Some(n));
+                let audit = event_type(EventClass::AuditRequired);
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || done.event
+                    || !at_head
+                    || !outbox_of(v)
+                        .is_some_and(|e| Some(e.commit_order) == next && e.r#type == audit)
                 {
                     return Err(violation());
                 }
@@ -3815,8 +3949,6 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
-    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
-    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
     /// (S4.20 P3) Under `ProviderOwnedRecords`, a namespace key of the families a ROUTE commit audits with: an
     /// Idempotency `0x0B` key is one of the scope's own actor's (`profile_idem`, set for a ROUTE scope only); a write
     /// (`put`) of partition 0's head and any of its events needs a ROUTE scope; every key sits under the scope's own
@@ -3843,6 +3975,8 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
+    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
     fn partition_zero(&self, family: u8, key: &[u8]) -> bool {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
@@ -4029,8 +4163,8 @@ impl ScopeGate {
             return;
         }
         // (S4.32 S6r PR C, nv-stx-6e's L1) a ProtectionAudit gate remembers partition 0's head as read: the base its one
-        // compare-and-set must advance by one
-        if self.purpose == ScopePurpose::ProtectionAudit
+        // compare-and-set must advance by one; (S4.20 P4a, nv-stx5's L1 on #4059) and so does a ROUTE commit's gate
+        if (self.purpose == ScopePurpose::ProtectionAudit || self.route_scope())
             && R::DOMAIN == DomainClass::Namespace
             && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
             && self.partition_zero(R::FAMILY, key)
@@ -4122,8 +4256,12 @@ impl ScopeGate {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C2) an inventory range read needs its
-        // bounds checked (`scan_range`); one asked without them is refused, never widened
-        if self.purpose == ScopePurpose::TenantInventoryRead {
+        // bounds checked (`scan_range`); one asked without them is refused, never widened; (S4.10 P2 (a)) likewise a
+        // CredentialReset scope's
+        if matches!(
+            self.purpose,
+            ScopePurpose::TenantInventoryRead | ScopePurpose::CredentialReset
+        ) {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory's range read needs its bounds checked
@@ -4198,6 +4336,21 @@ impl ScopeGate {
                 Some(b) => b.batch_scan(range),
                 None => Err(violation()),
             };
+        }
+        if self.purpose == ScopePurpose::CredentialReset {
+            // SEAM-03 INV-MD-07: (S4.10 P2 (a), nv-stx7's condition (a2)) exactly its target's whole 0x25 prefix under its
+            // own tenant: another principal, home, family, a narrowed or a widened range never reaches the store
+            let Some(&(t, p)) = self.reset_target.as_deref() else {
+                return Err(violation());
+            };
+            let mut k =
+                crate::key::KeyBuf::administrative(AdminScope::Tenant(t), FAMILY_LOCAL_CREDENTIAL)?;
+            k.id(&p)?;
+            let prefix = k.as_bytes().to_vec();
+            let exact = R::FAMILY == FAMILY_LOCAL_CREDENTIAL
+                && range.start == prefix
+                && range.end == crate::key::strinc(&prefix)?;
+            return if exact { Ok(()) } else { Err(violation()) };
         }
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
@@ -4542,6 +4695,31 @@ impl ScopeGate {
             if expected.is_none() {
                 return Err(violation());
             }
+            // SEAM-03 INV-MD-16: (S4.20 P4a) a BillingDocument 0x1E row is a ROUTE's only, inserted only (append-only
+            // per INV-BIL-10 of SEAM-25), and only a credit note (doc_kind 2) or a payment record (doc_kind 3), (S4.20
+            // P4b2) an adjustment (doc_kind 1) or a reconciliation (doc_kind 4)
+            if R::FAMILY == FAMILY_BILLING_DOCUMENT
+                && !(self.route_scope()
+                    && expected == Some(None)
+                    && self.billing_doc_kind(key).is_some_and(|k| {
+                        matches!(
+                            k,
+                            BILLING_DOC_ADJUSTMENT
+                                | BILLING_DOC_CREDIT_NOTE
+                                | BILLING_DOC_PAYMENT_RECORD
+                                | BILLING_DOC_RECONCILIATION
+                        )
+                    }))
+            {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-16: (S4.20 P4b1) an InvoiceInputPage 0x1D row is a ROUTE's only and inserted only (written
+            // once at finalization, SEAM-25 §3.24); the key is a whole own-tenant row (owned_admin_key above)
+            if R::FAMILY == FAMILY_INVOICE_INPUT_PAGE
+                && !(self.route_scope() && expected == Some(None))
+            {
+                return Err(violation());
+            }
             self.wrote = true;
             return Ok(());
         }
@@ -4553,18 +4731,15 @@ impl ScopeGate {
             && R::FAMILY != FAMILY_OUTBOX_CONSUMER
         {
             self.route_audit_key(R::FAMILY, key, true)?;
-            let ok = match R::FAMILY {
-                FAMILY_IDEMPOTENCY => expected == Some(None),
-                FAMILY_OUTBOX_EVENT => {
-                    expected == Some(None)
-                        && outbox_type_of(v).as_deref()
-                            == Some(event_type(EventClass::AuditRequired).as_str())
+            match R::FAMILY {
+                FAMILY_IDEMPOTENCY if expected == Some(None) => {}
+                // SEAM-03 INV-MD-31: (S4.20 P4a, nv-stx5's L1 on #4059) the T1 event and the head move as the
+                // ProtectionAudit arm holds them: one event per transaction at the order the head read gives next, and
+                // the head moved once, by exactly one, from the value this transaction read
+                FAMILY_OUTBOX_EVENT | FAMILY_OUTBOX_PARTITION_HEAD => {
+                    self.route_emit_write(key, v, expected)?;
                 }
-                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
-                _ => false,
-            };
-            if !ok {
-                return Err(violation());
+                _ => return Err(violation()),
             }
             self.wrote = true;
             return Ok(());
@@ -4668,6 +4843,19 @@ impl ScopeGate {
         // overwritten: an existing 0x29 (another session under the same hash) or 0x28 refuses the commit
         if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
             return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (S4.10 P2 (a), nv-stx7's condition (a1)) a login name is inserted, never overwritten (an
+        // existing 0x05 refuses the commit, so two redeems racing for one name never both commit); a credential and a
+        // reset are inserted or replaced by a compare-and-set, never by a plain put
+        if self.purpose == ScopePurpose::CredentialReset {
+            let ok = if R::FAMILY == FAMILY_PRINCIPAL_BY_LOGIN_NAME {
+                expected == Some(None)
+            } else {
+                expected.is_some()
+            };
+            if !ok {
+                return Err(violation());
+            }
         }
         // SEAM-03 INV-MD-16: (S5.8 slice 2, nv-stx5's ruling (D)) a group is written only by compare-and-put: created
         // expected absent, replaced at the revision this transaction read; never a plain put
@@ -5232,6 +5420,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionIssue
             // (S4.21 cluster logout) self-marked as the issue is
             | ScopePurpose::ClusterSessionRevoke
+            // (S4.10 P2 (a)) self-marked: the 0x27 row records its issue's and its redeem's CommitId
+            | ScopePurpose::CredentialReset
             | ScopePurpose::RoleBindingAdmin
             // (S4.19 T3) self-marked as a role binding write is
             | ScopePurpose::BucketOwnershipAdmin
@@ -5318,6 +5508,11 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::ProtectionAudit
             && !self.rows_lost.as_deref().is_some_and(|w| w.event && w.head)
         {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-31: (S4.20 P4a, nv-stx5's L1 on #4059) a ROUTE commit's T1 event and its head move land
+        // together or not at all
+        if self.route_scope() && self.rows_lost.as_deref().is_some_and(|w| w.event != w.head) {
             return Err(violation());
         }
         Ok(())
@@ -5543,6 +5738,33 @@ fn exact_account_key(family: u8, key: &[u8]) -> bool {
         }
         FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
         FAMILY_LOCAL_CREDENTIAL => h.admin_scope.is_some() && r.id().is_ok() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
+}
+
+/// Under `CredentialReset` (S4.10 P2 (a)): `key` is exactly one row of `family` the scope may name. A `0x04` key is
+/// `01 20 01 ‖ tenant ‖ 04 ‖ target`; a `0x25` key `01 20 01 ‖ tenant ‖ 25 ‖ target ‖ credential_id`; a `0x27` key
+/// `01 20 01 ‖ tenant ‖ 27 ‖ credential_id`; a `0x05` key the system scope's with one realm ID and one non-empty
+/// escaped login. Nothing may follow the tuple, so no key names a range, a prefix, another principal or another home.
+// SEAM-03 INV-MD-02: (S4.10 P2 (a)) a forged or widened key never reaches the store
+fn exact_reset_key(tenant: &[u8; 16], target: &[u8; 16], family: u8, key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let own = h.admin_scope == Some(AdminScope::Tenant(*tenant));
+    let tuple = match family {
+        FAMILY_PRINCIPAL => own && r.id().is_ok_and(|p| p == *target),
+        FAMILY_LOCAL_CREDENTIAL => own && r.id().is_ok_and(|p| p == *target) && r.id().is_ok(),
+        FAMILY_CREDENTIAL_RESET => own && r.id().is_ok(),
+        FAMILY_PRINCIPAL_BY_LOGIN_NAME => {
+            h.admin_scope == Some(AdminScope::System)
+                && r.id().is_ok()
+                && r.esc().is_ok_and(|l| !l.is_empty())
+        }
         _ => false,
     };
     tuple && r.finish().is_ok()

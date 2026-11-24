@@ -288,6 +288,10 @@ pub(crate) mod cross_server;
 // `DynDriveIo` beside the node's own drives, and its W6 re-check)
 #[cfg(feature = "data-path")]
 pub(crate) mod copier;
+// S4.32 slice S6r part 1: the re-protect core's pure half (scope, owner, copy target, the `ReprotectStep` S6r and S6e
+// implement)
+#[cfg(feature = "data-path")]
+pub(crate) mod reprotect;
 // S4.32 slice S5 part 3: the bed's `servers[]` W1 source (the `server` labels of a bed config); INTERIM until S5b
 #[cfg(feature = "data-path")]
 pub(crate) mod bed_servers;

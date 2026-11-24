@@ -251,6 +251,15 @@ fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
             deadline(),
         );
     }
+    // (S4.10 P2 (a)) the credential reset scope is one tenant's Administrative scope naming its target, self-marked
+    if purpose == ScopePurpose::CredentialReset {
+        return MetadataScope::for_test_credential_reset(
+            Some(tenant()),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+            nv_stx_types::id::CommitId::from_bytes([0xC6; 16]).unwrap(),
+        );
+    }
     // (S4.19 T1 slice 3) the tenant inventory read is one tenant's Administrative scope, as its product constructor
     // builds it
     if purpose == ScopePurpose::TenantInventoryRead {
@@ -1770,6 +1779,7 @@ every_purpose! {
     ClusterSessionIssue,
     ClusterSessionRead,
     ClusterSessionRevoke,
+    CredentialReset,
     Export,
     FeedDelivery,
     FolderSecurityAdmin,
@@ -2321,6 +2331,10 @@ mod protection_audit;
 #[path = "tests_inventory.rs"]
 mod inventory;
 
+// (S4.10 P2 (a), purpose 61) the CredentialReset scope
+#[path = "tests_credential_reset.rs"]
+mod credential_reset;
+
 // (S4.19 T1 slice 5, purpose 44) the SystemInventoryRead scope
 #[path = "tests_system_inventory.rs"]
 mod system_inventory;
@@ -2399,6 +2413,14 @@ mod provider_owned_read;
 // (S4.20 P3 prerequisite) the tenant-scope Invoice 0x1C and system-scope BillingSystem 0x1F under purposes 47 and 50
 #[path = "tests_provider_owned_p3.rs"]
 mod provider_owned_p3;
+
+// (S4.20 P4a) BillingDocument 0x1E, the ROUTE scope's own-row reads, and nv-stx5's L1/L2 on #4059
+#[path = "tests_provider_owned_p4a.rs"]
+mod provider_owned_p4a;
+
+// (S4.20 P4b1) InvoiceInputPage 0x1D (ROUTE insert-only) and the per-invoice BillingDocument 0x1E key
+#[path = "tests_provider_owned_p4b1.rs"]
+mod provider_owned_p4b1;
 
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]

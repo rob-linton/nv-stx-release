@@ -90,8 +90,14 @@ pub(crate) struct Case {
     pub(crate) now_ms: u64,
 }
 
+/// The directory [`case`] writes `tag`'s bed to: the lb's identity files under `bed/`, storage's RPC socket at
+/// `run/storage/rpc.sock`. It stays after the case (the next case of the same tag replaces it).
+pub(crate) fn case_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("nvlb-s-{}-{tag}", std::process::id()))
+}
+
 pub(crate) fn case(tag: &str) -> (Case, StorageId) {
-    let dir = std::env::temp_dir().join(format!("nvlb-s-{}-{tag}", std::process::id()));
+    let dir = case_dir(tag);
     let _ = std::fs::remove_dir_all(&dir);
     // the system clock: the lb judges storage's decision and chain on it (SEAM-13 §3.15a bed exception)
     let now_ms = admission::system_now_ms().expect("harness: clock");

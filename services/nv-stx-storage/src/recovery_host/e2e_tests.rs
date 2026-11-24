@@ -1193,7 +1193,17 @@ fn s418_t42_m3_validate_start_abort_through_cp005_and_storage() {
                     restores::validate(f, &id, inner, rt::clock(), &mut e, now)
                 }
                 dispatch::OPERATION_RESTORE_START => {
-                    restores::start(f, &id, inner, rt::clock(), &mut e, now)
+                    // no recovery session here: the start's stage dispatch is d2's e2e (`stage::tests::e2e`)
+                    restores::start(
+                        f,
+                        &std::sync::Arc::default(),
+                        None,
+                        &id,
+                        inner,
+                        rt::clock(),
+                        &mut e,
+                        now,
+                    )
                 }
                 _ => return Forwarded::NotSent,
             })

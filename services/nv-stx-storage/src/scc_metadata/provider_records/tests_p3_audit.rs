@@ -29,7 +29,7 @@ use prost::Message as _;
 use super::p3::{
     ACTOR_KEY_DIGEST, Binding, PERIOD, PRINCIPAL, committed, ctr_body, ctr_key, ctr_key_in,
     ctr_write, draft_of, enc, fin_body, finalized_of, fresh, ix_body, ix_key, ix_write, own,
-    own_prefix, prefix_of, route_commit, route_commit_b, route_request, send,
+    own_prefix, page0_write, prefix_of, route_commit, route_commit_b, route_request, send,
 };
 use super::*;
 
@@ -140,6 +140,8 @@ fn finalize_writes(id: u8, b: &Binding, seq: u64) -> Vec<serde_json::Value> {
             Some(1),
         ),
         ctr,
+        // (S4.20 P4b2, #4091 M1) and its one input page
+        page0_write(id),
     ]
 }
 
@@ -235,7 +237,8 @@ fn s420p3_allow_a_finalize_writes_the_invoice_cas_counter_event_and_record() {
     let before = d.counts().2;
     let a = committed(&route_commit_b(&d, b, finalize_writes(0x11, &b, 1)));
     assert_eq!(d.counts().2, before + 1, "one transaction");
-    assert_eq!(a.written, 2);
+    // (S4.20 P4b2, #4091 M1) the invoice, the counter and its one input page
+    assert_eq!(a.written, 3);
     assert_eq!(a.replayed_resource, None);
     assert_eq!(d.raw(&ix), Some((fin_body(own(), 0x11, &b, 1), 2)));
     assert_eq!(d.raw(&ctr_key()), Some((ctr_body(&own_prefix(), 1), 1)));
@@ -537,6 +540,8 @@ fn s420p3_deny_a_finalized_body_not_bound_to_this_dispatch() {
             vec![
                 ix_write(&ix, body, "replace", Some(1)),
                 ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+                // (S4.20 P4b2, #4091 M1) its one input page, so only the named fault is wrong
+                page0_write(0x11),
             ],
         );
         assert_eq!(r, concealed(), "{what}");
@@ -688,21 +693,25 @@ fn s420p3_deny_a_counter_write_not_bound_to_its_finalization() {
             vec![draft_write(0x22), own_ctr(1)],
             "a draft carrying a counter write",
         ),
-        (vec![fin(1)], "a finalization with no counter write"),
+        // (S4.20 P4b2, #4091 M1) each finalization carries its one input page, so only the counter fault is wrong
         (
-            vec![fin(1), own_ctr(1), inx_ctr.clone()],
+            vec![fin(1), page0_write(0x11)],
+            "a finalization with no counter write",
+        ),
+        (
+            vec![fin(1), own_ctr(1), inx_ctr.clone(), page0_write(0x11)],
             "a finalization with two counter writes",
         ),
         (
-            vec![fin(1), own_ctr(2)],
+            vec![fin(1), own_ctr(2), page0_write(0x11)],
             "the counter past the finalization's sequence",
         ),
         (
-            vec![fin(2), own_ctr(1)],
+            vec![fin(2), own_ctr(1), page0_write(0x11)],
             "the counter before the finalization's sequence",
         ),
         (
-            vec![fin(1), inx_ctr],
+            vec![fin(1), inx_ctr, page0_write(0x11)],
             "the counter of another number prefix",
         ),
         (vec![own_ctr(1)], "a counter write with no invoice write"),
@@ -766,6 +775,8 @@ fn s420p3_deny_an_audit_field_the_codec_refuses_before_any_transaction() {
             vec![
                 ix_write(&ix, &body, "replace", Some(1)),
                 ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+                // (S4.20 P4b2, #4091 M1) its one input page, so only the named field is wrong
+                page0_write(0x11),
             ],
         );
         assert_eq!(r, concealed(), "{what}");

@@ -231,7 +231,8 @@ pub(crate) fn tick_principal(instance: &str, digest: &[u8; 32], node: NodeId) ->
 pub(crate) type Lent = Vec<(Lend, Vec<[u8; 16]>)>;
 
 /// The production lend draw: one fresh ID of `kind` from the agent's kernel (`ids::mint::<Agent, K>` over the OS
-/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C; S4.20 P3: 0x0095 to a route); `None` for any other
+/// CSPRNG), for the kinds the agent marker lends (0x009B, 0x009C; S4.20 P3/P4a/P4b2: 0x0095, 0x0097, 0x0098, 0x0096 and
+/// 0x009A to a route); `None` for any other
 /// kind or a failed draw.
 pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
     // SEAM-02 INV-DM-24: a lent ID is drawn by the host's kernel from the CSPRNG, never derived (nv-stx's SEAM-02 YES)
@@ -250,6 +251,38 @@ pub(crate) fn os_lend(kind: u16) -> Option<[u8; 16]> {
     // (`cluster_dispatch::ROUTE_LEND`)
     if kind == <nv_stx_types::id::InvoiceKind as IdKind>::KIND_CODE {
         return ids::mint::<Agent, nv_stx_types::id::InvoiceKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
+    // SEAM-02 INV-DM-24: (S4.20 P4a) the same terms for the CreditNoteId and PaymentRecordId a credit-note or
+    // payment-record create route is lent (`cluster_dispatch::ROUTE_LEND`)
+    if kind == <nv_stx_types::id::CreditNoteKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::CreditNoteKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
+    if kind == <nv_stx_types::id::PaymentRecordKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::PaymentRecordKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
+    // SEAM-02 INV-DM-24: (S4.20 P4b2, XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route)) the same terms for the
+    // AdjustmentId and ReconciliationId an adjustment or reconciliation create route is lent (`cluster_dispatch::ROUTE_LEND`)
+    if kind == <nv_stx_types::id::AdjustmentKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::AdjustmentKind>(&mut OsEntropy(
+            SystemRandom::new(),
+        ))
+        .ok()
+        .map(|id| *id.as_bytes());
+    }
+    if kind == <nv_stx_types::id::ReconciliationKind as IdKind>::KIND_CODE {
+        return ids::mint::<Agent, nv_stx_types::id::ReconciliationKind>(&mut OsEntropy(
             SystemRandom::new(),
         ))
         .ok()
@@ -424,6 +457,15 @@ pub(crate) fn tick_relay<'a>(
         let Ok(request) = dispatch::decode_request(n.body) else {
             return NestedAnswer::Respond(Err("ERR_MALFORMED_MESSAGE"));
         };
+        // SEAM-16 INV-EXT-14: (S4.20 P4a, nv-stx6's SEAM-16 L2 on #4059) only the agent lends: a nested request naming
+        // lent IDs (field 16) broke the method's contract, as on the route relay
+        if !request.lent_ids.is_empty() {
+            tracing::warn!(
+                provider = instance,
+                "provider tick: a nested request carrying lent IDs; session closed"
+            );
+            return NestedAnswer::Violation("a nested request carrying lent IDs");
+        }
         // SEAM-16 INV-EXT-14: (nv-stx6's (1)c and (B)) declared ∩ granted, checked here; storage's allowlist stays the
         // outer ceiling. Anything else is refused and nothing is forwarded
         if !grant.contains(&request.operation) {
@@ -466,6 +508,7 @@ pub(crate) fn tick_relay<'a>(
             provider_code: HOST_METHOD_METADATA_DISPATCH,
             provider: instance.to_owned(),
             release_digest: digest.to_vec(),
+            route_operation: String::new(),
         };
         match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
             Ok(answer) => NestedAnswer::Respond(Ok(answer.encode_to_vec())),

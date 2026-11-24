@@ -270,6 +270,21 @@ pub const CODES: &[(u32, &str)] = &[
     // 2026)
     (164, "tenants.billing.invoices.create"),
     (165, "tenants.billing.invoices.finalize"),
+    // S4.20 P4a (SEAM-25 §3.25): POST /v1/tenants/{tenant_id}/billing/credit-notes and POST
+    // .../billing/payment-records, the actions of CP-023's bil.credit_note.issued and bil.payment.recorded records;
+    // final codes granted by the XO (S4.20 P4a, 23 November 2026)
+    (166, "tenants.billing.credit_notes.create"),
+    (167, "tenants.billing.payment_records.create"),
+    // S4.20 P4b2 (SEAM-25 §3.13, §3.18, §3.25): POST /v1/tenants/{tenant_id}/billing/adjustments, POST
+    // .../billing/reconciliations and POST .../reconciliations/{reconciliation_id}/accept, the actions of CP-023's
+    // bil.adjustment.created, bil.reconciliation.created and bil.reconciliation.accepted records (XO ruling, 24 November
+    // 2026)
+    (168, "tenants.billing.adjustments.create"),
+    (169, "tenants.billing.reconciliations.create"),
+    (170, "tenants.billing.reconciliations.accept"),
+    // S4.20 P4b1 (SEAM-25 §3.17, §3.25): POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard, the action
+    // of CP-023's bil.invoice.discarded record; code granted by the XO's number register (24 November 2026)
+    (172, "tenants.billing.invoices.discard"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

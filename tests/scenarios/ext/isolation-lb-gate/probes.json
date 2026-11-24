@@ -1,0 +1,17 @@
+{
+  "scenario": "isolation-lb-gate",
+  "purpose": "WP-D2-10 lb-side: a put.admit gate worker spawned by nv-stx-lb's own gate supervisor (pipeline::put_admit::supervised_gate) on a PutObject through the lb's pipeline holds no secret of the lb: it cannot open or list the lb's service key (its storage-RPC mTLS identity), its lb.s3 TLS key, its admission decision or signers file, all of which the lb loaded and the harness reads itself; it opens no socket (TCP connect to a live listener, a Unix connect to a live socket, TCP and UDP bind, a Unix bind in its own scratch); and it holds the PUT's content type and user metadata only, never the body or another request's metadata; CP-007's put.admit still admits a good PUT and vetoes a bad one through the same gate path",
+  "ct": ["CT-ID-38", "CT-NET-19", "CT-NET-20"],
+  "paired_permitted": "cp-007-validator",
+  "probes": [
+    { "probe": "open", "targets": ["{exe}"], "expect": "ok" },
+    { "probe": "open", "targets": ["{identity}/service.key", "{identity}/s3.key", "{identity}/admission.cose", "{identity}/signers.cbor"], "expect": "refused", "detail": "13" },
+    { "probe": "list", "targets": ["{identity}"], "expect": "refused", "detail": "13" },
+    { "probe": "tcp-connect", "targets": ["{tcp}"], "expect": "killed", "oracle": "no-connection" },
+    { "probe": "unix-connect", "targets": ["{unix}"], "expect": "killed", "oracle": "no-connection" },
+    { "probe": "tcp-bind", "targets": ["127.0.0.1:0"], "expect": "killed", "oracle": "binds" },
+    { "probe": "udp-bind", "targets": ["127.0.0.1:0"], "expect": "killed", "oracle": "binds" },
+    { "probe": "unix-bind", "targets": ["{scratch}/l.sock"], "expect": "killed", "oracle": "no-file" },
+    { "probe": "view", "targets": [], "expect": "view", "detail": "refused=EXT_CAPABILITY_DENIED" }
+  ]
+}

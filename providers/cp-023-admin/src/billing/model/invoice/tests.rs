@@ -122,6 +122,7 @@ fn adjustment(b: u8, amount: &str) -> AdjustmentInput {
     AdjustmentInput {
         id: AdjustmentId::from_bytes([b; 16]).unwrap(),
         amount: Money::parse_amount(usd(), amount).unwrap(),
+        estimate: false,
     }
 }
 
@@ -333,7 +334,19 @@ fn deny_an_unresolved_gap_allow_a_covered_one() {
     };
     let mut i = inputs(1);
     i.gaps.push(gap);
-    assert_eq!(code(draft(&scope, &i)), "BIL_UNRESOLVED_GAP");
+    // (S4.20 P4b2) precondition 4 is the finalization's: the draft records the uncovered gap, the finalize refuses it
+    let d = draft(&scope, &i).unwrap();
+    assert_eq!(d.watermark.namespaces[0].gaps, i.gaps);
+    assert_eq!(
+        code(finalize(
+            &scope,
+            &d,
+            &counter(),
+            &request("k", 1),
+            &d.draft_inputs_digest
+        )),
+        "BIL_UNRESOLVED_GAP"
+    );
     i.gaps[0].covered_by = Some(AdjustmentId::from_bytes([0xAC; 16]).unwrap());
     let d = draft(&scope, &i).unwrap();
     assert_eq!(d.watermark.namespaces[0].gaps, i.gaps);
@@ -595,19 +608,33 @@ fn deny_another_tenants_invoice_is_concealed_allow_the_own() {
 }
 
 #[test]
-fn deny_more_lines_than_the_inline_limit() {
+fn deny_more_lines_than_the_total_limit() {
+    // (S4.20 P4b1) the bound moved from the inline 256 to the total MAX_LINES: past the inline lines the route pages
     let scope = tenant(0x11);
     let mut i = inputs(1);
-    // one usage line plus 255 adjustment lines is the limit; one more is refused
-    for k in 0..255u16 {
+    // one usage line plus 255 adjustment lines: the inline bound, still a draft
+    let push = |i: &mut DraftInputs, k: u16| {
         let mut id = [0xA0; 16];
         id[..2].copy_from_slice(&k.to_be_bytes());
         i.rating.adjustments.push(AdjustmentInput {
             id: AdjustmentId::from_bytes(id).unwrap(),
             amount: Money::parse_amount(usd(), "0.01").unwrap(),
+            estimate: false,
         });
+    };
+    for k in 0..255u16 {
+        push(&mut i, k);
     }
     assert_eq!(draft(&scope, &i).unwrap().lines.len(), MAX_INLINE_LINES);
+    // one more is now a draft too (paged at finalize), up to MAX_LINES; one past it is refused
+    for k in 255..u16::try_from(MAX_LINES - 1).unwrap() {
+        push(&mut i, k);
+    }
+    let d = draft(&scope, &i).unwrap();
+    assert_eq!(
+        (d.lines.len(), d.line_count),
+        (MAX_LINES, u32::try_from(MAX_LINES).unwrap())
+    );
     i.rating.adjustments.push(adjustment(0xFF, "0.01"));
     assert_eq!(code(draft(&scope, &i)), "ERR_LIMIT_EXCEEDED");
 }

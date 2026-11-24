@@ -34,7 +34,10 @@
 //!   (S4.20 P3) The three invoice rows take a system principal only, after storage's System `ALLOW`: the chain
 //!   `[the path's tenant, the namespace]` ([`invoice_target`]); a tenant-home principal is `AUZ_DENIED` on its own
 //!   tenant's path and the concealed not-found on another's, nothing sent. The draft is lent one InvoiceId
-//!   ([`ROUTE_LEND`], field 16), checked again at the relay.
+//!   ([`ROUTE_LEND`], field 16), checked again at the relay. (S4.20 P4a) The four credit-note and payment-record rows
+//!   are built the same way ({credit_note_id} or {payment_record_id} as field 6); an issue is lent three
+//!   CreditNoteIds (one per retry attempt), a payment record one PaymentRecordId; the relay names the outer route
+//!   operation in the forward's origin (`ProviderOrigin.route_operation`).
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -122,20 +125,91 @@ pub(crate) const FIELD_ID: &str = "field_id";
 /// the agent's kernel draws fresh for each of its dispatches, carried as `DispatchRequest` field 16 `lent_ids`. A row is
 /// static agent code (SEAM-16 INV-EXT-14: no request, manifest or provider field raises it). The relay refuses, on
 /// EVERY route dispatch, a nested `records.commit` insert of a row's family whose key component is not an ID THIS
-/// dispatch was lent for that row, or names one twice in the commit, or one an earlier relayed commit of the dispatch
-/// carried (`EXT_CAPABILITY_DENIED`, nothing forwarded); a compare-and-set of an existing row names an ID already
+/// dispatch was lent for that row, or names one twice in the commit, or (S4.20 P4a) more than one lent ID of a kind in
+/// one commit, or one an earlier relayed commit of the dispatch carried (`EXT_CAPABILITY_DENIED`, nothing forwarded); a compare-and-set of an existing row names an ID already
 /// written and is storage's to check. An ID is consumed at the first commit relayed with it, whatever its outcome; an
 /// unused ID is dropped with the dispatch, never carried over. A nested request carrying field 16 is a violation.
-pub(crate) const ROUTE_LEND: [(&str, Lend); 1] = [(
-    system::OP_TENANT_BILLING_INVOICES_CREATE,
-    // one InvoiceId (SEAM-02 0x0095) per draft, the only invoice_id a nested insert of family 0x1C may carry
-    Lend {
-        kind: <nv_stx_types::id::InvoiceKind as nv_stx_types::id::IdKind>::KIND_CODE,
-        count: 1,
-        family: 0x1C,
-        component: "invoice_id",
-    },
-)];
+pub(crate) const ROUTE_LEND: [(&str, Lend); 6] = [
+    (
+        system::OP_TENANT_BILLING_INVOICES_CREATE,
+        // one InvoiceId (SEAM-02 0x0095) per draft, the only invoice_id a nested insert of family 0x1C may carry
+        Lend {
+            kind: <nv_stx_types::id::InvoiceKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1C,
+            component: "invoice_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_CREDIT_NOTES_CREATE,
+        // (S4.20 P4a) three CreditNoteIds (SEAM-02 0x0097) per issue dispatch, the only doc_ids a nested insert of family
+        // 0x1E may carry inside it: one per attempt of CP-023's in-dispatch MD_CONFLICT retry (`MAX_ISSUE_ATTEMPTS`, a
+        // concurrent issue moved the INV-CN counter), each used once, at most one per commit; one note lands
+        Lend {
+            kind: <nv_stx_types::id::CreditNoteKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 3,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE,
+        // (S4.20 P4a) one PaymentRecordId (SEAM-02 0x0098) per record, the only doc_id a nested insert of family 0x1E
+        // may carry inside a payment-record dispatch
+        Lend {
+            kind: <nv_stx_types::id::PaymentRecordKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    // (S4.20 P4b2; XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route)) the same shape and guards as the three above
+    (
+        system::OP_TENANT_BILLING_ADJUSTMENTS_CREATE,
+        // one AdjustmentId (SEAM-02 0x0096) per adjustment create, the only doc_id a nested 0x1E insert may carry
+        Lend {
+            kind: <nv_stx_types::id::AdjustmentKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_RECONCILIATIONS_CREATE,
+        // one ReconciliationId (SEAM-02 0x009A) per reconciliation create
+        Lend {
+            kind: <nv_stx_types::id::ReconciliationKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT,
+        // up to 16 UsageCorrectionIds (SEAM-02 0x009C) per accept, the only correction_ids a nested 0x1B insert may
+        // carry inside it, all in its one commit ([`per_commit`])
+        Lend {
+            kind: <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: ACCEPT_CORRECTIONS,
+            family: 0x1B,
+            component: "correction_id",
+        },
+    ),
+];
+
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026) How many lent IDs of `kind` one relayed commit may use: the
+/// accept's UsageCorrectionIds (0x009C) all of its at most 16, every other kind one.
+fn per_commit(kind: u16) -> usize {
+    if kind == <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE {
+        ACCEPT_CORRECTIONS
+    } else {
+        1
+    }
+}
+
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026) The UsageCorrectionIds lent to one reconciliation accept, so the
+/// most corrections it writes (CP-023's `reconcile_route::MAX_ACCEPT_CORRECTIONS`).
+pub(crate) const ACCEPT_CORRECTIONS: usize = 16;
 
 /// The lend rows of route `operation` ([`ROUTE_LEND`]).
 fn route_lend_of(operation: &str) -> impl Iterator<Item = &'static Lend> + '_ {
@@ -182,6 +256,12 @@ fn check_route_lent(
         }
         if !used.insert(k) {
             return Err("a lent ID written twice in one commit");
+        }
+        // SEAM-16 INV-EXT-14: (S4.20 P4a) a route creates one row per commit: a dispatch lent several IDs of a kind
+        // (one per retry) still writes at most one of them in any one commit; (S4.20 P4b2) a reconciliation accept's
+        // UsageCorrectionIds are the one exception, all of them in its one commit ([`per_commit`])
+        if used.iter().filter(|(kind, _)| *kind == k.0).count() > per_commit(k.0) {
+            return Err("more lent IDs of a kind in one commit than its row admits");
         }
     }
     Ok(used)
@@ -296,6 +376,14 @@ fn repository_get_refusal(body: &[u8], own_chain: &[Vec<u8>]) -> Option<NestedAn
     if request.operation != dispatch::OPERATION_REPOSITORY_GET {
         return Some(NestedAnswer::Violation(
             "repository.get naming another operation",
+        ));
+    }
+    // SEAM-16 INV-EXT-14: (S4.20 P4a, nv-stx6's SEAM-16 L2 on #4059) only the agent lends: a nested repository read
+    // naming lent IDs (field 16) broke the method's contract, as a nested metadata.dispatch does
+    if !request.lent_ids.is_empty() {
+        tracing::warn!("cluster dispatch: a repository read carrying lent IDs; session closed");
+        return Some(NestedAnswer::Violation(
+            "a nested repository read carrying lent IDs",
         ));
     }
     let shape_ok = serde_json::from_slice::<RepositoryGetBody>(&request.body).is_ok_and(|b| {
@@ -728,6 +816,13 @@ impl ClusterDispatch {
                 },
                 provider: instance.to_owned(),
                 release_digest: digest.to_vec(),
+                // SEAM-25 INV-BIL-08: (S4.20 P4a, P3's storage MED) storage ties a route commit's transition to the
+                // outer route operation, named here by the agent from the DISPATCH it built, never by the provider
+                route_operation: if repository_get {
+                    String::new()
+                } else {
+                    outer_operation.clone()
+                },
             };
             match storage.forward(HandlerRole::Metadata, &id, n.body, origin) {
                 // B3a plan item 1: an object over the reply bound is refused, never truncated
@@ -994,9 +1089,13 @@ pub(crate) fn outer_request_acting(
     let (target_chain, path_params, actor_scope, body) = if membership {
         let (chain, body) = membership_target(session, &cluster, input)?;
         (chain, Vec::new(), ActorScope::System, body)
-    } else if acting == Acting::SystemOnTenantRow && system::is_invoice_row(row) {
-        // (S4.20 P3) an invoice row's chain names its namespace too; `{invoice_id}` rides as field 6
-        let (chain, path_params) = invoice_target(session, input)?;
+    } else if acting == Acting::SystemOnTenantRow && system::is_billing_row(row) {
+        // (S4.20 P3) an invoice row's chain names its namespace too; `{invoice_id}` rides as field 6; (S4.20 P4a) and a
+        // credit-note or payment-record row's the same, its ID as field 6
+        // (S4.20 P4b1) and its query words past `namespace_id` (a document get's `invoice_id`, the invoice get's
+        // `page`) as field 7
+        let (chain, path_params, words) = invoice_target(session, input)?;
+        query = words;
         (chain, path_params, ActorScope::System, input.body.to_vec())
     } else if acting == Acting::SystemOnTenantRow {
         // (S3.6 slice 3) a user row's `{user_id}` rides as field 6, never in the chain
@@ -1024,7 +1123,7 @@ pub(crate) fn outer_request_acting(
                 "cluster dispatch: a tenant principal on a super administrator's row; refused"
             );
             // SEAM-03 INV-MD-02: (S4.20 P3) another tenant's invoices are never a hint that they exist: concealed
-            if system::is_invoice_row(row) && !path_tenant_is_home(session, input) {
+            if system::is_billing_row(row) && !path_tenant_is_home(session, input) {
                 return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
             }
             return Err(Refused::Code(auz::AUZ_DENIED));
@@ -1333,27 +1432,57 @@ fn path_tenant_is_home(session: &VerifiedClusterSession, input: &RouteInput<'_>)
 /// (S4.20 P3) An invoice row's chain for a system principal (module docs of [`system`], "The tenant's invoices"):
 /// `[the path's tenant, the namespace]`, the namespace the create body's `namespace_id` or the get's and finalize's
 /// `namespace_id` query word, and `{invoice_id}` as path parameter [`system::PARAM_INVOICE_ID`] in its canonical text.
+/// (S4.20 P4b1) Its third item is field 7, the row's query words past `namespace_id`: a document get's required
+/// `invoice_id` (canonical text; a text that is no InvoiceId is `AUZ_DENIED`), the invoice get's optional `page`.
 ///
 /// # Errors
 /// `AUZ_DENIED` for a principal that is not system-home, or an unparseable or missing tenant, namespace or invoice (the
 /// same answer, before storage is asked); `MGT_FIELD_INVALID` naming the query for another or a repeated query word.
+#[allow(clippy::type_complexity)]
 fn invoice_target(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
-) -> Result<(Vec<ScopeRef>, Vec<dispatch::PathParam>), Refused> {
+) -> Result<
+    (
+        Vec<ScopeRef>,
+        Vec<dispatch::PathParam>,
+        Vec<dispatch::PathParam>,
+    ),
+    Refused,
+> {
     let denied = || Refused::Code(auz::AUZ_DENIED);
     if session.principal_home != PrincipalHome::System {
         return Err(denied());
     }
-    let create = input.row.operation.0 == system::OP_TENANT_BILLING_INVOICES_CREATE;
+    let create = system::is_billing_create(input.row);
+    // (S4.20 P4a) the row's resource parameter: an invoice's, a credit note's or a payment record's
+    let id_param = match input.row.operation.0 {
+        system::OP_TENANT_BILLING_CREDIT_NOTES_GET => system::PARAM_CREDIT_NOTE_ID,
+        system::OP_TENANT_BILLING_PAYMENT_RECORDS_GET => system::PARAM_PAYMENT_RECORD_ID,
+        // (S4.20 P4b2)
+        system::OP_TENANT_BILLING_ADJUSTMENTS_GET => system::PARAM_ADJUSTMENT_ID,
+        system::OP_TENANT_BILLING_RECONCILIATIONS_GET
+        | system::OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT => system::PARAM_RECONCILIATION_ID,
+        _ => system::PARAM_INVOICE_ID,
+    };
     let (t, invoice) = match (create, input.params) {
         (true, [("tenant_id", t)]) => (*t, None),
-        (false, [("tenant_id", t), (system::PARAM_INVOICE_ID, i)]) => (*t, Some(*i)),
+        (false, [("tenant_id", t), (p, i)]) if *p == id_param => (*t, Some(*i)),
         _ => return Err(denied()),
     };
     let tenant = TenantId::parse_text(t).map_err(|_| denied())?;
     // SEAM-03 INV-MD-02: the namespace is named by the request, never trusted: storage's grant conceals a namespace of
     // another tenant, and CP-023 checks the stored invoice names this one
+    // (S4.20 P4b1) the row's other query word: a document get's `invoice_id` (required: a document is keyed per
+    // invoice) or the invoice get's `page` (optional)
+    let document_get = matches!(
+        input.row.operation.0,
+        system::OP_TENANT_BILLING_CREDIT_NOTES_GET
+            | system::OP_TENANT_BILLING_PAYMENT_RECORDS_GET
+            | system::OP_TENANT_BILLING_ADJUSTMENTS_GET
+    );
+    let invoice_get = input.row.operation.0 == system::OP_TENANT_BILLING_INVOICES_GET;
+    let mut words = Vec::new();
     let ns_text = if create {
         serde_json::from_slice::<serde_json::Value>(input.body)
             .ok()
@@ -1361,6 +1490,8 @@ fn invoice_target(
     } else {
         let invalid = || Refused::Field(dispatch::ParamsField::Query.path());
         let mut ns = None;
+        let mut invoice_word = None;
+        let mut page = None;
         for seg in input
             .query
             .filter(|q| !q.is_empty())
@@ -1369,8 +1500,38 @@ fn invoice_target(
         {
             match seg.split_once('=') {
                 Some((QUERY_NAMESPACE_ID, v)) if ns.is_none() => ns = Some(v.to_owned()),
+                Some((system::PARAM_INVOICE_ID, v)) if document_get && invoice_word.is_none() => {
+                    invoice_word = Some(v.to_owned());
+                }
+                Some((system::QUERY_PAGE, v)) if invoice_get && page.is_none() => {
+                    // a canonical decimal below 100 (CP-023 bounds it by the invoice's own pages)
+                    let canonical = (1..=2).contains(&v.len())
+                        && v.bytes().all(|c| c.is_ascii_digit())
+                        && (v == "0" || !v.starts_with('0'));
+                    if !canonical {
+                        return Err(invalid());
+                    }
+                    page = Some(v.to_owned());
+                }
                 _ => return Err(invalid()),
             }
+        }
+        if document_get {
+            // SEAM-03 INV-MD-02: the invoice is named by the request, never trusted: CP-023 reads the document under
+            // its own key, the chain tenant's, and conceals one of another invoice
+            let i = invoice_word
+                .and_then(|i| nv_stx_types::id::InvoiceId::parse_text(&i).ok())
+                .ok_or_else(denied)?;
+            words.push(dispatch::PathParam {
+                name: system::PARAM_INVOICE_ID.to_owned(),
+                value: i.to_text(),
+            });
+        }
+        if let Some(p) = page {
+            words.push(dispatch::PathParam {
+                name: system::QUERY_PAGE.to_owned(),
+                value: p,
+            });
         }
         ns
     };
@@ -1378,12 +1539,33 @@ fn invoice_target(
         .and_then(|n| NamespaceId::parse_text(&n).ok())
         .ok_or_else(denied)?;
     let path_params = match invoice {
-        Some(i) => vec![dispatch::PathParam {
-            name: system::PARAM_INVOICE_ID.to_owned(),
-            value: nv_stx_types::id::InvoiceId::parse_text(i)
-                .map_err(|_| denied())?
-                .to_text(),
-        }],
+        Some(i) => {
+            // the ID's canonical text, of the row's own kind (another kind's text is denied, nothing sent)
+            let value = match id_param {
+                system::PARAM_CREDIT_NOTE_ID => nv_stx_types::id::CreditNoteId::parse_text(i)
+                    .map_err(|_| denied())?
+                    .to_text(),
+                system::PARAM_PAYMENT_RECORD_ID => nv_stx_types::id::PaymentRecordId::parse_text(i)
+                    .map_err(|_| denied())?
+                    .to_text(),
+                // (S4.20 P4b2)
+                system::PARAM_ADJUSTMENT_ID => nv_stx_types::id::AdjustmentId::parse_text(i)
+                    .map_err(|_| denied())?
+                    .to_text(),
+                system::PARAM_RECONCILIATION_ID => {
+                    nv_stx_types::id::ReconciliationId::parse_text(i)
+                        .map_err(|_| denied())?
+                        .to_text()
+                }
+                _ => nv_stx_types::id::InvoiceId::parse_text(i)
+                    .map_err(|_| denied())?
+                    .to_text(),
+            };
+            vec![dispatch::PathParam {
+                name: id_param.to_owned(),
+                value,
+            }]
+        }
         None => Vec::new(),
     };
     Ok((
@@ -1398,6 +1580,7 @@ fn invoice_target(
             },
         ],
         path_params,
+        words,
     ))
 }
 

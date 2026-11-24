@@ -77,6 +77,9 @@ mod limits;
 mod listing;
 #[path = "lb_adapter_mpl.rs"]
 mod multipart_listing;
+/// q192 (i): `PolicyStateAnswer.namespace_owner` from the stored NamespaceOwnership and TenantRecord rows.
+#[path = "lb_adapter_ns_owner.rs"]
+pub(crate) mod ns_owner;
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
 #[path = "lb_adapter_role_bindings.rs"]
@@ -1436,6 +1439,8 @@ where
             ];
             first.extend(guard_first_keys(&scope, &keys));
             first.extend(name_key.clone());
+            // q192 (i): the namespace owner's two rows, keyed by the scope alone, in the same round
+            first.extend(ns_owner::owner_keys(&scope));
             snap.prime(first, MIXED_VALUE_MAX).await?;
             // round 2, the records round 1 names: credential bodies, the bucket's record, stripe and document
             let mut second = guard_second_keys(&mut snap, &scope, &keys).await;
@@ -1525,14 +1530,16 @@ where
                 .map_or(0, |h| h.binding_set_generation),
                 None => 0,
             };
+            // SEAM-03 INV-MD-02 OD-MD-29: (0.18; q192 (i)) looked up by the endpoint's own scope, never a caller-named
+            // ID: the stored NamespaceOwnership and TenantRecord rows in this snapshot, the stand-in only for a pair
+            // with no ownership row; no value is an absent field, and nv-stx-lb then denies every namespace-scope action
+            let namespace_owner = ns_owner::namespace_owner(&mut snap, &scope, stand_ins).await?;
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
                 bucket_policy,
                 bucket_owner,
-                // SEAM-03 INV-MD-02 OD-MD-29: (0.18) looked up by the endpoint's own scope, never a caller-named ID;
-                // no value is an absent field, and nv-stx-lb then denies every namespace-scope action
-                namespace_owner: stand_ins.namespace_owner(&scope),
+                namespace_owner,
                 // the one view field read at the snapshot; the other eight are the stand-in's (OD-MD-36)
                 namespace_authority: authority
                     .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
