@@ -26,8 +26,8 @@ use nv_stx_telemetry::audit::proto::audit_details::Details;
 
 use super::p3::{
     Binding, PRINCIPAL, committed, ctr_body, ctr_key, ctr_key_in, ctr_write, enc, finalized_of,
-    fresh, ix_body, ix_key, ix_write, own, own_prefix, prefix_of, route_request, seed_raw, send_as,
-    val,
+    fresh, ix_body, ix_key, ix_write, own, own_prefix, page0_write, prefix_of, route_request,
+    seed_raw, send_as, val,
 };
 use super::*;
 
@@ -133,6 +133,8 @@ pub(super) fn credit_note(id: u8, invoice: u8, b: &Binding, seq: u64) -> Billing
             issued_at_ms: 1_801_440_000_500,
         }),
         payment: None,
+        adjustment: None,
+        reconciliation: None,
     }
 }
 
@@ -355,6 +357,8 @@ fn s420p4a_deny_a_cas_away_from_finalized() {
                 Some(2),
             ),
             ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+            // (S4.20 P4b2, #4091 M1) each finalization here carries its one input page
+            page0_write(0x11),
         ],
     );
     refused_unwritten(&d, &r, &before, "a CAS away from Finalized");
@@ -373,6 +377,7 @@ fn s420p4a_deny_a_cas_away_from_finalized() {
                 Some(1),
             ),
             ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+            page0_write(0x12),
         ],
     );
     committed(&r);
@@ -399,6 +404,7 @@ fn s420p4a_deny_a_counter_skip_from_3_to_5() {
                 Some(1),
             ),
             ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 5), "replace", Some(3)),
+            page0_write(0x11),
         ],
     );
     refused_unwritten(&d, &r, &before, "a counter skip from 3 to 5");
@@ -434,6 +440,7 @@ fn s420p4a_deny_a_counter_skip_from_3_to_5() {
                 Some(1),
             ),
             ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 4), "replace", Some(3)),
+            page0_write(0x11),
         ],
     );
     committed(&r);
@@ -456,6 +463,7 @@ fn s420p4a_deny_a_finalization_inside_a_create_dispatch() {
             Some(1),
         ),
         ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+        page0_write(0x11),
     ];
     for route in [
         Some(CREATE),

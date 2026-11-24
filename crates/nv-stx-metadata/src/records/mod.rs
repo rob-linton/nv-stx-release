@@ -159,6 +159,8 @@ pub mod cluster_bootstrap;
 pub mod system_first_grant;
 // S4.2-D: the administrative system-scope system-home root record, SystemRoot 0x2D (pilot schema 0x0347).
 pub mod system_root;
+// S4.10 P2 (a): SEAM-14 §3.4's single-use, expiring administrative reset, CredentialReset 0x27 (pilot schema 0x0356).
+pub mod credential_reset;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
 // (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
 pub mod role_binding;

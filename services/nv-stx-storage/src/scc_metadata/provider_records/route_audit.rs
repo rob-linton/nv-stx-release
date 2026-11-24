@@ -24,6 +24,16 @@
 //!   BillingSystem row `tenant ‖ "INV-RV" ‖ reversed id` at 1, so one record is reversed at most once, also under
 //!   concurrency (a second reversal collides on the marker: the store's `MD_CONFLICT`, or [`Refusal::StoredState`] once
 //!   it is stored). Anything else is refused before any grant ([`Refusal::Unaudited`]);
+//! - (S4.20 P4b2) `adjustments.create` may only insert one adjustment (`0x1E` doc_kind 1) with its own invoice's
+//!   compare-and-set, Draft to Draft (the re-rated draft; `bil.adjustment.created`, 201), the invoice read in the
+//!   transaction a stored Draft of the chain's tenant and namespace in the adjustment's currency; a reversal also
+//!   inserts its marker `tenant ‖ "INV-RJ" ‖ reversed id` at 1 and names a stored, non-reversal adjustment of the same
+//!   invoice. `reconciliations.create` may only insert one reconciliation (doc_kind 4; `bil.reconciliation.created`,
+//!   200). `reconciliations.accept` may only insert UsageCorrection `0x1B` rows (source kind 4, at most
+//!   [`MAX_ACCEPT_CORRECTIONS`]) that match the stored reconciliation's proposals one for one, and its marker `tenant ‖
+//!   "INV-RA" ‖ reconciliation id` at 1 (`bil.reconciliation.accepted`, 200). A `0x1B` row in any other route commit,
+//!   and (#4091 M1) a finalization of `input_pages` 0 or whose pages do not hold every line past the inline ones, are
+//!   refused;
 //! - a commit of no writes is a replay PROBE: it reads the actor's record and writes nothing;
 //! - in one transaction under the route scope (`MetadataScope::for_provider_owned_route_records`, the dispatch's
 //!   principal as its actor): the actor's namespace Idempotency `0x0B` record of the key fingerprint is read first. A
@@ -46,10 +56,13 @@ use super::{
     NamespaceScope, NvStxError, Refusal, TxnOptions, err, hex, put_row,
 };
 use nv_stx_billing::records::{
-    BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID, BillingDocument, CREDIT_NOTE_PREFIX,
-    DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD, INVOICE_SCHEMA_ID, Invoice,
-    REVERSAL_MARKER_PREFIX, decode_billing_document, decode_billing_system, decode_invoice,
-    decode_invoice_input_page, invoice_state, payment_kind,
+    ADJUSTMENT_REVERSAL_MARKER_PREFIX, BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID,
+    BillingDocument, CORRECTION_SOURCE_RECONCILIATION, CREDIT_NOTE_PREFIX, DOC_KIND_ADJUSTMENT,
+    DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD, DOC_KIND_RECONCILIATION, INVOICE_SCHEMA_ID,
+    Invoice, MAX_INVOICE_LINES, RECONCILIATION_ACCEPT_MARKER_PREFIX, REVERSAL_MARKER_PREFIX,
+    UsageCorrection, adjustment_kind, decode_billing_document, decode_billing_system,
+    decode_invoice, decode_invoice_input_page, decode_usage_correction, invoice_state,
+    payment_kind,
 };
 use nv_stx_metadata::authority::{GuardedTxn, IdempotencyRecordKey, OutboxEventDraft};
 use nv_stx_metadata::key::{AdminScope, KeyBuf};
@@ -80,6 +93,23 @@ pub(crate) const CREDIT_NOTE_ACTION: u32 = 166;
 pub(crate) const PAYMENT_ACTION: u32 = 167;
 /// (S4.20 P4b1) The discard route's registry `audit_code` (the XO's number register).
 pub(crate) const DISCARD_ACTION: u32 = 172;
+/// (S4.20 P4b2) The adjustment create route's registry operation.
+pub(crate) const ADJUSTMENT_OPERATION: &str = "tenants.billing.adjustments.create";
+/// (S4.20 P4b2) The reconciliation create route's registry operation.
+pub(crate) const RECONCILIATION_CREATE_OPERATION: &str = "tenants.billing.reconciliations.create";
+/// (S4.20 P4b2) The reconciliation accept route's registry operation.
+pub(crate) const RECONCILIATION_ACCEPT_OPERATION: &str = "tenants.billing.reconciliations.accept";
+/// (S4.20 P4b2) The adjustment create route's registry `audit_code` (the XO's ruling of 24 November 2026).
+pub(crate) const ADJUSTMENT_ACTION: u32 = 168;
+/// (S4.20 P4b2) The reconciliation create route's registry `audit_code`.
+pub(crate) const RECONCILIATION_CREATE_ACTION: u32 = 169;
+/// (S4.20 P4b2) The reconciliation accept route's registry `audit_code`.
+pub(crate) const RECONCILIATION_ACCEPT_ACTION: u32 = 170;
+/// (S4.20 P4b2) The ADMINISTRATIVE UsageCorrection family (a reconciliation accept's corrections).
+const FAMILY_CORRECTION: u8 = 0x1B;
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026: up to 16 UsageCorrectionIds per accept) The most corrections one
+/// accept commit inserts.
+pub(crate) const MAX_ACCEPT_CORRECTIONS: usize = 16;
 /// (S4.20 P4b1) The InvoiceInputPage family (a finalized invoice's paged inputs).
 const FAMILY_PAGE: u8 = 0x1D;
 /// The Invoice family.
@@ -98,6 +128,12 @@ pub(crate) enum RouteOp {
     PaymentCreate,
     /// (S4.20 P4b1)
     InvoiceDiscard,
+    /// (S4.20 P4b2)
+    AdjustmentCreate,
+    /// (S4.20 P4b2)
+    ReconciliationCreate,
+    /// (S4.20 P4b2)
+    ReconciliationAccept,
 }
 
 impl RouteOp {
@@ -109,6 +145,9 @@ impl RouteOp {
             CREDIT_NOTE_OPERATION => Some(Self::CreditNoteCreate),
             PAYMENT_OPERATION => Some(Self::PaymentCreate),
             DISCARD_OPERATION => Some(Self::InvoiceDiscard),
+            ADJUSTMENT_OPERATION => Some(Self::AdjustmentCreate),
+            RECONCILIATION_CREATE_OPERATION => Some(Self::ReconciliationCreate),
+            RECONCILIATION_ACCEPT_OPERATION => Some(Self::ReconciliationAccept),
             _ => None,
         }
     }
@@ -120,6 +159,9 @@ impl RouteOp {
             Self::CreditNoteCreate => CREDIT_NOTE_OPERATION,
             Self::PaymentCreate => PAYMENT_OPERATION,
             Self::InvoiceDiscard => DISCARD_OPERATION,
+            Self::AdjustmentCreate => ADJUSTMENT_OPERATION,
+            Self::ReconciliationCreate => RECONCILIATION_CREATE_OPERATION,
+            Self::ReconciliationAccept => RECONCILIATION_ACCEPT_OPERATION,
         }
     }
 }
@@ -148,6 +190,12 @@ pub(crate) enum Transition {
     PaymentRecorded,
     /// (S4.20 P4b1) A compare-and-set of a Draft to Discarded.
     Discarded,
+    /// (S4.20 P4b2) An insert of an adjustment (doc_kind 1) with its draft's compare-and-set, Draft to Draft.
+    AdjustmentCreated,
+    /// (S4.20 P4b2) An insert of a reconciliation (doc_kind 4).
+    ReconciliationCreated,
+    /// (S4.20 P4b2) A reconciliation's accept: its corrections' inserts and its accept marker.
+    ReconciliationAccepted,
 }
 
 impl Transition {
@@ -158,6 +206,9 @@ impl Transition {
             Self::CreditNoteIssued => RouteOp::CreditNoteCreate,
             Self::PaymentRecorded => RouteOp::PaymentCreate,
             Self::Discarded => RouteOp::InvoiceDiscard,
+            Self::AdjustmentCreated => RouteOp::AdjustmentCreate,
+            Self::ReconciliationCreated => RouteOp::ReconciliationCreate,
+            Self::ReconciliationAccepted => RouteOp::ReconciliationAccept,
         }
     }
     const fn action(self) -> u32 {
@@ -167,37 +218,56 @@ impl Transition {
             Self::CreditNoteIssued => CREDIT_NOTE_ACTION,
             Self::PaymentRecorded => PAYMENT_ACTION,
             Self::Discarded => DISCARD_ACTION,
+            Self::AdjustmentCreated => ADJUSTMENT_ACTION,
+            Self::ReconciliationCreated => RECONCILIATION_CREATE_ACTION,
+            Self::ReconciliationAccepted => RECONCILIATION_ACCEPT_ACTION,
         }
     }
     const fn status(self) -> u32 {
         match self {
-            Self::Finalized | Self::Discarded => 200,
-            Self::Drafted | Self::CreditNoteIssued | Self::PaymentRecorded => 201,
+            Self::Finalized
+            | Self::Discarded
+            | Self::ReconciliationCreated
+            | Self::ReconciliationAccepted => 200,
+            Self::Drafted
+            | Self::CreditNoteIssued
+            | Self::PaymentRecorded
+            | Self::AdjustmentCreated => 201,
         }
     }
 }
 
-/// (S4.20 P4a) The row a transition writes: an invoice or a billing document.
+/// (S4.20 P4a) The row a transition writes: an invoice or a billing document, or (S4.20 P4b2) a reconciliation's
+/// accept (the reconciliation and the corrections its commit inserts).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Written {
     Invoice(Invoice),
     Document(BillingDocument),
+    Accepted {
+        reconciliation_id: Vec<u8>,
+        corrections: Vec<UsageCorrection>,
+    },
 }
 
 impl Written {
-    /// The 16-byte resource ID (the invoice's or the document's).
+    /// The 16-byte resource ID (the invoice's, the document's, or the accepted reconciliation's).
     fn resource_id(&self) -> &[u8] {
         match self {
             Self::Invoice(i) => &i.invoice_id,
             Self::Document(d) => &d.doc_id,
+            Self::Accepted {
+                reconciliation_id, ..
+            } => reconciliation_id,
         }
     }
 
-    /// The resource's revision after the transition (a document is inserted once, at 1).
+    /// The resource's revision after the transition (a document is inserted once, at 1; an accepted reconciliation's
+    /// ETag is 2).
     fn revision(&self) -> u64 {
         match self {
             Self::Invoice(i) => i.revision,
             Self::Document(_) => 1,
+            Self::Accepted { .. } => 2,
         }
     }
 }
@@ -270,9 +340,70 @@ fn transition_of(
         // SEAM-25 INV-BIL-08: (S4.20 P4b1) a discard is a compare-and-set to Discarded carrying no FinalizationRecord;
         // `stored_rules` holds that the stored row is a Draft at the revision named
         (Some(_), invoice_state::DISCARDED, None) if invoice.revision >= 2 => Transition::Discarded,
+        // SEAM-25 INV-BIL-10: (S4.20 P4b2) an adjustment re-rates its draft: a compare-and-set Draft to Draft carrying
+        // no FinalizationRecord, inside the adjustment route only (`check_route_commit` pairs it with the document)
+        (Some(_), invoice_state::DRAFT, None)
+            if invoice.revision >= 2 && caller.route == RouteOp::AdjustmentCreate =>
+        {
+            Transition::AdjustmentCreated
+        }
         _ => return Err(Refusal::Unaudited),
     };
     Ok((t, invoice))
+}
+
+/// (S4.20 P4b2) A reconciliation accept's writes (module docs): only UsageCorrection `0x1B` inserts naming one
+/// reconciliation (its source kind 4, this namespace) and exactly one accept marker, the BillingSystem insert `tenant ‖
+/// "INV-RA" ‖ reconciliation_id` at 1 (`counter_bound`); storage ties the corrections to the stored proposals, one for
+/// one, in the transaction (`accept_rules`).
+fn accept_of(
+    checked: &CheckedCommit,
+    ns: &NamespaceScope,
+) -> Result<(Transition, Written), Refusal> {
+    let mut corrections = Vec::new();
+    let mut marker = None;
+    for w in &checked.writes {
+        match w.family {
+            FAMILY_CORRECTION if w.expected.is_none() => {
+                let c = decode_usage_correction(&w.body).map_err(|_| Refusal::Undecodable)?;
+                if c.namespace_id.as_slice() != ns.namespace.as_bytes().as_slice()
+                    || c.source_cursor_kind != CORRECTION_SOURCE_RECONCILIATION
+                {
+                    return Err(Refusal::Unaudited);
+                }
+                corrections.push(c);
+            }
+            FAMILY_COUNTER if marker.is_none() && w.expected.is_none() => {
+                let m = decode_billing_system(&w.body).map_err(|_| Refusal::Undecodable)?;
+                let rest = m
+                    .key
+                    .get(16..)
+                    .and_then(|r| r.strip_prefix(RECONCILIATION_ACCEPT_MARKER_PREFIX.as_bytes()))
+                    .filter(|id| id.len() == 16)
+                    .ok_or(Refusal::Unaudited)?;
+                if m.key.get(..16) != Some(ns.tenant.as_bytes().as_slice()) || m.last_number != 1 {
+                    return Err(Refusal::Unaudited);
+                }
+                marker = Some(rest.to_vec());
+            }
+            _ => return Err(Refusal::Unaudited),
+        }
+    }
+    let reconciliation_id = marker.ok_or(Refusal::Unaudited)?;
+    if corrections.len() > MAX_ACCEPT_CORRECTIONS
+        || corrections
+            .iter()
+            .any(|c| c.reconciliation_id != reconciliation_id)
+    {
+        return Err(Refusal::Unaudited);
+    }
+    Ok((
+        Transition::ReconciliationAccepted,
+        Written::Accepted {
+            reconciliation_id,
+            corrections,
+        },
+    ))
 }
 
 /// (S4.20 P4a) The transition `w` (a BillingDocument write) is, for `caller` in `ns`: an insert of the route's own
@@ -289,6 +420,11 @@ fn document_of(
     let t = match (caller.route, d.doc_kind) {
         (RouteOp::CreditNoteCreate, DOC_KIND_CREDIT_NOTE) => Transition::CreditNoteIssued,
         (RouteOp::PaymentCreate, DOC_KIND_PAYMENT_RECORD) => Transition::PaymentRecorded,
+        // (S4.20 P4b2)
+        (RouteOp::AdjustmentCreate, DOC_KIND_ADJUSTMENT) => Transition::AdjustmentCreated,
+        (RouteOp::ReconciliationCreate, DOC_KIND_RECONCILIATION) => {
+            Transition::ReconciliationCreated
+        }
         _ => return Err(Refusal::Unaudited),
     };
     // SEAM-25 INV-BIL-10: inserted, never replaced; the document is this dispatch's
@@ -338,9 +474,55 @@ fn counter_bound(
                 _ => false,
             }
         }
-        Some((Transition::Drafted | Transition::PaymentRecorded | Transition::Discarded, _)) => {
-            counters.next().is_none()
+        // SEAM-25 INV-BIL-10: (S4.20 P4b2) an adjustment's reversal inserts its reversed adjustment's marker, `tenant ‖
+        // "INV-RJ" ‖ id` at 1, so an adjustment is reversed at most once; any other adjustment moves no counter
+        Some((Transition::AdjustmentCreated, Written::Document(d))) => {
+            match (d.adjustment.as_ref(), counters.next(), counters.next()) {
+                (Some(a), Some(w), None)
+                    if a.kind == adjustment_kind::REVERSAL
+                        && w.expected.is_none()
+                        && a.reverses.len() == 16 =>
+                {
+                    one(
+                        &[
+                            ADJUSTMENT_REVERSAL_MARKER_PREFIX.as_bytes(),
+                            a.reverses.as_slice(),
+                        ]
+                        .concat(),
+                        1,
+                        w,
+                    )?
+                }
+                (Some(a), None, _) => a.kind != adjustment_kind::REVERSAL,
+                _ => false,
+            }
         }
+        // (S4.20 P4b2) an accept inserts its reconciliation's marker, `tenant ‖ "INV-RA" ‖ id` at 1: a second accept
+        // collides on it
+        Some((
+            Transition::ReconciliationAccepted,
+            Written::Accepted {
+                reconciliation_id, ..
+            },
+        )) => match (counters.next(), counters.next()) {
+            (Some(w), None) if w.expected.is_none() => one(
+                &[
+                    RECONCILIATION_ACCEPT_MARKER_PREFIX.as_bytes(),
+                    reconciliation_id.as_slice(),
+                ]
+                .concat(),
+                1,
+                w,
+            )?,
+            _ => false,
+        },
+        Some((
+            Transition::Drafted
+            | Transition::PaymentRecorded
+            | Transition::Discarded
+            | Transition::ReconciliationCreated,
+            _,
+        )) => counters.next().is_none(),
         Some((Transition::Finalized, Written::Invoice(invoice))) => {
             match (counters.next(), counters.next()) {
                 (Some(w), None) => {
@@ -382,10 +564,13 @@ fn page_bound(
         };
     };
     let want = invoice.finalization.as_ref().map_or(0, |f| f.input_pages);
-    if u32::try_from(pages.len()).ok() != Some(want) {
+    // SEAM-25 INV-BIL-08: (S4.20 P4b2, #4091 M1) a finalization writes at least one page (the interval digests ride
+    // there), never `input_pages = 0`
+    if want == 0 || u32::try_from(pages.len()).ok() != Some(want) {
         return Err(Refusal::Unaudited);
     }
     let mut seen = vec![false; pages.len()];
+    let mut paged_lines: usize = 0;
     for w in pages {
         let p = decode_invoice_input_page(&w.body).map_err(|_| Refusal::Undecodable)?;
         let slot = usize::try_from(p.page)
@@ -396,8 +581,33 @@ fn page_bound(
             return Err(Refusal::Unaudited);
         }
         *slot = true;
+        paged_lines = paged_lines.saturating_add(p.lines.len());
+    }
+    // (#4091 M1) the pages hold every line past the inline ones: the invoice's `line_count` is covered, no more and no
+    // fewer (a legacy row's 0 is its inline count)
+    let line_count = if invoice.line_count == 0 {
+        invoice.lines.len()
+    } else {
+        usize::try_from(invoice.line_count).map_err(|_| Refusal::Unaudited)?
+    };
+    if paged_lines != line_count.saturating_sub(MAX_INVOICE_LINES) {
+        return Err(Refusal::Unaudited);
     }
     Ok(())
+}
+
+/// (S4.20 P4b2) UsageCorrection `0x1B` rows ride only a reconciliation accept (its own corrections, `accept_of`); any
+/// other route commit carries none.
+fn correction_bound(
+    checked: &CheckedCommit,
+    transition: Option<&(Transition, Written)>,
+) -> Result<(), Refusal> {
+    let any = checked.writes.iter().any(|w| w.family == FAMILY_CORRECTION);
+    match transition {
+        Some((Transition::ReconciliationAccepted, _)) => Ok(()),
+        _ if any => Err(Refusal::Unaudited),
+        _ => Ok(()),
+    }
 }
 
 /// A route commit's checks, after [`super::check_commit`] and before any grant (module docs).
@@ -433,10 +643,28 @@ pub(crate) fn check_route_commit(
             let (t, i) = transition_of(w, &caller, ns)?;
             Some((t, Written::Invoice(i)))
         }
-        (RouteOp::CreditNoteCreate | RouteOp::PaymentCreate, None, _, Some(w), None) => {
+        (
+            RouteOp::CreditNoteCreate | RouteOp::PaymentCreate | RouteOp::ReconciliationCreate,
+            None,
+            _,
+            Some(w),
+            None,
+        ) => {
             let (t, d) = document_of(w, &caller, ns)?;
             Some((t, Written::Document(d)))
         }
+        // SEAM-25 INV-BIL-10: (S4.20 P4b2) an adjustment: its document's insert and its draft's compare-and-set, Draft
+        // to Draft, of the document's own invoice
+        (RouteOp::AdjustmentCreate, Some(iw), None, Some(dw), None) => {
+            let (t, d) = document_of(dw, &caller, ns)?;
+            let (ti, i) = transition_of(iw, &caller, ns)?;
+            if ti != Transition::AdjustmentCreated || i.invoice_id != d.invoice_id {
+                return Err(Refusal::Unaudited);
+            }
+            Some((t, Written::Document(d)))
+        }
+        // (S4.20 P4b2) a reconciliation accept: corrections and its marker only
+        (RouteOp::ReconciliationAccept, None, _, None, _) => Some(accept_of(checked, ns)?),
         _ => return Err(Refusal::Unaudited),
     };
     // SEAM-25 INV-BIL-08: (S4.20 P4a, P3's storage MED) the transition is the outer route's: a create inserts only a
@@ -448,6 +676,7 @@ pub(crate) fn check_route_commit(
     }
     counter_bound(checked, transition.as_ref(), ns)?;
     page_bound(checked, transition.as_ref())?;
+    correction_bound(checked, transition.as_ref())?;
     Ok(RouteCommit { caller, transition })
 }
 
@@ -533,6 +762,59 @@ pub(crate) fn event(
                 ),
             }
         }
+        // (S4.20 P4b2) ids, kinds and counts only: never an amount, a reason text or an estimate basis
+        Written::Document(d) if d.adjustment.is_some() => {
+            let a = d.adjustment.as_ref();
+            (
+                Details::BilAdjustmentCreated(proto::BilAdjustmentCreated {
+                    common,
+                    namespace_id,
+                    adjustment_id: d.doc_id.clone(),
+                    invoice_id: d.invoice_id.clone(),
+                    adjustment_kind: a.map_or(0, |a| a.kind),
+                    gap_count: a.map_or(0, |a| u32::try_from(a.gap_ids.len()).unwrap_or(u32::MAX)),
+                    reverses: a.map_or_else(Vec::new, |a| a.reverses.clone()),
+                    key_fingerprint,
+                }),
+                nv_stx_telemetry::audit::kinds::BIL_ADJUSTMENT_CREATED,
+                "adjustment",
+            )
+        }
+        Written::Document(d) if d.reconciliation.is_some() => {
+            let r = d.reconciliation.as_ref();
+            (
+                Details::BilReconciliationCreated(proto::BilReconciliationCreated {
+                    common,
+                    namespace_id,
+                    reconciliation_id: d.doc_id.clone(),
+                    interval_start_ms: r.map_or(0, |r| r.interval_start_ms),
+                    interval_end_ms: r.map_or(0, |r| r.interval_end_ms),
+                    buckets_compared: r.map_or(0, |r| r.buckets_compared),
+                    proposals: r
+                        .map_or(0, |r| u32::try_from(r.proposals.len()).unwrap_or(u32::MAX)),
+                    key_fingerprint,
+                }),
+                nv_stx_telemetry::audit::kinds::BIL_RECONCILIATION_CREATED,
+                "reconciliation",
+            )
+        }
+        Written::Accepted {
+            reconciliation_id,
+            corrections,
+        } => (
+            Details::BilReconciliationAccepted(proto::BilReconciliationAccepted {
+                common,
+                namespace_id,
+                reconciliation_id: reconciliation_id.clone(),
+                correction_ids: corrections
+                    .iter()
+                    .flat_map(|c| c.correction_id.iter().copied())
+                    .collect(),
+                key_fingerprint,
+            }),
+            nv_stx_telemetry::audit::kinds::BIL_RECONCILIATION_ACCEPTED,
+            "reconciliation",
+        ),
         Written::Document(d) => match (&d.credit_note, &d.payment) {
             (Some(c), _) => (
                 Details::BilCreditNoteIssued(proto::BilCreditNoteIssued {
@@ -760,10 +1042,16 @@ async fn stored_rules<T: GuardedTxn>(
                 let row = stored::<T, FAMILY_COUNTER, BILLING_SYSTEM_SCHEMA_ID>(t, &w.key).await?;
                 // SEAM-25 OD-BIL-10: (b) gap-free: the first number is 1, each later one the stored one plus 1
                 // (S4.20 P4a) a reversal marker over a stored one: the record is already reversed
-                let marker = new
-                    .key
-                    .get(16..)
-                    .is_some_and(|rest| rest.starts_with(REVERSAL_MARKER_PREFIX.as_bytes()));
+                // (S4.20 P4b2) and an adjustment's reversal marker or a reconciliation's accept marker
+                let marker = new.key.get(16..).is_some_and(|rest| {
+                    [
+                        REVERSAL_MARKER_PREFIX,
+                        ADJUSTMENT_REVERSAL_MARKER_PREFIX,
+                        RECONCILIATION_ACCEPT_MARKER_PREFIX,
+                    ]
+                    .iter()
+                    .any(|p| rest.starts_with(p.as_bytes()))
+                });
                 let ok = match (w.expected, row) {
                     (None, None) => new.last_number == 1,
                     (None, Some(_)) if marker => false,
@@ -781,10 +1069,141 @@ async fn stored_rules<T: GuardedTxn>(
                 let Some((_, Written::Document(d))) = &rc.transition else {
                     return Err(refused());
                 };
-                document_rules(t, d, ns).await?;
+                match d.doc_kind {
+                    DOC_KIND_ADJUSTMENT => adjustment_rules(t, d, ns).await?,
+                    // (S4.20 P4b2) a reconciliation names no invoice: inserted once (an existing key is the store's
+                    // MD_CONFLICT), its namespace checked by `document_of`
+                    DOC_KIND_RECONCILIATION => {}
+                    _ => document_rules(t, d, ns).await?,
+                }
             }
+            // (S4.20 P4b2) `correction_bound` admits these only in an accept, judged whole below
+            FAMILY_CORRECTION => {}
             _ => return Err(refused()),
         }
+    }
+    if let Some((
+        _,
+        Written::Accepted {
+            reconciliation_id,
+            corrections,
+        },
+    )) = &rc.transition
+    {
+        accept_rules(t, reconciliation_id, corrections, ns).await?;
+    }
+    Ok(())
+}
+
+/// The tenant's BillingDocument `kind ‖ lead ‖ id` stored in `t`, decoded (`None`: absent).
+async fn stored_document<T: GuardedTxn>(
+    t: &mut T,
+    tenant: [u8; 16],
+    kind: u8,
+    lead: &[u8; 16],
+    id: &[u8; 16],
+) -> Result<Option<BillingDocument>, Failure> {
+    let refused = || Failure::Refused(Refusal::StoredState);
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_DOCUMENT)
+        .map_err(|_| refused())?;
+    k.u8(kind)
+        .id(lead)
+        .map_err(|_| refused())?
+        .id(id)
+        .map_err(|_| refused())?;
+    let key = k.finish().map_err(|_| refused())?;
+    match stored::<T, FAMILY_DOCUMENT, BILLING_DOCUMENT_SCHEMA_ID>(t, &key).await? {
+        None => Ok(None),
+        Some((body, _)) => Ok(Some(decode_billing_document(&body).map_err(|_| refused())?)),
+    }
+}
+
+/// SEAM-25 INV-BIL-10: (S4.20 P4b2) An adjustment's invoice, read in this transaction, is a stored Draft of the chain's
+/// tenant and namespace in the adjustment's currency (a Finalized or Discarded one is refused, as is none); a reversal's
+/// reversed adjustment is a stored adjustment of the same invoice and namespace that is not itself a reversal.
+async fn adjustment_rules<T: GuardedTxn>(
+    t: &mut T,
+    d: &BillingDocument,
+    ns: &NamespaceScope,
+) -> Result<(), Failure> {
+    let refused = || Failure::Refused(Refusal::StoredState);
+    let tenant = *ns.tenant.as_bytes();
+    let invoice_id = d.invoice().map_err(|_| refused())?;
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(tenant), FAMILY_INVOICE)
+        .map_err(|_| refused())?;
+    k.id(&invoice_id).map_err(|_| refused())?;
+    let key = k.finish().map_err(|_| refused())?;
+    let Some((body, _)) = stored::<T, FAMILY_INVOICE, INVOICE_SCHEMA_ID>(t, &key).await? else {
+        return Err(refused());
+    };
+    let inv = decode_invoice(&body).map_err(|_| refused())?;
+    if inv.state != invoice_state::DRAFT
+        || inv.namespace().ok().flatten() != Some(*ns.namespace.as_bytes())
+        || inv.currency != d.currency
+    {
+        return Err(refused());
+    }
+    let Some(a) = d
+        .adjustment
+        .as_ref()
+        .filter(|a| a.kind == adjustment_kind::REVERSAL)
+    else {
+        return Ok(());
+    };
+    let reversed = <[u8; 16]>::try_from(a.reverses.as_slice()).map_err(|_| refused())?;
+    let target = stored_document(t, tenant, 1, &invoice_id, &reversed)
+        .await?
+        .ok_or_else(refused)?;
+    let reversible = target
+        .adjustment
+        .as_ref()
+        .is_some_and(|x| x.kind != adjustment_kind::REVERSAL);
+    if !reversible || target.namespace_id != d.namespace_id {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// SEAM-25 INV-BIL-12: (S4.20 P4b2) An accept's corrections are exactly the stored reconciliation's proposals, one for
+/// one (the same count; each proposal's meter, bucket, interval and `delta` as a correction's `level_delta`, with no
+/// quantity), and the reconciliation is a stored one of the chain's namespace. Nothing else writes a `0x1B` row from
+/// a route.
+async fn accept_rules<T: GuardedTxn>(
+    t: &mut T,
+    reconciliation_id: &[u8],
+    corrections: &[UsageCorrection],
+    ns: &NamespaceScope,
+) -> Result<(), Failure> {
+    let refused = || {
+        tracing::warn!(
+            "provider records: an accept whose corrections are not its reconciliation's proposals; refused"
+        );
+        Failure::Refused(Refusal::StoredState)
+    };
+    let rid = <[u8; 16]>::try_from(reconciliation_id).map_err(|_| refused())?;
+    let d = stored_document(t, *ns.tenant.as_bytes(), 4, ns.namespace.as_bytes(), &rid)
+        .await?
+        .ok_or_else(refused)?;
+    let r = d.reconciliation.as_ref().ok_or_else(refused)?;
+    if d.namespace_id.as_slice() != ns.namespace.as_bytes().as_slice()
+        || r.proposals.len() != corrections.len()
+    {
+        return Err(refused());
+    }
+    let mut used = vec![false; r.proposals.len()];
+    for c in corrections {
+        let at = r.proposals.iter().enumerate().position(|(i, p)| {
+            !used.get(i).copied().unwrap_or(true)
+                && p.meter_ordinal == c.meter_ordinal
+                && p.bucket_id == c.bucket_id
+                && p.interval_start_ms == c.interval_start_ms
+                && p.delta == c.level_delta
+                && c.quantity == "0"
+        });
+        let Some(slot) = at.and_then(|i| used.get_mut(i)) else {
+            return Err(refused());
+        };
+        *slot = true;
     }
     Ok(())
 }
@@ -814,6 +1233,16 @@ async fn document_rules<T: GuardedTxn>(
         || inv.currency != d.currency
     {
         return Err(refused());
+    }
+    // SEAM-25 INV-BIL-10: (S4.20 P4b2, #4091 L2) a credit note cites lines of this invoice only: each below its
+    // `line_count` (a legacy row's 0 is its inline count), inline or paged
+    if let Some(c) = &d.credit_note {
+        let count = inv
+            .line_count
+            .max(u32::try_from(inv.lines.len()).unwrap_or(u32::MAX));
+        if c.lines.iter().any(|l| l.invoice_line >= count) {
+            return Err(refused());
+        }
     }
     let Some(p) = d
         .payment
