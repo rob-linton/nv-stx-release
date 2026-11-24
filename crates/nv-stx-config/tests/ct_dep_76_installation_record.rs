@@ -1591,9 +1591,10 @@ fn ct_dep_76_installation_record_deny_an_older_reader_refuses_v5() {
             );
         }
     }
+    // version 6 is known since EX-D0-04 configure (ct_dep_76_installation_record_v6.rs); the first unknown one is 7
     assert_eq!(
-        decode(&vector("plugin-installed").bytes, 6),
-        Err(RecordError::UnknownPayloadVersion(6))
+        decode(&vector("plugin-installed").bytes, 7),
+        Err(RecordError::UnknownPayloadVersion(7))
     );
 }
 
