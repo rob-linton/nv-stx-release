@@ -1677,6 +1677,37 @@ fn s3_8_plugins_capabilities_are_the_operators_grant() {
     }
 }
 
+/// S3.9 product (SEAM-16 INV-EXT-14, INV-EXT-31): the job-lease-bounded `derived.create` and `source.read` join the
+/// operator's grant. ALLOW: both load as given, beside the S3.8 names. DENY: the webhook egress is still refused,
+/// alone or beside them, and so is `catalog.snapshot` (no `job.requested` feed on a product start): the start refuses
+/// (exit 78), never dropping the name.
+#[cfg(feature = "data-path")]
+#[test]
+fn s39_plugins_capabilities_admit_derived_create_and_source_read_never_egress() {
+    let mut v = values("plugins-s39");
+    v["plugins"] = json!({ "capabilities": ["derived.create", "source.read"] });
+    let c = parse_t(&file(v, ROLE)).expect("derived.create and source.read load");
+    assert_eq!(c.plugin_capabilities, ["derived.create", "source.read"]);
+    let mut v = values("plugins-s39-all");
+    v["plugins"] =
+        json!({ "capabilities": ["log.emit", "source.read", "state.private", "derived.create"] });
+    let c = parse_t(&file(v, ROLE)).expect("with the S3.8 names");
+    assert_eq!(
+        c.plugin_capabilities,
+        ["log.emit", "source.read", "state.private", "derived.create"]
+    );
+    for bad in [
+        json!({ "capabilities": ["egress:https-webhook-v1"] }),
+        json!({ "capabilities": ["derived.create", "source.read", "egress:https-webhook-v1"] }),
+        json!({ "capabilities": ["source.read", "catalog.snapshot"] }),
+        json!({ "capabilities": ["derived.create", "derived.create"] }),
+    ] {
+        let mut v = values("plugins-s39-bad");
+        v["plugins"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.

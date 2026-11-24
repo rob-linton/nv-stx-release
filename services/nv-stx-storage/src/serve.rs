@@ -1307,17 +1307,18 @@ pub(crate) async fn product_prestart(
                 let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
                 #[cfg(not(feature = "provider-cp-018"))]
                 let authz = None;
+                // a product host has no extension of its own: uid 0 with no binding, which `derived::job_extension`
+                // refuses, so only a bound job (its binding's own extension) ever publishes or reads
+                let no_host_ext = crate::exec::derived::ExtensionRef {
+                    release_digest: [0u8; 32],
+                    provider_uid: 0,
+                    binding: [0u8; 16],
+                };
                 let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> = e
                     .derived_sink(
                         // a product host names no grant of its own: a job under no binding record publishes nothing
                         None,
-                        // nor an extension of its own: uid 0 with no binding, which `derived::job_extension` refuses, so only a
-                        // bound job (its binding's own extension) ever publishes
-                        crate::exec::derived::ExtensionRef {
-                            release_digest: [0u8; 32],
-                            provider_uid: 0,
-                            binding: [0u8; 16],
-                        },
+                        no_host_ext,
                         // no lineage on a product start until the S3.5 key is on
                         None,
                         // (S4.7) a folder bucket's output is decided at this node's qualified time; none, unqualified
@@ -1327,12 +1328,16 @@ pub(crate) async fn product_prestart(
                         }),
                         authz,
                     );
+                // (S3.9 product) a job's read_range reads the committed generation its event names, as its own
+                // binding's job principal (resolved per event, as the sink resolves it); the broker serves it only to
+                // a worker whose grant holds `source.read`
+                let source = e.source_reader(no_host_ext);
                 // (S3.4) the exec server and step 9 share the one resolver: step 9 stops its supervisors before the
                 // final seal
                 let e = e.with_resolver(Arc::clone(&resolver)).with_committed(
                     Box::new(committed),
                     Some(sink),
-                    None,
+                    Some(source),
                 );
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]

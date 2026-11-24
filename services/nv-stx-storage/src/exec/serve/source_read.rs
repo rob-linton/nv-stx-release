@@ -8,6 +8,11 @@
 //! provider's admit; never the committing PUT's context, which may name another bucket of the namespace. The kernel
 //! READ scopes are the ones every GET takes ([`DataPath::read_scopes`]), under a capability ID the storage kernel draws
 //! for this read, and a fresh execution generation of this worker.
+//!
+//! (S3.9 product) The job principal is resolved per event, exactly as the derived sink resolves it
+//! (`derived::job_extension_of`): a job under a PluginBinding reads as that binding and the release its record pins
+//! (uid 0); a job under none reads as the reader's own host extension, which a product start leaves all-zero (uid 0,
+//! no binding), so an unbound job on a product start reads nothing and is never read as anyone.
 
 use std::sync::{Arc, OnceLock};
 
@@ -25,11 +30,11 @@ use nv_stx_types::name::ObjectKey;
 use super::{DataPath, ExecHost, ExecSource};
 use crate::exec::Executions;
 use crate::exec::bed_authority::ExecReads;
-use crate::exec::committed_feed::{CommittedEvent, SourceRead, SourceReadError};
-use crate::exec::derived::{ExtensionRef, job_read_context};
+use crate::exec::committed_feed::{CommittedEvent, SourceRead, SourceReadError, output_grant};
+use crate::exec::derived::{ExtensionRef, job_extension_of, job_read_context};
 use crate::exec::entropy::OsEntropy;
 use crate::meta_serve::SharedAuthority;
-use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_extension_api::publication::PublishFailure;
 
 /// One committed version a job reads: the event's bucket, key, generation and length.
@@ -132,17 +137,51 @@ pub(in crate::exec) async fn read_pinned<M: SnapshotSource>(
     Ok(out)
 }
 
-/// The reader over one exec server's data path, for the extension `ext`'s jobs.
-struct ExecSourceRead {
+/// (S3.9 product) The context the job of `ev` reads its source under: the job's extension resolved from the event's
+/// own binding as the derived sink resolves it (`host` only for a job under no binding, and refused when `host` is uid
+/// 0), then [`job_read_context`] for the event's bucket from `source`'s tenant, namespace and epoch (a bucket that is
+/// not that namespace's own and Active is refused). Nothing is read or written.
+pub(in crate::exec) async fn job_source_context<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    service: &LocalService,
+    host: &ExtensionRef,
+    keys: &KeyProviderHandle,
+    source: &RequestContext,
+    ev: &CommittedEvent,
+) -> Result<Arc<RequestContext>, SourceReadError> {
+    // SEAM-16 INV-EXT-15: the job reads as its own binding's principal, never a fixed or zero extension
+    let ext = job_extension_of(host, output_grant(ev.binding.as_deref())).map_err(|_| {
+        tracing::warn!("exec: a job's source read names no extension it may read as; refused");
+        SourceReadError::Refused
+    })?;
+    // SEAM-02 INV-DM-09: the job's own context, kernel-minted for the event's bucket, with the key provider's admit
+    job_read_context(reads, service, &ext, keys, source, ev.bucket_id)
+        .await
+        .map_err(|f| match f {
+            PublishFailure::Retry(code) => {
+                tracing::warn!(code = %code, "exec: a job's read context was not minted now; retried");
+                SourceReadError::Retry
+            }
+            PublishFailure::Refused(code) => {
+                tracing::warn!(code = %code, "exec: a job's read context was refused");
+                SourceReadError::Refused
+            }
+            PublishFailure::Fenced => SourceReadError::Refused,
+        })
+}
+
+/// The reader over one exec server's data path, for its jobs (each read as its own binding's extension, `ext` only
+/// for a job under none).
+struct ExecSourceRead<G> {
     data: Arc<OnceLock<DataPath>>,
     executions: Arc<Executions>,
-    reads: Arc<ExecReads<SharedAuthority, SharedBedSource>>,
+    reads: Arc<ExecReads<SharedAuthority, G>>,
     service: LocalService,
     keys: KeyProviderHandle,
     ext: ExtensionRef,
 }
 
-impl ExecSourceRead {
+impl<G: GuardStandIns> ExecSourceRead<G> {
     async fn read_one(
         &self,
         source: Option<&RequestContext>,
@@ -164,27 +203,15 @@ impl ExecSourceRead {
             tracing::warn!("exec: a job's source read with the data path not open; retried");
             return Err(SourceReadError::Retry);
         };
-        // SEAM-02 INV-DM-09: the job's own context, kernel-minted for the event's bucket, with the key provider's admit
-        let ctx = job_read_context(
+        let ctx = job_source_context(
             &self.reads,
             &self.service,
             &self.ext,
             &self.keys,
             source,
-            ev.bucket_id,
+            ev,
         )
-        .await
-        .map_err(|f| match f {
-            PublishFailure::Retry(code) => {
-                tracing::warn!(code = %code, "exec: a job's read context was not minted now; retried");
-                SourceReadError::Retry
-            }
-            PublishFailure::Refused(code) => {
-                tracing::warn!(code = %code, "exec: a job's read context was refused");
-                SourceReadError::Refused
-            }
-            PublishFailure::Fenced => SourceReadError::Refused,
-        })?;
+        .await?;
         let exec = self.executions.draw().ok_or(SourceReadError::Retry)?;
         let cap = ids::mint::<Storage, ScopedCapabilityKind>(&mut OsEntropy::new())
             .map_err(|_| SourceReadError::Retry)?;
@@ -204,7 +231,7 @@ impl ExecSourceRead {
     }
 }
 
-impl SourceRead for ExecSourceRead {
+impl<G: GuardStandIns + Send + Sync> SourceRead for ExecSourceRead<G> {
     fn read<'a>(
         &'a self,
         source: Option<&'a RequestContext>,
@@ -218,9 +245,10 @@ impl SourceRead for ExecSourceRead {
     }
 }
 
-impl<S: ExecSource<StandIns = SharedBedSource>> ExecHost<S> {
-    /// (S3.9 slice 3) This server's source reader for the jobs of the extension `ext` (whose job principal reads), for
-    /// the committed feed ([`Self::with_committed`]). Build it after [`Self::with_keys`].
+impl<S: ExecSource> ExecHost<S> {
+    /// (S3.9 slice 3) This server's source reader for the committed feed ([`Self::with_committed`]): each job reads as
+    /// its own binding's extension, and a job under no binding as `ext` (refused when `ext` is uid 0, as a product
+    /// start's). Build it after [`Self::with_keys`].
     pub(crate) fn source_reader(&self, ext: ExtensionRef) -> Arc<dyn SourceRead> {
         Arc::new(ExecSourceRead {
             data: Arc::clone(&self.data),

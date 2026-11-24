@@ -4376,6 +4376,11 @@ mod folder_security_tests;
 #[path = "derived_folder_tests.rs"]
 mod derived_folder_tests;
 
+// S3.9 product: the context a job's source read runs under, resolved per binding, over `bed_view`'s store
+#[cfg(feature = "dev-gate")]
+#[path = "source_read_tests.rs"]
+mod source_read_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {

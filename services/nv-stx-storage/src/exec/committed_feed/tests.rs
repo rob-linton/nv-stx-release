@@ -4815,6 +4815,10 @@ mod s32_output_port {
     #[cfg(feature = "data-path")]
     mod s310_isolation;
 
+    // S3.9 product: CP-008 on a product start's shape (the binding resolver under the operator's grant)
+    #[cfg(feature = "data-path")]
+    mod s39_product;
+
     /// ALLOW: with `[dev_worker] output_grant`, the job's worker sees exactly that grant, the grant's record is read at
     /// begin and again at finish, the output's bound is answered, its heartbeat and checkpoint reach the feed's lease,
     /// its one staged output is answered after an acknowledged observe (so the feed publishes it through its sink), and
