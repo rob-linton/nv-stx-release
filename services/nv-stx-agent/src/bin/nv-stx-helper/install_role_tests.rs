@@ -1232,15 +1232,22 @@ fn upstream_record(ep: &str, binary_sha256: &str) -> Vec<u8> {
     .unwrap()
 }
 
-/// The third-party-runtime release files of `ep`: the install fixture's files, the unit file of `unit` and the
-/// upstream build record `record`.
+/// The shipped `packaging/meta/<rel>` file, read from the tree at test time.
+fn meta_packaging(rel: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../packaging/meta/{rel}"));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// The third-party-runtime release files of `ep`: the install fixture's files, the unit file of `unit` (the shipped
+/// `packaging/meta/systemd/` file, which TPR first install holds to the helper's compiled bytes before it lays it) and
+/// the upstream build record `record`.
 fn tpr_files(ep: &'static str, unit: &str, record: Vec<u8>) -> Vec<F> {
     let mut fs = files(ep);
     assert_eq!(fs[0].1, b"abc", "the fixture entrypoint");
     let unit_path: &'static str = Box::leak(format!("units/{unit}").into_boxed_str());
     fs.push((
         unit_path,
-        format!("[Unit]\nDescription={unit}\n").into_bytes(),
+        meta_packaging(&format!("systemd/{unit}")),
         "0444",
     ));
     fs.push(("share/upstream-build.json", record, "0444"));
@@ -1272,7 +1279,12 @@ fn tpr_manifest(ep: &str, fs: &[F], units: &[&str]) -> Vec<u8> {
 
 /// The bed's `/etc/passwd` with the members' account.
 fn tikv_passwd(b: &Bed) {
-    let etc = b.dir.join("etc");
+    tikv_passwd_at(&b.dir);
+}
+
+/// [`tikv_passwd`] beneath the bed root `dir`.
+fn tikv_passwd_at(dir: &Path) {
+    let etc = dir.join("etc");
     std::fs::create_dir_all(&etc).unwrap();
     mode(&etc, 0o755);
     let text = format!(
@@ -1321,12 +1333,56 @@ fn tpr_refused(b: &Bed, id: &str, d: &ArtifactDigest, code: &str, cause: &str) {
     inert(b, &sys);
 }
 
+/// The member unit's destination beneath the bed's root, and its enable link (what `systemctl enable` creates for
+/// `WantedBy=multi-user.target`), spelled out.
+fn unit_dest(b: &Bed, unit: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    (
+        b.dir.join(format!("usr/local/lib/systemd/system/{unit}")),
+        b.dir
+            .join(format!("etc/systemd/system/multi-user.target.wants/{unit}")),
+    )
+}
+
+/// After a third-party-runtime InstallRelease (TPR first install): the only systemctl calls are `daemon-reload`s, the
+/// member unit is laid root 0444 byte for byte its shipped file, and nothing else an install may not do happened:
+/// nothing under `roles/`, no runtime drop-in or launch directory, no enable call or link, no admitted release.
+fn tpr_installed_not_enabled(b: &Bed, sys: &Rec, unit: &str) {
+    assert!(
+        sys.0.iter().all(|c| *c == Call::DaemonReload),
+        "an install ran more than daemon-reload: {:?}",
+        sys.0
+    );
+    let (dest, wants) = unit_dest(b, unit);
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        meta_packaging(&format!("systemd/{unit}"))
+    );
+    let md = std::fs::metadata(&dest).unwrap();
+    assert_eq!((md.permissions().mode() & 0o7777, md.uid()), (0o444, b.uid));
+    assert!(std::fs::symlink_metadata(&wants).is_err(), "{unit} enabled");
+    assert!(!b.state.join("roles").exists(), "roles/ was written");
+    assert!(!b.dir.join("run/systemd").exists());
+    assert!(!b.dir.join("run/nv-stx/helper/launch").exists());
+    assert!(admitted(b).is_err());
+}
+
+/// Runs the queued request with `sys` recording every systemctl call and the role journal `journal`.
+fn run_rec(b: &Bed, journal: &[(u64, Vec<u8>)], sys: &mut Rec) -> Result<Done, Refusal> {
+    drain_queue_with(
+        &b.host,
+        sys,
+        &mut Journal(journal.to_vec()),
+        &mut NoFailpoints,
+    )
+}
+
 /// ALLOW: for TiKV and for PD, InstallRelease installs the third-party-runtime release (its entrypoint 0555 with the
-/// fixture's bytes, the upstream build record and the unit file 0444) into `releases/<hex>`, inertly (no systemctl
-/// call, nothing under `roles/`), on a node that is not a metadata member; a second install is "already installed".
-/// Then, on a node holding `nvstx-tikv`, `ActivateGeneration {target: {role: <role>}}` bound to the role's
-/// `activating` record writes `roles/<role>/active` and `generation` 1, and the independent role reader admits the
-/// release under `(role, entrypoint)`.
+/// fixture's bytes, the upstream build record and the unit file 0444) into `releases/<hex>` on a node that is not a
+/// metadata member, lays the member unit (TPR first install) and reloads systemd, and enables and starts nothing; a
+/// second install is "already installed". Then, on a node holding `nvstx-tikv`, `ActivateGeneration {target: {role:
+/// <role>}}` bound to the role's `activating` record writes `roles/<role>/active` and `generation` 1, the independent
+/// role reader admits the release under `(role, entrypoint)`, and only then is the unit enabled (one `systemctl
+/// enable <unit>`).
 #[test]
 fn tpr_allow_tikv_and_pd_releases_install_inertly_and_then_activate() {
     for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
@@ -1358,7 +1414,8 @@ fn tpr_allow_tikv_and_pd_releases_install_inertly_and_then_activate() {
             )),
             ABC_SHA256
         );
-        inert(&b, &sys);
+        assert_eq!(sys.0, [Call::DaemonReload], "{unit}");
+        tpr_installed_not_enabled(&b, &sys, unit);
         assert_eq!(install(&b, &id(2), &d, &mut sys), Ok(Done::Executed));
         assert!(
             result(&b, &id(2))["detail"]
@@ -1366,14 +1423,18 @@ fn tpr_allow_tikv_and_pd_releases_install_inertly_and_then_activate() {
                 .unwrap()
                 .contains("already installed")
         );
-        inert(&b, &sys);
+        assert_eq!(sys.0, [Call::DaemonReload, Call::DaemonReload], "{unit}");
+        tpr_installed_not_enabled(&b, &sys, unit);
         tikv_passwd(&b);
         let j = vec![role_at(service_role, 5, &d, 1, ActivationState::Activating)];
         put(&b, &id(3), 5, json!({ "role": role }), &d, 0);
+        let mut act = Rec::default();
+        assert_eq!(run_rec(&b, &j, &mut act), Ok(Done::Executed), "{unit}");
+        let row = crate::unit_control::role_unit(unit).unwrap();
+        assert_eq!(act.0, [Call::EnableRole(row)], "{unit}");
         assert_eq!(
-            run_with(&b, &j, &mut NoFailpoints),
-            Ok(Done::Executed),
-            "{unit}"
+            Call::EnableRole(row).argv()[1..],
+            ["enable".to_owned(), unit.to_owned()]
         );
         assert_eq!(result(&b, &id(3))["outcome"], "executed");
         let dir = b.state.join("roles").join(role);
@@ -1400,7 +1461,6 @@ fn tpr_allow_tikv_and_pd_releases_install_inertly_and_then_activate() {
             Ok(d),
             "{unit}"
         );
-        assert!(sys.0.is_empty(), "an activation ran systemctl: {:?}", sys.0);
     }
 }
 
@@ -1529,4 +1589,417 @@ fn tpr_deny_a_manifest_naming_both_units_neither_or_another() {
         "DEP_HELPER_REFUSED",
         "execution_class third-party-runtime",
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// TPR first install (nv-stx4, 24 November 2026; the XO's rulings): a third-party-runtime release brings the members'
+// account and directory fragments and its member unit; the unit is enabled only after its role's generation is
+// activated; and a member's first activation refuses over existing data. The oracles are spelled out: the fragment and
+// unit paths, the data directories, the enable link, and the shipped `packaging/meta` files read from the tree.
+
+/// The members' fragments in a release, spelled out (`core_layout::RELEASE_ROLE_SYSUSERS`, `RELEASE_ROLE_TMPFILES`).
+const TPR_SYSUSERS: &str = "share/sysusers.d/nv-stx-role.conf";
+const TPR_TMPFILES: &str = "share/tmpfiles.d/nv-stx-role.conf";
+
+/// Each member's data directory below the state directory, spelled out (SEAM-19 §3.9 `tikv/ pd/`).
+fn data_dir(b: &Bed, unit: &str) -> std::path::PathBuf {
+    b.state.join(match unit {
+        "nv-stx-tikv.service" => "tikv",
+        "nv-stx-pd.service" => "pd",
+        other => panic!("no data directory for {other}"),
+    })
+}
+
+/// Stages the third-party-runtime release of `ep` naming `unit`, with the shipped meta fragments when `fragments`, its
+/// `release_id` set to `release_id` (another digest for a second release).
+fn tpr_stage(
+    b: &Bed,
+    ep: &'static str,
+    unit: &str,
+    fragments: bool,
+    release_id: &str,
+) -> ArtifactDigest {
+    let mut fs = tpr_files(ep, unit, upstream_record(ep, ABC_SHA256));
+    if fragments {
+        fs.push((
+            TPR_SYSUSERS,
+            meta_packaging("sysusers.d/nv-stx-tikv.conf"),
+            "0444",
+        ));
+        fs.push((
+            TPR_TMPFILES,
+            meta_packaging("tmpfiles.d/nv-stx-meta.conf"),
+            "0444",
+        ));
+    }
+    let mut v: Value = serde_json::from_slice(&tpr_manifest(ep, &fs, &[unit])).unwrap();
+    v["release_id"] = json!(release_id);
+    stage_in(&b.state, &jcs(&v).unwrap(), &fs)
+}
+
+/// A systemd stand-in for the fragments: records every call; on `RoleSysusers` it checks the installed file is the
+/// shipped fragment and adds its account to the bed's `/etc/passwd`, as `systemd-sysusers` would; it runs nothing else.
+struct TprSys {
+    dir: std::path::PathBuf,
+    calls: Vec<Call>,
+}
+
+impl Systemctl for TprSys {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        self.calls.push(call);
+        if let Call::RoleSysusers(_) = call {
+            let argv = call.argv();
+            let installed = self.dir.join(argv[1].trim_start_matches('/'));
+            assert_eq!(
+                std::fs::read(installed).unwrap(),
+                meta_packaging("sysusers.d/nv-stx-tikv.conf")
+            );
+            tikv_passwd_at(&self.dir);
+        }
+        Ok(ChildStatus::Exited(0))
+    }
+}
+
+/// `install::role_eligible` of `unit`'s compiled row on the bed's `/etc/passwd`.
+fn tpr_eligible(b: &Bed, unit: &str) -> Result<(), String> {
+    let o = super::Owners {
+        root_uid: b.uid,
+        root_gid: b.gid,
+        agent_uid: b.uid,
+    };
+    let row = crate::unit_control::role_unit(unit).unwrap();
+    super::role_eligible(&b.host.root, &o, row).map_err(|e| e.detail)
+}
+
+/// ALLOW (TPR first install, deliverables 1-4): on a fresh node (no `nvstx-tikv`, so the member's role is not
+/// eligible) InstallRelease of a TiKV or PD release carrying the shipped meta fragments lays the member unit, reloads
+/// systemd once, applies the account fragment and then the directory fragment, each by its installed path, and
+/// enables nothing: the unit has no enable link and no `systemctl enable` ran. The role is then eligible, and the
+/// member's first activation (expected generation 0, no data directory) succeeds and only then enables the unit, with
+/// one `systemctl enable <unit>`.
+#[test]
+fn tpr_first_install_applies_the_fragments_and_enables_only_after_activation() {
+    for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
+        let b = bed();
+        let id = |k: u32| op(u32::try_from(n).unwrap() * 10 + k);
+        assert!(tpr_eligible(&b, unit).is_err(), "{unit}");
+        let d = tpr_stage(&b, ep, unit, true, "first");
+        let mut sys = TprSys {
+            dir: b.dir.clone(),
+            calls: Vec::new(),
+        };
+        let v = json!({"schema": "nv-stx.helper-request.v1", "request_id": id(1), "node_id": ND, "journal_seq": 7,
+                       "expected_development_epoch": EPOCH,
+                       "action": {"verb": "install_release", "artifact": d.to_string()}});
+        let p = b
+            .dir
+            .join(format!("run/nv-stx/helper/queue/{}.json", id(1)));
+        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        mode(&p, 0o600);
+        assert_eq!(
+            drain_queue_with(
+                &b.host,
+                &mut sys,
+                &mut Journal(Vec::new()),
+                &mut NoFailpoints
+            ),
+            Ok(Done::Executed),
+            "{unit}"
+        );
+        assert_eq!(
+            sys.calls,
+            [
+                Call::DaemonReload,
+                Call::RoleSysusers(d),
+                Call::RoleTmpfiles(d)
+            ],
+            "{unit}"
+        );
+        let rel = format!("/var/lib/nv-stx/releases/{}", hex(&d.0));
+        assert_eq!(
+            Call::RoleSysusers(d).argv(),
+            [
+                "/usr/bin/systemd-sysusers".to_owned(),
+                format!("{rel}/{TPR_SYSUSERS}")
+            ]
+        );
+        assert_eq!(
+            Call::RoleTmpfiles(d).argv(),
+            [
+                "/usr/bin/systemd-tmpfiles".to_owned(),
+                "--create".to_owned(),
+                format!("{rel}/{TPR_TMPFILES}")
+            ]
+        );
+        let (dest, wants) = unit_dest(&b, unit);
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            meta_packaging(&format!("systemd/{unit}"))
+        );
+        assert!(
+            std::fs::symlink_metadata(&wants).is_err(),
+            "{unit}: enabled at install"
+        );
+        assert!(!b.state.join("roles").exists());
+        assert_eq!(tpr_eligible(&b, unit), Ok(()), "{unit}");
+        // the first activation, then the enable, and nothing else
+        let j = vec![role_at(service_role, 5, &d, 1, ActivationState::Activating)];
+        put(&b, &id(2), 5, json!({ "role": role }), &d, 0);
+        let mut act = Rec::default();
+        assert_eq!(run_rec(&b, &j, &mut act), Ok(Done::Executed), "{unit}");
+        assert_eq!(
+            act.0,
+            [Call::EnableRole(
+                crate::unit_control::role_unit(unit).unwrap()
+            )]
+        );
+        assert!(
+            result(&b, &id(2))["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{unit} enabled"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.state.join(format!("roles/{role}/generation"))).unwrap(),
+            "1\n"
+        );
+    }
+}
+
+/// Stages a release of `(kind, class)` with entrypoint `ep`, a stand-in unit file for `unit` listed in `units[]`, and
+/// the role fragment `fragment` at `path`.
+fn stage_claiming(
+    b: &Bed,
+    (kind, class): (&str, &str),
+    ep: &'static str,
+    unit: &str,
+    (path, fragment): (&'static str, Vec<u8>),
+) -> ArtifactDigest {
+    let unit_path: &'static str = Box::leak(format!("units/{unit}").into_boxed_str());
+    let text = format!("[Unit]\nDescription={unit}\n").into_bytes();
+    let mut fs = files(ep);
+    fs.push((unit_path, text.clone(), "0444"));
+    fs.push((path, fragment, "0444"));
+    let mut v: Value = serde_json::from_slice(&manifest(kind, class, ep, &fs)).unwrap();
+    v["units"] = json!([{"unit": unit, "path": unit_path,
+                         "sha256": hex(&nv_stx_package::sha256(&text))}]);
+    stage_in(&b.state, &jcs(&v).unwrap(), &fs)
+}
+
+/// DENY (TPR first install, the role-fragment kind rule): a role fragment is held to the row of a unit of the release's
+/// own kind. A data-service release naming a member unit (`nv-stx-tikv.service`, `nv-stx-pd.service`) cannot bring the
+/// members' account or directories, and a third-party-runtime release naming `nv-stx-storage.service` or
+/// `nv-stx-lb.service` cannot bring theirs: each is refused `DEP_HELPER_REFUSED` before anything is written, and no
+/// systemctl, systemd-sysusers or systemd-tmpfiles runs. PRESERVE: the third-party-runtime release with the members'
+/// fragments installs and applies both (`tpr_first_install_applies_the_fragments_and_enables_only_after_activation`),
+/// and a data-service release with its own role's fragment still does (`release_sysusers_tests`, `release_tmpfiles_tests`).
+#[test]
+fn tpr_deny_a_role_fragment_claimed_across_kinds() {
+    let meta_sysusers = || (TPR_SYSUSERS, meta_packaging("sysusers.d/nv-stx-tikv.conf"));
+    let meta_tmpfiles = || (TPR_TMPFILES, meta_packaging("tmpfiles.d/nv-stx-meta.conf"));
+    let storage_frag = |rel: &str| {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../packaging/{rel}"));
+        std::fs::read(&p).unwrap()
+    };
+    let data = ("data-service", "data-service");
+    let tpr = ("third-party-runtime", "third-party-runtime");
+    let mut n = 0u32;
+    for (unit, ..) in TPR {
+        for frag in [meta_sysusers(), meta_tmpfiles()] {
+            let b = bed();
+            n += 1;
+            let d = stage_claiming(&b, data, "nv-stx-storage", unit, frag);
+            tpr_refused(
+                &b,
+                &op(n),
+                &d,
+                "DEP_HELPER_REFUSED",
+                &format!("{unit} is not a DataService role unit running as nvstx-tikv"),
+            );
+        }
+    }
+    for (unit, account, role) in [
+        ("nv-stx-storage.service", "nvstx-storage", "storage"),
+        ("nv-stx-lb.service", "nvstx-lb", "lb"),
+    ] {
+        for frag in [
+            (
+                TPR_SYSUSERS,
+                storage_frag(&format!("{role}/sysusers.d/nv-stx-{role}.conf")),
+            ),
+            (
+                TPR_TMPFILES,
+                storage_frag(&format!("{role}/tmpfiles.d/nv-stx-{role}.conf")),
+            ),
+        ] {
+            let b = bed();
+            n += 1;
+            let d = stage_claiming(&b, tpr, "tikv-server", unit, frag);
+            tpr_refused(
+                &b,
+                &op(n),
+                &d,
+                "DEP_HELPER_REFUSED",
+                &format!("{unit} is not a ThirdPartyRuntime role unit running as {account}"),
+            );
+        }
+    }
+}
+
+/// A systemctl whose `enable` fails (exit 1, as for a masked unit or a read-only `/etc`); every other call succeeds.
+#[derive(Default)]
+struct EnableFails(Vec<Call>);
+
+impl Systemctl for EnableFails {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        self.0.push(call);
+        Ok(ChildStatus::Exited(i32::from(matches!(
+            call,
+            Call::EnableRole(_)
+        ))))
+    }
+}
+
+/// Review M1 (XO, 24 November 2026): an enable that fails AFTER the generation is committed never refuses the
+/// activation. ALLOW: the request is `executed`, the generation is active (link and generation 1) and the detail says
+/// the unit was NOT enabled, so the roll journals `active` and never strands at DEP_GENERATION_CONFLICT. PRESERVE: a
+/// refused activation (non-empty data at generation 0) still issues no enable.
+#[test]
+fn tpr_an_enable_failure_after_a_committed_generation_keeps_it_active() {
+    use ActivationState::Activating;
+    for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
+        let b = bed();
+        let id = |k: u32| op(u32::try_from(n).unwrap() * 10 + k);
+        let row = crate::unit_control::role_unit(unit).unwrap();
+        let d1 = tpr_stage(&b, ep, unit, false, "first");
+        let mut sys = Rec::default();
+        assert_eq!(install(&b, &id(1), &d1, &mut sys), Ok(Done::Executed));
+        tikv_passwd(&b);
+        let data = data_dir(&b, unit);
+        std::fs::create_dir(&data).unwrap();
+        let j1 = vec![role_at(service_role, 5, &d1, 1, Activating)];
+        // PRESERVE: refused before the generation, so no enable is tried
+        std::fs::write(data.join("foreign.sst"), b"not this member's").unwrap();
+        put(&b, &id(2), 5, json!({ "role": role }), &d1, 0);
+        let mut act = EnableFails::default();
+        let e = drain_queue_with(
+            &b.host,
+            &mut act,
+            &mut Journal(j1.clone()),
+            &mut NoFailpoints,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+        assert!(act.0.is_empty(), "{unit}: {:?}", act.0);
+        // ALLOW: the enable fails after the commit; the activation stands
+        std::fs::remove_file(data.join("foreign.sst")).unwrap();
+        put(&b, &id(3), 5, json!({ "role": role }), &d1, 0);
+        let mut act = EnableFails::default();
+        assert_eq!(
+            drain_queue_with(
+                &b.host,
+                &mut act,
+                &mut Journal(j1.clone()),
+                &mut NoFailpoints
+            ),
+            Ok(Done::Executed),
+            "{unit}"
+        );
+        assert_eq!(act.0, [Call::EnableRole(row)], "{unit}");
+        assert_eq!(result(&b, &id(3))["outcome"], "executed", "{unit}");
+        let detail = result(&b, &id(3))["detail"].to_string();
+        assert!(detail.contains("NOT enabled"), "{unit}: {detail}");
+        let link1 = format!("../../releases/{}", hex(&d1.0));
+        assert_eq!(
+            tpr_state(&b, role),
+            (Some(link1), Some("1\n".to_owned())),
+            "{unit}"
+        );
+    }
+}
+
+/// The member's role state: its `active` link text and `generation` file, `None` where absent.
+fn tpr_state(b: &Bed, role: &str) -> (Option<String>, Option<String>) {
+    let dir = b.state.join("roles").join(role);
+    (
+        std::fs::read_link(dir.join("active"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()),
+        std::fs::read_to_string(dir.join("generation")).ok(),
+    )
+}
+
+/// DENY (TPR first install, deliverable 5): a member's first activation (expected generation 0) over a data directory
+/// holding anything is refused `DEP_HELPER_REFUSED` naming the directory, before anything changes: no `active` link,
+/// no generation, no `systemctl enable` (the unit stays disabled); so is one whose data directory is a symlink (to an
+/// empty directory). ALLOW: the same activation over an empty data directory succeeds and enables the unit; and a
+/// later generation (expected 1, a second release) is never blocked by the data the member now holds.
+#[test]
+fn tpr_deny_a_first_activation_over_existing_data_and_allow_an_empty_dir_or_a_later_generation() {
+    use ActivationState::{Activating, Active};
+    for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
+        let b = bed();
+        let id = |k: u32| op(u32::try_from(n).unwrap() * 10 + k);
+        let row = crate::unit_control::role_unit(unit).unwrap();
+        let (_, wants) = unit_dest(&b, unit);
+        let d1 = tpr_stage(&b, ep, unit, false, "first");
+        let mut sys = Rec::default();
+        assert_eq!(install(&b, &id(1), &d1, &mut sys), Ok(Done::Executed));
+        tikv_passwd(&b);
+        let data = data_dir(&b, unit);
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("foreign.sst"), b"not this member's").unwrap();
+        let j1 = vec![role_at(service_role, 5, &d1, 1, Activating)];
+        // DENY: existing data at generation 0
+        put(&b, &id(2), 5, json!({ "role": role }), &d1, 0);
+        let mut act = Rec::default();
+        let e = run_rec(&b, &j1, &mut act).unwrap_err();
+        assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+        let shown = format!("/{}", data.strip_prefix(&b.dir).unwrap().display());
+        assert!(
+            e.detail.contains(&format!("{shown} is not empty")),
+            "{unit}: {}",
+            e.detail
+        );
+        assert_eq!(result(&b, &id(2))["outcome"], "refused");
+        assert_eq!(tpr_state(&b, role), (None, None), "{unit}");
+        assert!(act.0.is_empty(), "{unit}: {:?}", act.0);
+        assert!(std::fs::symlink_metadata(&wants).is_err());
+        // DENY: the data directory is a symlink, even to an empty directory
+        std::fs::remove_file(data.join("foreign.sst")).unwrap();
+        std::fs::remove_dir(&data).unwrap();
+        let elsewhere = b.dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &data).unwrap();
+        put(&b, &id(3), 5, json!({ "role": role }), &d1, 0);
+        let e = run_rec(&b, &j1, &mut act).unwrap_err();
+        assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+        assert!(e.detail.contains(&shown), "{unit}: {}", e.detail);
+        assert_eq!(tpr_state(&b, role), (None, None), "{unit}");
+        assert!(act.0.is_empty(), "{unit}: {:?}", act.0);
+        // ALLOW: an empty data directory
+        std::fs::remove_file(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        put(&b, &id(4), 5, json!({ "role": role }), &d1, 0);
+        assert_eq!(run_rec(&b, &j1, &mut act), Ok(Done::Executed), "{unit}");
+        assert_eq!(act.0, [Call::EnableRole(row)]);
+        let link1 = format!("../../releases/{}", hex(&d1.0));
+        assert_eq!(tpr_state(&b, role), (Some(link1), Some("1\n".to_owned())));
+        // ALLOW: a later generation over the member's own data
+        std::fs::write(data.join("000001.sst"), b"this member's data").unwrap();
+        let d2 = tpr_stage(&b, ep, unit, false, "second");
+        assert_ne!(d1, d2);
+        assert_eq!(install(&b, &id(5), &d2, &mut sys), Ok(Done::Executed));
+        let j2 = vec![
+            role_at(service_role, 5, &d1, 1, Activating),
+            role_at(service_role, 6, &d1, 1, Active),
+            role_at(service_role, 8, &d2, 2, Activating),
+        ];
+        put(&b, &id(6), 8, json!({ "role": role }), &d2, 1);
+        let mut act2 = Rec::default();
+        assert_eq!(run_rec(&b, &j2, &mut act2), Ok(Done::Executed), "{unit}");
+        assert_eq!(act2.0, [Call::EnableRole(row)]);
+        let link2 = format!("../../releases/{}", hex(&d2.0));
+        assert_eq!(tpr_state(&b, role), (Some(link2), Some("2\n".to_owned())));
+    }
 }

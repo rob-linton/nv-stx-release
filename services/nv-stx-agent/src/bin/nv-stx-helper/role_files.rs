@@ -23,6 +23,13 @@
 //!
 //! The caller (`unit_control.rs`) then runs one `systemctl daemon-reload`. Nothing here enables or starts a unit, and
 //! no unit's bytes are changed: each destination is exactly its `packaging/` file.
+//!
+//! (TPR first install) The TiKV and PD third-party-runtime releases likewise get their one member unit laid: each
+//! release already carries it as `units/<unit>` (its `units[]` entry, `cargo xtask package-runtime`), so their sets'
+//! prefix is `units` ([`RoleSet::prefix`]) and their one row is the shipped `packaging/meta/systemd/` unit. The unit
+//! is enabled only after its role's generation is activated (`unit_control.rs`, [`Call::EnableRole`]), never here.
+//!
+//! [`Call::EnableRole`]: crate::unit_control::Call::EnableRole
 
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -48,6 +55,9 @@ pub(crate) const STORAGE_UNIT: &str = "nv-stx-storage.service";
 /// (S5.8) The role unit whose releases carry [`LB_ROLE_FILES`].
 pub(crate) const LB_UNIT: &str = "nv-stx-lb.service";
 
+/// The directory below which a TiKV or PD release carries its member unit (xtask's `runtime_nvx::UNIT_DIR`).
+const TPR_UNIT_DIR: &str = "units";
+
 /// One role's closed list of base-system files: the release whose `units[]` is exactly `unit` carries `files`, and no
 /// other release carries any of them.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,24 +66,66 @@ pub(crate) struct RoleSet {
     pub(crate) role: &'static str,
     /// The role unit the release's `units[]` names, alone.
     pub(crate) unit: &'static str,
+    /// The artifact kind of the role's releases: `data-service` for storage and the lb, `third-party-runtime` for TiKV
+    /// and PD.
+    pub(crate) kind: ArtifactKind,
+    /// The release directory holding the rows ([`RELEASE_ROLE_FILES`], or `units` for TiKV and PD).
+    pub(crate) prefix: &'static str,
     /// The role's rows, in write order.
     pub(crate) files: &'static [RoleFile],
 }
 
-/// Every role whose release installs base-system files (SEAM-19 §3.5 OD-DEP-06): storage and the lb. The units differ,
-/// so a release resolves to one set at most; any other role has none.
-pub(crate) const ROLE_SETS: [RoleSet; 2] = [
+/// Every role whose release installs base-system files (SEAM-19 §3.5 OD-DEP-06): storage and the lb, and (TPR first
+/// install) the TiKV and PD members. The units differ, so a release resolves to one set at most; any other role has
+/// none.
+pub(crate) const ROLE_SETS: [RoleSet; 4] = [
     RoleSet {
         role: "storage",
         unit: STORAGE_UNIT,
+        kind: ArtifactKind::DataService,
+        prefix: RELEASE_ROLE_FILES,
         files: &STORAGE_ROLE_FILES,
     },
     RoleSet {
         role: "lb",
         unit: LB_UNIT,
+        kind: ArtifactKind::DataService,
+        prefix: RELEASE_ROLE_FILES,
         files: &LB_ROLE_FILES,
     },
+    RoleSet {
+        role: "metadata-tikv",
+        unit: "nv-stx-tikv.service",
+        kind: ArtifactKind::ThirdPartyRuntime,
+        prefix: TPR_UNIT_DIR,
+        files: &TIKV_ROLE_FILES,
+    },
+    RoleSet {
+        role: "metadata-pd",
+        unit: "nv-stx-pd.service",
+        kind: ArtifactKind::ThirdPartyRuntime,
+        prefix: TPR_UNIT_DIR,
+        files: &PD_ROLE_FILES,
+    },
 ];
+
+/// (TPR first install) The TiKV member's unit, root 0444 beside the other role units.
+pub(crate) const TIKV_ROLE_FILES: [RoleFile; 1] = [RoleFile {
+    release: "units/nv-stx-tikv.service",
+    bytes: include_bytes!("../../../../../packaging/meta/systemd/nv-stx-tikv.service"),
+    dest: "/usr/local/lib/systemd/system/nv-stx-tikv.service",
+    release_mode: FileMode::ReadOnly,
+    mode: 0o444,
+}];
+
+/// (TPR first install) The PD member's unit, likewise.
+pub(crate) const PD_ROLE_FILES: [RoleFile; 1] = [RoleFile {
+    release: "units/nv-stx-pd.service",
+    bytes: include_bytes!("../../../../../packaging/meta/systemd/nv-stx-pd.service"),
+    dest: "/usr/local/lib/systemd/system/nv-stx-pd.service",
+    release_mode: FileMode::ReadOnly,
+    mode: 0o444,
+}];
 
 /// One compiled base-system file of a role release: where the release carries it, the authority bytes, where the helper
 /// writes them and with which mode.
@@ -228,11 +280,11 @@ pub(crate) const LB_ROLE_FILES: [RoleFile; 8] = [
 /// The largest row file the installed half reads (each is a few KiB).
 const MAX_ROLE_FILE_BYTES: u64 = 64 << 10;
 
-/// `path` is the prefix itself or below it.
-pub(crate) fn under_prefix(path: &str) -> bool {
-    path == RELEASE_ROLE_FILES
+/// `path` is `set`'s prefix itself or below it.
+fn under_prefix(set: &RoleSet, path: &str) -> bool {
+    path == set.prefix
         || path
-            .strip_prefix(RELEASE_ROLE_FILES)
+            .strip_prefix(set.prefix)
             .is_some_and(|r| r.starts_with('/'))
 }
 
@@ -243,21 +295,24 @@ fn row(set: &RoleSet, path: &str) -> Option<&'static RoleFile> {
 
 /// The row of `set` named `name` directly below the prefix.
 fn row_named(set: &RoleSet, name: &str) -> Option<&'static RoleFile> {
-    set.files
-        .iter()
-        .find(|r| r.release.strip_prefix("role-files/") == Some(name))
+    set.files.iter().find(|r| {
+        r.release
+            .strip_prefix(set.prefix)
+            .and_then(|n| n.strip_prefix('/'))
+            == Some(name)
+    })
 }
 
-/// The role set of `m`: kind `data-service` naming exactly one set's [`RoleSet::unit`] in `units[]`. Every other release
-/// is never read for role files and never writes a destination.
+/// The role set of `m`: the set's kind (`data-service` for storage and the lb, `third-party-runtime` for TiKV and PD)
+/// naming exactly that set's [`RoleSet::unit`] in `units[]`. Every other release is never read for role files and never
+/// writes a destination.
 pub(crate) fn role_set(m: &PinnedManifest) -> Option<&'static RoleSet> {
-    if m.kind() != ArtifactKind::DataService {
-        return None;
-    }
     let [u] = m.manifest().units.as_slice() else {
         return None;
     };
-    ROLE_SETS.iter().find(|s| u.unit == s.unit)
+    ROLE_SETS
+        .iter()
+        .find(|s| m.kind() == s.kind && u.unit == s.unit)
 }
 
 /// The manifest half (module doc, step 1), checked before anything is written: `Ok(Some(set))` when `m` is a role
@@ -267,7 +322,11 @@ pub(crate) fn listed(m: &PinnedManifest) -> Result<Option<&'static RoleSet>, Ref
     let Some(set) = role_set(m) else {
         return Ok(None);
     };
-    let entries: Vec<&FileEntry> = m.files().iter().filter(|f| under_prefix(&f.path)).collect();
+    let entries: Vec<&FileEntry> = m
+        .files()
+        .iter()
+        .filter(|f| under_prefix(set, &f.path))
+        .collect();
     if entries.is_empty() {
         return Ok(None);
     }
@@ -277,8 +336,8 @@ pub(crate) fn listed(m: &PinnedManifest) -> Result<Option<&'static RoleSet>, Ref
         // refused (another role's row included)
         let Some(r) = row(set, &f.path) else {
             return Err(Refusal::refused(format!(
-                "{} is under {RELEASE_ROLE_FILES}/ but is not one of {role}'s compiled role files",
-                f.path
+                "{} is under {}/ but is not one of {role}'s compiled role files",
+                f.path, set.prefix
             )));
         };
         // SEAM-19 OD-DEP-06: the listed file is exactly the helper's compiled bytes at the row's mode
@@ -347,8 +406,8 @@ pub(crate) fn check_installed(
     shown: &str,
     root_uid: u32,
 ) -> Result<(), Refusal> {
-    let what = format!("{shown}/{RELEASE_ROLE_FILES}");
-    let dir = fsview::open_dir(tree, RELEASE_ROLE_FILES).map_err(|e| errno(&what, e))?;
+    let what = format!("{shown}/{}", set.prefix);
+    let dir = fsview::open_dir(tree, set.prefix).map_err(|e| errno(&what, e))?;
     only_rows(set, &dir, &what)?;
     for r in set.files {
         let at = format!("{shown}/{}", r.release);

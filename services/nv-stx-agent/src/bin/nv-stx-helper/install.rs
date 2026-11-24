@@ -11,7 +11,11 @@
 //!    co-owners' ruling 3, 13 November 2026), `data-service` (storage admission, PR2; the XO's q134) and
 //!    `third-party-runtime` (the TiKV and PD members, OQ-D0-17 (B) slice 2) are installed; `core` stays with the
 //!    updater. Installing a kms-service, data-service or third-party-runtime release is inert: it starts and enables
-//!    no unit and writes nothing under `roles/` (only the role activation below does);
+//!    no unit and writes nothing under `roles/` (only the role activation below does). (TPR first install) A
+//!    third-party-runtime release takes steps 7b-7d as a data-service release does: its account and directory
+//!    fragments, held to the `ROLE_ACCOUNTS` and `ROLE_TMPFILES` rows of its member unit, and its member unit (its
+//!    `units/<unit>`, held to the compiled `role_files` row) written to `/usr/local/lib/systemd/system/` then one
+//!    `daemon-reload`, never enabled here;
 //!
 //!    2a. a `third-party-runtime` release ([`third_party_rules`]) names exactly one of `nv-stx-tikv.service` and
 //!    `nv-stx-pd.service` in `units[]`, has that row's `bin/<entrypoint>` as its one entrypoint, and carries the
@@ -166,7 +170,11 @@
 //!    latest `activating` record's) reads the same way: that first activation was interrupted between the link's
 //!    rename and the generation write, and the agent's next start re-asks this request to finish it
 //!    (`mgmt::role_launch::interrupted_adoption`). Any other link, record or expected generation is refused as
-//!    before, and kms never takes this rule;
+//!    before, and kms never takes this rule. **The first-install data guard** (TPR first install): for a TiKV or PD
+//!    member (`FIRST_INSTALL_DATA_DIRS`) at `n` = 0, its data directory (`/var/lib/nv-stx/tikv` or `/pd`, beneath the
+//!    root descriptor with no symlink) must be absent or empty, else `DEP_HELPER_REFUSED` before anything changes; a
+//!    later generation is never blocked by data. After a successful activation of such a member the caller
+//!    (`unit_control.rs`) enables its unit (`systemctl enable`), never before;
 //! 5. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, the directory
 //!    `fsync`ed, renamed over `active`, the directory `fsync`ed;
 //! 6. then `generation` written `g` through `write_atomic` (0444): ruling 2, C3, two files in one order. A crash
@@ -210,7 +218,7 @@ use rustix::io::Errno;
 use crate::fsview;
 use crate::queue::{self, Refusal, errno};
 use crate::release::CARD_STATE;
-use crate::role_files::{self, RELEASE_ROLE_FILES};
+use crate::role_files;
 use crate::unit_control::RoleUnit;
 
 /// The agent's staged trees, relative to `/` (SEAM-19 §3.9).
@@ -1151,8 +1159,9 @@ fn listed_tmpfiles(m: &PinnedManifest) -> Result<Option<ListedTmpfiles<'_>>, Ref
 }
 
 /// Steps 7b and 7c's shared manifest rule: when the verified manifest lists `path`, it is a 0444 file of a data-service
-/// release whose `units[]` names exactly one unit with a compiled row (`lookup`), and that unit's `ROLE_UNITS` row is a
-/// data-service role running as the row's account (`unit_account`).
+/// release or (TPR first install) a third-party-runtime release whose `units[]` names exactly one unit with a compiled
+/// row (`lookup`), and that unit's `ROLE_UNITS` row is a role of the release's own kind running as the row's account
+/// (`unit_account`).
 fn role_release_row<R>(
     m: &PinnedManifest,
     path: &str,
@@ -1162,10 +1171,15 @@ fn role_release_row<R>(
     let Some(f) = m.files().iter().find(|f| f.path == path) else {
         return Ok(None);
     };
-    // SEAM-19 INV-DEP-12: only a data-service release brings a role fragment, as a 0444 file of its verified tree
-    if m.kind() != ArtifactKind::DataService || f.mode != FileMode::ReadOnly {
+    // SEAM-19 INV-DEP-12: only a data-service or (TPR first install) third-party-runtime release brings a role fragment,
+    // as a 0444 file of its verified tree
+    if !matches!(
+        m.kind(),
+        ArtifactKind::DataService | ArtifactKind::ThirdPartyRuntime
+    ) || f.mode != FileMode::ReadOnly
+    {
         return Err(Refusal::refused(format!(
-            "{path} is admitted only as a 0444 file of a data-service release"
+            "{path} is admitted only as a 0444 file of a data-service release or a third-party-runtime release"
         )));
     }
     let rows: Vec<&'static R> = m
@@ -1181,11 +1195,13 @@ fn role_release_row<R>(
         )));
     };
     let (unit, account) = unit_account(row);
-    // SEAM-19 INV-DEP-12: the account is the one the compiled role unit runs as (its User=), never another role's
+    // SEAM-19 INV-DEP-12: the account is the one the compiled role unit runs as (its User=), never another role's, and
+    // the unit is a role of the release's own kind
     match crate::unit_control::role_unit(unit) {
-        Some(r) if r.kind == ArtifactKind::DataService && r.account == account => Ok(Some(row)),
+        Some(r) if r.kind == m.kind() && r.account == account => Ok(Some(row)),
         _ => Err(Refusal::refused(format!(
-            "{unit} is not a data-service role unit running as {account}"
+            "{unit} is not a {:?} role unit running as {account}",
+            m.kind()
         ))),
     }
 }
@@ -1283,8 +1299,9 @@ fn no_unlisted_staged_tmpfiles(root: &OwnedFd, m: &PinnedManifest) -> Result<(),
     }
 }
 
-/// Step 7d's staged half (module doc; [`role_files`]), for a role release (storage or the lb) only, before anything is
-/// written: nothing sits under the staged tree's [`RELEASE_ROLE_FILES`] but the rows its manifest lists (`listed`:
+/// Step 7d's staged half (module doc; [`role_files`]), for a role release (storage, the lb, TiKV or PD) only, before
+/// anything is written: nothing sits under the staged tree's set prefix ([`role_files::RELEASE_ROLE_FILES`], or
+/// `units` for TiKV and PD) but the rows its manifest lists (`listed`:
 /// every row of its role's set, from [`role_files::listed`]), and nothing at all when it lists none. No staged tree is
 /// no refusal here, as in [`no_unlisted_staged_tmpfiles`].
 fn no_unlisted_staged_role_files(
@@ -1301,9 +1318,9 @@ fn no_unlisted_staged_role_files(
         Err(Errno::NOENT) => return Ok(()),
         Err(e) => return Err(staged_err("the staged tree", e)),
     };
-    let what = format!("the staged {RELEASE_ROLE_FILES}");
+    let what = format!("the staged {}", set.prefix);
     // SEAM-19 OD-DEP-06: an unlisted file under the prefix refuses the release, never ignored
-    match fsview::open_dir(&tree, RELEASE_ROLE_FILES) {
+    match fsview::open_dir(&tree, set.prefix) {
         Err(Errno::NOENT) => Ok(()),
         Ok(dir) if listed => role_files::only_rows(set, &dir, &what),
         Ok(_) => Err(Refusal::refused(format!(
@@ -2037,6 +2054,56 @@ pub(crate) fn role_generation(
     read_generation(&dir, o)
 }
 
+/// (TPR first install) The data directory of each TiKV and PD member unit, relative to `/` (SEAM-19 §3.9 `tikv/ pd/`,
+/// the tmpfiles fragment's `nvstx-tikv` 0700 directories): the first activation of the member's role (expected
+/// generation 0) refuses unless it is empty or absent ([`data_dir_empty`]).
+const FIRST_INSTALL_DATA_DIRS: [(&str, &str); 2] = [
+    ("nv-stx-tikv.service", "var/lib/nv-stx/tikv"),
+    ("nv-stx-pd.service", "var/lib/nv-stx/pd"),
+];
+
+/// The [`FIRST_INSTALL_DATA_DIRS`] entry of `row`'s unit, or `None` for every other role.
+fn first_install_data_dir(row: &RoleUnit) -> Option<&'static str> {
+    FIRST_INSTALL_DATA_DIRS
+        .iter()
+        .find(|(unit, _)| *unit == row.unit)
+        .map(|&(_, dir)| dir)
+}
+
+/// The fail-closed data guard of a member's first activation: `rel` beneath `root` (the helper's root descriptor),
+/// opened with no symlink in any component, is absent or an empty directory. A non-empty directory, a symlink, a file
+/// or an unreadable path refuses `DEP_HELPER_REFUSED`, before anything changes.
+fn data_dir_empty(root: &OwnedFd, rel: &str, role: &str) -> Result<(), Refusal> {
+    let shown = format!("/{rel}");
+    let dir = match fsview::open_dir(root, rel) {
+        Ok(d) => d,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => {
+            return Err(Refusal::refused(format!(
+                "{shown} is not a directory reached with no symlink ({e}), so the first activation of role {role} is refused"
+            )));
+        }
+    };
+    for entry in Dir::read_from(&dir).map_err(|e| errno(&shown, e))? {
+        let entry = entry.map_err(|e| errno(&shown, e))?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            tracing::error!(
+                svc = "agent",
+                instance = "nv-stx-helper",
+                origin = "core",
+                role = role,
+                f.path = shown.as_str(),
+                "drain-queue: the first activation of a metadata member found data it did not write; refused"
+            );
+            return Err(Refusal::refused(format!(
+                "{shown} is not empty: the first activation (expected generation 0) of role {role} never adopts existing data"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether this node may run the role of `row`: its unit's account (`row.account`, `nvstx-kms` for kms) is an entry of
 /// `/etc/passwd`, read beneath `root` (the helper's root descriptor, which tests point at a temporary root) with the
 /// trust checks of the agent's own account read. An untrusted, unreadable or malformed file refuses: fail closed.
@@ -2190,6 +2257,13 @@ pub(crate) fn activate_role(
             GENERATION_CONFLICT,
             format!("expected generation {expected}, but role {role} is at generation {cur}"),
         ));
+    }
+    // TPR first install: a member's first activation never adopts data it did not write (a hand-laid or foreign
+    // member's), checked before anything changes; a later generation is a roll of this member's own data
+    if expected == 0
+        && let Some(data) = first_install_data_dir(row)
+    {
+        data_dir_empty(root, data, role)?;
     }
     // ruling 2, C3: the link first, through a temporary name, the directory synced before and after the rename (a
     // symlink has no data of its own to sync)

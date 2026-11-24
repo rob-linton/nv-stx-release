@@ -187,6 +187,50 @@ fn the_rows_match_the_helper_role_units() {
     }
 }
 
+/// TPR first install: `assemble` packs, for TiKV and for PD, the shipped `packaging/meta` sysusers and tmpfiles fragments
+/// byte for byte at the paths `nv-stx-helper`'s InstallRelease reads (`core_layout::RELEASE_ROLE_SYSUSERS` and
+/// `RELEASE_ROLE_TMPFILES`, spelled out: xtask may not link the helper), each once and 0444, beside the unit and never at
+/// the provider fragment path (`data/sysusers.d/nv-stx-provider.conf`), which the helper admits only in a provider
+/// release.
+#[test]
+fn tpr_both_releases_pack_the_shipped_meta_fragments_at_the_helper_paths() {
+    let sysusers = include_bytes!("../../../../packaging/meta/sysusers.d/nv-stx-tikv.conf");
+    let tmpfiles = include_bytes!("../../../../packaging/meta/tmpfiles.d/nv-stx-meta.conf");
+    for rt in &RUNTIMES {
+        let pin = &rt.pins[0];
+        let (_, files) = assemble(
+            rt,
+            pin,
+            &source(rt, pin),
+            &elf(pin.e_machine, rt.component),
+            REV40,
+            &ids(),
+            &opts(),
+        )
+        .unwrap();
+        for (path, shipped) in [
+            ("share/sysusers.d/nv-stx-role.conf", &sysusers[..]),
+            ("share/tmpfiles.d/nv-stx-role.conf", &tmpfiles[..]),
+        ] {
+            let hits: Vec<_> = files.iter().filter(|(p, ..)| p == path).collect();
+            let [(_, mode, bytes)] = hits.as_slice() else {
+                panic!("{}: {path} packed {} times", rt.component, hits.len());
+            };
+            assert_eq!(*mode, FileMode::ReadOnly, "{}: {path}", rt.component);
+            assert_eq!(bytes.as_slice(), shipped, "{}: {path}", rt.component);
+        }
+        assert!(
+            !files
+                .iter()
+                .any(|(p, ..)| p == "data/sysusers.d/nv-stx-provider.conf"),
+            "{}: a provider fragment",
+            rt.component
+        );
+        let unit = format!("units/{}", rt.unit.0);
+        assert!(files.iter().any(|(p, ..)| *p == unit), "{}", rt.component);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ ALLOW
 
 /// ALLOW: for TiKV and PD, on each pinned platform, the release `assemble` writes from a fixture ELF of the pin's
@@ -231,6 +275,20 @@ fn allow_the_packed_tikv_and_pd_releases_are_admitted_in_production() {
             let listed = |p: &str| m.files.iter().find(|f| f.path == p).unwrap();
             assert_eq!(listed(&ep).sha256, sha256_hex(&bin));
             assert_eq!(listed(&ep).mode, FileMode::Executable);
+            // TPR first install: the members' account and directory fragments, 0444, the shipped files byte for byte
+            for (path, shipped) in [
+                (
+                    "share/sysusers.d/nv-stx-role.conf",
+                    &include_bytes!("../../../../packaging/meta/sysusers.d/nv-stx-tikv.conf")[..],
+                ),
+                (
+                    "share/tmpfiles.d/nv-stx-role.conf",
+                    &include_bytes!("../../../../packaging/meta/tmpfiles.d/nv-stx-meta.conf")[..],
+                ),
+            ] {
+                assert_eq!(listed(path).mode, FileMode::ReadOnly, "{what}: {path}");
+                assert_eq!(listed(path).sha256, sha256_hex(shipped), "{what}: {path}");
+            }
             // OD-DEP-30: no SEAM-01 record, and the interim record bound to the entrypoint
             assert!(m.build.records.is_empty() && m.build.toolchain_rustc.is_none());
             assert_eq!(m.build.source_revision, REV40);
