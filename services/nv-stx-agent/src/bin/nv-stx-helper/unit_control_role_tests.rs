@@ -305,6 +305,7 @@ fn denied(b: &Bed, id: &str, cause: &str) {
 
 /// Every event and span field the helper logs while `f` runs, as `name=value` text.
 fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
+    crate::tests::hold_callsite_interest();
     #[derive(Clone)]
     struct Capture(Arc<Mutex<String>>);
     struct V<'a>(&'a mut String);
@@ -1711,6 +1712,7 @@ fn storage_token_allow_matching_release_and_token_launches_with_the_dropin() {
 #[test]
 fn storage_launch_logs_no_interim_warn_and_no_request_fields() {
     static SINK: crate::log_sink::LogSink = crate::log_sink::LogSink::new(1 << 20);
+    crate::tests::hold_callsite_interest();
     let b = storage_bed();
     let logs = b.dir.join("helper-log");
     SINK.attach(&logs).unwrap();

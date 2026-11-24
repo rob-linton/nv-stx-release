@@ -942,3 +942,123 @@ fn s2xm2_the_backfill_never_adds_another_tenants_root_or_a_non_root() {
     assert!(mirror_of(&mem, A, 0x71, root_of(B)).is_none());
     assert!(mirror_of(&mem, B, 0x72, root_of(A)).is_none());
 }
+
+// --- q192 (i): ReadPolicyState's namespace_owner from the rows these writers store ---------------------------------
+
+/// The `namespace_owner` the LB adapter answers for `(t, n)` over every row `mem` holds (the product path: no
+/// stand-ins), read through one policy snapshot as `ReadPolicyState` reads it.
+fn answered_owner(mem: &Mem, t: u8, n: u8) -> Result<Option<PrincipalId>, MdError> {
+    use crate::lb_adapter::PolicyStateStore as _;
+    let mut rows = crate::test_doubles::MemPolicyStore::default();
+    for (k, v) in mem.snapshot() {
+        rows.insert(k, v);
+    }
+    block_on(async {
+        let mut snap = rows.snapshot().await?;
+        crate::lb_adapter::ns_owner::namespace_owner(
+            &mut snap,
+            &pair(t, n),
+            &crate::lb_adapter::NoStandIns,
+        )
+        .await
+    })
+}
+
+/// The owner-only decision (no provider selected) of `who` asking `action` on the namespace target of `(t, n)`, with
+/// `owner` as the snapshot's namespace owner. The guards are the ones an lb reads for `who` (present); the owner is the
+/// value under test.
+fn namespace_decision(
+    t: u8,
+    n: u8,
+    owner: Option<PrincipalId>,
+    who: [u8; 16],
+    action: &str,
+) -> nv_stx_auth::decision::DecisionEffect {
+    use nv_stx_auth::decision::{
+        AuthorizationEvaluator as _, AuthzRequest, AuthzTarget, OwnerOnlyEvaluator,
+        PolicySnapshot as AuthzSnapshot,
+    };
+    use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+    let g = |v| core::num::NonZeroU64::new(v).unwrap();
+    let snap = AuthzSnapshot {
+        role_grants: None,
+        scope: pair(t, n),
+        bucket: None,
+        policy_generation: nv_stx_types::generation::PolicyGeneration::new(1).unwrap(),
+        bucket_owner: None,
+        namespace_owner: owner,
+        bucket_policy: None,
+        namespace_member: Some(pid(who)),
+        guards: PolicyGuardSet::new(vec![
+            (PolicyGuardKey::NsPolicy { stripe: 0 }, g(1)),
+            (
+                PolicyGuardKey::PrincipalMirror {
+                    principal: pid(who),
+                },
+                g(1),
+            ),
+            (PolicyGuardKey::TenantMirror, g(1)),
+        ])
+        .unwrap(),
+    };
+    let req = AuthzRequest {
+        scope: pair(t, n),
+        principal: pid(who),
+        action: action.parse().unwrap(),
+        target: AuthzTarget::Namespace,
+    };
+    OwnerOnlyEvaluator.evaluate(&req, &snap).unwrap().effect
+}
+
+/// q192 (i), ALLOW: a namespace created through the API (`create_tenant`, then `create_namespace`: the rows the product
+/// writes, nothing planted) answers its tenant's root as `namespace_owner` on the product path, which holds no stand-in
+/// and no catalog row, and the owner-only decision lets that root create a bucket in it. DENY on the same rows: a
+/// non-root principal of the tenant is not the owner (`NotOwner`); tenant B's scope of A's namespace ID, A's tenant with
+/// a namespace it never created and tenant B (rows, but no namespace) answer no owner, which the decision denies
+/// (`OwnerUnknown`).
+#[test]
+fn ct_md_65_q192_an_api_created_namespace_answers_its_tenant_root_and_the_root_creates_a_bucket() {
+    use nv_stx_auth::decision::{DecisionEffect, DenyReason};
+    let mem = store();
+    create(&mem, P, A, 0x71, "analytics", 1).unwrap();
+    let root = pid(root_of(A));
+    // ALLOW: the stored rows name A's root, and the root creates a bucket
+    let owner = answered_owner(&mem, A, 0x71).unwrap();
+    assert_eq!(owner, Some(root));
+    assert_eq!(
+        namespace_decision(A, 0x71, owner, root_of(A), "s3:CreateBucket"),
+        DecisionEffect::Allow
+    );
+    // DENY: a non-root principal of tenant A is not the namespace owner
+    assert_eq!(
+        namespace_decision(A, 0x71, owner, [0x77; 16], "s3:CreateBucket"),
+        DecisionEffect::Deny(DenyReason::NotOwner)
+    );
+    // DENY: B's root is not A's namespace owner either
+    assert_eq!(
+        namespace_decision(A, 0x71, owner, root_of(B), "s3:CreateBucket"),
+        DecisionEffect::Deny(DenyReason::NotOwner)
+    );
+    // DENY tenancy and unlisted: tenant B's scope of A's namespace ID, a namespace A never created, and tenant B (its
+    // tenant record stored, no namespace) all answer no owner, and the decision then denies even the tenant's root
+    for (t, n) in [(B, 0x71), (A, 0x72), (B, 0x72)] {
+        assert_eq!(
+            answered_owner(&mem, t, n).unwrap(),
+            None,
+            "({t:#x}, {n:#x})"
+        );
+        assert_eq!(
+            namespace_decision(t, n, None, root_of(t), "s3:CreateBucket"),
+            DecisionEffect::Deny(DenyReason::OwnerUnknown),
+            "({t:#x}, {n:#x})"
+        );
+    }
+    // PRESERVE after B creates its own namespace: each root owns its own, never the other's
+    create(&mem, P, B, 0x72, "analytics", 2).unwrap();
+    assert_eq!(
+        answered_owner(&mem, B, 0x72).unwrap(),
+        Some(pid(root_of(B)))
+    );
+    assert_eq!(answered_owner(&mem, A, 0x71).unwrap(), Some(root));
+    assert_eq!(answered_owner(&mem, B, 0x71).unwrap(), None);
+}

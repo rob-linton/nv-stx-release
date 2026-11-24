@@ -455,6 +455,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "object_lock_enabled", 8),
     // S4.25: the CREATE_GRANT-only delete action
     ("exec", "BucketTarget", "grant_delete", 9),
+    // S3.9 1b: the CREATE_GRANT-only source bucket and grantee
+    ("exec", "BucketTarget", "grant_source_bucket", 10),
+    ("exec", "BucketTarget", "grant_grantee", 11),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),

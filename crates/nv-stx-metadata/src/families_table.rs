@@ -73,6 +73,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Namespace, 0xC0, "NamespaceSecurityProfile", Plain, false, [("profile_version", U64)]),
     f!(Domain::Namespace, 0xC1, "BucketEncryptionProfile", Plain, false, [("bucket_id", Id)]),
     f!(Domain::Namespace, 0xC2, "BucketTransformConfig", Plain, false, [("bucket_id", Id), ("pipeline_generation", InvU64)]),
+    f!(Domain::Namespace, 0xC3, "SecurityDomainRegistration", Plain, false, [("security_domain", Id)]),
     f!(Domain::Namespace, 0xE7, "ObjectGroup", ObjectGroup, false, [("bucket_id", Id), ("key", Esc), ("family", U8)]),
     f!(Domain::Infrastructure, 0x01, "TenantOwnership", Plain, false, [("tenant_id", Id)]),
     f!(Domain::Infrastructure, 0x02, "NamespaceOwnership", Plain, false, [("tenant_id", Id), ("namespace_id", Id)]),
@@ -165,5 +166,4 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Administrative, 0x1F, "BillingSystem", Plain, false, [("kind", U8), ("key", Esc)]),
     f!(Domain::Administrative, 0x2D, "SystemRoot", Plain, false, []),
     f!(Domain::Administrative, 0x2E, "NamespaceNameIndex", Plain, false, [("name", Esc)]),
-    f!(Domain::Namespace, 0xC3, "SecurityDomainRegistration", Plain, false, [("security_domain", Id)]),
 ];

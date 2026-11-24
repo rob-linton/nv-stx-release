@@ -868,6 +868,13 @@ def validate_member(name, m):
         need(len(m.get("plan_digest", b"")) == 32, "details.plan_digest")
         need(m.get("rows", 0) >= 1, "details.rows")
         need(m.get("buckets", 0) <= 1024, "details.buckets")
+    elif name == "bak_restore_stage_failed":
+        # S4.18 T4-3d (nv-stx3's SEAM-18 ruling): a registered generic code, a step of 1 stage, 2 complete, 3 verify
+        common_ok(m.get("common"))
+        need(id16(m.get("restore_id", b"")), "details.restore_id")
+        need(m.get("stage_generation", 0) >= 1, "details.stage_generation")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("code", "")) is not None, "details.code")
+        need(1 <= m.get("step", 0) <= 3, "details.step")
     elif name == "bak_export_started":
         # S4.18 T5-1: identifiers and numbers only (SEAM-24 §3.19 bak.export.*: IDs, scope digest, counts, trust
         # class); the request key's 8-byte fingerprint, never the key
@@ -1691,6 +1698,7 @@ K_BAK_RESTORE_STAGED, RESTORES_STAGE = 0x0009000F, 161
 # S4.18 T4-3b: CP-019's verification of a staged restore (Staged to Verified), a T1 record in the verification's own
 # transaction; a system action of the same staging operation, action 161 reused
 K_BAK_RESTORE_VERIFIED = 0x00090010
+K_BAK_RESTORE_STAGE_FAILED = 0x00090011
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
@@ -2902,6 +2910,21 @@ def goldens():
         "plan_digest": bytes(range(0xA0, 0xC0)), "rows": 600, "buckets": 2, "versions": 41,
         "logical_total_bytes": 1048576}}
     g["kind-bak-restore-verified"] = ev
+    # S4.18 T4-3d (nv-stx3's SEAM-18 ruling, 23 November 2026; case 198 is T4-3b's): the storage kernel read a snapshot
+    # part whose SHA-256 is not the verified manifest's at generation 2, after two batches: CP-019 fails the staging in
+    # the Failed record's own transaction, one T1 record, outbox partition 0; actor the storage kernel (a system action),
+    # target the restore, action 161, outcome failed with the code, step 1 (stage)
+    ev = base(199, K_BAK_RESTORE_STAGE_FAILED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-storage"}},
+              target={"scope": dict(profile_ns), "resource_kind": "restore", "resource_id": restore_id},
+              action=RESTORES_STAGE, outcome={"failed": {"error_code": "BAK_REPOSITORY_INTEGRITY"}}, request_id=REQ,
+              trace_id=REQ)
+    ev["details"] = {"bak_restore_stage_failed": {
+        "common": common("namespaces.restores.stage", origin=2), "restore_id": restore_id, "stage_generation": 2,
+        "batches_staged": 2, "code": "BAK_REPOSITORY_INTEGRITY", "step": 1}}
+    g["kind-bak-restore-stage-failed"] = ev
     # S4.18 T5-1: the namespace owner's POST /v1/namespaces/{namespace_id}/backups/{checkpoint_id}/export opens an export
     # of the whole namespace (no named buckets) from that checkpoint: one T1 record in the open's own transaction,
     # outbox partition 0; actor the dispatch's principal, target the export, action 151, origin http-cluster

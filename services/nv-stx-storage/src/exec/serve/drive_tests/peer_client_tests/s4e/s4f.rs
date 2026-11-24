@@ -59,6 +59,9 @@ type Ledger = Arc<Mutex<Vec<Asked>>>;
 struct Faults {
     hung: Mutex<Vec<[u8; 16]>>,
     slow: Mutex<Vec<[u8; 16]>>,
+    /// (S4.32 S5e part 2) Records their holder refuses to serve, answering at once (`SourceMoved`, `IO_NOT_FOUND`, as a
+    /// holder answers a record not there): the session is fine, only that record is refused.
+    refuse: Mutex<Vec<[u8; 16]>>,
 }
 
 /// How long a `slow` holder takes to accept a fetch.
@@ -119,6 +122,26 @@ impl FetchCall for HolderCall {
         }
         if self.faults.slow.lock().unwrap().contains(&holder) {
             std::thread::sleep(std::time::Duration::from_millis(SLOW_MS));
+        }
+        let refused = {
+            let refuse = self.faults.refuse.lock().unwrap();
+            records.iter().any(|r| refuse.contains(r))
+        };
+        if refused {
+            self.ledger.lock().unwrap().push(Asked {
+                holder,
+                records,
+                accepted: false,
+                posted: 0,
+            });
+            return Ok(proto::ResponseEnvelope {
+                status: RpcStatus::SourceMoved.to_wire(),
+                error: Some(proto::errors::ErrorStatus {
+                    code: nv_stx_errors::io::IO_NOT_FOUND.get(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
         }
         let (rt, c, i, session) = (&self.rt, &self.c, self.holder, &mut self.session);
         let r = std::thread::scope(|s| {
@@ -938,5 +961,47 @@ fn s432_s5e_m4_a_hung_holder_costs_one_attempt_per_get_not_one_per_window() {
     assert!(
         took < std::time::Duration::from_millis(2 * EXCHANGE_MS + 300),
         "about one exchange budget, not one per window: {took:?}"
+    );
+}
+
+/// S4.32 S5e part 2 (#4028 review M1), ALLOW: a holder that REFUSES one member (it answers `IO_NOT_FOUND` for data
+/// member 2 of the first stripe; its session is fine) is still asked for its other members in the same GET, after the
+/// refusal, and serves them; member 2 is decoded from its stripe (a parity member fetched from the third server) and the
+/// two-stripe body is SHA-256-equal. Before the fix the refusal dropped the holder for the rest of the GET: nothing was
+/// asked of it after the refusal. The DENY half (a dead or hung holder is asked once) is
+/// `s432_s5e_m4_a_hung_holder_costs_one_attempt_per_get_not_one_per_window` and
+/// `s432_s4f_one_piece_holder_dead_decodes_and_answers_200`, unchanged.
+#[test]
+fn s432_s5e2_a_holder_refusing_one_member_is_asked_for_its_next() {
+    let s = published_with("refuse", 2, 2, LEN2, &two_stripe_limits());
+    assert_eq!(s.receipts.len(), 12, "two stripes");
+    let want = sha256_of(&s.body);
+    let (coord, peer, parity) = (s.holder_of(0), s.holder_of(2), s.holder_of(4));
+    assert_eq!(
+        (s.holder_of(3), s.holder_of(8), s.holder_of(9)),
+        (peer, peer, peer),
+        "members 2 and 3 of both stripes on the same peer"
+    );
+    let faults = Arc::new(Faults::default());
+    faults.refuse.lock().unwrap().push(s.record(2));
+    let f = s.fetcher_with(coord, faults, FETCH_EXCHANGE_MS);
+    s.asked();
+    let (got, e, _) = s.get_as(coord, ctx(), Some(f));
+    assert!(e.is_none(), "decoded, 200: {e:?}");
+    assert_eq!(sha256_of(&got), want, "sha256-equal");
+    let asked = s.asked();
+    let refused_at = asked
+        .iter()
+        .position(|a| a.holder == peer && a.records == [s.record(2)] && !a.accepted)
+        .unwrap_or_else(|| panic!("member 2 asked of its holder and refused: {asked:?}"));
+    assert!(
+        asked[refused_at + 1..]
+            .iter()
+            .any(|a| a.holder == peer && a.accepted),
+        "the same holder still asked for a member after the refusal, and served it: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|a| a.holder == parity && a.accepted),
+        "member 2 decoded from a parity member: {asked:?}"
     );
 }
