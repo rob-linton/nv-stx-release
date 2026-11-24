@@ -43,7 +43,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nv_stx_backup::recovery_family::{
-    BUILD_CHECKPOINT, EXPORT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS,
+    BUILD_CHECKPOINT, EXPORT, FAMILY_ID, FAMILY_MAJOR, HOST_METHODS, STAGE_RESTORE,
 };
 use nv_stx_errors::backoff::{BackoffPolicy, Jitter};
 use nv_stx_errors::{ErrorCode, err};
@@ -189,7 +189,8 @@ impl RecoveryMethods for PlannedMethods {
 
 /// One kernel dispatch for the session thread, with where its answer goes.
 enum Command {
-    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]) or (S4.18 T5-1) `Export` ([`EXPORT`]), `method`, with its family body.
+    /// `BuildCheckpoint` ([`BUILD_CHECKPOINT`]), (S4.18 T5-1) `Export` ([`EXPORT`]) or (S4.18 T4-3d) `StageRestore`
+    /// ([`STAGE_RESTORE`]), `method`, with its family body.
     BuildCheckpoint {
         method: u16,
         body: Vec<u8>,
@@ -378,7 +379,22 @@ impl RecoveryHost {
         self.send(EXPORT, body, ids, deadline)
     }
 
-    /// Queues the kernel dispatch `method` and waits for its answer (the two dispatches above).
+    /// (S4.18 T4-3d) Sends `StageRestore` ([`STAGE_RESTORE`]) with `body` (a `wire::StageRestoreRequest`) and waits for
+    /// CP-005's answer within `deadline`, as [`Self::build_checkpoint`] does; CP-005's stager calls the stage host
+    /// methods nested in it.
+    ///
+    /// # Errors
+    /// As [`Self::build_checkpoint`].
+    pub(crate) fn stage_restore(
+        &self,
+        body: &[u8],
+        ids: DispatchIds,
+        deadline: Duration,
+    ) -> Result<DispatchReply, ChannelError> {
+        self.send(STAGE_RESTORE, body, ids, deadline)
+    }
+
+    /// Queues the kernel dispatch `method` and waits for its answer (the three dispatches above).
     fn send(
         &self,
         method: u16,

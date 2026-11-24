@@ -764,13 +764,14 @@ fn run_scenario(name: &str, ct: &[&str]) {
     }
 }
 
-/// Every `isolation-*` scenario directory has its probe file and its test below, and no test names a missing one.
+/// Every `isolation-*` scenario directory has its probe file and its test below, and no test names a missing one. The
+/// `isolation-lb-*` directories are the lb-side half (S3.10 slice 3), run by nv-stx-lb's `s310_lb_gate_tests.rs`.
 #[test]
 fn s310_every_isolation_scenario_is_run() {
     let mut found: Vec<String> = std::fs::read_dir(repo().join("tests/scenarios/ext"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("isolation-"))
+        .filter(|n| n.starts_with("isolation-") && !n.starts_with("isolation-lb-"))
         .collect();
     found.sort();
     assert_eq!(found, SCENARIOS);

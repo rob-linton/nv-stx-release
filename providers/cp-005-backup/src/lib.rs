@@ -20,7 +20,8 @@
 //! S4.18 T4-1c: `POST N/restores`, `GET N/restores/{restore_id}` and `POST N/restores/{restore_id}/abort`
 //! ([`restores`]): the owner plans a restore (storage reads, the kernel plans, CP-019 writes it), reads it and aborts it.
 //! S4.18 T5-1: `POST N/backups/{checkpoint_id}/export` and `GET .../exports/{export_id}` ([`exports`]); the kernel's
-//! `Export` runs the export builder ([`export_builder`]).
+//! `Export` runs the export builder ([`export_builder`]). S4.18 T4-3d d2: the kernel's `StageRestore` runs the restore
+//! stager ([`stager`]).
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
@@ -37,4 +38,5 @@ pub mod imports;
 pub mod provider;
 pub mod restores;
 pub mod route;
+pub mod stager;
 pub mod trust_anchor;

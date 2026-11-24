@@ -124,7 +124,7 @@ fn answer(
 
 // ---- refusals -----------------------------------------------------------------------------------------------------
 
-fn named(name: &str) -> Stop {
+pub(super) fn named(name: &str) -> Stop {
     let code = nv_stx_errors::registry::lookup_name(name)
         .map_or(err::ERR_INTERNAL, nv_stx_errors::registry::CodeEntry::code);
     tracing::info!(code = name, "cp-023: document route: refused");
@@ -135,19 +135,19 @@ fn doc_stop(e: DocError) -> Stop {
     named(e.code())
 }
 
-fn bil_stop(e: BilError) -> Stop {
+pub(super) fn bil_stop(e: BilError) -> Stop {
     named(e.code())
 }
 
-fn invalid() -> Stop {
+pub(super) fn invalid() -> Stop {
     Stop::Code(mgt::MGT_FIELD_INVALID)
 }
 
-fn malformed() -> Stop {
+pub(super) fn malformed() -> Stop {
     Stop::Code(err::ERR_MALFORMED_MESSAGE)
 }
 
-fn concealed() -> Stop {
+pub(super) fn concealed() -> Stop {
     Stop::Code(err::ERR_CONCEALED_NOT_FOUND)
 }
 
@@ -193,7 +193,7 @@ struct PaymentView {
     reverses: Option<String>,
 }
 
-const REASONS: [(&str, u32); 5] = [
+pub(super) const REASONS: [(&str, u32); 5] = [
     ("billing_error", reason_code::BILLING_ERROR),
     ("service_credit", reason_code::SERVICE_CREDIT),
     ("goodwill", reason_code::GOODWILL),
@@ -208,20 +208,20 @@ const KINDS: [(&str, u32); 4] = [
     ("reversal", payment_kind::REVERSAL),
 ];
 
-fn word_of(table: &[(&'static str, u32)], code: u32) -> Option<&'static str> {
+pub(super) fn word_of(table: &[(&'static str, u32)], code: u32) -> Option<&'static str> {
     table.iter().find(|(_, c)| *c == code).map(|(w, _)| *w)
 }
 
-fn code_of(table: &[(&'static str, u32)], word: &str) -> Option<u32> {
+pub(super) fn code_of(table: &[(&'static str, u32)], word: &str) -> Option<u32> {
     table.iter().find(|(w, _)| *w == word).map(|(_, c)| *c)
 }
 
-fn id16(v: &[u8]) -> Result<[u8; 16], Stop> {
+pub(super) fn id16(v: &[u8]) -> Result<[u8; 16], Stop> {
     <[u8; 16]>::try_from(v).map_err(|_| broken("a BillingDocument ID"))
 }
 
 /// The minor units of a stored amount as the canonical wire amount of `c`.
-fn money(c: Currency, minor: &str) -> Result<String, Stop> {
+pub(super) fn money(c: Currency, minor: &str) -> Result<String, Stop> {
     let v = records::amount_minor(minor).map_err(|_| broken("a BillingDocument amount"))?;
     Ok(Money::from_minor(c, v)
         .map_err(|_| broken("a BillingDocument amount"))?
@@ -301,11 +301,11 @@ fn answered(
 
 // ---- reads --------------------------------------------------------------------------------------------------------
 
-fn kind_byte(kind: u32) -> Result<u8, Stop> {
+pub(super) fn kind_byte(kind: u32) -> Result<u8, Stop> {
     u8::try_from(kind).map_err(|_| Stop::Code(err::ERR_INTERNAL))
 }
 
-fn decode(value: &str) -> Result<BillingDocument, Stop> {
+pub(super) fn decode(value: &str) -> Result<BillingDocument, Stop> {
     let body = unhex(value).ok_or_else(|| broken("a value that is not hex"))?;
     records::decode_billing_document(&body).map_err(|_| broken("a BillingDocument body"))
 }
@@ -459,7 +459,7 @@ fn finalized_invoice(
 }
 
 /// Storage's trusted time of a read, Unix ms; none that decodes is `BIL_TIME_UNQUALIFIED`.
-fn read_ms(t: Option<&ConsumerReadTime>) -> Result<i64, Stop> {
+pub(super) fn read_ms(t: Option<&ConsumerReadTime>) -> Result<i64, Stop> {
     t.and_then(|t| {
         let bytes = unhex(&t.qualified_now)?;
         // SEAM-06 INV-LK-51: decoded only through ReadTime::from_wire, every rule re-checked
@@ -472,7 +472,7 @@ fn read_ms(t: Option<&ConsumerReadTime>) -> Result<i64, Stop> {
 // ---- writes -------------------------------------------------------------------------------------------------------
 
 /// The dispatch's actor and the SEAM-20 key fingerprint's hex (CP-023 never sees the Idempotency-Key).
-fn caller(request: &DispatchRequest) -> Result<(Vec<u8>, String), Stop> {
+pub(super) fn caller(request: &DispatchRequest) -> Result<(Vec<u8>, String), Stop> {
     let fingerprint = request
         .idempotency
         .as_ref()
@@ -555,7 +555,7 @@ fn marker_prefix(run: &Run<'_>, reverses: &[u8; 16]) -> Vec<u8> {
 
 /// A kind-1 BillingSystem key (a number counter, as the invoices'): `esc(key)`, `key` the counter's
 /// (`tenant ‖ "INV-CN"`, or a reversal marker's).
-fn counter_key(run: &Run<'_>, key: &[u8]) -> Result<(usize, Vec<u8>), Stop> {
+pub(super) fn counter_key(run: &Run<'_>, key: &[u8]) -> Result<(usize, Vec<u8>), Stop> {
     let kind = u8::try_from(BILLING_SYSTEM_KIND_INVOICE_NUMBER)
         .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
     run.key(AdminScope::System, FAMILY_SYSTEM, |k| {
@@ -587,7 +587,7 @@ fn cn_counter(run: &Run<'_>) -> Result<(u64, Option<u64>), Stop> {
 
 /// SEAM-25 OD-BIL-10: the counter `key` at `seq`: an insert before the first number, else a compare-and-set at
 /// `revision` (a reversal marker: always the insert at 1).
-fn counter_write(
+pub(super) fn counter_write(
     run: &Run<'_>,
     counter: &[u8],
     seq: u64,
@@ -687,7 +687,7 @@ struct Issue {
 
 /// The body's namespace is the chain's (SEAM-03 INV-MD-02: the agent built the chain from it; another is a host
 /// defect).
-fn same_namespace(run: &Run<'_>, text: &str) -> Result<(), Stop> {
+pub(super) fn same_namespace(run: &Run<'_>, text: &str) -> Result<(), Stop> {
     let ns = NamespaceId::parse_text(text).map_err(|_| invalid())?;
     if *ns.as_bytes() == run.namespace {
         Ok(())
@@ -696,17 +696,57 @@ fn same_namespace(run: &Run<'_>, text: &str) -> Result<(), Stop> {
     }
 }
 
-/// A line index: the registry's `^(0|[1-9][0-9]{0,2})$`, below [`MAX_CREDIT_LINES`].
+/// A line index: (S4.20 P4b2, #4091 L2) the registry's `^(0|[1-9][0-9]{0,3})$`, below
+/// [`records::MAX_TOTAL_INVOICE_LINES`] (any line of an invoice, inline or paged; the issue holds it below the
+/// invoice's own `line_count`).
 fn line_index(s: &str) -> Option<u32> {
     let canonical = !s.is_empty()
-        && s.len() <= 3
+        && s.len() <= 4
         && s.bytes().all(|c| c.is_ascii_digit())
         && (s == "0" || !s.starts_with('0'));
     if !canonical {
         return None;
     }
     let v: u32 = s.parse().ok()?;
-    (usize::try_from(v).ok()? < MAX_CREDIT_LINES).then_some(v)
+    (v < records::MAX_TOTAL_INVOICE_LINES).then_some(v)
+}
+
+/// (S4.20 P4b2, #4091 L2) Whether every line `issue` cites is a line of the finalized `stored` invoice: below its
+/// `line_count`, and one past the inline lines is held by one of its input pages, read by key in page order (at most
+/// `input_pages` reads, once per issue attempt; the pages hold the paged lines first, contiguous from
+/// `first_line`).
+fn lines_held(run: &Run<'_>, stored: &Stored, issue: &Issue) -> Result<bool, Stop> {
+    let inv = &stored.invoice;
+    let inline = inv.lines.len();
+    let count = usize::try_from(inv.line_count).map_or(inline, |c| c.max(inline));
+    let mut paged = Vec::new();
+    for (at, _) in &issue.lines {
+        let at = usize::try_from(*at).map_err(|_| invalid())?;
+        if at >= count {
+            return Ok(false);
+        }
+        if at >= inline {
+            paged.push(at);
+        }
+    }
+    if paged.is_empty() {
+        return Ok(true);
+    }
+    let pages = inv.finalization.as_ref().map_or(0, |f| f.input_pages);
+    let mut held = std::collections::BTreeSet::new();
+    for page in 0..pages {
+        let p = run.page(inv.id.as_bytes(), page)?;
+        if p.lines.is_empty() {
+            // the lines come first: a page with none ends them
+            break;
+        }
+        let first = usize::try_from(p.first_line).map_err(|_| broken("a page's first line"))?;
+        held.extend(first..first.saturating_add(p.lines.len()));
+        if paged.iter().all(|at| held.contains(at)) {
+            break;
+        }
+    }
+    Ok(paged.iter().all(|at| held.contains(at)))
 }
 
 fn parse_issue(run: &Run<'_>, b: &IssueBody) -> Result<Issue, Stop> {
@@ -773,11 +813,8 @@ fn issue(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let mut last = None;
     for (attempt, id) in ids.iter().enumerate() {
         let (stored, now_ms) = finalized_invoice(run, &issue.invoice, issue.currency)?;
-        if issue.lines.iter().any(|(at, _)| {
-            usize::try_from(*at)
-                .ok()
-                .is_none_or(|i| i >= stored.invoice.lines.len())
-        }) {
+        // (S4.20 P4b2, #4091 L2) any line of the invoice, inline or held by its input pages
+        if !lines_held(run, &stored, &issue)? {
             return Err(invalid());
         }
         // SEAM-25 OD-BIL-10: the counter FIRST (its revision kept), THEN the scan: a note committed after this read
@@ -817,6 +854,8 @@ fn issue(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
                 issued_at_ms: now_ms,
             }),
             payment: None,
+            adjustment: None,
+            reconciliation: None,
         };
         let writes = vec![
             document_write(run, &d)?,
@@ -924,6 +963,8 @@ fn record(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
             recorded_at_ms: now_ms,
             reverses: reverses.map(|r| r.to_vec()).unwrap_or_default(),
         }),
+        adjustment: None,
+        reconciliation: None,
     };
     let mut writes = vec![document_write(run, &d)?];
     // SEAM-25 INV-BIL-10: (S4.20 P4a) a reversal inserts its marker `tenant ‖ "INV-RV" ‖ reverses` at 1 in the same
@@ -1011,7 +1052,7 @@ fn doc_param(request: &DispatchRequest, kind: u32) -> Result<[u8; 16], Stop> {
 
 /// (S4.20 P4b1) The get's `invoice_id` query word (field 7), the document's invoice: required (the agent always sends
 /// it), exactly once and nothing else; a text that is no InvoiceId is the concealed not-found.
-fn invoice_query(request: &DispatchRequest) -> Result<[u8; 16], Stop> {
+pub(super) fn invoice_query(request: &DispatchRequest) -> Result<[u8; 16], Stop> {
     match request.query.as_slice() {
         [q] if q.name == QUERY_INVOICE_ID => InvoiceId::parse_text(&q.value)
             .map(|i| *i.as_bytes())

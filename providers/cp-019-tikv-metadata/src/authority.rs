@@ -1190,6 +1190,8 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
                     scope.purpose(),
                     nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap
                         | nv_stx_metadata::authority::ScopePurpose::TenantCreate
+                        // SEAM-03 INV-MD-05: (S4.10 P2 (a)) a redeem's System 0x05 all-zero, its 0x25 and 0x27 (tenant, 0)
+                        | nv_stx_metadata::authority::ScopePurpose::CredentialReset
                 ) =>
         {
             if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
@@ -6194,6 +6196,30 @@ impl GuardedTxn for TikvTxn<'_> {
         let (_, mut snap) = self.owner.snapshot_at(Some(x)).await?;
         let pairs = PolicySnapshot::scan(&mut snap, r.start, r.end, limit).await?;
         scan_rows::<RecordPin>(&self.scope, pairs)
+    }
+
+    async fn reset_target_credentials_locked(
+        &mut self,
+        limit: u32,
+    ) -> Result<ScanRows<nv_stx_metadata::records::local_account::LocalCredentialBody>, MdError>
+    {
+        use nv_stx_metadata::records::local_account::LocalCredentialBody;
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: (S4.10 P2 (a)) the reset target's own 0x25 prefix only, built by the codec from the scope
+        let r =
+            ScopedRange::<LocalCredentialBody>::reset_target_credentials().bounds(&self.scope)?;
+        self.gate.scan_range::<LocalCredentialBody>(&r)?;
+        self.gate.scan_bounded::<LocalCredentialBody>(&r, limit)?;
+        // SEAM-03 INV-MD-16: (S4.10 P2 (a) review HIGH) read at the latest for_update_ts, at or above the caller's lock
+        // of the target's 0x04 row, so a credential a concurrent redeem committed before that lock was granted is seen
+        // (a read at the start timestamp would miss it); no TSO of its own
+        let x = fence_ts(
+            self.txn.start_timestamp().version(),
+            self.txn.for_update_timestamp().map(|t| t.version()),
+        );
+        let (_, mut snap) = self.owner.snapshot_at(Some(x)).await?;
+        let pairs = PolicySnapshot::scan(&mut snap, r.start, r.end, limit).await?;
+        scan_rows::<LocalCredentialBody>(&self.scope, pairs)
     }
 
     async fn outbox_after(

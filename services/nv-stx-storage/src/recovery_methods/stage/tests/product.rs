@@ -386,6 +386,9 @@ impl StagePort for ProductPort {
     ) -> Result<StageWritten, ErrorCode> {
         self.script.complete(lease, fence, report)
     }
+    fn verify(&self, lease: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode> {
+        self.script.verify(lease, fence)
+    }
     fn fail(
         &self,
         lease: &StageLease,
@@ -504,7 +507,8 @@ fn ct_bak_20_t43d1b_allow_a_listed_part_of_up_to_960_kib_is_staged_through_the_p
     assert!(acks > 1, "{acks} batches");
     assert_eq!(p_staged(&p), (0..acks).collect::<Vec<u32>>());
     let c = p_complete(&p, &t).unwrap();
-    assert_eq!(c.state, RestoreRecordState::Staged as u32);
+    // d2: the completion commits Staged, then the verify moves it to Verified
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
     assert!(p.script.fails.lock().unwrap().is_empty());
     assert_eq!(
         p_asked(&p),
@@ -704,7 +708,8 @@ fn t43d1b_deny_a_revocation_mid_restore_stops_the_stage_at_its_next_read() {
     p.methods.port.world.principal(PRINCIPAL_ACTIVE, PSG);
     assert!(p_stage(&p, &t, 2, 1).unwrap().done);
     let c = p_complete(&p, &t).unwrap();
-    assert_eq!(c.state, RestoreRecordState::Staged as u32);
+    // d2: the completion commits Staged, then the verify moves it to Verified
+    assert_eq!(c.state, RestoreRecordState::Verified as u32);
 }
 
 /// The restore read path's own cap, in the product port: a caller asking more than 960 KiB is read at `PART_READ_MAX`

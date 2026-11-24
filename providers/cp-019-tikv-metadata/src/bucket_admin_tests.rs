@@ -500,6 +500,35 @@ impl GuardedTxn for MemTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, true)
     }
+    // (S4.10 P2 (a)) as `TikvTxn`'s: the reset target's 0x25 prefix through the gate, read at the latest lock timestamp,
+    // so it sees the latest rows even while unlocked reads see a frozen snapshot
+    async fn reset_target_credentials_locked(
+        &mut self,
+        limit: u32,
+    ) -> Result<
+        nv_stx_metadata::authority::ScanRows<
+            nv_stx_metadata::records::local_account::LocalCredentialBody,
+        >,
+        MdError,
+    > {
+        use nv_stx_metadata::authority::{ScanKey as _, ScopedRange};
+        use nv_stx_metadata::records::local_account::LocalCredentialBody;
+        let b =
+            ScopedRange::<LocalCredentialBody>::reset_target_credentials().bounds(&self.scope)?;
+        if let Some(g) = &self.gate {
+            g.scan_range::<LocalCredentialBody>(&b)?;
+        }
+        let rows = self.mem.snapshot();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    nv_stx_metadata::authority::LocalCredentialKey::decode_under(&self.scope, k)?,
+                    crate::authority::decode_record::<LocalCredentialBody>(k, v)?,
+                ))
+            })
+            .collect()
+    }
     // (S4.2-B) the T2 append's newest-batch read, as `TikvTxn`'s: one partition of the scope's own 0x22 range, newest
     // first, through the gate's bounded-range check, read unlocked (the snapshot)
     async fn last_admin_audit_batch(

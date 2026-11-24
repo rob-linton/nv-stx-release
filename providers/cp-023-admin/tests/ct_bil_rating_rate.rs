@@ -171,6 +171,7 @@ fn cases() -> Vec<(String, RatingInputs, Expected)> {
             "adj" => cur.as_mut().unwrap().1.adjustments.push(AdjustmentInput {
                 id: AdjustmentId::from_bytes([f[1].parse().unwrap(); 16]).unwrap(),
                 amount: Money::parse_amount(c.unwrap(), f[2]).unwrap(),
+                estimate: false,
             }),
             "line" => cur.as_mut().unwrap().2.push(f[1..].join(" ")),
             "sums" | "refused" => {
@@ -408,6 +409,7 @@ fn step_1_and_pricing_refusals() {
     let adjustment = AdjustmentInput {
         id: AdjustmentId::from_bytes([1; 16]).unwrap(),
         amount: Money::zero(usd),
+        estimate: false,
     };
     for (what, f) in [
         (
@@ -553,7 +555,8 @@ fn step_1_and_pricing_refusals() {
     assert_eq!(
         with(&|i| i.adjustments.push(AdjustmentInput {
             id: AdjustmentId::from_bytes([1; 16]).unwrap(),
-            amount: Money::zero(Currency::lookup("EUR").unwrap())
+            amount: Money::zero(Currency::lookup("EUR").unwrap()),
+            estimate: false,
         }))
         .code(),
         "BIL_CURRENCY_MISMATCH"
