@@ -31,7 +31,9 @@ const NEEDLES: [&str; 6] = [
 /// submission (its workers run the PUT's `write_records` batches). S4.32 slice S2: `exec/peer_stage.rs` is the C4 PEER
 /// target's write of a peer copy (a coordinator's records into this node's own allocation), reached only after its
 /// SEAM-14 `ReplicaWrite` token verified. S4.32 slice S5 part 2: `exec/copier.rs` is a copied PUT's write of its
-/// copies to its peer slots (staged over C4 under a `ReplicaWrite` token), reached only from `exec/route_put.rs`.
+/// copies to its peer slots (staged over C4 under a `ReplicaWrite` token), reached only from `exec/route_put.rs`;
+/// S4.32 S6e (c) part 2: and its `local_copy` (a re-protect copy of one member record on this node's own pool, the PUT's
+/// own member job), reached only from `exec/reprotect/ec_rebuild.rs`.
 const PUT_PATH: [&str; 5] = [
     "exec/put.rs",
     "exec/route_put.rs",

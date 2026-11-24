@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::StoreScope;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{decode_locator, encode_locator};
@@ -46,9 +47,10 @@ use nv_stx_format::record::{RecordKind, TLV_SEGMENT_BINDING, Tlv};
 use nv_stx_metadata::records::record_directory::{
     Placement, RecordRepresentation, ReprTag as RowTag, stripe_coverage_writable,
 };
-use nv_stx_object_io::pipeline::drive_io::{DriveId, OwnedRecord};
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo, OwnedRecord};
 use nv_stx_object_io::pipeline::ec::{CoderBufs, ParityCoder, PeerPiece, PeerPieces};
 use nv_stx_object_io::pipeline::put::RAW;
+use nv_stx_object_io::pipeline::reclaim::{RecordPin, StagePins};
 use nv_stx_topology::placement::{ProtectionPolicyId, TopologySnapshot};
 use nv_stx_topology::protection::{Infeasibility, ProtectionPolicy, ProtectionScheme};
 use nv_stx_types::id::{
@@ -58,6 +60,7 @@ use nv_stx_types::id::{
 use super::{CasWrite, ReprotectStep, ReprotectView, StageFuture, StepKind, Unit, row_rotation};
 use crate::exec::ec::{recheck_pieces, reprotect_coverage};
 use crate::exec::peer_client::ec::{PROBE_CALL_MS, PeerEcStager, PiecePlan, PieceSlot};
+use crate::exec::peer_stage::{PROBE_HOLD, STAGE_PIN_TTL};
 
 /// One member record read for a rebuild: its header's kind and TLVs, and its stored payload, whole.
 pub(crate) struct Piece {
@@ -99,6 +102,26 @@ pub(crate) trait RebuildIo: Send + Sync {
     /// The C4 stager of `plan` for this unit's rebuild (`exec::copier::ec_stager`'s form in a product build: the
     /// copier's lanes, a `ReplicaWrite` per member for its named allocation); `None` refuses the rebuild.
     fn stager(&self, unit: &Unit, plan: PiecePlan) -> Option<PeerEcStager<'static>>;
+    /// (S4.32 S6e (c)) This node's own drives and reclaim pins, through which a member's copy is written to one of
+    /// its own pools ([`stage_local`]); `None` (the default): this node never takes a local copy.
+    fn local_drives(&self) -> Option<LocalDrives> {
+        None
+    }
+    /// (S4.32 S6e (c)) The kernel-minted WRITE scope of the unit's namespace on this node's pool `pool` (as the PUT's
+    /// `write_scopes`, through the pool's placement verdict); `None` refuses a local copy there.
+    fn local_scope(&self, unit: &Unit, pool: &DriveId) -> Option<StoreScope> {
+        let _ = (unit, pool);
+        None
+    }
+}
+
+/// (S4.32 S6e (c)) This node's own write path for a re-protect copy: its drives (`exec::serve`'s `DriveSet`, the one
+/// the PUT path writes the coordinator's own EC members through) and its reclaimer's pin set
+/// (`LiveLeases::stage_pins`, the one its C4 peer target pins staged records in).
+#[derive(Clone)]
+pub(crate) struct LocalDrives {
+    pub(crate) drives: Arc<dyn DynDriveIo>,
+    pub(crate) pins: StagePins,
 }
 
 /// Where the lost member goes.
@@ -626,20 +649,8 @@ pub(super) async fn stage_one(
         tlvs,
         staging_lease,
     } = s;
-    let row = &unit
-        .rows
-        .get(member)
-        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
-        .row;
-    let record_id = RecordId::from_bytes(
-        <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| refuse(err::ERR_INTERNAL))?,
-    )
-    .map_err(|_| refuse(err::ERR_INTERNAL))?;
-    let security_domain = SecurityDomainId::from_bytes(
-        <[u8; 16]>::try_from(row.security_domain.as_slice())
-            .map_err(|_| refuse(err::ERR_INTERNAL))?,
-    )
-    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let record = member_record(unit, member, payload, tlvs, staging_lease)?;
+    let record_id = record.record_id;
     let stager = io
         .stager(unit, plan)
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
@@ -647,17 +658,7 @@ pub(super) async fn stage_one(
         member: u8::try_from(member).map_err(|_| refuse(err::ERR_INTERNAL))?,
         node: target.node,
         allocation,
-        record: OwnedRecord {
-            record_id,
-            kind: RecordKind::DataChunk,
-            security_domain,
-            representation: RAW,
-            logical_length: row.logical_length,
-            payload,
-            parts: Vec::new(),
-            tlvs,
-            staging_lease,
-        },
+        record,
     };
     let budget_ms = left_ms(view.deadline);
     let (stager, mut out) = blocking(move || {
@@ -703,6 +704,227 @@ pub(super) async fn stage_one(
         "S4.32 S6e: an EC member staged on its target"
     );
     Ok((durable.receipt, stager))
+}
+
+/// Member `member`'s record of `unit` as a stage writes it, wherever: the record id, security domain and logical
+/// length of its row, a raw DataChunk of its stored `payload` with header `tlvs` (no SEGMENT_BINDING) under
+/// `staging_lease`, so a copy is byte-identical to the member. (S4.32 S6e (c)) Shared by [`stage_one`] (a C4 stage) and
+/// [`stage_local`] (this node's own pool).
+///
+/// # Errors
+/// `ERR_INTERNAL` for a row whose record id or security domain does not decode.
+fn member_record(
+    unit: &Unit,
+    member: usize,
+    payload: Vec<u8>,
+    tlvs: Vec<Tlv>,
+    staging_lease: StagingLeaseId,
+) -> Result<OwnedRecord, NvStxError> {
+    let row = &unit
+        .rows
+        .get(member)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        .row;
+    let record_id = RecordId::from_bytes(
+        <[u8; 16]>::try_from(row.record_id.as_slice()).map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let security_domain = SecurityDomainId::from_bytes(
+        <[u8; 16]>::try_from(row.security_domain.as_slice())
+            .map_err(|_| refuse(err::ERR_INTERNAL))?,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(OwnedRecord {
+        record_id,
+        kind: RecordKind::DataChunk,
+        security_domain,
+        representation: RAW,
+        logical_length: row.logical_length,
+        payload,
+        parts: Vec::new(),
+        tlvs,
+        staging_lease,
+    })
+}
+
+/// (S4.32 S6e (c)) A member's copy written on one of this node's own pools by [`stage_local`], held against this
+/// node's reclaim sweep by its pin until the commit's CAS (or the abandon) ends it.
+///
+/// The record's row already exists and does not name the copy, so to the sweep the copy is a MOVED copy (object-io
+/// `reclaim::moved`), whatever staging lease it carries: a held lease keeps only a row-less orphan, a pin keeps both
+/// (`Orphans::moved_taken`, `Orphans::taken`). The pin is the one the C4 peer target takes for the same copy on a peer
+/// (`PeerTarget::with_pins`): from before the write, [`STAGE_PIN_TTL`], held [`PROBE_HOLD`] from the commit-time
+/// confirm. Dropping it (the abandon, or a crash: the set is in memory) leaves the copy to the sweep after its grace.
+pub(crate) struct LocalStage {
+    record: RecordId,
+    pin: std::sync::Mutex<RecordPin>,
+}
+
+impl core::fmt::Debug for LocalStage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LocalStage")
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalStage {
+    /// The commit-time confirm of a local copy of member `member`, in place of the C4 `StageStatus` probe (module
+    /// doc of [`super::convert`]): with time left before `until`, the copy's pin still holds, and is then held
+    /// [`PROBE_HOLD`] past the commit, as the peer target holds a probed stage's.
+    ///
+    /// # Errors
+    /// `ERR_DEADLINE_EXCEEDED` with no time left; `IO_ADMISSION_REJECTED` once the pin's time ended (the sweep may
+    /// have taken the copy): nothing may be committed.
+    pub(crate) fn confirm(&self, member: usize, until: Deadline) -> Result<(), NvStxError> {
+        // SEAM-05 INV-IO-01: with no time left nothing is committed
+        if left_ms(until) == 0 {
+            tracing::warn!(
+                ec.member = member,
+                "S4.32 S6e: no time left for the local copy's commit-time confirm; refused"
+            );
+            return Err(refuse(err::ERR_DEADLINE_EXCEEDED));
+        }
+        let mut pin = self
+            .pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SEAM-05 INV-IO-35: a copy the sweep may already have taken is never named by a row
+        if !pin.holds() {
+            tracing::warn!(
+                ec.member = member,
+                record = ?self.record,
+                "S4.32 S6e: the local copy's reclaim pin has lapsed; nothing is committed"
+            );
+            return Err(refuse(io::IO_ADMISSION_REJECTED));
+        }
+        pin.hold_for(PROBE_HOLD);
+        Ok(())
+    }
+
+    /// (tests) Ends the pin's time, as if [`STAGE_PIN_TTL`] had passed.
+    #[cfg(test)]
+    pub(crate) fn expire(&self) {
+        self.pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hold_for(std::time::Duration::ZERO);
+    }
+}
+
+/// (#4113 review M1) The only key to `exec::copier::local_copy`, the re-protect write of one record to this node's
+/// own pool. It is built only here, by [`stage_local`], from the reclaim pin that step already holds on the record, so
+/// that write is reachable only on the guarded path: pinned before any byte is written, under the step's deadline, its
+/// receipt checked against the record, node, pool, allocation and namespace. Its one field is private to this module,
+/// so no other module can build a key (the compiler refuses it); `local_copy_key_is_minted_only_by_stage_local` holds
+/// the field private and the call sites to this file and copier.rs.
+pub(crate) struct LocalCopyKey<'p>(std::marker::PhantomData<&'p RecordPin>);
+
+impl<'p> LocalCopyKey<'p> {
+    /// The key for a write under `pin` (held for at least the write: the key borrows it).
+    fn of(_pin: &'p RecordPin) -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+/// What [`stage_local`] writes: member `member`'s stored `payload` with header `tlvs` under `staging_lease`, as ONE
+/// record on this node's (`me`) pool `pool` under the WRITE `scope` of the unit's namespace there.
+pub(super) struct LocalOne {
+    pub(super) kind: StepKind,
+    pub(super) member: usize,
+    pub(super) me: NodeId,
+    pub(super) pool: DriveId,
+    pub(super) scope: StoreScope,
+    pub(super) payload: Vec<u8>,
+    pub(super) tlvs: Vec<Tlv>,
+    pub(super) staging_lease: StagingLeaseId,
+}
+
+/// (S4.32 S6e (c)) Writes one member record (as [`stage_one`] stages it: [`member_record`]) on this node's own pool
+/// through the drive job the PUT path writes the coordinator's own EC members with (`exec::copier::local_copy`, as
+/// `put_ec`'s member job: one record on the pool's own writer threads, lane `LargeSequential`, `WriteIo::Pool`),
+/// answered by the store's SEAM-04 receipt after its `fdatasync`. The record is pinned against this node's reclaim sweep BEFORE any byte is written
+/// ([`LocalStage`]). The receipt must name that record on this node, that pool and the scope's allocation and
+/// namespace.
+///
+/// # Errors
+/// No local drives (`IO_ADMISSION_REJECTED`), no time left, the store's own refusal, or a receipt for another record,
+/// node, pool or namespace (`ERR_INTERNAL`); the pin is then dropped and the record, if written, is left to the sweep.
+pub(super) async fn stage_local(
+    io: &dyn RebuildIo,
+    unit: &Unit,
+    s: LocalOne,
+    view: &ReprotectView<'_>,
+) -> Result<(DurabilityReceipt, LocalStage), NvStxError> {
+    let LocalOne {
+        kind,
+        member,
+        me,
+        pool,
+        scope,
+        payload,
+        tlvs,
+        staging_lease,
+    } = s;
+    let local = io
+        .local_drives()
+        .ok_or_else(|| refuse(io::IO_ADMISSION_REJECTED))?;
+    let record = member_record(unit, member, payload, tlvs, staging_lease)?;
+    let record_id = record.record_id;
+    let (tenant, namespace, allocation) = (scope.tenant, scope.namespace, scope.allocation);
+    // SEAM-05 INV-IO-01: the step's budget bounds the write, as it bounds a C4 stage
+    if left_ms(view.deadline) == 0 {
+        return Err(refuse(err::ERR_DEADLINE_EXCEEDED));
+    }
+    // SEAM-05 INV-IO-23: pinned before any byte is written, so the sweep never takes the copy before its CAS
+    let pin = local.pins.pin(&[record_id], STAGE_PIN_TTL);
+    // the PUT path's own member write (`exec::copier::local_copy`), never a new record writer
+    let key = LocalCopyKey::of(&pin);
+    let done = crate::exec::copier::local_copy(key, &*local.drives, pool, scope, record).await;
+    let receipts = done.receipts.map_err(|e| {
+        tracing::warn!(
+            ec.step = ?kind,
+            ec.member = member,
+            error = ?e.code(),
+            "S4.32 S6e: the member's local copy was not written"
+        );
+        refuse(e.code())
+    })?;
+    // SEAM-04 INV-PF-11: one receipt, this record's, on this node, pool, allocation and namespace
+    let r = match receipts.as_slice() {
+        [r] if r.record_id == record_id
+            && r.node == me
+            && r.locator.pool_id == pool
+            && r.locator.allocation_id == *allocation.as_bytes()
+            && r.tenant == tenant
+            && r.namespace == namespace =>
+        {
+            r.clone()
+        }
+        _ => {
+            tracing::error!(
+                ec.step = ?kind,
+                ec.member = member,
+                receipts = receipts.len(),
+                "S4.32 S6e: the store's receipt is not the member's local copy; nothing of it counts"
+            );
+            drop(pin);
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+    };
+    tracing::info!(
+        ec.step = ?kind,
+        ec.member = member,
+        ec.node = ?me,
+        "S4.32 S6e: an EC member's copy written on this node's own pool"
+    );
+    Ok((
+        r,
+        LocalStage {
+            record: record_id,
+            pin: std::sync::Mutex::new(pin),
+        },
+    ))
 }
 
 impl EcRebuild {

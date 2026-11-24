@@ -11,12 +11,12 @@ use std::collections::BTreeSet;
 use nv_stx_errors::Deadline;
 use nv_stx_metadata::authority::RecordDirectoryKey;
 use nv_stx_metadata::records::record_directory::{CoverageLevel, ProtectionCoverage, RecordOwner};
-use nv_stx_object_io::pipeline::reclaim::LiveLeases;
+use nv_stx_object_io::pipeline::reclaim::{LiveLeases, StagePins};
 
 use super::*;
 use crate::exec::peer_client::ec::{PeerEcStager, PieceLanes, PiecePlan, PieceScope};
 use crate::exec::peer_stage::fetch::StoredReader;
-use crate::exec::reprotect::ec_rebuild::{EcRebuild, Piece, PieceFuture, RebuildIo};
+use crate::exec::reprotect::ec_rebuild::{EcRebuild, LocalDrives, Piece, PieceFuture, RebuildIo};
 use crate::exec::reprotect::{CasWrite, ReprotectStep, ReprotectView, Unit, UnitRow, owner};
 
 // S4.32 S6e (b): the EC move step over this module's bed (E3 to E6 on growth, a rebalance onto a joined server)
@@ -193,6 +193,10 @@ struct KitIo {
     lease: StagingLeaseId,
     fetcher: Arc<dyn MemberFetcher>,
     wire: Arc<Wire>,
+    /// (S4.32 S6e (c) part 2) The coordinator's reclaim pins (its own drives are `c.coord.set`).
+    local_pins: StagePins,
+    /// (S4.32 S6e (c) part 2) The coordinator offers its local write (`false`: a node without one).
+    local: bool,
 }
 
 impl RebuildIo for KitIo {
@@ -264,6 +268,23 @@ impl RebuildIo for KitIo {
 
     fn allocation(&self, _: &Unit, n: &NodeId, pool: &DriveId) -> Option<AllocationId> {
         self.c.allocation_of(n, pool)
+    }
+
+    fn local_drives(&self) -> Option<LocalDrives> {
+        self.local.then_some(())?;
+        Some(LocalDrives {
+            drives: Arc::clone(&self.c.coord.set) as Arc<dyn DynDriveIo>,
+            pins: self.local_pins.clone(),
+        })
+    }
+
+    /// The coordinator's kernel WRITE scope of `ctx`'s namespace on its pool `pool` (the PUT's `write_scopes`).
+    fn local_scope(&self, _: &Unit, pool: &DriveId) -> Option<StoreScope> {
+        write_scopes(&pool_data(&self.c.coord.pools), &self.ctx, CAP)
+            .ok()?
+            .into_iter()
+            .find(|(p, _)| p == pool)
+            .map(|(_, scope)| scope)
     }
 
     fn stager(&self, _: &Unit, plan: PiecePlan) -> Option<PeerEcStager<'static>> {
@@ -359,8 +380,20 @@ fn bed6(tag: &str, extra: bool) -> Bed6 {
 /// cluster then grown by one node per entry of `grow` (each its own new server, 2 pools, holding no member).
 /// `bed_grown(tag, 3, ..)` is [`bed6`]'s E3 at S = 4 (2, 2, 1, 1); `bed_grown(tag, 2, ..)` an E3 at S = 3 (2, 2, 2).
 fn bed_grown(tag: &str, peers: u8, grow: &[[u8; 16]]) -> Bed6 {
+    bed_with(tag, peers, 2, grow)
+}
+
+/// (S4.32 S6e (c) part 2) [`bed_grown`] with `coord_pools` pools on the coordinator (every peer 2), its reclaim pins
+/// registered as a peer's are ([`Bed6::pins_of`]).
+fn bed_with(tag: &str, peers: u8, coord_pools: u8, grow: &[[u8; 16]]) -> Bed6 {
     let mut c = cluster(tag, peers, 2);
     let mut pins = Vec::new();
+    if coord_pools != 2 {
+        c.coord = storage_node(&format!("{tag}-c{coord_pools}"), COORD, coord_pools);
+    }
+    let (coord, coord_live) = pinned(c.coord);
+    c.coord = coord;
+    pins.push((COORD, coord_live));
     c.peers = c
         .peers
         .into_iter()
@@ -505,8 +538,17 @@ impl Bed6 {
         }
     }
 
-    /// The coordinator's rebuild IO, fetching under `ctx`'s namespace.
+    /// The coordinator's rebuild IO, fetching under `ctx`'s namespace, with its local write.
     fn io(&self, ctx: Arc<nv_stx_types::context::RequestContext>) -> Arc<dyn RebuildIo> {
+        self.io_local(ctx, true)
+    }
+
+    /// (S4.32 S6e (c) part 2) [`Self::io`], with the coordinator's local write offered only when `local`.
+    fn io_local(
+        &self,
+        ctx: Arc<nv_stx_types::context::RequestContext>,
+        local: bool,
+    ) -> Arc<dyn RebuildIo> {
         let calls = self
             .c
             .nodes()
@@ -554,6 +596,8 @@ impl Bed6 {
             lease: self.lease,
             fetcher: Arc::new(fetcher),
             wire: Arc::clone(&self.wire),
+            local_pins: self.pins_of(COORD).stage_pins(),
+            local,
         })
     }
 

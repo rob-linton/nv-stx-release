@@ -116,7 +116,7 @@ impl Facts {
                 node: node(b),
                 pool: pool(b, j),
                 server: v.server(&node(b)),
-                live: v.is_live(&node(b)),
+                live: v.placed_live(&node(b), &pool(b, j)),
             })
             .collect()
     }
@@ -184,35 +184,141 @@ fn s432_s6e_convert_copy_target_rules() {
     let v = f.view();
     // member on this node (server 1): only server 3 is free (node 4 shares server 1)
     for r in 0..4 {
-        let t = copy_to(&f.held(&[(1, 1)]), &none, node(1), &v, r).unwrap();
+        let t = copy_to(&f.held(&[(1, 1)]), &none, (node(1), false), &v, r).unwrap();
         assert_eq!((t.node, t.server), (node(3), server(3)), "rotation {r}");
     }
     // a lost member (its one placement on the absent node 2): server 2 holds no live copy, but node 2 is absent and
     // never a target; servers 1 (via node 4, never node 1 = this node) and 3 are candidates
     let lost = f.held(&[(2, 1)]);
     let picks: BTreeSet<NodeId> = (0..4)
-        .map(|r| copy_to(&lost, &none, node(1), &v, r).unwrap().node)
+        .map(|r| copy_to(&lost, &none, (node(1), false), &v, r).unwrap().node)
         .collect();
     assert_eq!(picks, [node(3), node(4)].into_iter().collect());
     // once copied to node 3, the next copy is on server 1, node 4 only
-    let t = copy_to(&f.held(&[(2, 1), (3, 1)]), &none, node(1), &v, 7).unwrap();
+    let t = copy_to(&f.held(&[(2, 1), (3, 1)]), &none, (node(1), false), &v, 7).unwrap();
     assert_eq!(t.node, node(4));
     // on two live servers already: nowhere new (server 2 is absent)
     assert_eq!(
-        copy_to(&f.held(&[(2, 1), (3, 1), (4, 1)]), &none, node(1), &v, 0),
+        copy_to(
+            &f.held(&[(2, 1), (3, 1), (4, 1)]),
+            &none,
+            (node(1), false),
+            &v,
+            0
+        ),
         None
     );
     // node 4 with an unknown server: never a target, so the lost member's second copy has none
     let fu = Facts::new(&[1, 2, 3, 4], |b| (b != 4).then_some(b)).lose(2);
     assert_eq!(
-        copy_to(&fu.held(&[(2, 1), (3, 1)]), &none, node(1), &fu.view(), 0),
+        copy_to(
+            &fu.held(&[(2, 1), (3, 1)]),
+            &none,
+            (node(1), false),
+            &fu.view(),
+            0
+        ),
         None,
         "an unknown server is never a target, nor is this node"
     );
     // a pool holding no placement of the stripe is preferred on the chosen node
     let used: BTreeSet<[u8; 16]> = [pool(3, 1)].into_iter().collect();
-    let t = copy_to(&f.held(&[(1, 1)]), &used, node(1), &v, 0).unwrap();
+    let t = copy_to(&f.held(&[(1, 1)]), &used, (node(1), false), &v, 0).unwrap();
     assert_eq!(t.pool, pool(3, 2));
+}
+
+/// S4.32 S6e (c) part 2 (XO rulings of 24 November 2026): with this node's local write, its OWN server is a candidate
+/// when no peer node of it qualifies, through one of its own Active pools by the peer rule.
+/// - ALLOW: one node per server, a lost member already copied to server 3: its second copy goes to this node (node 1),
+///   on its lowest pool holding no placement of the stripe, else (every pool holds another member's record) its
+///   lowest Active pool; the first copy's rotation spreads over both survivors.
+/// - PRESERVE: a peer node of this node's server (node 4) is still taken first; without the local write, nothing.
+/// - DENY: every pool of this node not Active (Failed), or this node already holding a placement of the member (a
+///   second copy of one member on one pool or node), or this node not a ready member: no target.
+#[test]
+fn s432_s6e_convert_copy_target_local_rules() {
+    let none = BTreeSet::new();
+    let f = Facts::new(&[1, 2, 3], Some).lose(2);
+    let v = f.view();
+    let lost_once = f.held(&[(2, 1), (3, 1)]);
+    // ALLOW: the only candidate left is this node's own server, through its own pool
+    let t = copy_to(&lost_once, &none, (node(1), true), &v, 5).unwrap();
+    assert_eq!((t.node, t.server, t.pool), (node(1), server(1), pool(1, 1)));
+    let busy: BTreeSet<[u8; 16]> = [pool(1, 1)].into_iter().collect();
+    assert_eq!(
+        copy_to(&lost_once, &busy, (node(1), true), &v, 5).map(|t| t.pool),
+        Some(pool(1, 2)),
+        "a pool holding no placement of the stripe"
+    );
+    let picks: BTreeSet<NodeId> = (0..4)
+        .map(|r| {
+            copy_to(&f.held(&[(2, 1)]), &none, (node(1), true), &v, r)
+                .unwrap()
+                .node
+        })
+        .collect();
+    assert_eq!(picks, [node(1), node(3)].into_iter().collect(), "rotation");
+    // PRESERVE: without the local write, the gap of part 1
+    assert_eq!(copy_to(&lost_once, &none, (node(1), false), &v, 5), None);
+    // PRESERVE: a peer node of this node's server first
+    let f4 = Facts::new(&[1, 2, 3, 4], |b| Some(if b == 4 { 1 } else { b })).lose(2);
+    let t = copy_to(
+        &f4.held(&[(2, 1), (3, 1)]),
+        &none,
+        (node(1), true),
+        &f4.view(),
+        5,
+    )
+    .unwrap();
+    assert_eq!(t.node, node(4));
+    // ALLOW: both own pools hold another member's record: the lowest of them (counted per server)
+    let full: BTreeSet<[u8; 16]> = [pool(1, 1), pool(1, 2)].into_iter().collect();
+    assert_eq!(
+        copy_to(&lost_once, &full, (node(1), true), &v, 5).map(|t| (t.node, t.pool)),
+        Some((node(1), pool(1, 1))),
+        "no free pool: a pool holding another member's record"
+    );
+    // the free pool is not Active: the other, though it holds another member's record
+    let mut failed = Facts::new(&[1, 2, 3], Some).lose(2);
+    for p in failed.snapshot.pools.iter_mut() {
+        if p.node == node(1) && *p.pool.as_bytes() == pool(1, 2) {
+            p.state = PoolState::Failed;
+        }
+    }
+    assert_eq!(
+        copy_to(&lost_once, &busy, (node(1), true), &failed.view(), 5).map(|t| t.pool),
+        Some(pool(1, 1)),
+        "never a Failed pool"
+    );
+    // DENY: every own pool Failed
+    let mut all_failed = Facts::new(&[1, 2, 3], Some).lose(2);
+    for p in all_failed.snapshot.pools.iter_mut() {
+        if p.node == node(1) {
+            p.state = PoolState::Failed;
+        }
+    }
+    assert_eq!(
+        copy_to(&lost_once, &none, (node(1), true), &all_failed.view(), 5),
+        None,
+        "every own pool Failed"
+    );
+    // DENY: this node already named by the member's row (its placement on a Failed pool is not live, still named)
+    let named = failed.held(&[(1, 2), (3, 1)]);
+    assert!(
+        !named[0].live,
+        "a placement on a Failed pool is not live (M2)"
+    );
+    assert_eq!(
+        copy_to(&named, &none, (node(1), true), &failed.view(), 5),
+        None
+    );
+    // DENY: this node draining
+    let mut draining = Facts::new(&[1, 2, 3], Some).lose(2);
+    draining.snapshot.nodes[0].lifecycle = NodeLifecycle::Draining;
+    assert_eq!(
+        copy_to(&lost_once, &none, (node(1), true), &draining.view(), 5),
+        None
+    );
 }
 
 /// ALLOW: the parity may be retired once every data member is on two distinct LIVE servers: field 16 distinct 2,
@@ -245,6 +351,29 @@ fn s432_s6e_convert_retire_needs_every_data_member_on_two_live_servers() {
     assert!(
         retire_ready(S1, &unit(&one_server), &f.view()).is_err(),
         "one server"
+    );
+    // S6e (c) M2: a copy on a live node whose pool is Failed is not live: member 0 on one live server, refused
+    let mut failed = Facts::new(&[1, 2, 3, 4], |b| Some(if b == 4 { 1 } else { b })).lose(2);
+    for p in failed.snapshot.pools.iter_mut() {
+        if p.node == node(3) && *p.pool.as_bytes() == pool(3, 1) {
+            p.state = PoolState::Failed;
+        }
+    }
+    let mut on_failed = done;
+    on_failed[0] = &[(1, 1), (3, 1)];
+    on_failed[1] = &[(1, 2), (3, 2)];
+    assert!(
+        retire_ready(S1, &unit(&on_failed), &failed.view()).is_err(),
+        "a copy on a Failed pool"
+    );
+    // and absent from the snapshot
+    let mut gone = Facts::new(&[1, 2, 3, 4], |b| Some(if b == 4 { 1 } else { b })).lose(2);
+    gone.snapshot
+        .pools
+        .retain(|p| *p.pool.as_bytes() != pool(3, 1));
+    assert!(
+        retire_ready(S1, &unit(&on_failed), &gone.view()).is_err(),
+        "a copy on a pool absent from the snapshot"
     );
     let mut pinned = unit(&done);
     pinned.rows[4].row.pin_count_hint = 1;
