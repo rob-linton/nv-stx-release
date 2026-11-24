@@ -347,6 +347,8 @@ fn put_payment(s: &Stand, id: [u8; 16], minor: &str) {
             recorded_at_ms: NOW,
             reverses: Vec::new(),
         }),
+        adjustment: None,
+        reconciliation: None,
     };
     s.put(
         key(AdminScope::Tenant(TA), FAMILY_DOCUMENT, |k| {

@@ -6,7 +6,8 @@
 //! result; the record binding (families `0x1C` Invoice and `0x1F` BillingSystem kind 1) and the route arrive later.
 //!
 //! - [`draft`] and [`recalculate`] rate through [`rate`] and refuse an open or missing interval
-//!   (`BIL_INTERVAL_NOT_CLOSED`) and an uncovered gap (`BIL_UNRESOLVED_GAP`).
+//!   (`BIL_INTERVAL_NOT_CLOSED`); (S4.20 P4b2) a gap is recorded in the watermark and refused only at finalization
+//!   until an Estimate or AcceptGap adjustment covers it (`BIL_UNRESOLVED_GAP`, precondition 4).
 //! - [`finalize`] takes a draft only and checks §3.17 preconditions 2-7 in order (1, the action
 //!   [`FINALIZE_ACTION`], is the route's); it assigns the next number of the prefix's [`NumberCounter`]
 //!   (OD-BIL-10); the store commits it only through [`Finalization::commit`], a compare-and-swap of the counter, so a
@@ -627,6 +628,10 @@ pub fn inputs_digest(inputs: &DraftInputs) -> [u8; 32] {
         x.bytes(a.id.as_bytes());
         x.str(a.amount.currency().code());
         x.i128(a.amount.minor());
+        // (S4.20 P4b2) an Estimate's marker byte, appended only for one (every digest without an estimate is unchanged)
+        if a.estimate {
+            x.u8(1);
+        }
         x.0
     });
     e.list(adjustments.collect(), true);
@@ -646,11 +651,18 @@ pub fn inputs_digest(inputs: &DraftInputs) -> [u8; 32] {
 fn rated(inputs: &DraftInputs, revision: u64) -> Result<Invoice, InvoiceError> {
     let r = &inputs.rating;
     let watermark = watermark(r.period, &inputs.intervals, &inputs.gaps)?;
-    // SEAM-25 INV-BIL-09: no draft over an open or missing interval or an uncovered gap
+    // SEAM-25 INV-BIL-09: no draft over an open or missing interval
     check_closed(r.period, &watermark)?;
-    check_gaps(inputs.gaps.iter())?;
-    // SEAM-25 INV-BIL-07: the pure rating-v1 run over the pinned versions
-    let result = rate(r)?;
+    // SEAM-25 INV-BIL-09: (S4.20 P4b2) a gap is precondition 4's, a FINALIZATION precondition (§3.17): a draft over a
+    // gap is drafted with the gap in its watermark, so an Estimate or AcceptGap adjustment can target it (§3.18, target
+    // DraftInvoice), and `finalize` refuses it until every gap is covered. The rows of a ClosedWithGaps interval are
+    // then rated as closed rows (the engine's step 1 asks for the gap's coverage, which precondition 4 enforces at
+    // finalization); with no gap record at all, a ClosedWithGaps row still refuses the run as before.
+    let result = if inputs.gaps.is_empty() {
+        rate(r)?
+    } else {
+        rate(&gaps_recorded(r))?
+    };
     // (S4.20 P4b1) the total bound; the route stores the first MAX_INLINE_LINES inline and pages the rest
     let line_count = u32::try_from(result.lines.len())
         .ok()
@@ -695,6 +707,18 @@ fn rated(inputs: &DraftInputs, revision: u64) -> Result<Invoice, InvoiceError> {
         labels,
         finalization: None,
     })
+}
+
+/// (S4.20 P4b2) `r` with its ClosedWithGaps usage rows as closed rows: the rating of a draft whose gaps are recorded in
+/// its watermark (precondition 4 holds the finalization until each is covered).
+fn gaps_recorded(r: &RatingInputs) -> RatingInputs {
+    let mut out = r.clone();
+    for u in &mut out.usage {
+        if u.state == IntervalState::ClosedWithGaps {
+            u.state = IntervalState::Closed;
+        }
+    }
+    out
 }
 
 /// The invoice in `scope`, if a draft.

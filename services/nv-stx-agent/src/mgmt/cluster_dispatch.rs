@@ -129,7 +129,7 @@ pub(crate) const FIELD_ID: &str = "field_id";
 /// one commit, or one an earlier relayed commit of the dispatch carried (`EXT_CAPABILITY_DENIED`, nothing forwarded); a compare-and-set of an existing row names an ID already
 /// written and is storage's to check. An ID is consumed at the first commit relayed with it, whatever its outcome; an
 /// unused ID is dropped with the dispatch, never carried over. A nested request carrying field 16 is a violation.
-pub(crate) const ROUTE_LEND: [(&str, Lend); 3] = [
+pub(crate) const ROUTE_LEND: [(&str, Lend); 6] = [
     (
         system::OP_TENANT_BILLING_INVOICES_CREATE,
         // one InvoiceId (SEAM-02 0x0095) per draft, the only invoice_id a nested insert of family 0x1C may carry
@@ -163,7 +163,53 @@ pub(crate) const ROUTE_LEND: [(&str, Lend); 3] = [
             component: "doc_id",
         },
     ),
+    // (S4.20 P4b2; XO ruling 24 Nov (mint 0x0096/0x009A/0x009C route)) the same shape and guards as the three above
+    (
+        system::OP_TENANT_BILLING_ADJUSTMENTS_CREATE,
+        // one AdjustmentId (SEAM-02 0x0096) per adjustment create, the only doc_id a nested 0x1E insert may carry
+        Lend {
+            kind: <nv_stx_types::id::AdjustmentKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_RECONCILIATIONS_CREATE,
+        // one ReconciliationId (SEAM-02 0x009A) per reconciliation create
+        Lend {
+            kind: <nv_stx_types::id::ReconciliationKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: 1,
+            family: 0x1E,
+            component: "doc_id",
+        },
+    ),
+    (
+        system::OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT,
+        // up to 16 UsageCorrectionIds (SEAM-02 0x009C) per accept, the only correction_ids a nested 0x1B insert may
+        // carry inside it, all in its one commit ([`per_commit`])
+        Lend {
+            kind: <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE,
+            count: ACCEPT_CORRECTIONS,
+            family: 0x1B,
+            component: "correction_id",
+        },
+    ),
 ];
+
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026) How many lent IDs of `kind` one relayed commit may use: the
+/// accept's UsageCorrectionIds (0x009C) all of its at most 16, every other kind one.
+fn per_commit(kind: u16) -> usize {
+    if kind == <nv_stx_types::id::UsageCorrectionKind as nv_stx_types::id::IdKind>::KIND_CODE {
+        ACCEPT_CORRECTIONS
+    } else {
+        1
+    }
+}
+
+/// (S4.20 P4b2; the XO's ruling of 24 November 2026) The UsageCorrectionIds lent to one reconciliation accept, so the
+/// most corrections it writes (CP-023's `reconcile_route::MAX_ACCEPT_CORRECTIONS`).
+pub(crate) const ACCEPT_CORRECTIONS: usize = 16;
 
 /// The lend rows of route `operation` ([`ROUTE_LEND`]).
 fn route_lend_of(operation: &str) -> impl Iterator<Item = &'static Lend> + '_ {
@@ -212,9 +258,10 @@ fn check_route_lent(
             return Err("a lent ID written twice in one commit");
         }
         // SEAM-16 INV-EXT-14: (S4.20 P4a) a route creates one row per commit: a dispatch lent several IDs of a kind
-        // (one per retry) still writes at most one of them in any one commit
-        if used.iter().filter(|(kind, _)| *kind == k.0).count() > 1 {
-            return Err("more than one lent ID of a kind in one commit");
+        // (one per retry) still writes at most one of them in any one commit; (S4.20 P4b2) a reconciliation accept's
+        // UsageCorrectionIds are the one exception, all of them in its one commit ([`per_commit`])
+        if used.iter().filter(|(kind, _)| *kind == k.0).count() > per_commit(k.0) {
+            return Err("more lent IDs of a kind in one commit than its row admits");
         }
     }
     Ok(used)
@@ -1412,6 +1459,10 @@ fn invoice_target(
     let id_param = match input.row.operation.0 {
         system::OP_TENANT_BILLING_CREDIT_NOTES_GET => system::PARAM_CREDIT_NOTE_ID,
         system::OP_TENANT_BILLING_PAYMENT_RECORDS_GET => system::PARAM_PAYMENT_RECORD_ID,
+        // (S4.20 P4b2)
+        system::OP_TENANT_BILLING_ADJUSTMENTS_GET => system::PARAM_ADJUSTMENT_ID,
+        system::OP_TENANT_BILLING_RECONCILIATIONS_GET
+        | system::OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT => system::PARAM_RECONCILIATION_ID,
         _ => system::PARAM_INVOICE_ID,
     };
     let (t, invoice) = match (create, input.params) {
@@ -1426,7 +1477,9 @@ fn invoice_target(
     // invoice) or the invoice get's `page` (optional)
     let document_get = matches!(
         input.row.operation.0,
-        system::OP_TENANT_BILLING_CREDIT_NOTES_GET | system::OP_TENANT_BILLING_PAYMENT_RECORDS_GET
+        system::OP_TENANT_BILLING_CREDIT_NOTES_GET
+            | system::OP_TENANT_BILLING_PAYMENT_RECORDS_GET
+            | system::OP_TENANT_BILLING_ADJUSTMENTS_GET
     );
     let invoice_get = input.row.operation.0 == system::OP_TENANT_BILLING_INVOICES_GET;
     let mut words = Vec::new();
@@ -1495,6 +1548,15 @@ fn invoice_target(
                 system::PARAM_PAYMENT_RECORD_ID => nv_stx_types::id::PaymentRecordId::parse_text(i)
                     .map_err(|_| denied())?
                     .to_text(),
+                // (S4.20 P4b2)
+                system::PARAM_ADJUSTMENT_ID => nv_stx_types::id::AdjustmentId::parse_text(i)
+                    .map_err(|_| denied())?
+                    .to_text(),
+                system::PARAM_RECONCILIATION_ID => {
+                    nv_stx_types::id::ReconciliationId::parse_text(i)
+                        .map_err(|_| denied())?
+                        .to_text()
+                }
                 _ => nv_stx_types::id::InvoiceId::parse_text(i)
                     .map_err(|_| denied())?
                     .to_text(),

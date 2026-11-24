@@ -609,10 +609,12 @@ fn s420p4a_the_document_rows_map_to_their_catalogue_actions() {
 
 /// The static lend table: each document create lends IDs of its own kind only (three 0x0097 to an issue, one per
 /// attempt of CP-023's retry; one 0x0098 to a payment record) for family 0x1E's `doc_id`, no get lends anything, and
-/// the table holds no fourth row; the production draw serves both kinds with fresh non-zero IDs.
+/// the table holds no row beyond the invoice create's, these two and (S4.20 P4b2) the adjustment, reconciliation and
+/// accept rows (`p4b2::s420p4b2_the_route_lend_table_lends_each_create_one_id_and_the_accept_sixteen`); the production
+/// draw serves both kinds with fresh non-zero IDs.
 #[test]
 fn s420p4a_the_route_lend_table_lends_one_document_id_to_each_create_only() {
-    assert_eq!(ROUTE_LEND.len(), 3);
+    assert_eq!(ROUTE_LEND.len(), 6);
     for (doc, kind_code) in [
         (Doc::CreditNote, <CreditNoteKind as IdKind>::KIND_CODE),
         (Doc::Payment, <PaymentRecordKind as IdKind>::KIND_CODE),
@@ -1028,3 +1030,7 @@ fn s420p4a_deny_a_tenant_home_principal_own_tenant_denied_other_concealed() {
         }
     }
 }
+
+// (S4.20 P4b2) the adjustment and reconciliation rows, over this module's stand-ins
+#[path = "cluster_dispatch_system_billing_p4b2_tests.rs"]
+mod p4b2;

@@ -122,7 +122,8 @@ pub(super) const FAMILY_STATUS: u8 = 0x17;
 pub(super) const FAMILY_CARRY: u8 = 0x18;
 pub(super) const FAMILY_GAP: u8 = 0x1A;
 /// (S4.20 P2-5) The ADMINISTRATIVE UsageCorrection family (not the namespace-domain `0x1B` NodeWindow): written ONLY by
-/// [`NamespaceRun::correction_write`], read by the usage route.
+/// [`NamespaceRun::correction_write`] (through [`NamespaceRun::correction_inserts`], which the intake and (S4.20 P4b2)
+/// the reconciliation accept route share), read by the usage route.
 pub(super) const FAMILY_CORRECTION: u8 = 0x1B;
 
 /// The intake's state across ticks: the namespace cursor and the interval.
@@ -452,6 +453,29 @@ pub(super) struct NamespaceRun<'a> {
     held: BTreeMap<u64, u64>,
 }
 
+impl<'a> NamespaceRun<'a> {
+    /// (S4.20 P4b2) A NamespaceRun of one management ROUTE dispatch in `tenant`'s `namespace`, for the reconciliation
+    /// accept's UsageCorrection inserts ([`Self::correction_inserts`], the one write path): it builds writes only; the
+    /// route sends its own commit.
+    pub(super) fn for_route(
+        request: &'a DispatchRequest,
+        forward: &'a dyn MetadataForward,
+        tenant: [u8; 16],
+        namespace: [u8; 16],
+    ) -> Self {
+        NamespaceRun {
+            request,
+            forward,
+            tenant,
+            namespace,
+            interval: LedgerInterval::RELEASE,
+            report: TickReport::default(),
+            production: false,
+            held: BTreeMap::new(),
+        }
+    }
+}
+
 /// One interval's `0x17` row as a point read answered it: its whole key and, if present, its body and revision.
 pub(super) struct StatusRow {
     pub(super) key: Vec<u8>,
@@ -689,17 +713,16 @@ impl NamespaceRun<'_> {
         })
     }
 
-    /// (S4.20 P2-5) The one write of a UsageCorrection (the only 0x1B write path of CP-023): an insert of `row`'s delta
-    /// under the lent `id`, linked to the closed interval `row` falls in, with the position of `batch` (the cursor
-    /// `source`) read from outbox partition `part`.
-    fn correction_write(
+    /// (S4.20 P2-5) The UsageCorrection the intake appends for `row`'s delta under the lent `id`, linked to the closed
+    /// interval `row` falls in, with the position of `batch` (the cursor `source`) read from outbox partition `part`.
+    fn intake_correction(
         &self,
         id: [u8; 16],
         row: &records::UsageRow,
         source: &CursorKey,
         batch: &UsageBatch,
         part: u16,
-    ) -> Result<RecordWrite, Halt> {
+    ) -> Result<UsageCorrection, Halt> {
         let (source_cursor_kind, producer_id, boot_epoch) = match source {
             CursorKey::Partition(_) => (CURSOR_KIND_PARTITION, Vec::new(), 0),
             CursorKey::Producer {
@@ -712,7 +735,7 @@ impl NamespaceRun<'_> {
             ),
             CursorKey::Closer => return Err(Halt::Failed("a closer cursor in an intake plan")),
         };
-        let c = UsageCorrection {
+        Ok(UsageCorrection {
             namespace_id: self.namespace.to_vec(),
             interval_start_ms: row.interval_start_ms,
             correction_id: id.to_vec(),
@@ -728,12 +751,36 @@ impl NamespaceRun<'_> {
             seq: batch.to_position,
             partition: u32::from(part),
             development_interval: self.interval == LedgerInterval::DEVELOPMENT,
-        };
-        let body = records::encode_usage_correction(&c)
+            reconciliation_id: Vec::new(),
+        })
+    }
+
+    /// (S4.20 P4b2) THE 0x1B write path of CP-023, shared by the intake's late evidence and the reconciliation accept
+    /// route: one insert per correction of `corrections`, each of this namespace, under its own lent ID and key.
+    pub(super) fn correction_inserts(
+        &self,
+        corrections: &[UsageCorrection],
+    ) -> Result<Vec<RecordWrite>, Halt> {
+        corrections
+            .iter()
+            .map(|c| self.correction_write(c))
+            .collect()
+    }
+
+    /// (S4.20 P2-5) The one write of a UsageCorrection (the only 0x1B write path of CP-023): an insert of `c` under its
+    /// own key (`c`'s namespace this run's, its interval and its lent correction ID).
+    fn correction_write(&self, c: &UsageCorrection) -> Result<RecordWrite, Halt> {
+        // SEAM-03 INV-MD-05: the body names this run's namespace (its key's)
+        if c.namespace_id.as_slice() != self.namespace.as_slice() {
+            return Err(Halt::Failed("a correction of another namespace"));
+        }
+        let id = <[u8; 16]>::try_from(c.correction_id.as_slice())
+            .map_err(|_| Halt::Failed("a correction ID"))?;
+        let body = records::encode_usage_correction(c)
             .map_err(|_| Halt::Failed("a UsageCorrection body"))?;
         // SEAM-25 INV-BIL-32: (nv-stx5's Q4 (1)) insert only: a correction is appended, never replaced
         Self::write(
-            &self.correction_key(row.interval_start_ms, &id)?,
+            &self.correction_key(c.interval_start_ms, &id)?,
             USAGE_CORRECTION_SCHEMA_ID,
             &body,
             WriteKind::Insert,
@@ -1311,7 +1358,10 @@ impl NamespaceRun<'_> {
                     return Err(Halt::Failed("a correction without a lent ID"));
                 }
                 let id = corr_ids.remove(0);
-                g.push(self.correction_write(id, r, key, batch, part)?);
+                let c = self.intake_correction(id, r, key, batch, part)?;
+                for w in self.correction_inserts(&[c])? {
+                    g.push(w);
+                }
                 g.corrected.insert(r.interval_start_ms);
             }
             let body = records::encode_usage_batch(&b)
