@@ -209,6 +209,10 @@ struct SlotInner {
 struct Shared {
     ready: Mutex<VecDeque<Arc<Slot>>>,
     wake: Condvar,
+    /// How full this pool's batches are (`lb: md5 batch fill`).
+    fill: Fill,
+    /// S6.27 (e) D1, the `md5_self_requeue` key: a worker requeues its continuing bodies without a wake ([`worker`]).
+    self_requeue: bool,
 }
 
 /// The lb-wide batching hasher: a few worker threads that hash up to [`LANES`] bodies' windows side by side.
@@ -230,6 +234,15 @@ pub(crate) fn configure_workers(n: Option<usize>) {
     if let Some(n) = n {
         let _ = CONFIGURED_WORKERS.set(n);
     }
+}
+
+/// The `md5_self_requeue` config key, set once at start before the first PUT ([`configure_self_requeue`]).
+static CONFIGURED_SELF_REQUEUE: OnceLock<bool> = OnceLock::new();
+
+/// S6.27 (e) D1: records the lb's `md5_self_requeue` key (default off: every requeue wakes a worker, as before).
+/// Called once at start, before any PUT starts the pool; a later call changes nothing.
+pub(crate) fn configure_self_requeue(on: bool) {
+    let _ = CONFIGURED_SELF_REQUEUE.set(on);
 }
 
 /// The pool's worker count: the configured count if any (held to 1..=[`MAX_WORKERS`]), else [`workers_for`] `cpus`.
@@ -258,24 +271,35 @@ impl Md5Pool {
     pub(crate) fn get() -> Option<&'static Md5Pool> {
         POOL.get_or_init(|| {
             let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let shared = Arc::new(Shared {
-                ready: Mutex::new(VecDeque::new()),
-                wake: Condvar::new(),
-            });
-            let mut started = 0;
-            for n in 0..pool_workers(CONFIGURED_WORKERS.get().copied(), cpus) {
-                let s = Arc::clone(&shared);
-                if std::thread::Builder::new()
-                    .name(format!("lb-md5-{n}"))
-                    .spawn(move || worker(&s))
-                    .is_ok()
-                {
-                    started += 1;
-                }
-            }
-            (started > 0).then_some(Md5Pool { shared })
+            Self::start(
+                pool_workers(CONFIGURED_WORKERS.get().copied(), cpus),
+                Level::detected(),
+                CONFIGURED_SELF_REQUEUE.get().copied().unwrap_or(false),
+            )
         })
         .as_ref()
+    }
+
+    /// A pool of `workers` threads hashing at `level`; `None` if no worker could start.
+    fn start(workers: usize, level: Level, self_requeue: bool) -> Option<Self> {
+        let shared = Arc::new(Shared {
+            ready: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            fill: Fill::new(),
+            self_requeue,
+        });
+        let mut started = 0;
+        for n in 0..workers {
+            let s = Arc::clone(&shared);
+            if std::thread::Builder::new()
+                .name(format!("lb-md5-{n}"))
+                .spawn(move || worker(&s, level))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started > 0).then_some(Md5Pool { shared })
     }
 
     fn schedule(&self, slot: Arc<Slot>) {
@@ -308,17 +332,15 @@ struct Fill {
     start: Instant,
 }
 
-static FILL: OnceLock<Fill> = OnceLock::new();
-
-fn fill() -> &'static Fill {
-    FILL.get_or_init(|| Fill {
-        batches: std::array::from_fn(|_| AtomicU64::new(0)),
-        logged_ms: AtomicU64::new(0),
-        start: Instant::now(),
-    })
-}
-
 impl Fill {
+    fn new() -> Self {
+        Self {
+            batches: std::array::from_fn(|_| AtomicU64::new(0)),
+            logged_ms: AtomicU64::new(0),
+            start: Instant::now(),
+        }
+    }
+
     /// Counts one batch of `bodies` bodies, then logs the counts if [`FILL_LOG_EVERY`] has passed since the last line.
     fn record(&self, level: Level, bodies: usize) {
         if let Some(c) = self.batches.get(bodies) {
@@ -373,15 +395,32 @@ impl Fill {
 
 /// A worker: takes up to [`Level::lanes`] ready bodies, one window from each, hashes them side by side, hands each
 /// body back (scheduled again if it has more windows) and wakes its waiters.
-fn worker(shared: &Shared) {
-    let level = Level::detected();
+///
+/// The pool's liveness invariant: whenever the ready queue is non-empty, at least one worker is running (it locks the
+/// queue and takes before it can wait again) or has been notified. A lost wakeup would stall a PUT. A worker waits only
+/// after finding the queue empty under its lock, and [`Md5Pool::schedule`] notifies one worker after each push.
+///
+/// A body with more windows goes back on the queue. With `md5_self_requeue` off, each such requeue notifies one
+/// worker. With it on (S6.27 (e) D1), the worker keeps them in `carry` and requeues them at its next take, then takes
+/// in the same hold of the lock. So the requeuing worker is itself the running worker the invariant asks for, and its
+/// bodies never sit in the queue without a taker. It notifies another worker only when the queue then holds more bodies
+/// than its batch takes (`q.len() > level.lanes()`); that wake is for parallelism, not liveness. Off, 98.4 % of those
+/// wakes found the queue empty (s627e-fill, x86, 64 MiB PUT c32), because the requeuing worker had already taken it.
+/// Nothing here waits for a batch to fill.
+fn worker(shared: &Shared, level: Level) {
+    let mut carry: Vec<Arc<Slot>> = Vec::with_capacity(level.lanes());
     loop {
         let mut batch: Vec<(Arc<Slot>, Vec<u8>, Md5State)> = Vec::with_capacity(level.lanes());
+        let mut wake_another = false;
         {
             let mut q = shared
                 .ready
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !carry.is_empty() {
+                q.extend(carry.drain(..));
+                wake_another = q.len() > level.lanes();
+            }
             while q.is_empty() {
                 q = shared
                     .wake
@@ -406,10 +445,13 @@ fn worker(shared: &Shared) {
                 }
             }
         }
+        if wake_another {
+            shared.wake.notify_one();
+        }
         if batch.is_empty() {
             continue;
         }
-        fill().record(level, batch.len());
+        shared.fill.record(level, batch.len());
         let hashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hash_batch(level, &mut batch);
         }))
@@ -425,7 +467,9 @@ fn worker(shared: &Shared) {
             s.scheduled = more;
             drop(s);
             slot.hashed.notify_waiters();
-            if more {
+            if more && shared.self_requeue {
+                carry.push(slot);
+            } else if more {
                 let mut q = shared
                     .ready
                     .lock()
@@ -477,14 +521,19 @@ pub(crate) struct Md5Failed;
 impl Md5Body {
     pub(crate) fn start() -> Self {
         match Md5Pool::get() {
-            Some(pool) => Self::Pooled {
-                slot: Arc::new(Slot {
-                    inner: Mutex::new(SlotInner::default()),
-                    hashed: tokio::sync::Notify::new(),
-                }),
-                pool,
-            },
+            Some(pool) => Self::on(pool),
             None => Self::Inline(Md5State::default()),
+        }
+    }
+
+    /// A body hashed by `pool`.
+    fn on(pool: &'static Md5Pool) -> Self {
+        Self::Pooled {
+            slot: Arc::new(Slot {
+                inner: Mutex::new(SlotInner::default()),
+                hashed: tokio::sync::Notify::new(),
+            }),
+            pool,
         }
     }
 

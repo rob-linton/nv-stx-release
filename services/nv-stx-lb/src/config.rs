@@ -86,6 +86,11 @@ pub(crate) struct Values {
     /// few cores with storage (a BlueField-3's eight).
     #[serde(default)]
     md5_workers: Option<u32>,
+    /// S6.27 lever (e) D1 (every build): whether a PUT-ETag MD5 worker requeues the bodies it just hashed without
+    /// waking another worker, and takes them again itself (`pipeline::md5x::worker`); absent means off. An unmeasured
+    /// performance lever, so off until its A/B.
+    #[serde(default)]
+    md5_self_requeue: Option<bool>,
     /// Every build: how many lbs dial each storage process, 1..=[`MAX_LBS_PER_STORAGE`]; absent means 1. Storage holds
     /// at most [`STORAGE_MAX_SESSIONS`] sessions, so each lb's sessions per storage target are sized to its share
     /// ([`exec_sessions_for`]): 1 keeps [`MAX_EXEC_SESSIONS`], 2 gives 15 on a card (19 with the META-only ones), 7 gives 1. For a
@@ -989,6 +994,8 @@ pub(crate) struct LbConfig {
     pub(crate) lbs_per_storage: u32,
     /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
     pub(crate) md5_workers: Option<usize>,
+    /// S6.27 lever (e) D1: the `md5_self_requeue` key (default off).
+    pub(crate) md5_self_requeue: bool,
     /// E4b, S5.6: the `storage_targets`; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
     pub(crate) storage_targets: Vec<StorageTarget>,
     /// S5.6-3a: `transport.fallback_profile = "compat-only"` is declared (required by a `tcp://` target).
@@ -1424,6 +1431,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
         Some(_) => return Err(field("md5_workers", "must be 1-16")),
     };
+    // S6.27 lever (e) D1: off unless the file turns it on (measure first)
+    let md5_self_requeue = v.md5_self_requeue.unwrap_or(false);
     // SEAM-14 INV-AUZ-62: refused at load when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match v.authz {
@@ -1527,6 +1536,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         put_local_preference,
         lbs_per_storage,
         md5_workers,
+        md5_self_requeue,
         storage_targets,
         compat_profile,
         #[cfg(feature = "provider-cp-018")]

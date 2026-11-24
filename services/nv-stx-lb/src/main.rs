@@ -340,6 +340,7 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_rpc = %cfg.storage_rpc_socket().display(),
         storage_payload = %cfg.storage_payload_socket().display(),
         md5_workers = ?cfg.md5_workers,
+        md5_self_requeue = cfg.md5_self_requeue,
         lbs_per_storage = cfg.lbs_per_storage,
         exec_sessions = cfg.exec_sessions,
         "configuration valid"
@@ -347,9 +348,12 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
     // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
     // start). After the usage and configuration checks, so a refused start logs only its refusal
     nofile::raise_to_hard();
-    // S6.27: the PUT-ETag MD5 pool's size, before any PUT can start the pool
+    // S6.27: the PUT-ETag MD5 pool's size and requeue mode, before any PUT can start the pool
     #[cfg(feature = "provider-cp-021")]
-    pipeline::configure_md5_workers(cfg.md5_workers);
+    {
+        pipeline::configure_md5_workers(cfg.md5_workers);
+        pipeline::configure_md5_self_requeue(cfg.md5_self_requeue);
+    }
     // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);

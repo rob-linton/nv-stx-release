@@ -309,10 +309,42 @@ fn md5x_throughput() {
     );
 }
 
-/// The pool under concurrency: 48 bodies of random lengths, each cut into random windows (more than BODY_DEPTH for
-/// the long ones, so pushes wait for room), pushed from concurrent tasks; every digest equals the md-5 crate's.
+/// Both `md5_self_requeue` modes: off (every requeue wakes a worker, main's behaviour) and on (S6.27 (e) D1).
+const MODES: [bool; 2] = [false, true];
+
+/// A private pool of `workers` threads at `level`, leaked (its idle workers wait on its condvar until the test binary
+/// exits). Its fill line never fires, so a test reads its batch counts whole.
+fn test_pool(workers: usize, level: Level, self_requeue: bool) -> &'static Md5Pool {
+    let pool = Md5Pool::start(workers, level, self_requeue).expect("harness: the test pool starts");
+    pool.shared
+        .fill
+        .logged_ms
+        .store(u64::MAX, Ordering::Relaxed);
+    Box::leak(Box::new(pool))
+}
+
+/// The process's pool starts, and the existing pool tests run on private pools of 8 workers in both modes.
 #[test]
 fn pooled_bodies_equal_md5_crate_under_concurrency() {
+    assert!(
+        matches!(Md5Body::start(), Md5Body::Pooled { .. }),
+        "the pool started"
+    );
+    for on in MODES {
+        pooled_bodies_under_concurrency(test_pool(8, Level::detected(), on));
+    }
+}
+
+#[test]
+fn an_abandoned_body_does_not_stall_the_pool() {
+    for on in MODES {
+        abandoned_body(test_pool(8, Level::detected(), on));
+    }
+}
+
+/// The pool under concurrency: 48 bodies of random lengths, each cut into random windows (more than BODY_DEPTH for
+/// the long ones, so pushes wait for room), pushed from concurrent tasks; every digest equals the md-5 crate's.
+fn pooled_bodies_under_concurrency(pool: &'static Md5Pool) {
     let mut r = Rng(0x5851_f42d_4c95_7f2d);
     let bodies: Vec<(Vec<u8>, Vec<usize>)> = (0..48)
         .map(|_| {
@@ -334,7 +366,7 @@ fn pooled_bodies_equal_md5_crate_under_concurrency() {
             .cloned()
             .map(|(data, cuts)| {
                 tokio::spawn(async move {
-                    let mut body = Md5Body::start();
+                    let mut body = Md5Body::on(pool);
                     let mut at = 0;
                     for n in cuts {
                         body.push(data[at..at + n].to_vec()).await.expect("push");
@@ -351,10 +383,6 @@ fn pooled_bodies_equal_md5_crate_under_concurrency() {
         }
         out
     });
-    assert!(
-        matches!(Md5Body::start(), Md5Body::Pooled { .. }),
-        "the pool started"
-    );
     for (k, ((data, _), d)) in bodies.iter().zip(&got).enumerate() {
         assert_eq!(*d, reference(data), "body {k} of {} bytes", data.len());
     }
@@ -362,20 +390,19 @@ fn pooled_bodies_equal_md5_crate_under_concurrency() {
 
 /// A body dropped mid-stream (a relay that stops early) leaves the pool working: its queued windows are discarded,
 /// and bodies before and after it still get their digests.
-#[test]
-fn an_abandoned_body_does_not_stall_the_pool() {
+fn abandoned_body(pool: &'static Md5Pool) {
     let mut r = Rng(42);
     let data = r.bytes(300_000);
     crate::session::harness::rt().block_on(async {
-        let mut keep = Md5Body::start();
-        let mut drop_me = Md5Body::start();
+        let mut keep = Md5Body::on(pool);
+        let mut drop_me = Md5Body::on(pool);
         for w in data.chunks(60 * 1024) {
             keep.push(w.to_vec()).await.expect("push");
             drop_me.push(w.to_vec()).await.expect("push");
         }
         drop(drop_me);
         assert_eq!(keep.finish().await.expect("finish"), reference(&data));
-        let mut after = Md5Body::start();
+        let mut after = Md5Body::on(pool);
         after.push(data[..1000].to_vec()).await.expect("push");
         assert_eq!(
             after.finish().await.expect("finish"),
@@ -383,8 +410,245 @@ fn an_abandoned_body_does_not_stall_the_pool() {
         );
         // an empty body: MD5("")
         assert_eq!(
-            Md5Body::start().finish().await.expect("finish"),
+            Md5Body::on(pool).finish().await.expect("finish"),
             reference(b"")
         );
     });
+}
+
+/// A random body for the width test: 0, 1, 63, 64 or 65 bytes, a multiple of 64, or an odd length, up to 300 KiB; cut
+/// into windows of 1-64 bytes, a multiple of 64, or 1 B to 70 KiB.
+fn random_body(r: &mut Rng) -> (Vec<u8>, Vec<usize>) {
+    const SPECIAL: [usize; 5] = [0, 1, 63, 64, 65];
+    let len = match r.below(4) {
+        0 => SPECIAL[r.below(SPECIAL.len())],
+        1 => 64 * r.below(300 * 16 + 1),
+        _ => r.below(300 * 1024) | 1,
+    };
+    let data = r.bytes(len);
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let n = match r.below(4) {
+            0 => r.below(64) + 1,
+            1 => 64 * (r.below(70 * 16) + 1),
+            _ => r.below(70 * 1024) + 1,
+        }
+        .min(len - at);
+        cuts.push(n);
+        at += n;
+    }
+    (data, cuts)
+}
+
+fn windows(data: &[u8], cuts: &[usize]) -> VecDeque<Vec<u8>> {
+    let mut at = 0;
+    cuts.iter()
+        .map(|&n| {
+            at += n;
+            data[at - n..at].to_vec()
+        })
+        .collect()
+}
+
+/// The bodies through `pool` (one worker), every body's first windows (up to BODY_DEPTH) made ready in one hold of the
+/// queue's lock as `push` makes them ready, so the worker's first batch holds every body with bytes. The rest are pushed
+/// from concurrent tasks. Asserts the oracle that the wide path ran: the pool counted a batch of all of them.
+fn wide_batches_on(pool: &'static Md5Pool, bodies: &[(Vec<u8>, Vec<usize>)]) -> Vec<[u8; 16]> {
+    let live = bodies.iter().filter(|(d, _)| !d.is_empty()).count();
+    let before = pool.shared.fill.batches[live].load(Ordering::Relaxed);
+    let mut lanes: Vec<(Md5Body, VecDeque<Vec<u8>>)> = bodies
+        .iter()
+        .map(|(d, cuts)| (Md5Body::on(pool), windows(d, cuts)))
+        .collect();
+    {
+        let mut q = pool
+            .shared
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (body, rest) in &mut lanes {
+            let Md5Body::Pooled { slot, .. } = body else {
+                panic!("harness: a pooled body");
+            };
+            let mut s = lock(slot);
+            while s.queue.len() < BODY_DEPTH {
+                let Some(w) = rest.pop_front() else { break };
+                s.queue.push_back(w);
+            }
+            if !s.queue.is_empty() {
+                s.scheduled = true;
+                drop(s);
+                q.push_back(Arc::clone(slot));
+            }
+        }
+    }
+    pool.shared.wake.notify_one();
+    let got = crate::session::harness::rt().block_on(async {
+        let tasks: Vec<_> = lanes
+            .into_iter()
+            .map(|(mut body, rest)| {
+                tokio::spawn(async move {
+                    for w in rest {
+                        body.push(w).await.expect("push");
+                    }
+                    body.finish().await.expect("finish")
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.expect("task"));
+        }
+        out
+    });
+    if live > 0 {
+        assert!(
+            pool.shared.fill.batches[live].load(Ordering::Relaxed) > before,
+            "a batch of all {live} bodies ran"
+        );
+    }
+    got
+}
+
+/// The ETag as S3 renders it: the digest in quoted lowercase hex.
+fn etag(d: &[u8; 16]) -> String {
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
+}
+
+/// S6.27 lever (e) D1 (PLAN §6, with no forced gather: D1 has none). At every level this CPU runs and every width
+/// 1..=`lanes`, random bodies (0, 1, 63, 64, 65 bytes, multiples of 64 and odd lengths up to 300 KiB) cut into random
+/// windows (1 B to 70 KiB) go through a one-worker pool in batches of all of them, so bodies finish mid-batch. In both
+/// `md5_self_requeue` modes each digest equals `Md5State::update` over the same windows (the single-lane path) and the
+/// md-5 crate's, and the two modes render the same ETag strings.
+#[test]
+fn no_wait_batches_equal_single_lane_for_every_width() {
+    for level in Level::supported() {
+        let pools = MODES.map(|on| test_pool(1, level, on));
+        let mut r = Rng(0x6a09_e667_f3bc_c908);
+        for w in 1..=level.lanes() {
+            let bodies: Vec<(Vec<u8>, Vec<usize>)> = (0..w).map(|_| random_body(&mut r)).collect();
+            let by_mode: Vec<Vec<[u8; 16]>> =
+                pools.iter().map(|&p| wide_batches_on(p, &bodies)).collect();
+            for (k, (data, cuts)) in bodies.iter().enumerate() {
+                let mut single = Md5State::default();
+                for win in windows(data, cuts) {
+                    single.update(&win);
+                }
+                let single = single.finalize();
+                let at = format!("{} width {w} body {k} ({} bytes)", level.name(), data.len());
+                assert_eq!(single, reference(data), "single lane vs md-5: {at}");
+                for (on, got) in MODES.iter().zip(&by_mode) {
+                    assert_eq!(got[k], single, "self_requeue {on} vs single lane: {at}");
+                }
+                assert_eq!(
+                    etag(&by_mode[0][k]),
+                    etag(&by_mode[1][k]),
+                    "ETag off vs on: {at}"
+                );
+                assert_eq!(
+                    etag(&by_mode[1][k]),
+                    etag(&reference(data)),
+                    "ETag on vs md-5: {at}"
+                );
+            }
+        }
+    }
+}
+
+/// One thread's bodies for the liveness test: `n` small bodies in small windows, each window followed by a random
+/// pause (none, a task yield, a thread yield or a sleep of up to 50 us), about one body in five dropped part way. Every
+/// other body must finish within 60 s with the md-5 crate's digest.
+fn drive(pool: &'static Md5Pool, seed: u64, n: usize) {
+    /// A body's bytes, its steps (window length, pause code) and the step it is dropped before, if any.
+    type Driven = (Vec<u8>, Vec<(usize, usize)>, Option<usize>);
+    let mut r = Rng(seed | 1);
+    let bodies: Vec<Driven> = (0..n)
+        .map(|_| {
+            let len = r.below(6_000);
+            let data = r.bytes(len);
+            let mut steps = Vec::new();
+            let mut at = 0;
+            while at < len {
+                let w = (r.below(1_500) + 1).min(len - at);
+                steps.push((w, r.below(4) * 1_000 + r.below(50)));
+                at += w;
+            }
+            let abandon = (r.below(5) == 0).then(|| r.below(steps.len() + 1));
+            (data, steps, abandon)
+        })
+        .collect();
+    let got = crate::session::harness::rt().block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let tasks: Vec<_> = bodies
+                .iter()
+                .cloned()
+                .map(|(data, steps, abandon)| {
+                    tokio::spawn(async move {
+                        let mut body = Md5Body::on(pool);
+                        let mut at = 0;
+                        for (k, (w, pause)) in steps.into_iter().enumerate() {
+                            if abandon == Some(k) {
+                                return None;
+                            }
+                            body.push(data[at..at + w].to_vec()).await.expect("push");
+                            at += w;
+                            match pause / 1_000 {
+                                0 => {}
+                                1 => tokio::task::yield_now().await,
+                                2 => std::thread::yield_now(),
+                                _ => std::thread::sleep(Duration::from_micros(
+                                    (pause % 1_000) as u64,
+                                )),
+                            }
+                        }
+                        if abandon.is_some() {
+                            return None;
+                        }
+                        Some(body.finish().await.expect("finish"))
+                    })
+                })
+                .collect();
+            let mut out = Vec::new();
+            for t in tasks {
+                out.push(t.await.expect("task"));
+            }
+            out
+        })
+        .await
+        .expect("every body finished within 60 s (a lost wakeup stalls a PUT)")
+    });
+    for (k, ((data, _, _), d)) in bodies.iter().zip(&got).enumerate() {
+        if let Some(d) = d {
+            assert_eq!(*d, reference(data), "body {k} of {} bytes", data.len());
+        }
+    }
+}
+
+/// S6.27 lever (e) D1, the pool's liveness invariant (`worker`): whenever the ready queue is non-empty, at least one
+/// worker is running or has been notified, so no ready body sits without a taker. Many rounds of 4 threads x 8 bodies
+/// with random window timing (and some bodies dropped part way) through pools of 1, 2 and 8 workers, in both
+/// `md5_self_requeue` modes: every body finishes within the timeout with the right digest.
+#[test]
+fn every_body_finishes_with_1_2_and_8_workers_in_both_requeue_modes() {
+    for on in MODES {
+        for workers in [1, 2, 8] {
+            let pool = test_pool(workers, Level::detected(), on);
+            for round in 0..100u64 {
+                let threads: Vec<_> = (0..4u64)
+                    .map(|t| {
+                        let seed =
+                            ((round << 8) | (t << 4) | workers as u64) ^ 0x9e37_79b9_7f4a_7c15;
+                        std::thread::spawn(move || drive(pool, seed, 8))
+                    })
+                    .collect();
+                for t in threads {
+                    t.join().unwrap_or_else(|_| {
+                        panic!("self_requeue {on} workers {workers} round {round}: a body failed or stalled")
+                    });
+                }
+            }
+        }
+    }
 }
