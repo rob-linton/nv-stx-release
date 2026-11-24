@@ -104,6 +104,11 @@ struct Stand {
     revoke_down: AtomicBool,
     /// (S4.21) Applied once at the start of the next revoke.
     before_revoke: Mutex<Option<RevokeHook>>,
+    /// (S4.10 P2 (c)) The outstanding resets storage holds: the token's locator, its hash and whether it still
+    /// redeems (an expired, used or superseded reset does not).
+    resets: Mutex<Vec<(nv_stx_auth::token::ResetLocator, TokenHash, bool)>>,
+    /// (S4.10 P2 (c)) Redeem calls.
+    redeems: AtomicUsize,
 }
 
 impl Stand {
@@ -130,6 +135,8 @@ impl Stand {
             revoke_writes: AtomicUsize::new(0),
             revoke_down: AtomicBool::new(false),
             before_revoke: Mutex::new(None),
+            resets: Mutex::new(Vec::new()),
+            redeems: AtomicUsize::new(0),
         })
     }
 
@@ -408,6 +415,7 @@ fn stand_scc(stand: &Arc<Stand>) -> (Arc<SupervisorStorageScc>, Arc<Seen>) {
         OP_SESSION_RESOLVE => st.resolve(req),
         OP_REALM_CONFIRM => st.realm_confirm(req),
         OP_SESSION_REVOKE => st.revoke(req),
+        crate::mgmt::cluster_login::OP_CREDENTIAL_RESET_REDEEM => st.redeem(req),
         _ => profile(req),
     });
     let seen = Arc::new(Seen::default());
@@ -1526,3 +1534,6 @@ fn s118_the_login_cluster_is_the_verified_bundles_in_every_trust_domain() {
 // S4.21: the cluster logout and the cluster login's audit, over this module's stand-in storage
 #[path = "logout.rs"]
 mod logout;
+
+// S4.10 P2 (c): the pre-auth credential-reset redeem on the same listener and stand
+mod redeem;

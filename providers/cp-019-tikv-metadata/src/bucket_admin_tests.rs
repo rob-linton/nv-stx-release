@@ -417,7 +417,10 @@ impl MemTxn<'_> {
         // (S3.6 slice 1b) and an infrastructure value (the namespace create's NamespaceOwnership 0x02) is owned by no
         // tenant, whatever pair the scope carries
         // (S4.19 T3) and an infrastructure value's owner is all-zero (a BudgetGrantAdmin scope's 0x0A, 0x12, 0x13 rows)
-        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY)
+        // (S4.10 P2 (c)) as `header_of(self.scope_of::<R>())`: a joined audit family's owner is the audit scope's (the
+        // System stream's all-zero), never a tenant primary's
+        let stamp = self.scope_of::<R>();
+        let system = nv_stx_metadata::scope_gate::system_owned(stamp.purpose(), R::FAMILY)
             || R::DOMAIN == nv_stx_metadata::key::DomainClass::Infrastructure;
         let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
         let admin = R::DOMAIN == nv_stx_metadata::key::DomainClass::Administrative;
@@ -433,9 +436,9 @@ impl MemTxn<'_> {
                     // as CP-019's writer: the body's own version (S4.19 PR-A)
                     schema_version: v.schema_version(),
                     flags: 0,
-                    owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
+                    owner_tenant: owner(stamp.tenant_id().map(|t| *t.as_bytes())),
                     owner_namespace: owner(
-                        self.scope
+                        stamp
                             .namespace_id()
                             .filter(|_| !admin)
                             .map(|n| *n.as_bytes()),
@@ -525,6 +528,40 @@ impl GuardedTxn for MemTxn<'_> {
                 Ok((
                     nv_stx_metadata::authority::LocalCredentialKey::decode_under(&self.scope, k)?,
                     crate::authority::decode_record::<LocalCredentialBody>(k, v)?,
+                ))
+            })
+            .collect()
+    }
+    // (S4.10 P2 (c)) as `TikvTxn`'s: the issue scope's tenant 0x27 prefix through the gate, read at the latest lock
+    // timestamp (the latest rows even while unlocked reads see a frozen snapshot)
+    async fn issue_tenant_resets_locked(
+        &mut self,
+        after: Option<nv_stx_metadata::authority::CredentialResetKey>,
+        limit: u32,
+    ) -> Result<
+        nv_stx_metadata::authority::ScanRows<
+            nv_stx_metadata::records::credential_reset::CredentialReset,
+        >,
+        MdError,
+    > {
+        use nv_stx_metadata::authority::{ScanKey as _, ScopedRange};
+        use nv_stx_metadata::records::credential_reset::CredentialReset;
+        let range = match after {
+            None => ScopedRange::<CredentialReset>::issue_tenant_resets(),
+            Some(k) => ScopedRange::<CredentialReset>::issue_tenant_resets().after(k),
+        };
+        let b = range.bounds(&self.scope)?;
+        if let Some(g) = &self.gate {
+            g.scan_range::<CredentialReset>(&b)?;
+            g.scan_bounded::<CredentialReset>(&b, limit)?;
+        }
+        let rows = self.mem.snapshot();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    nv_stx_metadata::authority::CredentialResetKey::decode_under(&self.scope, k)?,
+                    crate::authority::decode_record::<CredentialReset>(k, v)?,
                 ))
             })
             .collect()
@@ -3208,7 +3245,7 @@ mod encryption;
 // KMS slice 2e (ii-a1): the forwarded NamespaceSecurityProfile update (0xC0 append under the grant scope)
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
-mod namespace_profile;
+pub(crate) mod namespace_profile;
 
 // S2.7 task 3 slice 1: the forwarded plugin-binding create (BindingAdmin grant scope)
 #[cfg(test)]

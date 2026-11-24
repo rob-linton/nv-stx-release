@@ -396,6 +396,22 @@ details_schema = "audit-event.v1.proto#AuzCredentialResetIssued"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §3 L97 (single-use expiring scoped resets); SEAM-14 §3.4 (Administrative reset); SEAM-18 §3.7 T2"
 
+# S4.10 P2 (c) (nv-stx7's design adopted by the XO, 23 November 2026; code 0x0001000C the next free AUZ code, pending
+# the XO number register): the pre-auth `POST /v1/auth/credential-resets/redeem` (cluster authority, MGT audit_code 174)
+# consumed one credential reset and set its target's password (SEAM-14 `ChangeProof::Reset`). Written by CP-019 into the
+# SYSTEM's T2 administrative stream (partition 0), beside the issue's, in the redeem's own transaction with the
+# consumed 0x27 row and the new verifier; never sampled. Actor the target (the token holder proved to be it), target the
+# credential (`resource_kind` "credential", its tenant scope). No details: never the token, its hash, the password or
+# its verifier.
+[[kind]]
+code           = 0x0001000C
+name           = "auz.credential_reset.redeemed"
+stream         = "administrative"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-14"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §3 L97 (single-use expiring scoped resets); SEAM-14 §3.4 (Administrative reset, ChangeProof::Reset); SEAM-18 §3.7 T2"
+
 # Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
 # activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
 # `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.

@@ -47,7 +47,9 @@ use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, Verifie
 use nv_stx_errors::{ErrorCode, auz, err};
 use std::sync::LazyLock;
 
-use nv_stx_mgmt_api::auth::{LoginRequest, MeView, SESSIONS_PATH};
+use nv_stx_mgmt_api::auth::{
+    CREDENTIAL_RESET_REDEEM_PATH, CredentialResetRedeemRequest, LoginRequest, MeView, SESSIONS_PATH,
+};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery;
 use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
@@ -103,6 +105,17 @@ pub(crate) trait LocalLogin: Send + Sync {
         _secret: &SecretBytes,
         _source: &[u8],
     ) -> Option<Result<ClusterSignIn, ClusterRefusal>> {
+        None
+    }
+
+    /// (S4.10 P2 (c)) The cluster realm's pre-auth credential-reset redeem on `agent.mgmt.cluster`: the login's budget
+    /// and throttle, then `set_password` under the token. `None` (the default): this login redeems nothing (503).
+    fn credential_reset_redeem(
+        &self,
+        _token: &str,
+        _new: &SecretBytes,
+        _source: &[u8],
+    ) -> Option<Result<(), ClusterRefusal>> {
         None
     }
 }
@@ -662,6 +675,17 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "POST" && head.target == SESSIONS_PATH {
         return match small(s, head).await {
             Ok(rq) => login(&rq, source, host, authority).await,
+            Err(r) => Answer::Refused(r),
+        };
+    }
+    // S4.10 P2 (c): the credential-reset redeem is the cluster listener's other pre-authentication route (SEAM-14 §3.4:
+    // the token is the proof); on agent.mgmt it is no route, answered after the bearer like any other
+    if authority == Authority::Cluster
+        && head.method == "POST"
+        && head.target == CREDENTIAL_RESET_REDEEM_PATH
+    {
+        return match small(s, head).await {
+            Ok(rq) => redeem(&rq, source, host).await,
             Err(r) => Answer::Refused(r),
         };
     }
@@ -2779,6 +2803,45 @@ async fn login(
         Err(AuthError::RateLimited { retry_after_s }) => Answer::Throttled(retry_after_s),
         Err(AuthError::LoginFailed) => Answer::Refused(Refusal::problem(auz::AUZ_LOGIN_FAILED)),
         Err(_) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// (S4.10 P2 (c)) `POST /v1/auth/credential-resets/redeem` on `agent.mgmt.cluster` (SEAM-14 §3.4 `ChangeProof::Reset`):
+/// one JSON object `{token, new_password}`, the new password checked (15-256 bytes of UTF-8) before the budget, the
+/// throttle or any hash, then the product realm's redeem ([`LocalLogin::credential_reset_redeem`]). `204` and no session;
+/// the token and the password reach no log, audit record or problem body.
+async fn redeem(rq: &Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
+    let malformed = || Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&rq.body) else {
+        return malformed();
+    };
+    if !value.is_object() {
+        return malformed();
+    }
+    let Ok(req) = serde_json::from_value::<CredentialResetRedeemRequest>(value) else {
+        return malformed();
+    };
+    let Ok(new) = SecretBytes::new_password(req.new_password.expose().as_bytes()) else {
+        return Answer::Refused(Refusal::field("new_password"));
+    };
+    let token = zeroize::Zeroizing::new(req.token.expose().to_owned());
+    let h = Arc::clone(host);
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let unavailable = ClusterRefusal::Code(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    let outcome = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || {
+            // SEAM-14 INV-AUZ-04: the product realm only; no product realm is the 503, never the node accounts
+            let l = authenticator_for(&h, Authority::Cluster).map_err(|_| unavailable)?;
+            l.credential_reset_redeem(&token, &new, &source)
+                .unwrap_or(Err(unavailable))
+        })
+    })
+    .await
+    .unwrap_or(Err(unavailable));
+    match outcome {
+        Ok(()) => Answer::NoContent,
+        Err(ClusterRefusal::Throttled(s)) => Answer::Throttled(s),
+        Err(ClusterRefusal::Code(code)) => Answer::Refused(Refusal::problem(code)),
     }
 }
 

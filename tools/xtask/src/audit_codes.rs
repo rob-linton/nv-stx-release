@@ -289,6 +289,9 @@ pub const CODES: &[(u32, &str)] = &[
     // auz.credential_reset.issued T2 record; code 173 granted by the XO in the number register (24 November 2026: 166 is
     // S4.20 P4a's, 167-172 are taken)
     (173, "tenants.users.credential_resets.create"),
+    // S4.10 P2 (c): POST /v1/auth/credential-resets/redeem, the action of CP-019's auz.credential_reset.redeemed T2
+    // record; the next free code (none above 173 on main or the open branches scanned, 24 November 2026)
+    (174, "auth.credential_resets.redeem"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

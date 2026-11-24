@@ -236,6 +236,40 @@ pub trait LocalCredentialStore: Send + Sync {
     ) -> Result<Recorded, StoreError>;
 }
 
+/// (S4.10 P2 (c); SEAM-14 §3.4) What proves a password set by [`LocalAccountAuthenticator::set_password`].
+pub enum ChangeProof {
+    /// An administrative reset's one-time token (§3.4 "Administrative reset"): its locator and the SHA-256 of its secret
+    /// half, from [`crate::token::parse_reset`]. The token text itself never reaches the store.
+    Reset {
+        /// The row the token names.
+        locator: crate::token::ResetLocator,
+        /// SHA-256 of the token's secret half.
+        token_hash: crate::token::TokenHash,
+    },
+}
+
+impl fmt::Debug for ChangeProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: never the hash
+        f.write_str("ChangeProof::Reset")
+    }
+}
+
+/// (S4.10 P2 (c)) A store that sets a password under a [`ChangeProof`]: the product realm's, through CP-019's redeem.
+pub trait PasswordChangeStore: LocalCredentialStore {
+    /// Consumes `proof` for `principal` and sets `verifier` as its password in one transaction: the credential's new
+    /// generation, or `None` when the proof does not stand (one answer for every cause: unknown, expired, used,
+    /// superseded, another principal's, a wrong secret).
+    ///
+    /// # Errors
+    /// `AUZ_TIME_UNTRUSTED` or `AUZ_DEPENDENCY_UNAVAILABLE` as [`AuthError`]; nothing was set.
+    fn redeem_reset(
+        &self,
+        proof: &ChangeProof,
+        verifier: &PhcString,
+    ) -> Result<Option<CredentialGeneration>, AuthError>;
+}
+
 /// What [`LocalCredentialStore::record_verified`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recorded {
@@ -898,6 +932,40 @@ impl<S: LocalCredentialStore> LocalAccountAuthenticator<S> {
     }
 }
 
+impl<S: PasswordChangeStore> LocalAccountAuthenticator<S> {
+    /// (S4.10 P2 (c); SEAM-14 §3.4) Sets `principal`'s password to `new` under `proof`: one hash permit, exactly one
+    /// Argon2id computation of `new` under the current policy, then one store call that consumes the proof and writes
+    /// the verifier in one transaction. A proof that does not stand costs the same as one that does, and answers one
+    /// `AUZ_TOKEN_INVALID` whatever the cause (INV-AUZ-41). The caller checks the throttle first (§3.5.1) and gives `new`
+    /// through [`SecretBytes::new_password`] (15-256 bytes of UTF-8); the bundled blocklist is owed.
+    ///
+    /// # Errors
+    /// [`AuthError::TokenInvalid`] (the proof names another principal, or the store refused it);
+    /// [`AuthError::TimeUntrusted`]; [`AuthError::DependencyUnavailable`] (no hash, or the store failed).
+    pub fn set_password(
+        &self,
+        principal: PrincipalId,
+        new: &SecretBytes,
+        proof: &ChangeProof,
+    ) -> Result<CredentialGeneration, AuthError> {
+        let ChangeProof::Reset { locator, .. } = proof;
+        // SEAM-14 INV-AUZ-15: the proof names the principal whose password it sets, never another
+        if locator.principal != *principal.as_bytes() {
+            return Err(AuthError::TokenInvalid);
+        }
+        let _permit = self.permits.acquire(&self.peak, LoginChannel::Remote);
+        self.computed.fetch_add(1, Ordering::Relaxed);
+        let verifier = self
+            .policy
+            .hash(new)
+            .map_err(|_| AuthError::DependencyUnavailable)?;
+        // SEAM-14 INV-AUZ-41: one answer for every refused proof
+        self.store
+            .redeem_reset(proof, &verifier)?
+            .ok_or(AuthError::TokenInvalid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,5 +1492,83 @@ mod tests {
             format!("{:?}", LoginName::new("a").unwrap()),
             "LoginName(len=1)"
         );
+    }
+
+    /// (S4.10 P2 (c)) `set_password`: DENY a proof naming another principal (no hash, no store call) and a proof the
+    /// store refuses (one `AUZ_TOKEN_INVALID` after the one hash, the verifier a real Argon2id of the new password);
+    /// ALLOW the store's new generation.
+    #[test]
+    fn p2c_set_password_hashes_once_and_answers_one_refusal() {
+        use nv_stx_types::id::ClusterId;
+        struct Resets(Mutex<Vec<String>>, Option<u64>);
+        impl LocalCredentialStore for Resets {
+            fn store_scope(&self) -> AuthorityScope {
+                AuthorityScope::Cluster(ClusterId::from_bytes([3; 16]).unwrap())
+            }
+            fn lookup(
+                &self,
+                _: RealmId,
+                _: &LoginName,
+            ) -> Result<Option<LocalCredentialRecord>, StoreError> {
+                Ok(None)
+            }
+            fn record_verified(
+                &self,
+                _: CredentialId,
+                _: CredentialGeneration,
+                _: Option<PhcString>,
+            ) -> Result<Recorded, StoreError> {
+                Ok(Recorded::Current)
+            }
+        }
+        impl PasswordChangeStore for Resets {
+            fn redeem_reset(
+                &self,
+                _: &ChangeProof,
+                verifier: &PhcString,
+            ) -> Result<Option<CredentialGeneration>, AuthError> {
+                self.0.lock().unwrap().push(verifier.as_str().to_owned());
+                Ok(self.1.and_then(CredentialGeneration::new))
+            }
+        }
+        let policy = PasswordPolicy::new(19_456, 2, 1).unwrap();
+        let p = PrincipalId::from_bytes([0xA1; 16]).unwrap();
+        let proof = |principal: [u8; 16]| ChangeProof::Reset {
+            locator: crate::token::ResetLocator {
+                tenant: [0x0E; 16],
+                principal,
+                credential: [0x25; 16],
+            },
+            token_hash: crate::token::TokenHash::from_bytes([0x77; 32]),
+        };
+        let new = SecretBytes::new_password(b"correct horse battery staple").unwrap();
+        for (answer, want) in [(None, Err(AuthError::TokenInvalid)), (Some(5), Ok(5))] {
+            let auth =
+                LocalAccountAuthenticator::new(Resets(Mutex::new(Vec::new()), answer), policy)
+                    .unwrap();
+            let before = auth.hash_stats().computed;
+            assert_eq!(
+                auth.set_password(p, &new, &proof([0xB1; 16])),
+                Err(AuthError::TokenInvalid)
+            );
+            assert_eq!(
+                auth.hash_stats().computed,
+                before,
+                "another principal: no hash"
+            );
+            assert!(auth.store().0.lock().unwrap().is_empty());
+            let got = auth.set_password(p, &new, &proof([0xA1; 16]));
+            assert_eq!(got.map(CredentialGeneration::get), want);
+            assert_eq!(auth.hash_stats().computed, before + 1);
+            let written = auth.store().0.lock().unwrap().clone();
+            assert_eq!(written.len(), 1, "one store call");
+            let verifier = written.first().unwrap();
+            assert_eq!(
+                policy.verify(&PhcString::from_stored(verifier.clone()), &new),
+                Verified::Match {
+                    needs_rehash: false
+                }
+            );
+        }
     }
 }

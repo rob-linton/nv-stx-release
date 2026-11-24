@@ -123,6 +123,16 @@
           "password": { "type": "string", "writeOnly": true }
         }
       },
+      "CredentialResetRedeemRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/auth/credential-resets/redeem (S4.10 P2 (c); SEAM-14 §3.4): nv-stx-mgmt-api `auth::CredentialResetRedeemRequest`. Both members are secrets: never logged",
+        "required": ["token", "new_password"],
+        "properties": {
+          "token": { "type": "string", "writeOnly": true, "description": "The nvx1p_ token the issue answered once" },
+          "new_password": { "type": "string", "writeOnly": true, "minLength": 15, "description": "15-256 bytes of UTF-8" }
+        }
+      },
       "ChallengeRequest": {
         "type": "object",
         "additionalProperties": false,

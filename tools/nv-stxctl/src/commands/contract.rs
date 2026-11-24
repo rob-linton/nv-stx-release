@@ -151,6 +151,16 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     // S4.3 slices (a)+(b): one key-rewrap step, cluster authority only
     // S4.10 P2 (b): a tenant user's credential reset, cluster authority only, reachable through `api call --authority
     // cluster` until a later slice adds its verb (the token is read from the answer, never an argument)
+    // S4.10 P2 (c): the pre-auth credential-reset redeem, cluster authority only; the token and the new password are
+    // secrets nv-stxctl must read from a TTY, fd or 0600 file (SEAM-17 INV-MGT-37), which `api call` takes as a body file
+    allow(
+        Registry,
+        "auth.credential_resets.redeem",
+        ApiCallOnly,
+        Some("a later slice"),
+        "cluster authority only, reachable through `api call --authority cluster` with a 0600 body file; its \
+         nv-stxctl command comes in a later slice",
+    ),
     allow(
         Registry,
         "tenants.users.credential_resets.create",

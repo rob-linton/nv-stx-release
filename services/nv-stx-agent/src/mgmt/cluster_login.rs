@@ -34,6 +34,17 @@
 //!   logs its cause, a success the principal ID only. The one exception is an abandoned login whose revoke failed,
 //!   which names the session ID (nv-stx7's condition 5), never the token or its hash.
 //!
+//! - **Redeem (S4.10 P2 (c); SEAM-14 §3.4 `ChangeProof::Reset`, nv-stx7's design adopted by the XO, 23 November
+//!   2026).** [`ProductLogin::redeem_reset`] serves the pre-auth `POST /v1/auth/credential-resets/redeem` under the
+//!   login's own budget and throttle: a place in [`LOGIN_QUEUE`] (full: `ADM_PREAUTH_BUDGET` before any store read),
+//!   the token parsed (a malformed one is `AUZ_TOKEN_INVALID` with nothing done), the throttle (`AttemptLimiter`,
+//!   account key (Cluster authority, realm, [`MECHANISM_RESET`], the token's principal), source key the peer's), then
+//!   `LocalAccountAuthenticator::set_password`: one hash permit, one Argon2id of the new password, one
+//!   `internal.auz.credential_reset_redeem` with the locator, the token's hash and the verifier
+//!   ([`SccAccountStore`] as [`PasswordChangeStore`]). An unknown, expired, used, superseded or another principal's
+//!   token costs the same and answers one `AUZ_TOKEN_INVALID`, counted as a failure in the throttle. No session is
+//!   issued: the user then logs in. Never logged: the token, its hash, the locator or the password.
+//!
 //! **Owed (in the PR body).** Rehash-on-login: [`SccAccountStore::record_verified`] writes nothing and answers
 //! `Current` (the real currency check is storage's issue transaction), so a verifier below the policy is re-computed
 //! and dropped at each login until a CP-019 rehash write exists. A password change does not end live sessions until
@@ -49,9 +60,10 @@ use nv_stx_auth::cluster_session::issue_wire::{
     self, FoundAccount, IssueInput, IssuedSession, Revoked,
 };
 use nv_stx_auth::local::{
-    AccountKey, Attempt, AttemptLimiter, CredentialState, LocalAccountAuthenticator,
+    AccountKey, Attempt, AttemptLimiter, ChangeProof, CredentialState, LocalAccountAuthenticator,
     LocalCredentialRecord, LocalCredentialStore, LocalVerified, LoginChannel, LoginName,
-    MECHANISM_LOCAL, PasswordPolicy, PhcString, Recorded, SecretBytes, StoreError,
+    MECHANISM_LOCAL, PasswordChangeStore, PasswordPolicy, PhcString, Recorded, SecretBytes,
+    StoreError,
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::token::{self, IssuedToken, TokenHash, TokenKind};
@@ -74,6 +86,10 @@ pub(crate) const OP_ACCOUNT_LOOKUP: &str = "internal.auz.account_lookup";
 pub(crate) const OP_SESSION_ISSUE: &str = "internal.auz.session_issue";
 /// (S4.21) The host-internal Authorization-role operation that revokes one Active cluster session (Logout).
 pub(crate) const OP_SESSION_REVOKE: &str = "internal.auz.session_revoke";
+/// (S4.10 P2 (c)) The host-internal Authorization-role operation that redeems one credential reset.
+pub(crate) const OP_CREDENTIAL_RESET_REDEEM: &str = "internal.auz.credential_reset_redeem";
+/// (S4.10 P2 (c)) The throttle's mechanism for a reset redeem: its windows are apart from the password login's.
+pub(crate) const MECHANISM_RESET: &str = "credential_reset";
 /// How many cluster logins may be in flight at once: the two hash permits and six waiting for one. One more is refused
 /// `ADM_PREAUTH_BUDGET` (429) before any store read: the interim pre-authentication budget of this listener's login
 /// (SEAM-21's `PreAuthGate` on the agent listener is owed). Eight matches the storage SCC queue the lookups wait in.
@@ -247,6 +263,45 @@ impl LocalCredentialStore for SccAccountStore {
         _rehash: Option<PhcString>,
     ) -> Result<Recorded, StoreError> {
         Ok(Recorded::Current)
+    }
+}
+
+// (S4.10 P2 (c)) the redeem's store half: CP-019's redeem through storage's Authorization role
+impl PasswordChangeStore for SccAccountStore {
+    fn redeem_reset(
+        &self,
+        proof: &ChangeProof,
+        verifier: &PhcString,
+    ) -> Result<Option<CredentialGeneration>, AuthError> {
+        let ChangeProof::Reset {
+            locator,
+            token_hash,
+        } = proof;
+        // SEAM-14 INV-AUZ-42: the locator, the hash and the verifier only, never the token or the password
+        let body = issue_wire::encode_redeem_request(locator, token_hash, verifier);
+        let answer = send(self.scc.as_ref(), OP_CREDENTIAL_RESET_REDEEM, body).map_err(|e| {
+            tracing::warn!(error = %e, "credential reset redeem: storage is unavailable over the SCC");
+            AuthError::DependencyUnavailable
+        })?;
+        // SEAM-14 OD-AUZ-05: storage decides the expiry only under its qualified time
+        if storage_untrusted(&answer) {
+            tracing::warn!(
+                "credential reset redeem: storage has no qualified time; nothing was set"
+            );
+            return Err(AuthError::TimeUntrusted);
+        }
+        if answer.status != 200 {
+            tracing::warn!(
+                status = answer.status,
+                "credential reset redeem: storage did not redeem"
+            );
+            return Err(AuthError::DependencyUnavailable);
+        }
+        let generation = issue_wire::decode_redeem_result(&answer.body).map_err(|e| {
+            tracing::warn!(error = %e, "credential reset redeem: storage's answer is malformed");
+            AuthError::DependencyUnavailable
+        })?;
+        Ok(generation.and_then(CredentialGeneration::new))
     }
 }
 
@@ -571,6 +626,77 @@ impl ProductLogin {
     }
 }
 
+impl ProductLogin {
+    /// (S4.10 P2 (c)) The pre-auth credential-reset redeem (module docs, "Redeem"): `Ok` when `new` is set; no session.
+    ///
+    /// # Errors
+    /// [`ClusterRefusal`]: `ADM_PREAUTH_BUDGET`, the throttle's `AUZ_RATE_LIMITED`, `AUZ_TOKEN_INVALID` (one answer for
+    /// every refused token), `AUZ_TIME_UNTRUSTED` or `AUZ_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) fn redeem_reset(
+        &self,
+        presented: &str,
+        new: &SecretBytes,
+        source: &[u8],
+    ) -> Result<(), ClusterRefusal> {
+        // the login's interim pre-authentication budget: a full queue is refused before any store read or hash
+        let Some(_slot) = self.slot() else {
+            tracing::warn!(
+                "credential reset redeem: the login queue is full; refused before any store read"
+            );
+            return Err(ClusterRefusal::Code(adm::ADM_PREAUTH_BUDGET));
+        };
+        let invalid = ClusterRefusal::Code(auz::AUZ_TOKEN_INVALID);
+        let unavailable = ClusterRefusal::Code(auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        // SEAM-14 INV-AUZ-41: a token that cannot exist is the answer an unknown one gets
+        let Some((locator, token_hash)) = token::parse_reset(presented) else {
+            return Err(invalid);
+        };
+        let Ok(principal) = PrincipalId::from_bytes(locator.principal) else {
+            return Err(invalid);
+        };
+        let subject = principal.to_text();
+        let key = AccountKey {
+            authority: AuthorityScope::Cluster(self.cluster),
+            realm: self.realm,
+            mechanism: MECHANISM_RESET,
+            login: &subject,
+        };
+        let attempt =
+            Attempt::account(key, source, LoginChannel::Remote).map_err(|_| unavailable)?;
+        // SEAM-14 INV-AUZ-41: (§3.5.1, nv-stx7's L2) the throttle is checked before a hash permit is taken
+        if let Err(t) = self.limiter.check(&attempt, Instant::now()) {
+            return Err(match AuthError::from(t) {
+                AuthError::RateLimited { retry_after_s } => {
+                    ClusterRefusal::Throttled(retry_after_s)
+                }
+                _ => unavailable,
+            });
+        }
+        let proof = ChangeProof::Reset {
+            locator,
+            token_hash,
+        };
+        match self.auth.set_password(principal, new, &proof) {
+            Ok(_) => {
+                self.limiter.record_success(&attempt, Instant::now());
+                tracing::info!(
+                    f.principal_id = %principal.to_text(),
+                    "credential reset redeemed on agent.mgmt.cluster; no session issued"
+                );
+                Ok(())
+            }
+            Err(AuthError::TokenInvalid) => {
+                for e in self.limiter.record_failure(&attempt, Instant::now()) {
+                    tracing::warn!(event = ?e, "credential reset redeem throttle entered backoff");
+                }
+                Err(invalid)
+            }
+            Err(AuthError::TimeUntrusted) => Err(ClusterRefusal::Code(auz::AUZ_TIME_UNTRUSTED)),
+            Err(_) => Err(unavailable),
+        }
+    }
+}
+
 impl LocalLogin for ProductLogin {
     /// The verify alone (the throttle, a permit, one hash); no session is issued. The cluster listener's login uses
     /// [`LocalLogin::cluster_sign_in`].
@@ -594,5 +720,14 @@ impl LocalLogin for ProductLogin {
         source: &[u8],
     ) -> Option<Result<ClusterSignIn, ClusterRefusal>> {
         Some(self.sign_in(login, secret, source))
+    }
+
+    fn credential_reset_redeem(
+        &self,
+        token: &str,
+        new: &SecretBytes,
+        source: &[u8],
+    ) -> Option<Result<(), ClusterRefusal>> {
+        Some(self.redeem_reset(token, new, source))
     }
 }

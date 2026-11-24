@@ -1,7 +1,7 @@
 //! (S4.10 P2 (a), purpose 61) The `CredentialReset` gate. The table and every key are written out by hand (family codes
 //! as literals, keys built with `KeyBuf`, never with the gate's own encoders).
 //!
-//! - Table: Administrative only; 0x04 get; 0x25 get, range read and put; 0x27 and 0x05 get and put. No delete, nothing
+//! - Table: Administrative only; 0x04 get and (P2 (c)) compare-and-set; 0x25 get, range read and put; 0x27 and 0x05 get and put. No delete, nothing
 //!   in any other domain or family.
 //! - Keys: the target's own 0x04 and 0x25 rows under the scope's tenant, the tenant's 0x27 rows and System 0x05 rows.
 //!   DENY: another principal, another tenant, the system home, a widened key.
@@ -27,6 +27,8 @@ const CRED: [u8; 16] = [0x25; 16];
 /// CredentialReset, Administrative only.
 const RESET_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x04, Get),
+    // (S4.10 P2 (c), nv-stx7's M1) the reset's state-generation advance, compare-and-set only
+    (0x04, Put),
     (0x25, Get),
     (0x25, Scan),
     (0x25, Put),
@@ -168,13 +170,24 @@ fn p2a_purpose_61_writes_only_by_insert_or_compare_and_set() {
         g.put(&key(Some(TA), 0x25, &[OTHER, CRED]), &body, Some(None)),
         "another principal's 0x25",
     );
+    // (S4.10 P2 (c), nv-stx7's M1) ALLOW: the target's 0x04 replaced at the revision read; DENY: an insert, a plain
+    // put, another principal's 0x04
+    let own = key(Some(TA), 0x04, &[TARGET]);
+    g.put(&own, &PrincipalRecord::default(), Some(Some(1)))
+        .unwrap();
+    for expected in [None, Some(None)] {
+        scope_violation(
+            g.put(&own, &PrincipalRecord::default(), expected),
+            &format!("0x04 {expected:?}"),
+        );
+    }
     scope_violation(
         g.put(
-            &key(Some(TA), 0x04, &[TARGET]),
+            &key(Some(TA), 0x04, &[OTHER]),
             &PrincipalRecord::default(),
             Some(Some(1)),
         ),
-        "a 0x04 write",
+        "another principal's 0x04",
     );
     scope_violation(g.delete::<LocalCredentialBody>(&cred), "a 0x25 delete");
     scope_violation(

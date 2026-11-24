@@ -1050,6 +1050,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         "POST /local/v1/recovery/policy",
         "POST /v1/auth/challenges",
         "POST /v1/auth/challenges/{challenge_id}/complete",
+        "POST /v1/auth/credential-resets/redeem",
         "POST /v1/auth/sessions",
         "POST /v1/system/accounts",
         "POST /v1/system/accounts/{principal_id}/disable",

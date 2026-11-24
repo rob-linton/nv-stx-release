@@ -670,6 +670,96 @@ pub fn decode_revoke_result(body: &[u8]) -> Result<Revoked, MalformedBody> {
     }
 }
 
+/// (S4.10 P2 (c)) The longest verifier a redeem request carries (the policy ceiling's PHC string is 99 bytes).
+const MAX_REDEEM_VERIFIER: usize = 128;
+
+/// (S4.10 P2 (c)) One `internal.auz.credential_reset_redeem` request as storage reads it: the presented token's locator
+/// (it names the row, it grants nothing), the SHA-256 of its secret half and the new Argon2id verifier the agent
+/// computed. Never the token text or the password.
+pub struct RedeemAsk {
+    /// The token's locator.
+    pub locator: crate::token::ResetLocator,
+    /// SHA-256 of the token's secret half (compared by CP-019 in constant time).
+    pub token_hash: crate::token::TokenHash,
+    /// The new verifier (PHC text; printed by nothing).
+    pub verifier: crate::local::PhcString,
+}
+
+impl fmt::Debug for RedeemAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: never the hash or the verifier
+        f.debug_struct("RedeemAsk").finish_non_exhaustive()
+    }
+}
+
+/// (S4.10 P2 (c)) The redeem request body (the agent's side): tenant ‖ principal ‖ credential ‖ the 32-byte hash ‖ the
+/// verifier's text.
+#[must_use]
+pub fn encode_redeem_request(
+    locator: &crate::token::ResetLocator,
+    token_hash: &crate::token::TokenHash,
+    verifier: &crate::local::PhcString,
+) -> Vec<u8> {
+    [
+        locator.tenant.as_slice(),
+        &locator.principal,
+        &locator.credential,
+        token_hash.as_bytes(),
+        verifier.as_str().as_bytes(),
+    ]
+    .concat()
+}
+
+/// (S4.10 P2 (c)) Decodes a redeem request (storage's side).
+///
+/// # Errors
+/// [`MalformedBody`]: an ID that is not 16 non-zero bytes, or a verifier that is empty, longer than 128 bytes or not
+/// UTF-8.
+pub fn decode_redeem_request(body: &[u8]) -> Result<RedeemAsk, MalformedBody> {
+    let (ids, rest) = body.split_at_checked(48).ok_or(MalformedBody)?;
+    let (hash, verifier) = rest.split_at_checked(TOKEN_HASH_LEN).ok_or(MalformedBody)?;
+    if verifier.is_empty() || verifier.len() > MAX_REDEEM_VERIFIER {
+        return Err(MalformedBody);
+    }
+    let verifier = core::str::from_utf8(verifier).map_err(|_| MalformedBody)?;
+    let id = |r: core::ops::Range<usize>| id16(ids.get(r).ok_or(MalformedBody)?);
+    Ok(RedeemAsk {
+        locator: crate::token::ResetLocator {
+            tenant: id(0..16)?,
+            principal: id(16..32)?,
+            credential: id(32..48)?,
+        },
+        token_hash: crate::token::TokenHash::from_bytes(
+            <[u8; TOKEN_HASH_LEN]>::try_from(hash).map_err(|_| MalformedBody)?,
+        ),
+        verifier: crate::local::PhcString::from_stored(verifier.to_owned()),
+    })
+}
+
+/// (S4.10 P2 (c)) The redeem result body (storage's side): `[1] ‖ u64 generation` redeemed, `[0]` refused (one answer
+/// for every cause: unknown, expired, used, superseded, another principal's, a wrong secret).
+#[must_use]
+pub fn encode_redeem_result(generation: Option<u64>) -> Vec<u8> {
+    generation.map_or_else(|| vec![0], |g| [&[1u8][..], &g.to_be_bytes()].concat())
+}
+
+/// (S4.10 P2 (c)) Decodes a redeem result (the agent's side): the credential's new generation, `None` refused.
+///
+/// # Errors
+/// [`MalformedBody`]: any other body, or a generation of 0.
+pub fn decode_redeem_result(body: &[u8]) -> Result<Option<u64>, MalformedBody> {
+    match body.split_first() {
+        Some((0, [])) => Ok(None),
+        Some((1, g)) => <[u8; 8]>::try_from(g)
+            .map(u64::from_be_bytes)
+            .ok()
+            .filter(|g| *g != 0)
+            .map(Some)
+            .ok_or(MalformedBody),
+        _ => Err(MalformedBody),
+    }
+}
+
 #[cfg(test)]
 #[path = "issue_wire_tests.rs"]
 mod tests;

@@ -3941,6 +3941,76 @@ impl core::fmt::Debug for CredentialResetIssueGrant {
     }
 }
 
+/// (S4.10 P2 (c); nv-stx7's condition M2) A storage instance's authority to REDEEM, for ONE
+/// `internal.auz.credential_reset_redeem` dispatch from the agent (the pre-auth `POST /v1/auth/credential-resets/redeem`),
+/// one CredentialReset `0x27` of [`CredentialResetRedeemGrant::target`] in [`CredentialResetRedeemGrant::tenant`] (both
+/// the presented token's locator; the token's hash is the proof CP-019 checks), with its System T2 audit event
+/// (`MetadataScope::for_credential_reset`, purpose `CredentialReset`). It grants nothing: a token that does not match the
+/// row redeems nothing. An issue never runs under it. Kernel-minted only
+/// (`nv_stx_kernel::authority::mint_credential_reset_redeem_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::CredentialResetRedeemGrant;
+/// let _ = CredentialResetRedeemGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::CredentialResetRedeemGrant>();
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct CredentialResetRedeemGrant {
+    tenant: crate::id::TenantId,
+    target: crate::id::PrincipalId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl CredentialResetRedeemGrant {
+    /// The kernel's constructor; `deadline` the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        target: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            target,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The token locator's tenant: the target's home.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The token locator's principal: the one principal whose reset is redeemed.
+    pub fn target(&self) -> crate::id::PrincipalId {
+        self.target
+    }
+    /// The storage instance that minted it.
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for CredentialResetRedeemGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CredentialResetRedeemGrant")
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S3.6 slice 1b, EN-D2-07; nv-stx's SEAM-02 ruling Q1 and the XO's ruling of 19 November 2026) A storage instance's
 /// authority to write, for ONE `metadata.tenant.namespace.create` dispatch that CP-023 forwarded, exactly one new
 /// namespace in [`NamespaceCreateGrant::tenant`]: its NamespaceOwnership `0x02`, its NamespaceNameIndex `0x2E` row, its

@@ -1122,6 +1122,25 @@
         ],
         "type": "object"
       },
+      "CredentialResetRedeemRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/auth/credential-resets/redeem (S4.10 P2 (c); SEAM-14 §3.4): nv-stx-mgmt-api `auth::CredentialResetRedeemRequest`. Both members are secrets: never logged",
+        "properties": {
+          "new_password": {
+            "description": "15-256 bytes of UTF-8",
+            "minLength": 15,
+            "type": "string",
+            "writeOnly": true
+          },
+          "token": {
+            "description": "The nvx1p_ token the issue answered once",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": ["token", "new_password"],
+        "type": "object"
+      },
       "EnrollmentView": {
         "additionalProperties": false,
         "properties": {
@@ -6000,6 +6019,38 @@
         "x-nv-stx-feature": "API-B03",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/auth/credential-resets/redeem": {
+      "post": {
+        "operationId": "auth.credential_resets.redeem",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/CredentialResetRedeemRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": { "description": "Password set; no session" },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Redeem a one-time credential reset (S4.10 P2 (c); SEAM-14 §3.4 Administrative reset, ChangeProof::Reset; nv-stx7's design adopted by the XO, 23 November 2026). Cluster authority only; served WITHOUT a session (a pre-authentication route, like the login): the token issued by POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets is the proof. Under the login's pre-authentication budget (a full login queue is 429 ADM_PREAUTH_BUDGET before any read) and its attempt throttle (SEAM-14 §3.5.1, keyed by the token's principal and the source; 429 AUZ_RATE_LIMITED with Retry-After), one Argon2id computation of new_password (15-256 bytes of UTF-8, else 422), then one CP-019 transaction checks the reset (single use, unexpired, the token's hash in constant time), sets the password (a first credential at generation 1 with its login name, or the next generation of the existing one, whose sessions it ends), consumes the reset and writes the System T2 audit event (auz.credential_reset.redeemed). An unknown, expired, used, superseded or other principal's token is one 401 AUZ_TOKEN_INVALID. Returns no session: the user then logs in at POST /v1/auth/sessions. The token is never logged, audited or in a problem body",
+        "x-nv-stx-action": "mgmt:auth.credential_resets.redeem",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 16384,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"

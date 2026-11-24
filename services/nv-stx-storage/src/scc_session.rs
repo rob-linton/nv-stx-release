@@ -60,6 +60,8 @@ const SERVED: &[&str] = &[
     OP_REALM_CONFIRM,
     OP_EVALUATE,
     OP_SESSION_REVOKE,
+    // (S4.10 P2 (c)) the pre-auth credential-reset redeem
+    crate::scc_metadata::credential_reset_redeem::OP_CREDENTIAL_RESET_REDEEM,
 ];
 
 /// The longest one lookup's grant lives, whatever deadline the dispatch carries: the kernel's own cap, applied here too

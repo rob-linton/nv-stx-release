@@ -57,6 +57,7 @@ pub use nv_stx_types::context::ClusterSessionIssueGrant;
 pub use nv_stx_types::context::ClusterSessionReadGrant;
 pub use nv_stx_types::context::ClusterSessionRevokeGrant;
 pub use nv_stx_types::context::CredentialResetIssueGrant;
+pub use nv_stx_types::context::CredentialResetRedeemGrant;
 pub use nv_stx_types::context::IngressGroupReadGrant;
 pub use nv_stx_types::context::IngressGroupWriteGrant;
 pub use nv_stx_types::context::LimitsAdminGrant;
@@ -2506,6 +2507,34 @@ pub fn mint_cluster_session_revoke_grant(
     let deadline = cluster_grant_deadline(live, local, deadline)?;
     Ok(ClusterSessionRevokeGrant::mint(
         &SEAL,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// (S4.10 P2 (c), the pre-auth `POST /v1/auth/credential-resets/redeem`; kernel feature `cluster-session-mint`, granted
+/// to nv-stx-storage alone): the one-use [`CredentialResetRedeemGrant`] one `internal.auz.credential_reset_redeem`
+/// dispatch redeems one credential reset of `target` in `tenant` under (`MetadataScope::for_credential_reset`, purpose
+/// `CredentialReset`). Storage's supervisor endpoint mints it only for a dispatch from the agent role (host origin), once
+/// per dispatch, and never caches it. `tenant` and `target` are the presented token's locator: they name the row, they
+/// grant nothing (CP-019 refuses every token whose hash, target or state does not match the row).
+///
+/// # Errors
+/// As [`mint_cluster_session_read_grant`].
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_credential_reset_redeem_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    target: nv_stx_types::id::PrincipalId,
+    deadline: Deadline,
+) -> Result<CredentialResetRedeemGrant, DomainError> {
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(CredentialResetRedeemGrant::mint(
+        &SEAL,
+        tenant,
+        target,
         local.issuer,
         deadline,
     ))

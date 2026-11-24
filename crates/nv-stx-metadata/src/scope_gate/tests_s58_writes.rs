@@ -299,7 +299,10 @@ fn s58w_the_system_audit_scope_is_built_only_from_system_authority() {
 
     let mut refused = 0usize;
     for p in EVERY_PURPOSE {
-        if p == ScopePurpose::IngressGroupsWrite {
+        if matches!(
+            p,
+            ScopePurpose::IngressGroupsWrite | ScopePurpose::CredentialReset
+        ) {
             continue;
         }
         let s = scope(p, 2);
@@ -308,7 +311,18 @@ fn s58w_the_system_audit_scope_is_built_only_from_system_authority() {
         scope_violation(MetadataScope::check_admin_audit_join(&s, &a), &what);
         refused += 1;
     }
-    assert_eq!(refused, EVERY_PURPOSE.len() - 1);
+    assert_eq!(refused, EVERY_PURPOSE.len() - 2);
+    // (S4.10 P2 (c)) ALLOW: a redeem scope (purpose 61) builds the system's audit scope of its own commit and joins it;
+    // DENY: it never joins the ingress write's
+    let r = scope(ScopePurpose::CredentialReset, 2);
+    let ra = MetadataScope::for_admin_audit(&r).unwrap();
+    assert!(ra.tenant_id().is_none() && ra.purpose() == ScopePurpose::AdminAudit);
+    assert_eq!(ra.self_marked_commit(), r.self_marked_commit());
+    MetadataScope::check_admin_audit_join(&r, &ra).unwrap();
+    scope_violation(
+        MetadataScope::check_admin_audit_join(&r, &a),
+        "a redeem joining another commit's audit",
+    );
     let t = TenantId::from_bytes([1; 16]).unwrap();
     let tenant_audit = MetadataScope::for_test_admin_audit(Some(t), commit(), deadline());
     scope_violation(

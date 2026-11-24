@@ -2570,6 +2570,10 @@ impl MetadataHandler for ProductHandler {
             crate::scc_session::OP_SESSION_REVOKE => {
                 crate::scc_issue::answer_revoke(self, origin, &id, request)
             }
+            // (S4.10 P2 (c)) the pre-auth credential-reset redeem, admitted the same way
+            credential_reset_redeem::OP_CREDENTIAL_RESET_REDEEM => {
+                self.credential_reset_redeem(origin, &id, request)
+            }
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {
                 crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
@@ -2779,6 +2783,8 @@ pub(crate) mod system_role_binding;
 mod tenant_create;
 // S4.10 P2 (b): the super administrator's credential reset issue of a tenant user
 mod credential_reset_issue;
+// S4.10 P2 (c): the pre-auth credential-reset redeem (agent host origin, Authorization role)
+pub(crate) mod credential_reset_redeem;
 // S3.6 slice 1b: the super administrator's namespace create in a tenant
 mod namespace_create;
 // S5.8 slice 1 part E: the ingress-group read

@@ -208,7 +208,7 @@ fn owned_registered() -> Mem {
 }
 
 /// The caller's audit event: an `audit.required` draft in partition 0 whose data names the version change.
-fn audit_of(from: u64, to: u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
+pub(crate) fn audit_of(from: u64, to: u64) -> Result<(OutboxEventDraft, [u8; 16]), MdError> {
     Ok((
         OutboxEventDraft {
             event_id: OutboxEventId::from_bytes([0xE1; 16]).unwrap(),

@@ -256,7 +256,14 @@ fn present(mem: &Mem, s: &MetadataScope, c: CredentialId, h: u8, now_ms: u64) ->
         verifier: &verifier,
         now_ms,
     };
-    block_on(redeem(mem, s, &req)).unwrap()
+    block_on(redeem(mem, s, &req, redeem_audit)).unwrap()
+}
+/// (P2 (c)) The redeem's T2 draft: the IDs and the generation only.
+fn redeem_audit(a: &RedeemAudit) -> Result<(AdminAuditDraft, [u8; 16]), MdError> {
+    Ok((
+        AdminAuditDraft::new(format!("redeem {:?} {}", a.credential, a.generation).into_bytes()),
+        [0xAF; 16],
+    ))
 }
 fn reset_row(mem: &Mem, s: &MetadataScope, c: CredentialId) -> Versioned<CredentialReset> {
     let key = CredentialResetKey {
@@ -353,7 +360,11 @@ fn a_reset_of_an_existing_credential_bumps_its_generation_and_writes_no_login() 
     // the fresh ID is ignored: the reset names A's one credential
     let c = issued(&mem, &s, &ask(None, 0x25, 0x77, HOUR));
     assert_eq!(c, cid(OLD));
-    let before = mem.snapshot().len();
+    let creds = |mem: &Mem| mem.count_rows(nv_stx_metadata::key::DomainClass::Administrative, 0x25);
+    let logins =
+        |mem: &Mem| mem.count_rows(nv_stx_metadata::key::DomainClass::Administrative, 0x05);
+    let before = (creds(&mem), logins(&mem));
+    let events = mem.count_rows(nv_stx_metadata::key::DomainClass::Administrative, 0x20);
     assert_eq!(
         present(&mem, &scope(TA, A, 0xC2), c, 0x77, T0 + 1),
         Redeem::Redeemed {
@@ -366,7 +377,23 @@ fn a_reset_of_an_existing_credential_bumps_its_generation_and_writes_no_login() 
         .unwrap()
         .record;
     assert_eq!((cred.generation, cred.verifier.as_str()), (5, PHC));
-    assert_eq!(mem.snapshot().len(), before, "no row added");
+    assert_eq!(
+        (creds(&mem), logins(&mem)),
+        before,
+        "no credential or login added"
+    );
+    // (P2 (c)) the redeem's one T2 event committed with it, and (nv-stx7's M1) A's state generation advanced, so every
+    // session issued at generation 1 is refused at its next use
+    assert_eq!(
+        mem.count_rows(nv_stx_metadata::key::DomainClass::Administrative, 0x20),
+        events + 1
+    );
+    let pkey = PrincipalKey {
+        home: Some(tid(TA)),
+        principal: pid(A),
+    };
+    let p = mem.get::<PrincipalRecord>(&s, &pkey).unwrap().record;
+    assert_eq!((p.state, p.state_generation), (PRINCIPAL_ACTIVE, 2));
 }
 
 #[test]
@@ -463,7 +490,7 @@ fn an_issue_under_the_redeem_scope_and_a_redeem_under_the_issue_scope_are_refuse
     };
     let issue_scope = as_issue(&scope(TA, A, 0xC2), ADMIN);
     assert_eq!(
-        code(block_on(redeem(&mem, &issue_scope, &req))),
+        code(block_on(redeem(&mem, &issue_scope, &req, redeem_audit))),
         md::MD_SCOPE_VIOLATION
     );
     assert_eq!(mem.snapshot(), after);
@@ -615,14 +642,14 @@ fn p2b_the_routes_token_redeems_once_and_a_system_home_user_is_refused() {
         now_ms: T0 + 1,
     };
     assert_eq!(
-        block_on(redeem(&mem, &redeem_scope, &redeem_req)).unwrap(),
+        block_on(redeem(&mem, &redeem_scope, &redeem_req, redeem_audit)).unwrap(),
         Redeem::Redeemed {
             credential,
             generation: 1
         }
     );
     assert_eq!(
-        block_on(redeem(&mem, &redeem_scope, &redeem_req)).unwrap(),
+        block_on(redeem(&mem, &redeem_scope, &redeem_req, redeem_audit)).unwrap(),
         Redeem::Refused
     );
     // SEAM-14 INV-AUZ-42: neither the token nor its secret half is in any stored row
@@ -902,4 +929,190 @@ fn two_redeems_racing_for_one_login_name_commit_exactly_once() {
             .is_none()
     );
     assert_eq!(reset_row(&mem, &s, ca).record.state, RESET_OUTSTANDING);
+}
+
+/// (P2 (c), nv-stx7's M1 of #4117; the XO's MAJOR) Two FIRST-credential issues for one target race: the second began
+/// before the first committed, so every unlocked read it makes sees a START-TIMESTAMP view without the first's reset
+/// (the store after the first commit less that one `0x27` row, as TiKV's start-ts snapshot shows it; its locked reads
+/// see the latest rows). Exactly one reset stays Outstanding, and the first's token is refused at redeem. Red with
+/// `supersede_earlier` reading the `0x27` prefix at the start timestamp (both stay Outstanding).
+#[test]
+fn p2c_two_racing_first_credential_issues_leave_exactly_one_outstanding() {
+    let mem = store(false);
+    let s = scope(TA, A, 0xC1);
+    let alice = login("alice");
+    let first = issued(&mem, &s, &ask(Some(&alice), 0x25, 0x77, HOUR));
+    let first_key = CredentialResetKey {
+        home: tid(TA),
+        credential: first,
+    }
+    .key_bytes()
+    .unwrap();
+    let mut start_ts_view = mem.snapshot();
+    assert!(start_ts_view.remove(&first_key).is_some());
+    mem.freeze_with(start_ts_view);
+    let bob = login("bob");
+    let second = issued(
+        &mem,
+        &scope(TA, A, 0xC2),
+        &ask(Some(&bob), 0x26, 0x78, HOUR),
+    );
+    mem.thaw();
+    assert_ne!(first, second);
+    let states = [first, second].map(|c| reset_row(&mem, &s, c).record.state);
+    assert_eq!(
+        states,
+        [RESET_SUPERSEDED, RESET_OUTSTANDING],
+        "exactly one Outstanding"
+    );
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC3), first, 0x77, T0 + 1),
+        Redeem::Refused
+    );
+    assert_eq!(
+        present(&mem, &scope(TA, A, 0xC4), second, 0x78, T0 + 1),
+        Redeem::Redeemed {
+            credential: second,
+            generation: 1
+        }
+    );
+}
+
+/// The cluster sign-in of A as the agent's login drives it: CP-019's account lookup of `name`, then the session issue
+/// at the found credential's generation. The session's principal state generation.
+fn sign_in(mem: &Mem, name: &[u8], c: u8) -> u64 {
+    let d = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let found = block_on(crate::cluster_issue::account_lookup(
+        mem,
+        &MetadataScope::for_test_cluster_account_lookup(d()),
+        REALM,
+        name,
+    ))
+    .unwrap()
+    .expect("the login resolves");
+    let req = crate::cluster_issue::IssueRequest {
+        realm: REALM,
+        principal: pid(A),
+        credential: CredentialId::from_bytes(
+            <[u8; 16]>::try_from(found.credential.credential_id.as_slice()).unwrap(),
+        )
+        .unwrap(),
+        credential_generation: found.credential.generation,
+        home: Some(tid(TA)),
+        token_hash: [c; 32],
+        session_id: cid([c; 16]),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC7; 16]).unwrap(),
+        now_ms: T0 + 2,
+    };
+    let s =
+        MetadataScope::for_test_cluster_session_issue(d(), CommitId::from_bytes([c; 16]).unwrap());
+    match block_on(crate::cluster_issue::session_issue(mem, &s, &req)).unwrap() {
+        crate::cluster_issue::Issue::Issued(session) => session.principal_state_generation,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The owner-only namespace-profile PATCH of tenant A's namespace by A, its session verified at `generation`, with
+/// `If-Match` the version the store holds (the number of PATCHes so far).
+fn patch(mem: &Mem, generation: u64, fp: u8) -> Result<u64, MdError> {
+    let if_match = mem
+        .count_rows(nv_stx_metadata::key::DomainClass::Namespace, 0xC0)
+        .try_into()
+        .unwrap();
+    use crate::bucket_admin::tests::namespace_profile::audit_of;
+    use nv_stx_metadata::records::namespace_security_profile::{
+        ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
+    };
+    // an explicit none: no security-domain registration to bind, so the PATCH turns on the owner rule alone
+    let none = EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..EncryptionDefaultBody::default()
+    };
+    let s = MetadataScope::for_test_namespace_profile_as(
+        tid(TA),
+        nv_stx_types::id::NamespaceId::from_bytes([0x2A; 16]).unwrap(),
+        CommitId::from_bytes([fp; 16]).unwrap(),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        pid(A),
+    );
+    let id = ProfileIdempotency {
+        actor: pid(A),
+        key_fingerprint: [fp; 8],
+        binding_digest: [fp; 32],
+        operation: "metadata.namespace_security_profile.update".into(),
+        committed_unix_ms: 1_800_000_000_000,
+        principal_state_generation: generation,
+    };
+    block_on(crate::namespace_profile::update_namespace_profile(
+        mem,
+        &s,
+        if_match,
+        none,
+        crate::namespace_profile::ProtectionRequest::Keep,
+        &id,
+        audit_of,
+    ))
+    .map(|u| u.version)
+}
+
+/// (P2 (c)) ALLOW, end to end through CP-019's real transactions over the gated store (TEST-ONLY harness, INV-MD-46; the
+/// route halves are the agent's `p2c_*` and storage's `p2c_*` tests): the super administrator issues tenant A's root its
+/// first credential, the root redeems it, the cluster login's account lookup and session issue sign it in, and the
+/// root PATCHes its namespace profile (owner-only) at that session's generation. Then (nv-stx7's M1) a reset of the
+/// root's credential is issued and redeemed: the PATCH under the old session's generation is refused, and a new
+/// sign-in's passes.
+#[test]
+fn p2c_e2e_issue_redeem_login_then_the_owner_only_profile_patch() {
+    let mem = store(false);
+    let tenant_row = nv_stx_metadata::records::tenant_record::TenantRecord {
+        tenant_id: TA.to_vec(),
+        root_principal: A.to_vec(),
+        state: nv_stx_metadata::records::tenant_record::TENANT_ACTIVE,
+        state_generation: 4,
+        name: "acme".into(),
+    };
+    let tkey = nv_stx_metadata::authority::TenantRecordKey { tenant: tid(TA) };
+    plant(&mem, tkey.key_bytes().unwrap(), &tenant_row, TA);
+    let realm_row = nv_stx_metadata::records::local_account::ProductRealmBody {
+        realm_id: REALM.to_vec(),
+        state: nv_stx_metadata::records::local_account::REALM_ACTIVE,
+    };
+    let realm_key = nv_stx_metadata::authority::ProductRealmKey { realm_id: REALM };
+    plant(&mem, realm_key.key_bytes().unwrap(), &realm_row, [0; 16]);
+    // DENY first: with no credential, the root cannot sign in at all
+    let none = block_on(crate::cluster_issue::account_lookup(
+        &mem,
+        &MetadataScope::for_test_cluster_account_lookup(Deadline::after(
+            Instant::now(),
+            Duration::from_secs(5),
+        )),
+        REALM,
+        b"acme.root",
+    ))
+    .unwrap();
+    assert!(none.is_none());
+    let name = login("acme.root");
+    let c = issued(
+        &mem,
+        &scope(TA, A, 0xC1),
+        &ask(Some(&name), 0x25, 0x77, HOUR),
+    );
+    assert!(matches!(
+        present(&mem, &scope(TA, A, 0xC2), c, 0x77, T0 + 1),
+        Redeem::Redeemed { generation: 1, .. }
+    ));
+    let first_session = sign_in(&mem, b"acme.root", 0xD1);
+    assert_eq!(first_session, 1);
+    assert_eq!(patch(&mem, first_session, 0xE1).unwrap(), 1);
+    // M1: a reset of the root's existing credential, redeemed, ends every session issued before it
+    let again = issued(&mem, &scope(TA, A, 0xC3), &ask(None, 0x26, 0x79, HOUR));
+    assert_eq!(again, c);
+    assert!(matches!(
+        present(&mem, &scope(TA, A, 0xC4), c, 0x79, T0 + 3),
+        Redeem::Redeemed { generation: 2, .. }
+    ));
+    assert_eq!(code(patch(&mem, first_session, 0xE2)), auz::AUZ_DENIED);
+    let second_session = sign_in(&mem, b"acme.root", 0xD2);
+    assert_eq!(second_session, 2);
+    assert_eq!(patch(&mem, second_session, 0xE3).unwrap(), 2);
 }

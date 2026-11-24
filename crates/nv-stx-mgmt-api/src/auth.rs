@@ -23,6 +23,9 @@ pub const CURRENT_SESSION_PATH: &str = "/v1/auth/sessions/current";
 pub const ME_PATH: &str = "/v1/me";
 /// The caller's own credential change (SEAM-17 §3.10.1; ADMIN §3 L97): `POST` [`LoginCredentialChange`], `204`.
 pub const LOGIN_CREDENTIALS_PATH: &str = "/v1/me/login-credentials";
+/// (S4.10 P2 (c)) The pre-auth credential-reset redeem on `agent.mgmt.cluster` (SEAM-14 §3.4 `ChangeProof::Reset`):
+/// `POST` [`CredentialResetRedeemRequest`], `204`, no session.
+pub const CREDENTIAL_RESET_REDEEM_PATH: &str = "/v1/auth/credential-resets/redeem";
 /// The local-password mechanism.
 pub const MECHANISM_LOCAL: &str = "local";
 /// A provider mechanism's login (SEAM-17 §3.10.1; SEAM-14 §3.5): `POST` [`ChallengeRequest`] begins a login
@@ -78,6 +81,17 @@ pub struct LoginRequest {
     pub username: String,
     /// The password; it travels only in the body.
     pub password: Secret,
+}
+
+/// (S4.10 P2 (c)) `POST /v1/auth/credential-resets/redeem` request: the one-time `nvx1p_` token and the new password
+/// (15-256 bytes of UTF-8). Both are secrets, travelling only in the body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialResetRedeemRequest {
+    /// The reset token, as the issue answered it once.
+    pub token: Secret,
+    /// The new password.
+    pub new_password: Secret,
 }
 
 /// `POST /v1/me/login-credentials` body (SEAM-14 §3.4 "Own change": the current password is required): the local

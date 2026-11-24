@@ -22,10 +22,11 @@
 //!   generation. Both move the `0x27` row Outstanding -> Consumed by compare-and-set at the revision read (single use),
 //!   in the same transaction.
 //! - **One live reset per target** (P2 (b), the XO's MED2 fix). An issue moves every other Outstanding `0x27` row of
-//!   the same target (read over its tenant's `0x27` prefix, [`ScopedRange::issue_tenant_resets`]) to Superseded by
-//!   compare-and-set at the revision read, in its own transaction, so an earlier token (a first credential's included,
-//!   which is keyed by its own fresh credential) is refused at redeem like a consumed one. A reset of the same
-//!   credential is replaced in place, as before.
+//!   the same target (read over its tenant's `0x27` prefix at the `0x04` lock's timestamp, P2 (c):
+//!   `GuardedTxn::issue_tenant_resets_locked`) to Superseded by compare-and-set at the revision read, in its own
+//!   transaction, so an earlier token (a first credential's included, which is keyed by its own fresh credential, and one
+//!   a concurrent issue committed before this issue's lock) is refused at redeem like a consumed one. A reset of the
+//!   same credential is replaced in place, as before.
 //! - **Serialisation** (review HIGH). Both calls lock the target's Principal `0x04` row first; the redeem's "no
 //!   credential yet" check then reads the target's `0x25` prefix at that lock's timestamp
 //!   (`GuardedTxn::reset_target_credentials_locked`), so of two first-credential redeems for one target under
@@ -37,9 +38,13 @@
 //! - **Commit identity.** Self-marked: the `0x27` row records the issuing CommitId and, when consumed, the redeeming
 //!   one, so an `MD_AMBIGUOUS_COMMIT` is settled by re-reading that row.
 //!
-//! Owed (parts (b) and (c)): the product scope constructor, the token text, the routes and their audit events; and the
-//! session revocation SEAM-14 §3.4 asks of a reset of an existing credential (no session row binds a credential
-//! generation today).
+//! - **Sessions** (P2 (c), nv-stx7's M1). A redeem of a reset of an existing credential also advances the target's
+//!   `0x04` `state_generation` by compare-and-set at the revision locked: every cluster session binds the generation it
+//!   was issued at and is refused at its next use once it moves (SEAM-14 §3.4 "revokes every session"), and the
+//!   owner-only checks compare it by equality. A first credential has no session to revoke and leaves it.
+//! - **Audit** (P2 (c)). A redeem's `auz.credential_reset.redeemed` event goes to the SYSTEM's T2 stream beside the
+//!   issue's, in the redeem's own transaction, under the System audit scope joined to it
+//!   (`MetadataScope::for_admin_audit`): no redeem commits without its event.
 
 use core::fmt;
 
@@ -50,7 +55,7 @@ use nv_stx_metadata::admin_audit::{T2_PARTITION, reset_issuer};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, CredentialResetKey, GuardedTxn,
     LocalCredentialKey, LoginNameKey, MdError, MetadataAuthority, MetadataScope, PrincipalKey,
-    ScopePurpose, ScopedRange, TxnMode, TxnOptions,
+    ScopePurpose, TxnOptions,
 };
 use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
 use nv_stx_metadata::records::credential_reset::{
@@ -197,15 +202,6 @@ fn reset_scope(
     }
 }
 
-fn options(scope: &MetadataScope, max_mutations: u16) -> TxnOptions {
-    TxnOptions {
-        mode: TxnMode::Pessimistic,
-        max_mutations,
-        max_write_bytes: 8 * 1024,
-        deadline: scope.deadline(),
-    }
-}
-
 /// The target's `0x04` row read for update: present, Active, a local user, homed in `tenant`.
 async fn active_target<T: GuardedTxn>(
     txn: &mut T,
@@ -228,16 +224,13 @@ async fn active_target<T: GuardedTxn>(
     }))
 }
 
-/// The target's `0x25` rows (at most two: the conditions need only "none" or "exactly one").
+/// The issue's view of the target's `0x25` rows (at most two: the conditions need only "none" or "exactly one").
 async fn target_credentials<T: GuardedTxn>(
     txn: &mut T,
 ) -> Result<Vec<(LocalCredentialKey, LocalCredentialBody)>, MdError> {
-    let rows = txn
-        .scan(
-            &ScopedRange::<LocalCredentialBody>::reset_target_credentials(),
-            2,
-        )
-        .await?;
+    // SEAM-03 INV-MD-16: (P2 (c), nv-stx7's L2 of #4100) read at the lock timestamp of the caller's 0x04 lock, not the
+    // start timestamp, so the issue's preconditions see a credential a redeem committed before that lock
+    let rows = txn.reset_target_credentials_locked(2).await?;
     Ok(rows.into_iter().map(|(k, v)| (k, v.record)).collect())
 }
 
@@ -510,7 +503,8 @@ async fn stage_issue<T: GuardedTxn>(
         return Ok(Err(IssueRefusal::Principal));
     }
     let prior = got.map(|v| v.revision);
-    // (the XO's MED2 fix) one live reset per target: every other Outstanding reset of it is superseded here
+    // (the XO's MED2 fix) one live reset per target: every other Outstanding reset of it is superseded here, read at the
+    // lock timestamp of `active_target`'s 0x04 lock above (nv-stx7's M1 of #4117)
     supersede_earlier(txn, tenant, target, credential, commit).await?;
     let body = CredentialReset {
         credential_id: credential.as_bytes().to_vec(),
@@ -540,6 +534,10 @@ const RESET_PAGE: u32 = 64;
 /// the revision read: a concurrent redeem or issue of one of them conflicts the commit. Rows of other principals are
 /// read (the tenant's prefix is the only index) and never written; the gate refuses a write of one.
 ///
+/// (P2 (c), nv-stx7's M1 of #4117) The prefix is read at the LOCK timestamp of the caller's `0x04` lock
+/// ([`GuardedTxn::issue_tenant_resets_locked`]), never the start timestamp: two first-credential issues for one target
+/// write different `0x27` keys, so only this read lets the second see, and supersede, the first's committed reset.
+///
 /// # Errors
 /// The scan's (a row that fails its checks included: never skipped, so no live reset is missed) and the store's.
 async fn supersede_earlier<T: GuardedTxn>(
@@ -551,11 +549,8 @@ async fn supersede_earlier<T: GuardedTxn>(
 ) -> Result<(), MdError> {
     let mut after: Option<CredentialResetKey> = None;
     loop {
-        let range = match after {
-            None => ScopedRange::<CredentialReset>::issue_tenant_resets(),
-            Some(k) => ScopedRange::<CredentialReset>::issue_tenant_resets().after(k),
-        };
-        let rows = txn.scan(&range, RESET_PAGE).await?;
+        // SEAM-03 INV-MD-16: (nv-stx7's M1 of #4117) at the 0x04 lock's timestamp, so a racing issue's reset is seen
+        let rows = txn.issue_tenant_resets_locked(after, RESET_PAGE).await?;
         for (k, v) in &rows {
             let r = &v.record;
             let live_earlier = k.credential != keep
@@ -580,25 +575,80 @@ async fn supersede_earlier<T: GuardedTxn>(
     }
 }
 
-/// Redeems one reset for the scope's target, setting its password to `req.verifier` (module docs).
+/// What the redeem's audit closure is told of a redeem (never the token, its hash or the verifier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedeemAudit {
+    /// The redeemed reset's credential.
+    pub credential: CredentialId,
+    /// The target principal (the event's actor: the token holder proved to be it).
+    pub target: PrincipalId,
+    /// The target's home tenant.
+    pub tenant: TenantId,
+    /// The credential's generation after the redeem (1 for a first credential).
+    pub generation: u64,
+    /// `true`: a first credential.
+    pub first_credential: bool,
+}
+
+/// Redeems one reset for the scope's target, setting its password to `req.verifier` (module docs). `audit` builds the
+/// redeem's System T2 event and names its SEAM-18 event ID; it runs only once every write is queued.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `CredentialReset` scope, before anything is read.
+/// - `TEL_AUDIT_RESERVE_FULL` or the audit closure's refusal: nothing commits.
 /// - `MD_AMBIGUOUS_COMMIT` (settled by re-reading the `0x27` row: Consumed with `consumed_commit_id` the scope's), and
 ///   the store's failure class: never a refusal.
-pub async fn redeem<A: MetadataAuthority>(
+pub async fn redeem<A, F>(
     authority: &A,
     scope: &MetadataScope,
     req: &RedeemRequest<'_>,
-) -> Result<Redeem, MdError> {
+    audit: F,
+) -> Result<Redeem, MdError>
+where
+    A: MetadataAuthority,
+    F: FnOnce(&RedeemAudit) -> Result<(AdminAuditDraft, [u8; 16]), MdError>,
+{
     let (tenant, target, commit) = reset_scope(scope, ScopePurpose::CredentialReset)?;
-    let mut txn = authority.begin(scope, options(scope, 3)).await?;
-    match stage_redeem(&mut txn, req, tenant, target, commit).await {
-        Ok(Some(generation)) => match txn.commit(None).await {
-            Ok(_) => Ok(Redeem::Redeemed {
+    // SEAM-18 INV-TEL-02: (P2 (c)) the redeem's event in the System T2 stream, in this transaction (two scopes, one
+    // transaction: the System audit scope of this redeem's own CommitId, joined before any audit row is read)
+    let audit_scope = MetadataScope::for_admin_audit(scope)?;
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    if let Err(e) = txn.join_admin_audit(&audit_scope) {
+        let _ = txn.rollback().await;
+        return Err(e);
+    }
+    let staged = match stage_redeem(&mut txn, req, tenant, target, commit).await {
+        Ok(Some((generation, first_credential))) => {
+            let event = RedeemAudit {
                 credential: req.credential,
+                target,
+                tenant,
                 generation,
-            }),
+                first_credential,
+            };
+            match audit(&event) {
+                Ok((draft, _)) => append_admin_audit(&mut txn, &audit_scope, draft)
+                    .await
+                    .map(|pos| Some((generation, pos.seq))),
+                Err(e) => Err(e),
+            }
+        }
+        other => other.map(|_| None),
+    };
+    match staged {
+        Ok(Some((generation, audit_seq))) => match txn.commit(None).await {
+            Ok(_) => {
+                tracing::info!(
+                    audit.seq = audit_seq,
+                    "credential reset redeemed with its T2 audit event"
+                );
+                Ok(Redeem::Redeemed {
+                    credential: req.credential,
+                    generation,
+                })
+            }
             // SEAM-03 INV-MD-16: (nv-stx7's condition (a1)) a racing redeem of the same reset or the same name
             Err(e) if e.code() == md::MD_CONFLICT => Ok(Redeem::Conflict),
             Err(e) => Err(e),
@@ -614,15 +664,15 @@ pub async fn redeem<A: MetadataAuthority>(
     }
 }
 
-/// The redeem's reads, checks and writes: `Ok(Some(generation))` when every write is queued, `Ok(None)` for a refusal
-/// (nothing queued), `Err` for a store failure.
+/// The redeem's reads, checks and writes: `Ok(Some((generation, first_credential)))` when every write is queued,
+/// `Ok(None)` for a refusal (nothing queued), `Err` for a store failure.
 async fn stage_redeem<T: GuardedTxn>(
     txn: &mut T,
     req: &RedeemRequest<'_>,
     tenant: TenantId,
     target: PrincipalId,
     commit: CommitId,
-) -> Result<Option<u64>, MdError> {
+) -> Result<Option<(u64, bool)>, MdError> {
     const OP: &str = "credential_reset_redeem";
     let key = CredentialResetKey {
         home: tenant,
@@ -680,6 +730,24 @@ async fn stage_redeem<T: GuardedTxn>(
             ..c.clone()
         };
         txn.put_if_revision(&cred_key, &body, Some(cur.revision))?;
+        // SEAM-14 INV-AUZ-30: (§3.4 "revokes every session", nv-stx7's M1) the target's state generation advances by
+        // compare-and-set at the revision locked: every session issued at the old one is refused at its next use
+        let pkey = PrincipalKey {
+            home: Some(tenant),
+            principal: target,
+        };
+        let got = txn.get_for_update::<PrincipalRecord>(&pkey).await;
+        let Some(p) = concealed(OP, "0x04", got)? else {
+            return Ok(None);
+        };
+        let Some(state_generation) = p.record.state_generation.checked_add(1) else {
+            return Ok(None);
+        };
+        let bumped = PrincipalRecord {
+            state_generation,
+            ..p.record.clone()
+        };
+        txn.put_if_revision(&pkey, &bumped, Some(p.revision))?;
         next
     } else {
         // a first credential (nv-stx7's conditions (a1), (a2)): still no credential, and the name still free; both
@@ -722,7 +790,7 @@ async fn stage_redeem<T: GuardedTxn>(
         ..r.clone()
     };
     txn.put_if_revision(&key, &consumed, Some(row.revision))?;
-    Ok(Some(generation))
+    Ok(Some((generation, !r.login_name.is_empty())))
 }
 
 #[cfg(test)]

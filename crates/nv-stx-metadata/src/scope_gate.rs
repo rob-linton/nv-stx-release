@@ -930,10 +930,12 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S4.10 P2 (a)) the target's principal read; its credentials read, range-read (its own
         // prefix, `ScopeGate::scan_range`) and written; the tenant's resets read and written; System login names read
         // and written (`ScopeGate::put` narrows every write to insert-if-absent or compare-and-set); no delete
+        // (S4.10 P2 (c), nv-stx7's M1) and the target's 0x04 replaced by compare-and-set only: a reset of an existing
+        // credential advances its state generation, so every session issued before it is refused at its next use
         return domain == DomainClass::Administrative
             && matches!(
                 (family, op),
-                (FAMILY_PRINCIPAL, Get)
+                (FAMILY_PRINCIPAL, Get | Put)
                     | (FAMILY_LOCAL_CREDENTIAL, Get | Scan | Put)
                     | (
                         FAMILY_CREDENTIAL_RESET | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
@@ -5014,6 +5016,8 @@ impl ScopeGate {
                 FAMILY_CREDENTIAL_RESET => {
                     matches!(expected, Some(Some(_))) && state == Some(RESET_CONSUMED)
                 }
+                // (S4.10 P2 (c), nv-stx7's M1) the redeem's 0x04 generation advance: replaced at the revision read only
+                FAMILY_PRINCIPAL => matches!(expected, Some(Some(_))),
                 FAMILY_ADMIN_AUDIT_HEAD => expected.is_some(),
                 FAMILY_ADMIN_IDEMPOTENCY | FAMILY_ADMIN_AUDIT_EVENT => expected == Some(None),
                 _ => expected.is_some(),

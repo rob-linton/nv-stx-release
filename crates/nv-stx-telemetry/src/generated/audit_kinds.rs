@@ -34,6 +34,9 @@ pub const AUZ_S3_CREDENTIAL_REVOKED: u32 = 0x0001_0009;
 /// `auz.credential_reset.issued` (owner SEAM-14).
 pub const AUZ_CREDENTIAL_RESET_ISSUED: u32 = 0x0001_000B;
 
+/// `auz.credential_reset.redeemed` (owner SEAM-14).
+pub const AUZ_CREDENTIAL_RESET_REDEEMED: u32 = 0x0001_000C;
+
 /// `io.object.published` (owner SEAM-05).
 pub const IO_OBJECT_PUBLISHED: u32 = 0x0002_0001;
 
@@ -589,6 +592,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#AuzCredentialResetIssued",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: AUZ_CREDENTIAL_RESET_REDEEMED,
+        name: "auz.credential_reset.redeemed",
+        streams: &[Stream::Administrative],
+        requirement: Requirement::A1,
+        details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
     },

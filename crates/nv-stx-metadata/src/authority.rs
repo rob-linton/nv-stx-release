@@ -25,6 +25,7 @@ use nv_stx_types::context::ClusterSessionIssueGrant;
 use nv_stx_types::context::ClusterSessionReadGrant;
 use nv_stx_types::context::ClusterSessionRevokeGrant;
 use nv_stx_types::context::CredentialResetIssueGrant;
+use nv_stx_types::context::CredentialResetRedeemGrant;
 use nv_stx_types::context::IngressGroupReadGrant;
 use nv_stx_types::context::IngressGroupWriteGrant;
 use nv_stx_types::context::LimitsAdminGrant;
@@ -3199,6 +3200,15 @@ impl MetadataScope {
             && of.tenant.is_none()
             && of.namespace.is_none()
             && of.ingress_write().is_some();
+        // (S4.10 P2 (c)) and a credential-reset redeem's scope (purpose 61, built from the kernel's redeem grant): the
+        // redeem's event goes to the SYSTEM's T2 stream beside the issue's, in the redeem's own transaction; the scope
+        // reaches nothing of any tenant's audit
+        let reset_redeem = of.purpose == ScopePurpose::CredentialReset
+            && of.domain == DomainClass::Administrative
+            && of.tenant.is_some()
+            && of.namespace.is_none()
+            && of.target_user.is_some();
+        let system_mutator = system_mutator || reset_redeem;
         let Some(commit) = of.self_marked.filter(|_| system_mutator) else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         };
@@ -4097,6 +4107,27 @@ impl MetadataScope {
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test_credential_reset(
+        tenant: Option<TenantId>,
+        target: PrincipalId,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self::credential_reset(tenant, target, deadline, commit)
+    }
+
+    /// (S4.10 P2 (c)) The `CredentialReset` scope of a kernel-minted [`CredentialResetRedeemGrant`] (consumed: one
+    /// grant, one redeem): Administrative, of the grant's tenant, naming its target, self-marked with `commit`.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_credential_reset(grant: CredentialResetRedeemGrant, commit: CommitId) -> Self {
+        Self::credential_reset(
+            Some(grant.tenant()),
+            grant.target(),
+            grant.deadline(),
+            commit,
+        )
+    }
+
+    fn credential_reset(
         tenant: Option<TenantId>,
         target: PrincipalId,
         deadline: Deadline,
@@ -11516,6 +11547,27 @@ pub trait GuardedTxn: Send {
         Output = Result<ScanRows<crate::records::local_account::LocalCredentialBody>, MdError>,
     > + Send {
         let _ = limit;
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (S4.10 P2 (c), nv-stx7's M1 of #4117) At most `limit` (1..=[`MAX_SCAN_READ`]) CredentialReset `0x27` rows of a
+    /// `CredentialResetIssue` scope's tenant, over [`ScopedRange::issue_tenant_resets`] only (strictly after `after` when
+    /// named), read (not locked) at the transaction's LATEST lock timestamp, as
+    /// [`Self::reset_target_credentials_locked`]: the issue locks the target's Principal `0x04` row first, so a reset a
+    /// concurrent issue of the same target committed before that lock was granted is seen and superseded (a read at the
+    /// start timestamp would miss it, and that issue's insert is a key this one never writes). Implementors without the
+    /// read refuse with `ERR_FEATURE_DISABLED`, so an issue there writes nothing.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the scan limit rule; `MD_SCOPE_VIOLATION` outside a `CredentialResetIssue`
+    /// scope; the store's failure class; `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn issue_tenant_resets_locked(
+        &mut self,
+        after: Option<CredentialResetKey>,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<ScanRows<crate::records::credential_reset::CredentialReset>, MdError>,
+    > + Send {
+        let _ = (after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
