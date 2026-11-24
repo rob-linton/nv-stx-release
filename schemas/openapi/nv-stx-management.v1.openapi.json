@@ -1300,11 +1300,18 @@
       },
       "InstallationCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance is required exactly when the staged release is a provider and must then be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); a plugin release takes none, and one present is validation_failed naming target_instance, as is a provider release without one (S2.7 3e B1); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation, and always \"0\" for a plugin, which is never activated), below 2^53 - 1. A provider create answers 202 (activation follows); a plugin create answers 201 with state installed, no target_instance and the installation's path as Location, and queues the release's install only",
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance is required exactly when the staged release is a provider and must then be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); a plugin release takes none, and one present is validation_failed naming target_instance, as is a provider release without one (S2.7 3e B1); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation, and always \"0\" for a plugin, which is never activated), below 2^53 - 1. A provider create answers 202 (activation follows); a plugin create answers 201 with state installed, no target_instance and the installation's path as Location, and queues the release's install only",
         "properties": {
           "desired_state": { "type": "string" },
           "expected_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
-          "initial_config": { "description": "Refused (unsupported_feature)" },
+          "initial_config": {
+            "additionalProperties": false,
+            "description": "EX-D0-04 configure (storage half): ConfigChanges applied to {} and validated as the complete candidate against the staged release descriptor's system scope (nv-stx-mgmt-api `installation_config`); {} is no change. Each change is {op: set, path, value} or {op: unset, path} (the PluginBindingConfigPatch item form); any other shape is validation_failed naming initial_config",
+            "properties": {
+              "changes": { "items": { "type": "object" }, "maxItems": 256, "type": "array" }
+            },
+            "type": "object"
+          },
           "release": {
             "additionalProperties": false,
             "properties": {
@@ -1341,10 +1348,15 @@
       },
       "InstallationPatch": {
         "additionalProperties": false,
-        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required unless config is sent (EX-D0-04 configure): enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
         "properties": {
           "config": {
-            "description": "Refused (unsupported_feature): PCFG configuration is not served"
+            "additionalProperties": false,
+            "description": "EX-D0-04 configure (storage half): ConfigChanges applied to the stored system-scope settings and validated as the complete candidate against the release descriptor (nv-stx-mgmt-api `installation_config`); with config, desired_state is absent (both present is unsupported_feature naming config). {} is an accepted no-op: no record, the ETag unchanged. Refusals (an undeclared key MGT_PATCH_PATH_INVALID, a wrong type MGT_FIELD_INVALID or MGT_FIELD_NOT_INTEGER, a secret-bearing descriptor ERR_FEATURE_PLANNED, a validate callback MGT_VALIDATION_UNAVAILABLE, over 16 KiB ERR_LIMIT_EXCEEDED) journal nothing and name the key path, never a value",
+            "properties": {
+              "changes": { "items": { "type": "object" }, "maxItems": 256, "type": "array" }
+            },
+            "type": "object"
           },
           "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
           "release": {
@@ -1413,6 +1425,24 @@
         "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"; current and superseded_by are derived from the run set's selection, never stored (the SEAM-17 owner's view-only ruling of 16 November 2026: a replaced installation keeps state active and reads current false)",
         "properties": {
           "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "config": {
+            "description": "EX-D0-04 configure: the stored system-scope settings (0x8032 version 6 key 26), present exactly when the latest record carries settings; absent for a configless installation",
+            "type": "object"
+          },
+          "config_applied": {
+            "description": "With config: false in this slice; the settings are stored and not delivered to a running provider",
+            "type": "boolean"
+          },
+          "config_digest": {
+            "description": "With config: SHA-256 over its canonical JSON text (key 27)",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "config_schema_digest": {
+            "description": "With config: the release descriptor's schema_digest the settings were validated against (key 28)",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "type": "string"
+          },
           "current": {
             "description": "Selected by this node's run set: true iff this is the installation the run set selects for its instance (its highest-generation active record). It is the selection, not liveness: a selected installation whose provider process is down is still current",
             "type": "boolean"

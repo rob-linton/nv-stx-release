@@ -198,8 +198,8 @@ use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
     InstallationCreate, InstallationList, InstallationPatch, InstallationRemoved,
-    InstallationRevoked, InstallationView, LIST_CURSOR_DOMAIN, REVOKE_SUFFIX, RevokeRequest,
-    STATE_INSTALLED, STATE_REASON_INSTALL_PENDING, STATE_REASON_PENDING_UNIT_EDGE,
+    InstallationRevoked, InstallationView, LIST_CURSOR_DOMAIN, PatchChange, REVOKE_SUFFIX,
+    RevokeRequest, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING, STATE_REASON_PENDING_UNIT_EDGE,
     STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path,
     plugin_change_warning,
 };
@@ -460,6 +460,11 @@ pub(crate) async fn create(
         Ok(()) => {}
         Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
         Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
+    }
+    // EX-D0-04 configure: `{}` is no change and installs as before; a change is not journalled until its audit kind is
+    // registered (nv-stx3 / the XO register), so it stays unsupported_feature, nothing journalled
+    if req.initial_changes().is_some_and(|c| !c.is_empty()) {
+        return refuse(unsupported("initial_config"));
     }
     // S2.7 3e B1 (nv-stx3's SEAM-17 ruling, 15 November 2026): target_instance is required exactly when the staged
     // release is a provider; a plugin's must be absent. The kind is the verified staged record's, never the request's
@@ -1158,7 +1163,10 @@ fn update_installation(p: &Arc<PackageHost>, a: &PatchAsk<'_>, body: &[u8]) -> A
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
     };
     let change = match req.check() {
-        Ok(c) => c,
+        Ok(PatchChange::Desired(c)) => c,
+        // EX-D0-04 configure: the settings write waits on its audit kind (nv-stx3 / the XO register): unsupported_feature
+        // naming config, nothing journalled, as before
+        Ok(PatchChange::Config(_)) => return refuse(unsupported("config")),
         Err(CreateRefusal::Unsupported(field)) => return refuse(unsupported(field)),
         Err(CreateRefusal::Field(field)) => return refuse(Refusal::field(field)),
     };
@@ -1836,6 +1844,11 @@ fn item_view(
         revocation_floor: latest.floor.map(DesiredGeneration::new),
         // key 25 of a version-4 revoked record, exactly as stored (a removal carries none)
         reason: latest.reason.clone(),
+        // EX-D0-04 configure: no writer emits a version-6 record yet, so no view carries settings (PRESERVE)
+        config: None,
+        config_digest: None,
+        config_schema_digest: None,
+        config_applied: None,
     };
     Ok(Some((view, revision)))
 }

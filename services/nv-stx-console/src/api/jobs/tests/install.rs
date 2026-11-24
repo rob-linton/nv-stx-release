@@ -226,6 +226,10 @@ impl InstallCard {
             state_reason: reason.map(str::to_owned),
             revocation_floor: None,
             reason: None,
+            config: None,
+            config_digest: None,
+            config_schema_digest: None,
+            config_applied: None,
         };
         serde_json::to_value(&view).unwrap()
     }

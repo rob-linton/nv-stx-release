@@ -43,6 +43,9 @@ pub mod idempotency;
 pub mod indexes;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+/// A system installation's `system`-scope settings (EX-D0-04 configure, the storage half): `ConfigChanges` and the
+/// pure check against the release descriptor.
+pub mod installation_config;
 /// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
 /// `GET /v1/system/nodes/{node_id}/inventory`.
 pub mod inventory;
