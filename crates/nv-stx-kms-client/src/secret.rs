@@ -105,8 +105,8 @@ impl SingleUseDek {
     }
 
     /// [`Self::expose_once`]'s one exposure, which also derives a [`SubKey`] from the DEK (S6.21 3f(i) B, SEAM-15 owner
-    /// condition 1: the sealed OBJECT_META key). Inside the one access to the locked slot, HKDF-Extract reads the DEK,
-    /// `sink` is lent it, then HKDF-Expand writes the sub-key over the DEK in the same slot. The DEK is gone when this
+    /// condition 1: the sealed OBJECT_META key). Inside the one access to the locked slot, `sink` is lent the DEK and
+    /// returns, then HKDF-Extract and HKDF-Expand run over it and write the sub-key over the DEK in the same slot. The DEK is gone when this
     /// returns; the sub-key lives in its slot and is zeroized when the [`SubKey`] drops (module docs, [`SubKey`]).
     ///
     /// # Errors
@@ -186,20 +186,29 @@ fn derive_in_place(
         if b.len() != SUB_KEY_LEN {
             return false;
         }
-        // SEAM-15 OD-KEY-23: HKDF-Extract runs first, on the DEK in the locked software slot (before any engine import,
-        // a DOCA one included); aws-lc-rs keeps its own copy of the input in a zeroize-on-drop heap box until `prk`
-        // drops below, and aws-lc's HKDF cleanses its pseudo-random key on its stack
-        let prk = Salt::new(HKDF_SHA256, label.salt).extract(b);
+        // SEAM-15 INV-KEY-13: the order (the SEAM-15 owner's B1 conditions 1 and 3): the payload sink is lent the DEK
+        // first and returns; only then does HKDF run over the DEK in the locked software slot (before any engine
+        // import, a DOCA one included), and the sub-key overwrites the DEK in the same slot. So no aws-lc object
+        // derived from the DEK lives across the sink call, and the slot holds the DEK until the sink has returned
         if let Some(s) = sink {
             s.import(b);
         }
-        // SEAM-15 INV-KEY-12: the sub-key is written straight into the locked slot over the DEK, never through an
-        // unlocked buffer of this crate's (not `UnboundKey::from(Okm)`, which leaves an unwiped stack copy)
-        let ok = prk
-            .expand(label.info, SubKeyLen)
-            .and_then(|okm| okm.fill(b))
-            .is_ok();
+        let ok = {
+            // SEAM-15 OD-KEY-23: aws-lc-rs keeps its own copy of the HKDF input in a zeroize-on-drop heap box (`Salt`,
+            // then the `Prk`), and aws-lc's HKDF cleanses its pseudo-random key on its stack; both live only in this
+            // block, which ends before the slot is released
+            let prk = Salt::new(HKDF_SHA256, label.salt).extract(b);
+            // SEAM-15 INV-KEY-12: the sub-key is written straight into the locked slot over the DEK, never through an
+            // unlocked buffer of this crate's (not `UnboundKey::from(Okm)`, which leaves an unwiped stack copy)
+            let ok = prk
+                .expand(label.info, SubKeyLen)
+                .and_then(|okm| okm.fill(b))
+                .is_ok();
+            drop(prk);
+            ok
+        };
         if !ok {
+            // SEAM-15 owner condition 4: a failed derivation leaves no key in the slot
             b.fill(0);
         }
         ok
