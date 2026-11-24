@@ -415,3 +415,34 @@ fn q193_one_member_or_too_many_take_the_per_key_path() {
     }
     assert_eq!(md.0.lock().unwrap().begins, 0);
 }
+
+/// S4.20 MAJOR finding 5, grouped (SEAM-21 INV-ADM-03): in a Suspended bucket each member's key DELETE writes a null
+/// marker displacing its key's 5-byte null version, so the group frees every displaced version's bytes with the
+/// members' frees (one shard write): the shard seeded with the three keys' 15 bytes ends at 0, in one group commit.
+/// PRESERVE: an Enabled bucket's group of versioned markers displaces nothing and leaves the 15 bytes counted.
+#[test]
+fn s420_f5_a_group_of_suspended_null_markers_frees_each_displaced_version() {
+    let p = Aws { attachment: false };
+    for (versioning, left) in [(Versioning::Suspended, 0), (Versioning::Enabled, 15)] {
+        let ctx = context();
+        let md = store(&ctx, 3, versioning);
+        let keys: Vec<ObjectKey> = (0..3).map(key).collect();
+        let reqs: Vec<DeleteRequest<'_>> = (0..3u8)
+            .map(|i| req(&ctx, &keys[usize::from(i)], i, Some(&p)))
+            .collect();
+        reset_counts(&md);
+        for r in decided(group(&md, &reqs)) {
+            r.unwrap();
+        }
+        assert_eq!(
+            md.0.lock().unwrap().group_commits.len(),
+            1,
+            "{versioning:?}"
+        );
+        assert_eq!(
+            crate::pipeline::quota::tests::shard(&md, &ctx, bucket_ctx().bucket),
+            Some((left, 0)),
+            "{versioning:?}"
+        );
+    }
+}

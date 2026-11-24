@@ -2677,3 +2677,98 @@ fn m32_iii_a_completed_multipart_object_passes_rule_iii_only_for_its_whole_lengt
         }
     }
 }
+
+// ---- S4.20 MAJOR finding 5: a Suspended bucket's null delete marker frees the null version it displaces ----
+
+/// A limited (`Max(ceiling)`) bucket of the shared fixture with versioning `v`.
+fn limited_versioning(
+    ceiling: u64,
+    v: Versioning,
+) -> (Mem, std::sync::Arc<RequestContext>, BucketId) {
+    let ctx = context();
+    let md = Mem::default();
+    let b = bucket_ctx().bucket;
+    seed_bucket_in(&md, &ctx, v, BucketState::Active);
+    seed_limit(&md, &ctx, b, LimitValue::Max(ceiling));
+    (md, ctx, b)
+}
+
+/// W1 then a publication of `c` under the AWS-table provider double (a versioned or Suspended bucket publishes only
+/// with a bound provider).
+fn put_versioned(md: &Mem, ctx: &RequestContext, c: &Case, id: [u8; 16]) {
+    let aws = crate::pipeline::versioning::tests::Aws { attachment: false };
+    let q = w1(md, ctx, c, id, 0, false).unwrap();
+    let mut r = c.req(ctx);
+    r.quota = q;
+    r.versioning = Some(&aws);
+    block_on(publish_paced(md, &r, &TestPacer::new())).unwrap();
+}
+
+/// A key DELETE of `c`'s key under the AWS-table provider double, commit `[commit; 16]` (metering off): a Suspended
+/// bucket writes a null delete marker, an Enabled one a versioned marker.
+fn marker_delete_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    commit: u8,
+) -> Result<(), NvStxError> {
+    use crate::pipeline::delete::{DeleteRequest, delete_current};
+    let aws = crate::pipeline::versioning::tests::Aws { attachment: false };
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx,
+            bucket: c.put.bucket,
+            key: &c.put.key,
+            generation: c.put.generation,
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x01; 16])
+                .unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+            versioning: Some(&aws),
+            marker_generation: Some(
+                nv_stx_types::id::InternalGenerationId::from_bytes([commit ^ 0x02; 16]).unwrap(),
+            ),
+            bypass_governance: false,
+            withdraw: &[],
+            withdraw_ids: &[],
+            withdraw_chunks: &[],
+            removed_event_id: None,
+            metered: false,
+        },
+    ))
+    .map(drop)
+}
+
+/// S4.20 MAJOR finding 5 (SEAM-21 INV-ADM-03; SEAM-05 §3.19): in a Suspended bucket a key DELETE writes a null delete
+/// marker that displaces the key's null version out of the head (handed to reclamation, which never moves `0x0004`), so
+/// the DELETE must free that version's bytes in its own transaction. With `Max(1000)`, a 60-byte null version counts
+/// 60; the null marker brings the shard back to 0 (before the fix it stayed at 60: an over-count for good). PRESERVE:
+/// in an Enabled bucket a versioned marker displaces nothing, so the 60 bytes stay counted.
+#[test]
+fn s420_f5_a_suspended_null_marker_frees_the_null_version_it_displaces() {
+    let (md, ctx, b) = limited_versioning(1000, Versioning::Suspended);
+    let c = Case::new(0x11, 0x61, &[60]);
+    put_versioned(&md, &ctx, &c, RES);
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((60, 0)),
+        "the null version counts"
+    );
+    marker_delete_of(&md, &ctx, &c, 0xD1).unwrap();
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((0, 0)),
+        "the displaced null version's bytes leave the counter with the marker"
+    );
+
+    let (md, ctx, b) = limited_versioning(1000, Versioning::Enabled);
+    put_versioned(&md, &ctx, &c, RES);
+    assert_eq!(shard(&md, &ctx, b), Some((60, 0)));
+    marker_delete_of(&md, &ctx, &c, 0xD1).unwrap();
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((60, 0)),
+        "a versioned marker displaces nothing"
+    );
+}

@@ -514,7 +514,7 @@ async fn attempt_key<T: GuardedTxn + Send>(
             return Err(refuse(io::IO_NOT_FOUND));
         }
         *stage = "marker_write";
-        return write_marker(txn, req, head_key, &head, kind, events)
+        return write_marker(txn, req, head_key, &head, kind, events, acc)
             .await
             .map(|m| (None, Some(m)));
     }
@@ -867,6 +867,8 @@ async fn delete_named<T: GuardedTxn + Send>(
 
 /// SEAM-05 INV-IO-33: the destructive gate on the key's null version `prior`, which a Suspended publication or a null
 /// marker displaces (its row read in the caller's transaction; an absent row has no lock state left to protect).
+/// Answers the row it read and admitted (`None`: absent), so a null marker frees the displaced version's bytes from the
+/// same read (S4.20 finding 5).
 ///
 /// # Errors
 /// [`super::versioning::removal_gate`]'s, and any store error.
@@ -876,7 +878,7 @@ pub(crate) async fn null_version_gate<T: GuardedTxn + Send>(
     bucket: BucketId,
     key: &ObjectKey,
     prior: InternalGenerationId,
-) -> Result<(), NvStxError> {
+) -> Result<Option<ObjectVersion>, NvStxError> {
     let key = ObjectVersionKey {
         bucket,
         key: key.clone(),
@@ -884,9 +886,10 @@ pub(crate) async fn null_version_gate<T: GuardedTxn + Send>(
     };
     match txn.get::<ObjectVersion>(&key).await? {
         Some(v) => {
-            super::versioning::removal_gate(versioning, &v.record.provider_attachment, false)
+            super::versioning::removal_gate(versioning, &v.record.provider_attachment, false)?;
+            Ok(Some(v.record))
         }
-        None => Ok(()),
+        None => Ok(None),
     }
 }
 
@@ -979,7 +982,9 @@ async fn fence_stripe<T: GuardedTxn + Send>(
 
 /// A provider's `Marker` disposition: a delete-marker version becomes the head's current, and nothing is removed. A
 /// `null` marker replaces the key's null version, which goes to reclamation (Suspended hands over only the old null
-/// version, nv-stx5's ruling); a versioned one supersedes nothing.
+/// version, nv-stx5's ruling); a versioned one supersedes nothing. (S4.20 finding 5) The displaced null version's bytes
+/// leave the bucket's usage in this transaction, as a removed version's do ([`free_or_defer`]; with `acc`, at the
+/// group's end): reclamation never moves the counter, so without it they stayed counted for good.
 async fn write_marker<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
@@ -987,6 +992,7 @@ async fn write_marker<T: GuardedTxn + Send>(
     head: &nv_stx_metadata::authority::Versioned<ObjectHead>,
     kind: PublicVersion,
     events: &mut Vec<OutboxEventDraft>,
+    acc: Option<&mut GroupAcc>,
 ) -> Result<WrittenMarker, NvStxError> {
     let generation = req
         .marker_generation
@@ -1098,7 +1104,13 @@ async fn write_marker<T: GuardedTxn + Send>(
         // SEAM-05 INV-IO-33: the null version this marker displaces leaves the key, so it passes the destructive gate
         // first (SEAM-03 R5 condition 3: its row read in this transaction; the head lock above serializes it with a
         // legal-hold write, which locks the head too)
-        null_version_gate(txn, req.versioning, req.bucket, req.key, prior).await?;
+        let displaced = null_version_gate(txn, req.versioning, req.bucket, req.key, prior).await?;
+        // SEAM-21 INV-ADM-03: (S4.20 finding 5) the displaced null version's bytes leave the bucket's usage with the
+        // marker, through the DELETE's own free (reclamation never moves the counter); a displaced marker (length 0)
+        // or an absent row frees nothing, so no shard is locked for it
+        if let Some(v) = displaced.as_ref().filter(|v| v.logical_length > 0) {
+            free_or_defer(txn, req, v, acc).await?;
+        }
         let h = Handoff::Superseded {
             bucket: req.bucket,
             key: req.key.clone(),
