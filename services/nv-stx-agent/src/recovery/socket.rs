@@ -382,7 +382,7 @@ fn problem_response(
 fn refusal_response(
     code: ErrorCode,
     status: Option<u16>,
-    field: Option<&'static str>,
+    field: Option<&str>,
     reconcile: Option<ProblemReconcile>,
     rq: &str,
 ) -> Option<Vec<u8>> {
@@ -446,7 +446,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             status,
             field,
             reconcile,
-        }) => refusal_response(code, status, field, reconcile, &text),
+        }) => refusal_response(code, status, field.as_deref(), reconcile, &text),
         Reply::Throttled { after_s, audited } => {
             if audited {
                 audit = Some((LoginRefusal::Throttled, auz::AUZ_RATE_LIMITED));

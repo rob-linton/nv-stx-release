@@ -497,6 +497,11 @@ fn plugin_spec(
                 Err(CreateRefusal::Unsupported(_)) => return Err(err::ERR_UNSUPPORTED),
                 Err(CreateRefusal::Field(_)) => return Err(mgt::MGT_FIELD_INVALID),
             }
+            // EX-D0-04: the rollout's create carries no settings (`rollout::install` sends none), so a spec with
+            // initial_config is refused rather than its settings silently dropped
+            if create.initial_config.is_some() {
+                return Err(err::ERR_UNSUPPORTED);
+            }
             let n = create.expected_generation.get();
             if create.release.artifact_digest.to_string() != req.artifact
                 || (action == INSTALL) != (n == 0)

@@ -21,6 +21,9 @@
 //! | 23 | `teardown` | `payload_version` 3 only, and there required: exactly uint 1 or 2, a [`Teardown`] code (1 drain, 2 cancel), the mode the removal was asked for |
 //! | 24 | `prior_state` | `payload_version` 3 only, and there required: exactly uint 2, 3 or 5 ([`REMOVABLE_PRIOR`]: active with desired disabled, failed, revoked), the effective state read inside the removing transaction, equal to the audit details' `prior_state` |
 //! | 25 | `reason` | `payload_version` 4 only, and there required: tstr, the revoke's reason as received ([`reason_ok`]: 1..=[`MAX_REASON_BYTES`] bytes of UTF-8 with no Unicode Cc or Cf character), never parsed |
+//! | 26 | `settings` | `payload_version` 6 only, and there required: tstr, the installation's `system`-scope settings as canonical JSON text ([`Settings`]: an object, at most [`MAX_SETTINGS_BYTES`] bytes, sorted keys, no insignificant whitespace, integers only) |
+//! | 27 | `settings_digest` | `payload_version` 6 only, and there required: bstr, 32 bytes, SHA-256 over key 26's UTF-8 bytes, recomputed on decode |
+//! | 28 | `schema_digest` | `payload_version` 6 only, and there required: bstr, 32 bytes, the release descriptor's `schema_digest` the settings were validated against |
 //!
 //! Two choices are the narrowest fail-closed ones where the owner ruling states no rule: `generation` is bounded by
 //! the helper's [`MAX_GENERATION`] (2^53 − 1, the generation `ActivateGeneration` carries) and is never 0, and `floor`
@@ -104,6 +107,30 @@
 //! **Downgrade:** an older core reading a plugin record refuses it, as an unknown instance (a version-3 or version-4
 //! frame with key 2 `"plugin"`) or as [`RecordError::UnknownPayloadVersion`]`(5)` before reading a byte; its journal
 //! store then opens `ReadOnly`, never unclaimed and never skipping the frame, until compaction drops it.
+//!
+//! **Version 6** (EX-D0-04 "configure", the storage half; the shape ruled by nv-stx, SEAM-19 owner, with nv-stx3, 24
+//! November 2026, condition (1); the rows in the daily docs PR): a plugin installation's record carrying its
+//! `system`-scope settings, and only that. It is exactly version 5's plugin record (key 2 `"plugin"`, key 5 6
+//! `installed` or 3 `failed`, no key 8) plus keys 26 `settings`, 27 `settings_digest` and 28 `schema_digest`
+//! ([`Settings`]; read with [`decode_with_settings`], written with [`encode_with_settings`]). A removal (version 3) and
+//! a revoke (version 4) keep their own shapes and carry no settings.
+//! - Canonical encoding of key 26: the record codec's own canonical form for text, a dCBOR tstr (definite length,
+//!   shortest head: one encoding per text), holding the settings' canonical JSON text (RFC 8785 JCS for the PCFG lint
+//!   subset: an object, keys sorted by code point, no insignificant whitespace, integers and strings only, no float),
+//!   which is what nv-stx6's SEAM-16 condition (a) stores and what a provider's configuration offer would carry. A
+//!   text that does not parse, is not an object, holds a non-integer number, or is not byte-equal to its own
+//!   re-serialization is a [`RecordError::Rule`] refusal, as is one past [`MAX_SETTINGS_BYTES`].
+//! - Key 27 is SHA-256 over key 26's content bytes (the UTF-8 bytes the dCBOR tstr carries after its head),
+//!   recomputed on every decode: a mismatch is [`RecordError::SettingsDigest`].
+//! - A version-6 frame without key 26, 27 or 28, or outside version 5's plugin shape, is [`RecordError::SettingsShape`],
+//!   checked right after the key table and before every field rule; keys 20..25 there are [`RecordError::UnknownKey`].
+//! - Keys 26, 27 and 28 in a version-1..5 frame are [`RecordError::UnknownKey`] (as on an older reader).
+//!
+//! **Downgrade:** a reader of versions up to 5 ([`decode_up_to`] with [`PAYLOAD_VERSION_PLUGIN`], the core before this
+//! version) refuses a version-6 frame as [`RecordError::UnknownPayloadVersion`]`(6)` before reading a byte, so it never
+//! reads the installation as configless and never runs it unconfigured; its journal store then opens `ReadOnly`, never
+//! unclaimed and never skipping the frame. [`decode`] keeps returning the record alone (the settings checked, then left
+//! out); [`decode_with_settings`] returns them too.
 //!
 //! **Unknown instance** (field row 43r3, 19 November 2026): a newer core's compiled `HOSTABLE_PROVIDERS` list can name
 //! a provider an older core's lacks (`nvi-11-bmc`), so one such record made the older core's whole installation store
@@ -190,6 +217,101 @@ pub const PAYLOAD_VERSION_REVOKED: u16 = 4;
 /// The payload version of a plugin installation's `installed` or `failed` record, and only of it (module doc,
 /// "Version 5").
 pub const PAYLOAD_VERSION_PLUGIN: u16 = 5;
+/// The payload version of a plugin installation's record carrying its settings (keys 26-28), and only of it (module
+/// doc, "Version 6").
+pub const PAYLOAD_VERSION_SETTINGS: u16 = 6;
+/// The largest key 26 `settings` text, in bytes (nv-stx3's SEAM-18 bound, 24 November 2026: 16 KiB of canonical JSON).
+pub const MAX_SETTINGS_BYTES: usize = 16 * 1024;
+
+/// An installation's `system`-scope settings as version 6 stores them (keys 26-28; module doc, "Version 6"): the
+/// canonical JSON text, its SHA-256 and the descriptor `schema_digest` it was validated against. Built only by
+/// [`Settings::new`], which checks the canonical form and the bound, so a value of this type always encodes. Its
+/// `Debug` shows the digests and the length, never the text (SEAM-17 INV-MGT-13: a value never reaches a log).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Settings {
+    json: String,
+    digest: [u8; 32],
+    schema_digest: [u8; 32],
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("len", &self.json.len())
+            .field("digest", &hex32(&self.digest))
+            .field("schema_digest", &hex32(&self.schema_digest))
+            .finish()
+    }
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// SHA-256 over `json`'s UTF-8 bytes: key 27 of the record whose key 26 is `json`.
+#[must_use]
+pub fn settings_digest(json: &str) -> [u8; 32] {
+    crate::desired_config::sha256(json.as_bytes())
+}
+
+/// Whether `v` holds only what the canonical form admits: objects, arrays, strings, booleans and integers (the PCFG
+/// lint subset; a float has no single JCS text this check could compare).
+fn integers_only(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+        serde_json::Value::Array(a) => a.iter().all(integers_only),
+        serde_json::Value::Object(m) => m.values().all(integers_only),
+        _ => true,
+    }
+}
+
+impl Settings {
+    /// The settings whose canonical JSON text is `json`, validated against the descriptor `schema_digest`.
+    ///
+    /// # Errors
+    /// [`RecordError::Rule`] when `json` is longer than [`MAX_SETTINGS_BYTES`], does not parse, is not an object, holds
+    /// a non-integer number or is not its own canonical serialization (module doc, "Version 6").
+    pub fn new(json: String, schema_digest: [u8; 32]) -> Result<Self, RecordError> {
+        // SEAM-19 INV-DEP-62: the settings are bounded, refused past the bound and never truncated
+        if json.len() > MAX_SETTINGS_BYTES {
+            return Err(RecordError::Rule("settings is longer than 16 KiB"));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&json).map_err(|_| RecordError::Rule("settings is not JSON"))?;
+        if !value.is_object() || !integers_only(&value) {
+            return Err(RecordError::Rule(
+                "settings is not a JSON object of strings, booleans, integers, arrays and objects",
+            ));
+        }
+        // SEAM-19 INV-DEP-62: one encoding per record: the text is its own canonical form (sorted keys, no whitespace)
+        if serde_json::to_string(&value).ok().as_deref() != Some(json.as_str()) {
+            return Err(RecordError::Rule("settings is not canonical JSON text"));
+        }
+        Ok(Self {
+            digest: settings_digest(&json),
+            json,
+            schema_digest,
+        })
+    }
+
+    /// The canonical JSON text (key 26).
+    #[must_use]
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+
+    /// SHA-256 over [`Settings::json`] (key 27).
+    #[must_use]
+    pub const fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// The descriptor `schema_digest` the settings were validated against (key 28).
+    #[must_use]
+    pub const fn schema_digest(&self) -> [u8; 32] {
+        self.schema_digest
+    }
+}
 /// Key 22's one value in version 3: the release files are kept, their reclaim pending.
 pub const RELEASE_KEPT: u64 = 1;
 /// The longest key 25 `reason`, in bytes of UTF-8.
@@ -475,8 +597,12 @@ pub enum RecordError {
     /// A plugin record in state 1 (`activating`) or 2 (`active`), or a provider record in state 6 (`installed`), in any
     /// version (module doc, "Version 5").
     PluginState,
-    /// A `payload_version` the reader does not read: other than [`PAYLOAD_VERSION`], [`PAYLOAD_VERSION_DESIRED`],
-    /// [`PAYLOAD_VERSION_REMOVED`], [`PAYLOAD_VERSION_REVOKED`] and [`PAYLOAD_VERSION_PLUGIN`], or above the reader's
+    /// A version-6 frame without key 26, 27 or 28, or outside version 5's plugin shape: version 6 holds only a plugin
+    /// installation's record with its settings, refused before any field rule (module doc, "Version 6").
+    SettingsShape,
+    /// A version-6 frame whose key 27 is not SHA-256 over key 26 (module doc, "Version 6").
+    SettingsDigest,
+    /// A `payload_version` the reader does not read: other than 1..=[`PAYLOAD_VERSION_SETTINGS`], or above the reader's
     /// maximum ([`decode_up_to`]).
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
@@ -500,6 +626,8 @@ impl RecordError {
             RecordError::RevokedShape => "RevokedShape",
             RecordError::VersionShape => "VersionShape",
             RecordError::PluginState => "PluginState",
+            RecordError::SettingsShape => "SettingsShape",
+            RecordError::SettingsDigest => "SettingsDigest",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
             RecordError::UnknownInstance => "UnknownInstance",
@@ -532,6 +660,14 @@ impl std::fmt::Display for RecordError {
                 f,
                 "0x8032 payload: a plugin record never takes state 1 or 2, and a provider record never state 6"
             ),
+            RecordError::SettingsShape => write!(
+                f,
+                "0x8032 payload: payload_version 6 holds only a plugin installation record with its settings (version 5's shape plus keys 26, 27 and 28)"
+            ),
+            RecordError::SettingsDigest => write!(
+                f,
+                "0x8032 payload: settings_digest (key 27) is not the SHA-256 of settings (key 26)"
+            ),
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8032 payload: unknown payload_version {v}")
             }
@@ -560,14 +696,34 @@ const K_RELEASE_FILES: u64 = 22;
 const K_TEARDOWN: u64 = 23;
 const K_PRIOR_STATE: u64 = 24;
 const K_REASON: u64 = 25;
+const K_SETTINGS: u64 = 26;
+const K_SETTINGS_DIGEST: u64 = 27;
+const K_SCHEMA_DIGEST: u64 = 28;
 
 /// Decodes a `0x8032` payload of the given `payload_version`: [`decode_up_to`] with this build's newest version,
-/// [`PAYLOAD_VERSION_PLUGIN`].
+/// [`PAYLOAD_VERSION_SETTINGS`]. A version-6 record's settings are checked and left out ([`decode_with_settings`]
+/// returns them).
 ///
 /// # Errors
 /// As [`decode_up_to`].
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
-    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_PLUGIN)
+    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_SETTINGS)
+}
+
+/// Decodes a `0x8032` payload as [`decode`] does, with the settings a version-6 record carries (`None` in every other
+/// version; module doc, "Version 6").
+///
+/// # Errors
+/// As [`decode_up_to`].
+pub fn decode_with_settings(
+    bytes: &[u8],
+    payload_version: u16,
+) -> Result<(InstallationRecord, Option<Settings>), RecordError> {
+    match decode_inner(bytes, payload_version, PAYLOAD_VERSION_SETTINGS)? {
+        (Decoded::Known(record), settings) => Ok((record, settings)),
+        // SEAM-19 INV-DEP-62: a provider this build does not host is never decoded as one it does
+        (Decoded::UnknownInstance(_), _) => Err(RecordError::UnknownInstance),
+    }
 }
 
 /// The fields a reader may keep of a record whose one defect is a hosted instance this build does not host
@@ -609,7 +765,7 @@ pub enum Decoded {
 /// # Errors
 /// As [`decode_up_to`], never [`RecordError::UnknownInstance`].
 pub fn decode_classified(bytes: &[u8], payload_version: u16) -> Result<Decoded, RecordError> {
-    decode_inner(bytes, payload_version, PAYLOAD_VERSION_PLUGIN)
+    decode_inner(bytes, payload_version, PAYLOAD_VERSION_SETTINGS).map(|(d, _)| d)
 }
 
 /// Whether `key` is in the top-level key table of `payload_version` (1..7; 1..8; 1..8 and 20..24; 1..8 and 20..25;
@@ -624,6 +780,10 @@ fn known_key(key: u64, payload_version: u16) -> bool {
         }
         PAYLOAD_VERSION_REVOKED => {
             (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_REASON).contains(&key)
+        }
+        // version 6 keeps key 8 so that a frame carrying it is SettingsShape (version 5's shape), never an unknown key
+        PAYLOAD_VERSION_SETTINGS => {
+            (1..=K_DESIRED).contains(&key) || (K_SETTINGS..=K_SCHEMA_DIGEST).contains(&key)
         }
         // versions 2 and 5
         _ => (1..=K_DESIRED).contains(&key),
@@ -666,20 +826,21 @@ pub fn decode_up_to(
     max_version: u16,
 ) -> Result<InstallationRecord, RecordError> {
     match decode_inner(bytes, payload_version, max_version)? {
-        Decoded::Known(record) => Ok(record),
+        (Decoded::Known(record), _) => Ok(record),
         // SEAM-19 INV-DEP-62: a provider this build does not host is never decoded as one it does
-        Decoded::UnknownInstance(_) => Err(RecordError::UnknownInstance),
+        (Decoded::UnknownInstance(_), _) => Err(RecordError::UnknownInstance),
     }
 }
 
-/// [`decode_up_to`]'s body, keeping an unknown-instance record's fields.
+/// [`decode_up_to`]'s body, keeping an unknown-instance record's fields and a version-6 record's settings.
 fn decode_inner(
     bytes: &[u8],
     payload_version: u16,
     max_version: u16,
-) -> Result<Decoded, RecordError> {
-    // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
-    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_PLUGIN)).contains(&payload_version) {
+) -> Result<(Decoded, Option<Settings>), RecordError> {
+    // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed; a reader of up to
+    // version 5 meeting a version-6 frame stops here, so it never reads a configured installation as configless
+    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_SETTINGS)).contains(&payload_version) {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
@@ -714,6 +875,13 @@ fn decode_inner(
     // field rule
     if payload_version == PAYLOAD_VERSION_PLUGIN && !v5_shape_ok(field) {
         return Err(RecordError::VersionShape);
+    }
+    // SEAM-19 INV-DEP-62: one encoding per record (nv-stx's condition (1), 24 November 2026): version 6 is version 5's
+    // plugin record plus keys 26, 27 and 28, all three or the frame is refused, before any field rule
+    if payload_version == PAYLOAD_VERSION_SETTINGS
+        && !(v5_shape_ok(field) && (K_SETTINGS..=K_SCHEMA_DIGEST).all(|k| field(k).is_some()))
+    {
+        return Err(RecordError::SettingsShape);
     }
     // SEAM-19 INV-DEP-62: one encoding per record (SEAM-19 owner ruling, S2.2 task 5b): desired enabled is written
     // only as version 1, so a version-2 frame without key 8, or with key 8 = 1 (enabled), is a second encoding of a
@@ -811,8 +979,18 @@ fn decode_inner(
         },
     };
     record.validate()?;
+    // version 6 only (the shape check above refused a version-6 frame without keys 26..28; the key table refuses them
+    // elsewhere): the settings' rules after the record's own, key 27 recomputed from key 26
+    let settings = match (
+        field(K_SETTINGS),
+        field(K_SETTINGS_DIGEST),
+        field(K_SCHEMA_DIGEST),
+    ) {
+        (Some(s), Some(d), Some(sd)) => Some(settings_of(s, d, sd)?),
+        _ => None,
+    };
     // SEAM-19 INV-DEP-62: an unknown instance is reported only after every other rule passed, never as a record
-    Ok(match unknown {
+    let decoded = match unknown {
         None => Decoded::Known(record),
         Some(instance) => Decoded::UnknownInstance(UnknownInstanceRecord {
             installation_id: record.installation_id,
@@ -823,7 +1001,68 @@ fn decode_inner(
             floor: record.floor,
             prior: record.removal.as_ref().map(|m| m.prior),
         }),
-    })
+    };
+    Ok((decoded, settings))
+}
+
+/// Keys 26, 27 and 28 of a version-6 frame (module doc, "Version 6").
+fn settings_of(
+    settings: &DValue,
+    digest: &DValue,
+    schema: &DValue,
+) -> Result<Settings, RecordError> {
+    let DValue::Text(json) = settings else {
+        return Err(RecordError::Rule("settings is not a tstr"));
+    };
+    let digest: [u8; 32] = fixed(digest, "settings_digest is not a 32-byte bstr")?;
+    let schema: [u8; 32] = fixed(schema, "schema_digest is not a 32-byte bstr")?;
+    let s = Settings::new(json.clone(), schema)?;
+    // SEAM-19 INV-DEP-62: key 27 is recomputed from key 26, never trusted: a mismatch refuses the frame
+    if s.digest() != digest {
+        return Err(RecordError::SettingsDigest);
+    }
+    Ok(s)
+}
+
+/// Encodes `record` with `settings` (module doc, "Version 6"): [`encode`]'s bytes and version when `settings` is
+/// `None`, else version 6, version 5's map plus keys 26, 27 and 28. Returns the frame's `payload_version` and the
+/// payload.
+///
+/// # Errors
+/// As [`encode`]; [`RecordError::SettingsShape`] for settings on a record version 6 cannot hold (not a plugin's, or
+/// not `installed` or `failed`, or a removal or revoke).
+pub fn encode_with_settings(
+    record: &InstallationRecord,
+    settings: Option<&Settings>,
+) -> Result<(u16, Vec<u8>), RecordError> {
+    let Some(s) = settings else {
+        return Ok((record.payload_version(), encode(record)?));
+    };
+    // SEAM-19 INV-DEP-62: only version 5's plugin record takes settings; a removal or revoke keeps its own shape
+    if record.payload_version() != PAYLOAD_VERSION_PLUGIN {
+        return Err(RecordError::SettingsShape);
+    }
+    let base = encode(record)?;
+    let DValue::Map(mut map) =
+        nv_stx_dcbor::decode(&base, MAX_CAP).map_err(RecordError::Malformed)?
+    else {
+        return Err(RecordError::Rule("the payload is not a map"));
+    };
+    map.push((DValue::Uint(K_SETTINGS), DValue::Text(s.json.clone())));
+    map.push((
+        DValue::Uint(K_SETTINGS_DIGEST),
+        DValue::Bytes(s.digest.to_vec()),
+    ));
+    map.push((
+        DValue::Uint(K_SCHEMA_DIGEST),
+        DValue::Bytes(s.schema_digest.to_vec()),
+    ));
+    let bytes = nv_stx_dcbor::encode(&DValue::Map(map)).map_err(RecordError::Malformed)?;
+    // SEAM-19 INV-DEP-62: decode caps at MAX_CAP (the journal's payload_len bound), so encode never writes more
+    if bytes.len() > MAX_CAP {
+        return Err(RecordError::Malformed(DcborError::TooLarge));
+    }
+    Ok((PAYLOAD_VERSION_SETTINGS, bytes))
 }
 
 /// The hosted instance an unknown-instance record's rules are checked under: [`InstallationRecord::validate`] reads key
