@@ -206,6 +206,28 @@ fn marker_key(_t: [u8; 16], body_key: &[u8]) -> Vec<u8> {
     k.as_bytes().to_vec()
 }
 
+/// (S4.20 P5a) A commit's BillingSystem writes split as storage judges them: the namespace `n`'s correction sequence
+/// counter (`t ‖ "INV-UC" ‖ n`), its index rows (kind 2), and every other row (number counters and markers).
+fn split_system<'a>(
+    t: [u8; 16],
+    n: [u8; 16],
+    rows: &[&'a W],
+) -> (Vec<&'a W>, Vec<&'a W>, Vec<&'a W>) {
+    let seq_key = records::correction_sequence_key(&t, &n);
+    let (mut seq, mut index, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    for w in rows {
+        let b = records::decode_billing_system(&w.body).unwrap();
+        if b.kind == records::BILLING_SYSTEM_KIND_CORRECTION_INDEX {
+            index.push(*w);
+        } else if b.key == seq_key {
+            seq.push(*w);
+        } else {
+            other.push(*w);
+        }
+    }
+    (seq, index, other)
+}
+
 /// One decoded write of a commit.
 struct W {
     key: Vec<u8>,
@@ -243,11 +265,17 @@ impl Stand {
                 read_time,
             };
         }
+        let prefix_suffix = unhex(b.prefix.as_deref().unwrap()).unwrap();
+        // (S4.20 P5a c4) storage: BillingSystem's one range is exactly the namespace's correction index
+        let index_range = b.family == FAMILY_SYSTEM
+            && prefix_suffix == nv_stx_metadata::authority::correction_index_prefix(&t, &n);
         assert!(
-            b.family != FAMILY_SYSTEM && b.family != FAMILY_STATUS && b.family != FAMILY_PAGE,
+            index_range
+                || (b.family != FAMILY_SYSTEM
+                    && b.family != FAMILY_STATUS
+                    && b.family != FAMILY_PAGE),
             "a keys-only family read by prefix"
         );
-        let prefix_suffix = unhex(b.prefix.as_deref().unwrap()).unwrap();
         if b.family == FAMILY_INVOICE {
             // storage: a tenant-scope family is listed under exactly the tenant's header ‖ family
             assert!(
@@ -452,17 +480,25 @@ impl Stand {
                 assert_eq!(d.namespace_id, n.to_vec());
                 d.doc_id
             }
-            // (S4.20 P4b2) an accept: corrections and its marker only, at most 16
+            // (S4.20 P4b2) an accept: corrections and its marker only, at most 16; (S4.20 P5a, XO G1/G2) each correction
+            // with its index row, and the namespace's sequence moved once
             reconcile_route::RECONCILIATION_ACCEPT => {
                 assert!(docs.is_empty() && invoices.is_empty());
-                assert_eq!(counters.len(), 1, "the accept marker");
-                let corrections = writes
+                let all: Vec<records::UsageCorrection> = writes
                     .iter()
                     .filter(|w| w.family == FAMILY_CORRECTION)
-                    .count();
-                assert_eq!(corrections + 1, writes.len());
+                    .map(|w| records::decode_usage_correction(&w.body).unwrap())
+                    .collect();
+                let corrections = all.len();
+                // (S4.20 P5a c4) an index row per level correction only
+                let levels = all.iter().filter(|c| c.level_delta != 0).count();
+                let (seq, index, markers) = split_system(t, n, &counters);
+                assert_eq!(markers.len(), 1, "the accept marker");
+                assert_eq!(seq.len(), 1, "the sequence moved once");
+                assert_eq!(index.len(), levels, "one index row per level correction");
+                assert_eq!(corrections + levels + 2, writes.len());
                 assert!(corrections <= 16);
-                let s = records::decode_billing_system(&counters[0].body).unwrap();
+                let s = records::decode_billing_system(&markers[0].body).unwrap();
                 assert_eq!(&s.key[..22], [&t[..], b"INV-RA"].concat().as_slice());
                 s.key[22..].to_vec()
             }
@@ -472,9 +508,56 @@ impl Stand {
 
     /// Storage's stored-row rules (route_audit::stored_rules): `false` refuses the commit, nothing written.
     fn stored_ok(&self, t: [u8; 16], n: [u8; 16], writes: &[W], rows: &Rows) -> bool {
+        // (S4.20 P5a, XO G1/G2) storage's correction_seq: the sequence moves by exactly the commit's corrections (an
+        // insert at n, or n past the stored value), each correction has its index row at (old, new], field for field
+        let corrections: Vec<records::UsageCorrection> = writes
+            .iter()
+            .filter(|w| w.family == FAMILY_CORRECTION)
+            .map(|w| records::decode_usage_correction(&w.body).unwrap())
+            .collect();
+        let systems: Vec<&W> = writes
+            .iter()
+            .filter(|w| w.family == FAMILY_SYSTEM)
+            .collect();
+        let (seq, index, _) = split_system(t, n, &systems);
+        let n_corr = u64::try_from(corrections.len()).unwrap();
+        match seq.as_slice() {
+            [] if n_corr == 0 && index.is_empty() => {}
+            [s] if n_corr > 0 => {
+                let to = records::decode_billing_system(&s.body).unwrap().last_number;
+                let from = match (s.expected, rows.get(&s.key)) {
+                    (None, None) => 0,
+                    (Some(e), Some((body, rev))) if e == *rev => {
+                        records::decode_billing_system(body).unwrap().last_number
+                    }
+                    // a stale or absent expectation: the store's MD_CONFLICT below
+                    _ => to - n_corr,
+                };
+                // (S4.20 P5a c4, review MED-1) the i-th correction is seq from + i; a level correction has its one
+                // index row there, naming it, and a counter-only one none
+                let mut want: BTreeMap<u64, records::CorrectionIndexEntry> = ((from + 1)..=to)
+                    .zip(&corrections)
+                    .filter(|(_, c)| c.level_delta != 0)
+                    .map(|(s, c)| (s, records::CorrectionIndexEntry::of(c)))
+                    .collect();
+                if from + n_corr != to || index.len() != want.len() {
+                    return false;
+                }
+                for i in &index {
+                    let b = records::decode_billing_system(&i.body).unwrap();
+                    if i.expected.is_some()
+                        || want.remove(&b.last_number).as_ref() != b.correction.as_ref()
+                        || b.correction.is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
         for w in writes {
             match w.family {
-                FAMILY_SYSTEM => {
+                FAMILY_SYSTEM if !split_system(t, n, &[w]).2.is_empty() => {
                     let new = records::decode_billing_system(&w.body).unwrap();
                     let ok = match (w.expected, rows.get(&w.key)) {
                         (None, None) => new.last_number == 1,

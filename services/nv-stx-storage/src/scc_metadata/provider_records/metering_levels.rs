@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use nv_stx_metadata::authority::{
-    GuardedTxn, MAX_SCAN_READ, MetadataAuthority, MetadataScope, QuotaScope, ScopedRange,
+    GuardedTxn, MAX_SCAN_READ, MetadataAuthority, MetadataScope, QuotaScope, ScopedRange, TxnMode,
     TxnOptions,
 };
 use nv_stx_metadata::records::quota::UsageCounterShard;
@@ -38,12 +38,13 @@ use super::{
 pub(crate) const OP_METERING_LEVELS: &str = OPERATION_METERING_LEVELS;
 /// Most `0x61` scans one answer takes (`MAX_SCAN_READ` rows each).
 pub(crate) const MAX_SHARD_PAGES: usize = 64;
-/// SEAM-21 §3.4 `logical_live_bytes` (ADM `0x0001`).
-const DIM_LIVE: u16 = 0x0001;
+/// SEAM-21 §3.4 `logical_live_bytes` (ADM `0x0001`). (S4.20 P5a, nv-stx8) The three codes are pinned to
+/// `schemas/records/adm/dimensions.v1.toml` by name by `tests_p4b2::s420p5a_the_level_dimensions_are_the_registrys`.
+pub(crate) const DIM_LIVE: u16 = 0x0001;
 /// SEAM-21 §3.4 `logical_retained_bytes` (ADM `0x0002`).
-const DIM_RETAINED: u16 = 0x0002;
+pub(crate) const DIM_RETAINED: u16 = 0x0002;
 /// SEAM-21 §3.4 `logical_staged_bytes` (ADM `0x0003`).
-const DIM_STAGED: u16 = 0x0003;
+pub(crate) const DIM_STAGED: u16 = 0x0003;
 
 /// `records.metering_levels` (module docs), over `deps`, inside the route `route` (the relay's), at the kernel clock
 /// reading `clock`.
@@ -112,14 +113,26 @@ pub(crate) fn answer_metering_levels<D: ProviderOpsDeps>(
     }
 }
 
+/// (S4.20 P5a, nv-stx5 L3) The levels read's transaction: optimistic and read-only (no mutation, no write bytes), so it
+/// takes no lock and buffers nothing; it is rolled back, never committed.
+fn read_only(scope: &MetadataScope) -> TxnOptions {
+    TxnOptions {
+        mode: TxnMode::Optimistic,
+        max_mutations: 0,
+        max_write_bytes: 0,
+        deadline: scope.deadline(),
+    }
+}
+
 /// The per-bucket sums of the scope's namespace (module docs, "Sum").
 pub(crate) async fn levels<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
 ) -> Result<MeteringLevelsAnswer, Failure> {
-    let mut t = md
-        .begin(scope, TxnOptions::publication(scope.deadline()))
-        .await?;
+    // SEAM-03 INV-MD-02: (S4.20 P5a; the SEAM-03 owner's condition on nv-stx5 L3) plain snapshot reads only: an
+    // optimistic read-only transaction, its range scans unlocked (no get_for_update, no locking read), rolled back and
+    // never committed
+    let mut t = md.begin(scope, read_only(scope)).await?;
     let r = sum(&mut t).await;
     // read only: nothing to commit
     let _ = t.rollback().await;

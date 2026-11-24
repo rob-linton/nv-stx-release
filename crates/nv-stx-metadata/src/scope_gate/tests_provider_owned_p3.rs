@@ -84,9 +84,11 @@ fn p3_the_registry_scopes_each_family() {
     assert_eq!(system, crate::authority::ADMIN_SYSTEM_FAMILIES);
 }
 
-/// ALLOW: an insert and a compare-and-set of its own tenant's invoice and of the system counter. DENY: another
-/// tenant's invoice, an invoice under the system header, a counter under a tenant header, a plain put, a delete, a
-/// point get under the write purpose, and either family when the scope's table does not list it.
+/// ALLOW: an insert and a compare-and-set of its own tenant's invoice, and (S4.20 P5a c6: an invoice counter is a
+/// ROUTE write) of the system counter from a ROUTE scope. DENY: another tenant's invoice, an invoice under the system
+/// header, a counter under a tenant header, (nv-stx5's M1 on #4138) the invoice counter from a tick scope (no actor),
+/// a plain put, a delete, a point get under the write purpose, and either family when the scope's table does not list
+/// it.
 #[test]
 fn p3_invoice_and_counter_rows_are_written_as_their_family_is_scoped() {
     let s = records(P3);
@@ -95,8 +97,18 @@ fn p3_invoice_and_counter_rows_are_written_as_their_family_is_scoped() {
     let ctr = counter_row(AdminScope::System, b"INV");
     g.put(&ix, &Invoice::new(vec![]), Some(None)).unwrap();
     g.put(&ix, &Invoice::new(vec![]), Some(Some(4))).unwrap();
-    g.put(&ctr, &Counter::new(vec![]), Some(None)).unwrap();
-    g.put(&ctr, &Counter::new(vec![]), Some(Some(9))).unwrap();
+    let r = route_records([0xA1; 16]);
+    let mut rg = ScopeGate::new(&r).unwrap();
+    rg.put(&ctr, &Counter::new(vec![]), Some(None)).unwrap();
+    rg.put(&ctr, &Counter::new(vec![]), Some(Some(9))).unwrap();
+    scope_violation(
+        g.put(&ctr, &Counter::new(vec![]), Some(None)),
+        "an invoice counter insert from a tick",
+    );
+    scope_violation(
+        g.put(&ctr, &Counter::new(vec![]), Some(Some(9))),
+        "an invoice counter compare-and-set from a tick",
+    );
     scope_violation(
         g.put(
             &invoice_row(AdminScope::Tenant([0x99; 16]), 0x95),

@@ -282,6 +282,11 @@ fn store_over(
     let mut all = rows.clone();
     for (k, v) in &rows {
         let family = validate_key(k).unwrap().0.family;
+        // (S4.20 P5a) the correction sequence and index rows (BillingSystem 0x1F) are SYSTEM-scoped, not tenant-keyed,
+        // and the usage route never reads them: kept as written, not re-keyed
+        if family == 0x1F {
+            continue;
+        }
         let mut other = KeyBuf::administrative(AdminScope::Tenant(OTHER_T), family)
             .unwrap()
             .as_bytes()

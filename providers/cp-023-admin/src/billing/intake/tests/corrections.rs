@@ -187,6 +187,52 @@ fn s420_p2_5_late_evidence_after_a_production_close_becomes_one_linked_correctio
     );
 }
 
+/// (S4.20 P5a, XO G1/G2) The tick path is the correction writer too: the commit carrying the late correction also
+/// moves the namespace's sequence `TA ‖ "INV-UC" ‖ NA` to 1 (SYSTEM-scoped); the stored sequence then counts it. (c4,
+/// review MED-1) The tick's correction is counter-only (δ 0, `requests.read`), so it has NO index row: seq 1's index
+/// key holds nothing, and the closer's and the reconciliation's bound never counts it. (Every commit of every intake
+/// test also passes the fake's `sequence_rule`, storage's rule.)
+#[test]
+fn s420p5a_the_tick_moves_the_sequence_for_each_correction_and_indexes_none_counter_only() {
+    use nv_stx_billing::records::{
+        correction_index_key, correction_sequence_key, decode_billing_system,
+    };
+    let (f, mut i, _) = hold_setup();
+    let r = tick(&mut i, &lending(&lent(2, 16), &corr(2, 16)), &f);
+    assert_eq!((r.conflicts, r.held, r.stopped), (0, 0, 0), "{r:?}");
+    let m = f.m.borrow();
+    let all = corrections(&m);
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        all[0].1.level_delta, 0,
+        "the tick's correction is counter-only"
+    );
+    let with = m
+        .commits
+        .iter()
+        .find(|c| c.writes.iter().any(|w| w.family == 0x1B))
+        .unwrap();
+    let systems: Vec<_> = with.writes.iter().filter(|w| w.family == 0x1F).collect();
+    assert_eq!(systems.len(), 1, "the sequence, and no index row");
+    let system = |body_key: &[u8], kind: u8| {
+        let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
+        k.u8(kind).esc(body_key);
+        k.finish().unwrap()
+    };
+    let seq_key = system(&correction_sequence_key(&TA, &NA), 1);
+    let ix_key = system(&correction_index_key(&TA, &NA, 1), 2);
+    let (seq, _) = m.rows.get(&seq_key).expect("the sequence row");
+    let seq = decode_billing_system(seq).unwrap();
+    assert_eq!((seq.kind, seq.last_number, seq.correction), (1, 1, None));
+    assert!(!m.rows.contains_key(&ix_key), "no index row at seq 1");
+    assert!(
+        systems
+            .iter()
+            .all(|w| w.kind == WriteKind::Insert && w.expected_revision.is_none()),
+        "the first sequence move is an insert"
+    );
+}
+
 /// Lent correction IDs exhausted: the tick lends none, so the late event holds as before (one WARN for the interval,
 /// the cursor stops before it, nothing written for it); the next tick, lent 16, corrects it under its own ID.
 #[test]

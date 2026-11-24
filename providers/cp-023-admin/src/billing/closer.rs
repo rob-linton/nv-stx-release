@@ -19,6 +19,14 @@
 //!   interval's exact `0x16` prefix reads `t0 ‖ meter ‖ namespace`, adds `integrate(L_open, t0, t1)` to the series'
 //!   IntervalUsage row and sets its carry to `L_close = L_open + Σδ` with `through = t0`, both in one commit. A
 //!   prefix read cut at its cap, or a negative `L_close`, defers the interval (it stays Closing, one WARN);
+//! - (S4.20 P5a, XO G2; SEAM-25 §3.12.3) the carry fold: the namespace's correction sequence `S` (BillingSystem
+//!   `tenant ‖ "INV-UC" ‖ namespace`) is read, and the index rows past the lowest `corrections_seq` of its carries are
+//!   scanned (at most [`MAX_UNFOLDED_CORRECTIONS`], else the interval is deferred; (c4, review MED-1) the index holds
+//!   level corrections only, so the tick's counter-only corrections never count against it). Each level correction
+//!   (a reconciliation's, anonymous, of a bucket and a level meter) not yet in its bucket's anonymous carry enters that carry's `L_close` (δ
+//!   takes effect from the next interval's opening level; this interval integrates `L_open` as before), that series is
+//!   written even at level 0, and every carry the close writes records `corrections_seq = S`. A carry is therefore
+//!   rewritten when `S` moved even if its level did not. Only the closer writes carries; no route does;
 //! - producer-silent: one `0x1A` GapRecord per silent producer, its ID one of the tick's lent IDs; too few lent IDs
 //!   defers the interval;
 //! - the last commit CASes the `0x17` row (closed, its reasons, `closed_at_ms` = the read time's lower bound), the
@@ -59,6 +67,8 @@ use super::intake::{
     FAMILY_USAGE, Halt, MAX_CURSOR_PAGES, NamespaceRun, StatusRow, WRITE_OVERHEAD, closed_state,
     encode_cursor, encode_gap, to_json,
 };
+use super::reconcile_route::MAX_UNFOLDED_CORRECTIONS;
+use nv_stx_billing::ledger::PRINCIPAL_KIND_ANONYMOUS;
 
 /// Most intervals one tick closes per namespace.
 pub(crate) const MAX_CLOSES_PER_TICK: usize = 4;
@@ -267,8 +277,8 @@ fn read_all(ns: &NamespaceRun<'_>, family: u8) -> Result<Vec<RecordRow>, Halt> {
     Err(Halt::Failed("more rows than one closer pass reads"))
 }
 
-/// The namespace's GapRecords.
-fn read_gaps(ns: &NamespaceRun<'_>) -> Result<Vec<GapRecord>, Halt> {
+/// The namespace's GapRecords (also (S4.20 P5a c3) the intake's OD-BIL-24 check of a reconcile body).
+pub(super) fn read_gaps(ns: &NamespaceRun<'_>) -> Result<Vec<GapRecord>, Halt> {
     read_all(ns, FAMILY_GAP)?
         .iter()
         .map(|row| {
@@ -317,6 +327,85 @@ fn read_carries(ns: &NamespaceRun<'_>) -> Result<BTreeMap<Series, Carry>, Halt> 
         );
     }
     Ok(out)
+}
+
+/// (S4.20 P5a, XO G2) What one production close folds into the carries.
+struct Fold {
+    /// The namespace's correction sequence read: every carry the close writes records it.
+    seq: u64,
+    /// Per series (a bucket's anonymous series of a level meter), Σ `level_delta` of its corrections past its carry's
+    /// `corrections_seq`; a series is here, even at 0, when it has any.
+    pending: BTreeMap<Series, i64>,
+}
+
+/// (S4.20 P5a, XO G2; module docs) The fold of a production close of the interval at `start`: the correction sequence
+/// read, and the index rows past the lowest `corrections_seq` of the namespace's carries (every correction at or below
+/// it is already in its own series' carry), at most [`MAX_UNFOLDED_CORRECTIONS`] level corrections (the index has no
+/// row for a counter-only one); more defers the interval (`None`, one WARN), never a fold of part of them.
+fn fold_of(
+    ns: &NamespaceRun<'_>,
+    carries: &BTreeMap<Series, Carry>,
+    meters: &[u16],
+    start: u64,
+) -> Result<Option<Fold>, Halt> {
+    let seq = ns.read_sequence()?.value;
+    // SEAM-25 INV-BIL-39: a carry never folds past the sequence (storage refuses that write); one read ahead of it here
+    // was written by another node's closer after this read: a lost race, retried by the next tick from fresh reads
+    if carries.values().any(|c| c.body.corrections_seq > seq) {
+        return Err(Halt::Conflict);
+    }
+    let from = carries
+        .values()
+        .map(|c| c.body.corrections_seq)
+        .min()
+        .unwrap_or(0);
+    // SEAM-25 INV-BIL-39: (S4.20 P5a c4, review MED-1) the bound counts the index rows past `from`, level corrections
+    // only: the tick's counter-only corrections move the sequence but have no index row, so they never strand a close
+    let Some(index) = ns.read_index(from, seq, MAX_UNFOLDED_CORRECTIONS)? else {
+        tracing::warn!(
+            provider = "cp-023",
+            namespace = %hex(&ns.namespace),
+            interval_start_ms = start,
+            folded_through = from,
+            corrections_seq = seq,
+            "billing closer: more unfolded level corrections than one close reads; the interval stays Closing"
+        );
+        return Ok(None);
+    };
+    let mut pending: BTreeMap<Series, i64> = BTreeMap::new();
+    for (at, e) in index {
+        let Some(meter) = u16::try_from(e.meter_ordinal)
+            .ok()
+            .filter(|m| meters.contains(m))
+        else {
+            continue;
+        };
+        if e.level_delta == 0 {
+            continue;
+        }
+        // SEAM-25 INV-BIL-32: a correction links to a production-closed interval, all of them before the one closing
+        if e.interval_start_ms > start {
+            return Err(Halt::Failed(
+                "a level correction past the interval being closed",
+            ));
+        }
+        let s = Series {
+            meter,
+            bucket: <[u8; 16]>::try_from(e.bucket_id.as_slice()).unwrap_or([0; 16]),
+            principal: [0; 16],
+        };
+        if carries
+            .get(&s)
+            .is_some_and(|c| at <= c.body.corrections_seq)
+        {
+            continue;
+        }
+        let p = pending.entry(s).or_insert(0);
+        *p = p
+            .checked_add(e.level_delta)
+            .ok_or(Halt::Failed("a folded level past i64"))?;
+    }
+    Ok(Some(Fold { seq, pending }))
 }
 
 /// The interval's IntervalUsage rows of level meter `meter` (one exact-prefix read `start ‖ meter ‖ namespace`); `None`
@@ -562,10 +651,14 @@ fn level_groups(
             None => return Ok(None),
         }
     }
+    let Some(fold) = fold_of(ns, &carries, &meters, start)? else {
+        return Ok(None);
+    };
     let series: BTreeSet<Series> = carries
         .keys()
         .filter(|s| meters.contains(&s.meter))
         .chain(usage.keys())
+        .chain(fold.pending.keys())
         .copied()
         .collect();
     let mut groups = Vec::new();
@@ -573,14 +666,19 @@ fn level_groups(
         let carry = carries.get(&s);
         if carry.is_some_and(|c| c.body.through_interval_start_ms >= start) {
             // SEAM-25 INV-BIL-39: carried through this interval by an earlier commit of a close cut short: its
-            // integral is already in the row, never added twice
+            // integral is already in the row, never added twice (its unfolded corrections stay past its
+            // corrections_seq, where a reader counts them)
             continue;
         }
         let l_open = carry.map_or(0, |c| c.body.level);
         let u = usage.get(&s);
         let delta = u.map_or(0, |u| u.body.level_delta);
+        // SEAM-25 INV-BIL-39: (S4.20 P5a, XO G2; §3.12.3) the corrections not yet in this series' carry enter its
+        // closing level, the opening level of the next interval; this interval integrates L_open as before
+        let folded = fold.pending.get(&s).copied();
         let l_close = l_open
             .checked_add(delta)
+            .and_then(|l| l.checked_add(folded.unwrap_or(0)))
             .ok_or(Halt::Failed("a level past i64"))?;
         if l_close < 0 {
             // SEAM-25 INV-BIL-39: a negative level is a data error (a reconciliation discrepancy), never clamped and
@@ -594,16 +692,23 @@ fn level_groups(
             );
             return Ok(None);
         }
-        if carry.is_none() && l_close == 0 {
+        // (S4.20 P5a) a series with corrections to fold is written even at level 0, so its carry records the fold
+        if carry.is_none() && l_close == 0 && folded.is_none() {
             continue;
         }
-        if carry.is_some() && l_open == 0 && delta == 0 {
+        if carry.is_some_and(|c| c.body.corrections_seq >= fold.seq)
+            && l_open == 0
+            && delta == 0
+            && folded.is_none()
+        {
             continue;
         }
-        let principal_kind = match (carry, u) {
-            (Some(c), _) => c.body.principal_kind,
-            (None, Some(u)) => u32::from(u.principal_kind),
-            (None, None) => continue,
+        let principal_kind = match (carry, u, folded) {
+            (Some(c), _, _) => c.body.principal_kind,
+            (None, Some(u), _) => u32::from(u.principal_kind),
+            // (S4.20 P5a) a level correction is its bucket's anonymous series' (a reconciliation's)
+            (None, None, Some(_)) => PRINCIPAL_KIND_ANONYMOUS,
+            (None, None, None) => continue,
         };
         let mut group = Vec::with_capacity(2);
         // SEAM-25 INV-BIL-39: exact i128 integration of the opening level over the interval
@@ -634,6 +739,9 @@ fn level_groups(
             principal_kind,
             through_interval_start_ms: start,
             namespace_id: ns.namespace.to_vec(),
+            // SEAM-25 INV-BIL-39: (S4.20 P5a, XO G2) every correction of this series up to the sequence read is in
+            // `level` now (folded here or before); never below the stored value (storage refuses that)
+            corrections_seq: fold.seq.max(carry.map_or(0, |c| c.body.corrections_seq)),
         };
         let bytes = records::encode_level_carry(&carry_body)
             .map_err(|_| Halt::Failed("a LevelCarry body"))?;

@@ -7,6 +7,10 @@
 // L_open at the start of the next interval to close. The closer adds L_open × (t1 − t0) to that interval's
 // IntervalUsage and writes L_close = L_open + Σ δ with `through_interval_start_ms` = t0, compare-and-swap in the same
 // commit, so a partial close resumes (INV-BIL-39: exact i128 integration). Rust: `nv_stx_billing::records`.
+// (S4.20 P5a, XO G2 of 24 November 2026) The same write folds every UsageCorrection of the series' bucket and meter
+// (anonymous principal: a reconciliation's) with seq in (`corrections_seq`, the namespace's sequence read] and its
+// interval <= t0 into L_close, and records that sequence in `corrections_seq`; a series with such corrections and no
+// carry gets one. A reader then sums only corrections past each carry's `corrections_seq`, through the index rows.
 //
 // Rules (`nv_stx_billing::records::decode_level_carry`, refusals are MD_VALUE_MALFORMED): `principal_kind` is
 // 1 principal or 2 anonymous (the key has no kind); `through_interval_start_ms` <= i64::MAX; `namespace_id` is 16 bytes,
@@ -21,4 +25,8 @@ message LevelCarry {
   uint32 principal_kind = 2;                 // 1 principal, 2 anonymous
   uint64 through_interval_start_ms = 3;      // the last interval integrated into this level (UTC epoch ms)
   bytes namespace_id = 4;                    // the key's namespace_id, 16 bytes
+  uint64 corrections_seq = 5;                // (S4.20 P5a) the namespace's correction sequence this carry folded through:
+                                             // every UsageCorrection of its bucket and meter with seq <= it is in `level`
+                                             // (§3.12.3: δ enters the opening level); never moves backwards (the
+                                             // storage host refuses that write)
 }

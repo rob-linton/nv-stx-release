@@ -598,6 +598,7 @@ pub(super) fn counter_write(
         key: counter.to_vec(),
         last_number: seq,
         tenant_id: run.tenant.to_vec(),
+        correction: None,
     })
     .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
     let (_, key) = counter_key(run, counter)?;

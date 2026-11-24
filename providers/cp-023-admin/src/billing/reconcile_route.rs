@@ -9,24 +9,46 @@
 //!   production-closed ([`super::intake::correction_allowed`]; else `BIL_INTERVAL_NOT_CLOSED`), and the range must end
 //!   at the namespace's newest closed interval: every LevelCarry `0x18` of a reconciled meter is carried through the
 //!   range's last interval (else `ERR_FAILED_PREREQUISITE`). Per bucket, the ledger's closing level of
-//!   `storage.logical_retained` and `storage.staged` (the carries' levels summed over principals) is compared with the
+//!   `storage.logical_retained` and `storage.staged` (the carries' levels summed over principals, (S4.20 P5a, XO G2)
+//!   plus Σ `level_delta` of the namespace's UsageCorrections for that bucket and meter not yet folded into its
+//!   anonymous carry: the correction sequence `S` (BillingSystem `tenant ‖ "INV-UC" ‖ namespace`) is read first, then
+//!   the index rows of seqs `(F, S]` are scanned, `F` the lowest `corrections_seq` of the carries, at most
+//!   [`MAX_UNFOLDED_CORRECTIONS`] (more is `ERR_LIMIT_EXCEEDED`, nothing written); so drift already corrected is not
+//!   proposed again, and the bound counts only level corrections the closer has not folded yet: (c4, review MED-1) a
+//!   counter-only correction has no index row) is compared with the
 //!   mapped ADM committed levels (`0x0001`+`0x0002` and `0x0003`, summed over every escrow shard), which storage
 //!   answers through `records.metering_levels` under the `MeteringReconcile` purpose (CP-023 never reads an ADM row).
 //!   Each nonzero difference is one proposed correction `(meter, bucket, the last interval's start, δ = adm − ledger)`,
 //!   at most [`MAX_RECONCILIATION_PROPOSALS`] (more is `ERR_LIMIT_EXCEEDED`, nothing written). The reconciliation is
 //!   written, even with no difference ("no discrepancy"), as a BillingDocument `0x1E` of `doc_kind` 4 keyed `tenant ‖
-//!   0x1E ‖ 4 ‖ namespace_id ‖ reconciliation_id` under the one ReconciliationId (0x009A) the agent lent. A proposal is
-//!   never a correction row until accepted.
+//!   0x1E ‖ 4 ‖ namespace_id ‖ reconciliation_id` under the one ReconciliationId (0x009A) the agent lent, recording `S`
+//!   (`corrections_seq`). A proposal is never a correction row until accepted. (S4.20 P5a, XO interim ruling of 24
+//!   November 2026) A reconciliation is ADVISORY until the M1 barrier read lands: its ADM levels and its ledger levels
+//!   are not read at one barrier, so its proposals are a report to look at, and its accept is disabled (below).
+//! - (S4.20 P5a, XO ruling of 24 November 2026) **Create DISABLED**: refused `ERR_FAILED_PREREQUISITE`, nothing read or
+//!   written, with one WARN, behind [`CREATE_DISABLED`]: no product path maintains the ADM dimensions `0x0001`-`0x0003`
+//!   the mapping above reads, so every proposal would be `δ = −ledger`. The create's own tests run past it (test seam).
+//! - (S4.20 P5a c3) **Intake-made.** The billing intake also writes reconciliations, one per SEAM-21 `ReconcileDelta`
+//!   (`super::intake`, module docs "Reconciliations"): same family, key and doc_kind, with its source recorded, drift
+//!   proposals (levels 0) and no idempotency key. Get and Accept below treat both kinds alike.
 //! - **Get** (200; ETag `"r1"`, `"r2"` once accepted): the reconciliation by key; another tenant's or namespace's, or
 //!   none, is the concealed not-found.
-//! - **Accept** (200; If-Match `"r1"`, Idempotency-Key). A replay under the same key answers the accepted
-//!   reconciliation; a reconciliation already accepted is `ERR_FAILED_PREREQUISITE`; a stale If-Match is
-//!   `ERR_REVISION_MISMATCH`. More than [`MAX_ACCEPT_CORRECTIONS`] proposals is `ERR_LIMIT_EXCEEDED` with nothing
-//!   written. Each proposal's interval is re-read and must still be production-closed. One commit appends each
-//!   proposal as one UsageCorrection through the intake's ONE correction writer (source kind 4, the reconciliation's
-//!   ID, an anonymous principal, no quantity, `level_delta` δ) under the dispatch's lent UsageCorrectionIds (0x009C),
-//!   and inserts the accept marker `tenant ‖ "INV-RA" ‖ reconciliation_id` at 1 (a second accept collides on it).
-//!   Storage admits the commit only when its corrections are exactly the stored proposals, one for one.
+//! - **Accept** (200; If-Match `"r1"`, Idempotency-Key). (S4.20 P5a, XO interim ruling) DISABLED: refused
+//!   `ERR_FAILED_PREREQUISITE`, nothing read or written, with one WARN, until the M1 barrier read; the refusal is the
+//!   first check, behind [`ACCEPT_DISABLED`], so the M1 change removes only it. Past it (tests only, through
+//!   `test_seam`): a replay under the same key answers the accepted reconciliation; a reconciliation already accepted
+//!   is `ERR_FAILED_PREREQUISITE`; a stale If-Match is `ERR_REVISION_MISMATCH`. (S4.20 P5a, XO G1) The correction
+//!   sequence is read, and one not equal to the create's `corrections_seq` (a correction appended since by another
+//!   accept or the intake, so the δ no longer holds) is `ERR_FAILED_PREREQUISITE`, nothing written. More than
+//!   [`MAX_ACCEPT_CORRECTIONS`] proposals is `ERR_LIMIT_EXCEEDED` with nothing written. Each proposal's interval is
+//!   re-read and must still be production-closed. One commit appends each proposal as one UsageCorrection through the
+//!   intake's ONE correction writer (source kind 4, the reconciliation's ID, an anonymous principal, no quantity,
+//!   `level_delta` δ) under the dispatch's lent UsageCorrectionIds (0x009C), with their index rows and the sequence's
+//!   compare-and-set from exactly `corrections_seq`, and inserts the accept marker `tenant ‖ "INV-RA" ‖
+//!   reconciliation_id` at 1. A concurrent accept (or tick) that moved the sequence first makes this commit lose its
+//!   CAS: `MD_CONFLICT`, answered `ERR_FAILED_PREREQUISITE`, nothing written. Storage admits the commit only when its
+//!   corrections are exactly the stored proposals, one for one, and the sequence moves from its stored value by
+//!   exactly their count. No route writes a LevelCarry: only the closer's tick folds corrections into the carries.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,16 +56,18 @@ use nv_stx_billing::family::LEDGER_INTERVAL_MS;
 use nv_stx_billing::ledger::PRINCIPAL_KIND_ANONYMOUS;
 use nv_stx_billing::meter;
 use nv_stx_billing::records::{
-    self, BILLING_DOCUMENT_SCHEMA_ID, BillingDocument, CORRECTION_SOURCE_RECONCILIATION,
-    DOC_KIND_RECONCILIATION, MAX_RECONCILIATION_PROPOSALS, ProposedCorrection,
-    RECONCILIATION_ACCEPT_MARKER_PREFIX, ReconciliationBody, UsageCorrection,
+    self, BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_KIND_CORRECTION_INDEX, BillingDocument,
+    CORRECTION_SOURCE_RECONCILIATION, CorrectionIndexEntry, DOC_KIND_RECONCILIATION,
+    MAX_RECONCILIATION_PROPOSALS, ProposedCorrection, RECONCILIATION_ACCEPT_MARKER_PREFIX,
+    ReconciliationBody, UsageCorrection, correction_index_key, correction_sequence_key,
 };
 use nv_stx_errors::err;
+use nv_stx_metadata::authority::correction_index_prefix;
 use nv_stx_metadata::key::{AdminScope, read_header};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
-    CommitAnswer, MeteringLevelsAnswer, MeteringLevelsRead, OPERATION_METERING_LEVELS, RecordWrite,
-    WriteKind, hex, unhex,
+    CommitAnswer, MAX_RECORDS_READ, MeteringLevelsAnswer, MeteringLevelsRead,
+    OPERATION_METERING_LEVELS, RecordWrite, WriteKind, hex, unhex,
 };
 use nv_stx_types::id::{
     IdKind, NamespaceId, ReconciliationId, ReconciliationKind, TenantId, UsageCorrectionKind,
@@ -54,7 +78,7 @@ use super::document_route::{
     caller, concealed, counter_key, counter_write, decode, id16, invalid, kind_byte, malformed,
     read_ms, same_namespace,
 };
-use super::intake::{NamespaceRun, correction_allowed};
+use super::intake::{NamespaceRun, SequenceRead, correction_allowed, index_entry, sequence_of};
 use super::invoice_route::{
     self as inv, FAMILY_SYSTEM, MAX_INTERVALS, Run, Stop, audit_bytes, broken, decimal_ms,
     model_stop, replayed_id,
@@ -75,8 +99,23 @@ pub const PARAM_RECONCILIATION_ID: &str = "reconciliation_id";
 pub const MAX_ACCEPT_CORRECTIONS: usize = 16;
 /// The most LevelCarry rows one create reads (16 pages of 256).
 const MAX_CARRY_READS: usize = 16;
+/// (S4.20 P5a, XO G2) The most UsageCorrections a create, or a close, reads past the carries' fold (64 pages of 256:
+/// 16,384 index rows): only level corrections the closer has not folded into a carry count ((c4, review MED-1) only a
+/// level correction has an index row); more is `ERR_LIMIT_EXCEEDED` (the closer: the interval stays Closing), never a
+/// fold of part of them.
+pub const MAX_UNFOLDED_CORRECTIONS: u64 = 64 * 256;
 const FAMILY_DOCUMENT: u8 = 0x1E;
 const FAMILY_CARRY: u8 = 0x18;
+/// (S4.20 P5a; the XO's interim ruling of 24 November 2026) The accept is disabled until the M1 barrier read: its first
+/// check refuses it (`ERR_FAILED_PREREQUISITE`, nothing read or written, one WARN). The M1 change removes this constant
+/// and that one check; nothing else of the accept changes.
+pub const ACCEPT_DISABLED: bool = true;
+/// (S4.20 P5a; the XO's ruling of 24 November 2026, M1 Step 0) The create is disabled too: no product path maintains the
+/// ADM dimensions `0x0001`-`0x0003` the §3.13 mapping reads (`nv-stx-admission` `dims.rs`: the production set is
+/// `0x0004` only), so its ADM sums are always 0 and every proposal would be `δ = −ledger`. Its first check refuses it
+/// (`ERR_FAILED_PREREQUISITE`, nothing read or written, one WARN) until the ADM side is settled (XO (a2)/(a3)); the change
+/// that settles it removes this constant and that one check.
+pub const CREATE_DISABLED: bool = true;
 /// The two reconciled meters (SEAM-25 §3.13: `storage.versions` has no ADM counter).
 const LOGICAL_RETAINED: &str = "storage.logical_retained";
 const STAGED: &str = "storage.staged";
@@ -168,16 +207,108 @@ fn accepted(run: &Run<'_>, id: &[u8; 16]) -> Result<bool, Stop> {
     Ok(a.rows.iter().any(|r| !r.absent))
 }
 
+/// (S4.20 P5a, XO G1) The namespace's correction sequence (BillingSystem kind 1 `tenant ‖ "INV-UC" ‖ namespace`) as
+/// stored now: its value, 0 when absent, and its revision.
+fn sequence(run: &Run<'_>) -> Result<SequenceRead, Stop> {
+    let (header, whole) = counter_key(run, &correction_sequence_key(&run.tenant, &run.namespace))?;
+    let a = run.read_keys(
+        FAMILY_SYSTEM,
+        vec![hex(whole.get(header..).unwrap_or_default())],
+    )?;
+    let Some(row) = a.rows.into_iter().find(|r| !r.absent) else {
+        return Ok(SequenceRead::default());
+    };
+    let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+    let s = records::decode_billing_system(&body).map_err(|_| broken("a BillingSystem body"))?;
+    let value = sequence_of(&s, &run.tenant, &run.namespace).map_err(broken)?;
+    Ok(SequenceRead {
+        value,
+        revision: Some(row.revision),
+    })
+}
+
+/// (S4.20 P5a, XO G2; c4, review MED-1) The index entries of seqs `(after, through]` in seq order, scanned under the
+/// namespace's index prefix past `after`'s key in pages of [`MAX_RECORDS_READ`] (the index is sparse: a row per level
+/// correction only). `None` when more than `cap` lie there, never a part of them; a row past `through` was written
+/// after the caller's sequence read, and the scan stops at it.
+fn index(
+    run: &Run<'_>,
+    after: u64,
+    through: u64,
+    cap: u64,
+) -> Result<Option<Vec<(u64, CorrectionIndexEntry)>>, Stop> {
+    let kind = u8::try_from(BILLING_SYSTEM_KIND_CORRECTION_INDEX)
+        .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
+    let suffix = |s: u64| -> Result<Vec<u8>, Stop> {
+        let (header, whole) = run.key(AdminScope::System, FAMILY_SYSTEM, |k| {
+            k.u8(kind)
+                .esc(&correction_index_key(&run.tenant, &run.namespace, s));
+            Ok(())
+        })?;
+        Ok(whole.get(header..).unwrap_or_default().to_vec())
+    };
+    let prefix = correction_index_prefix(&run.tenant, &run.namespace);
+    let mut cursor = if after == 0 {
+        None
+    } else {
+        Some(suffix(after)?)
+    };
+    let mut out: Vec<(u64, CorrectionIndexEntry)> = Vec::new();
+    // each full page brings MAX_RECORDS_READ rows, so cap / MAX_RECORDS_READ + 2 pages pass the cap or the end
+    let pages = cap
+        .checked_div(u64::from(MAX_RECORDS_READ))
+        .unwrap_or(0)
+        .saturating_add(2);
+    for _ in 0..pages {
+        let a = run.read_prefix(FAMILY_SYSTEM, &prefix, cursor.take().as_deref())?;
+        for row in &a.rows {
+            let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+            let s = records::decode_billing_system(&body)
+                .map_err(|_| broken("a BillingSystem body"))?
+                .last_number;
+            // SEAM-03 INV-MD-05: the value names its key, and the scan answers in key (= seq) order past `after`
+            if unhex(&row.key) != Some(suffix(s)?) || out.last().map_or(after, |l| l.0) >= s {
+                return Err(broken("a correction index row out of its place"));
+            }
+            if s > through {
+                return Ok(Some(out));
+            }
+            if u64::try_from(out.len()).unwrap_or(u64::MAX) >= cap {
+                return Ok(None);
+            }
+            let e = index_entry(&body, &run.tenant, &run.namespace, s).map_err(broken)?;
+            out.push((s, e));
+        }
+        match a.next {
+            Some(n) => {
+                cursor = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
+            }
+            None => return Ok(Some(out)),
+        }
+    }
+    Ok(None)
+}
+
+/// Levels per `(bucket, meter ordinal)`.
+type Levels = BTreeMap<([u8; 16], u16), i64>;
+
 /// The ledger's closing levels per `(bucket, meter ordinal)` of the two reconciled meters: every LevelCarry of the
-/// namespace summed over principals, each carried through `last` (module docs, "Create").
+/// namespace summed over principals, each carried through `last`, (S4.20 P5a, XO G2) plus the corrections not yet in
+/// their bucket's anonymous carry; and the correction sequence they fold through (module docs, "Create").
 fn ledger_levels(
     run: &Run<'_>,
     meters: &[u16; 2],
     last: u64,
-) -> Result<BTreeMap<([u8; 16], u16), i64>, Stop> {
+) -> Result<(Levels, SequenceRead), Stop> {
+    // read before the carries: a carry folded past it was written after it (a race: refused, retried)
+    let seq = sequence(run)?;
     let (_, header) = run.key(AdminScope::Tenant(run.tenant), FAMILY_CARRY, |_| Ok(()))?;
     let mut out: BTreeMap<([u8; 16], u16), i64> = BTreeMap::new();
+    // each bucket's anonymous carry's fold, and the lowest fold of every carry
+    let mut folded: BTreeMap<([u8; 16], u16), u64> = BTreeMap::new();
+    let mut lowest: Option<u64> = None;
     let mut after: Option<Vec<u8>> = None;
+    let mut done = false;
     for _ in 0..MAX_CARRY_READS {
         let a = run.read_prefix(FAMILY_CARRY, &run.namespace, after.as_deref())?;
         for row in &a.rows {
@@ -191,7 +322,7 @@ fn ledger_levels(
                 return Err(broken("a LevelCarry of another namespace"));
             }
             let bucket = r.id_or_zero().map_err(bad)?;
-            let _principal = r.id_or_zero().map_err(bad)?;
+            let principal = r.id_or_zero().map_err(bad)?;
             let m = r.u16().map_err(bad)?;
             r.finish().map_err(bad)?;
             let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
@@ -200,6 +331,12 @@ fn ledger_levels(
             if c.namespace_id != run.namespace {
                 return Err(broken("a LevelCarry of another namespace"));
             }
+            // SEAM-25 INV-BIL-39: (S4.20 P5a) a carry folded past the sequence read was written since: refused, and
+            // the caller retries from fresh reads
+            if c.corrections_seq > seq.value {
+                return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+            }
+            lowest = Some(lowest.map_or(c.corrections_seq, |l| l.min(c.corrections_seq)));
             let Some(bucket) = bucket.filter(|_| meters.contains(&m)) else {
                 continue;
             };
@@ -208,6 +345,9 @@ fn ledger_levels(
             if c.through_interval_start_ms != last {
                 return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
             }
+            if principal.is_none() {
+                folded.insert((bucket, m), c.corrections_seq);
+            }
             let e = out.entry((bucket, m)).or_insert(0);
             *e = e
                 .checked_add(c.level)
@@ -215,12 +355,53 @@ fn ledger_levels(
         }
         match a.next {
             Some(n) => {
-                after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?)
+                after = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
             }
-            None => return Ok(out),
+            None => {
+                done = true;
+                break;
+            }
         }
     }
-    Err(Stop::Code(err::ERR_LIMIT_EXCEEDED))
+    if !done {
+        return Err(Stop::Code(err::ERR_LIMIT_EXCEEDED));
+    }
+    // SEAM-25 INV-BIL-12: (XO G2) every correction at or below the lowest carry's fold is in its own carry already;
+    // only those past it are read, through the index, and only those past their own carry's fold are added
+    let from = lowest.unwrap_or(0);
+    // SEAM-25 INV-BIL-12: (S4.20 P5a c4, review MED-1) the bound counts the index rows past `from`, level corrections
+    // only: counter-only corrections move the sequence but have no index row
+    let Some(unfolded) = index(run, from, seq.value, MAX_UNFOLDED_CORRECTIONS)? else {
+        tracing::warn!(
+            provider = "cp-023",
+            folded_through = from,
+            corrections_seq = seq.value,
+            "reconciliation route: more unfolded level corrections than one reconciliation reads; refused, nothing written"
+        );
+        return Err(Stop::Code(err::ERR_LIMIT_EXCEEDED));
+    };
+    for (at, e) in unfolded {
+        let m = u16::try_from(e.meter_ordinal).ok();
+        let bucket = <[u8; 16]>::try_from(e.bucket_id.as_slice()).ok();
+        let (Some(m), Some(bucket)) = (m, bucket) else {
+            continue;
+        };
+        // SEAM-25 INV-BIL-12: (XO M2 of #4107) an accepted correction is part of the ledger's level from its interval
+        // on: folded into its carry by the closer, or added here until then, so drift it corrected is never proposed
+        // again
+        if !meters.contains(&m)
+            || e.level_delta == 0
+            || e.interval_start_ms > last
+            || at <= folded.get(&(bucket, m)).copied().unwrap_or(0)
+        {
+            continue;
+        }
+        let v = out.entry((bucket, m)).or_insert(0);
+        *v = v
+            .checked_add(e.level_delta)
+            .ok_or(Stop::Code(err::ERR_LIMIT_EXCEEDED))?;
+    }
+    Ok((out, seq))
 }
 
 /// SEAM-25 §3.13: the mapped ADM committed levels per `(bucket, meter ordinal)`, storage's sums (module docs).
@@ -392,6 +573,15 @@ fn closed_starts(
 }
 
 fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    // SEAM-25 INV-BIL-12: (S4.20 P5a; the XO's ruling of 24 November 2026) the first check: no create while the mapped
+    // ADM dimensions are not maintained, refused with nothing read or written (`CREATE_DISABLED`)
+    if CREATE_DISABLED && !test_seam::create_enabled() {
+        tracing::warn!(
+            provider = "cp-023",
+            "reconciliation create disabled: ADM counters 0x0001-3 not maintained"
+        );
+        return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+    }
     let b: CreateBody = serde_json::from_slice(&run.request.body).map_err(|_| malformed())?;
     same_namespace(run, &b.namespace_id)?;
     let (t0, t1) = (
@@ -424,7 +614,7 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     closed_starts(run, &starts)?;
     let last = u64::try_from(t1 - LEDGER_INTERVAL_MS).map_err(|_| invalid())?;
     let meters = [ordinal(LOGICAL_RETAINED)?, ordinal(STAGED)?];
-    let ledger = ledger_levels(run, &meters, last)?;
+    let (ledger, seq) = ledger_levels(run, &meters, last)?;
     let adm = adm_levels(run, &meters)?;
     let buckets: BTreeSet<[u8; 16]> = ledger.keys().chain(adm.keys()).map(|(b, _)| *b).collect();
     let mut proposals = Vec::new();
@@ -475,6 +665,13 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
             buckets_compared: u32::try_from(buckets.len()).map_err(|_| invalid())?,
             proposals,
             created_at_ms: now_ms,
+            // SEAM-25 INV-BIL-12: (XO G1) the accept's compare-and-set base
+            corrections_seq: seq.value,
+            // (S4.20 P5a c3) a route-created reconciliation has no ReconcileDelta source (the intake's do)
+            source_reconciliation_id: Vec::new(),
+            source_generation: 0,
+            source_effective_ms: 0,
+            source_bucket_id: Vec::new(),
         }),
         ..BillingDocument::default()
     };
@@ -544,6 +741,20 @@ fn correction(
 }
 
 fn accept(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    // SEAM-25 INV-BIL-12: (S4.20 P5a; the XO's interim ruling of 24 November 2026) the first check: no accept until
+    // the M1 barrier read, refused with nothing read or written (module docs)
+    if ACCEPT_DISABLED && !test_seam::accept_enabled() {
+        tracing::warn!(
+            provider = "cp-023",
+            "reconciliation accept disabled until the barrier read (M1)"
+        );
+        return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+    }
+    accept_past_interim(run)
+}
+
+/// The accept past its interim refusal (module docs, "Accept").
+fn accept_past_interim(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
     let _: AcceptBody = serde_json::from_slice(&run.request.body).map_err(|_| malformed())?;
     let id = reconciliation_param(run.request)?;
     let if_match = run
@@ -580,6 +791,20 @@ fn accept(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         .reconciliation
         .as_ref()
         .ok_or_else(|| broken("a BillingDocument of no kind"))?;
+    // SEAM-25 INV-BIL-12: (XO M2 of #4107, XO G1) a proposal's δ holds only against the corrections its create folded,
+    // which are exactly those up to the sequence it recorded: a correction appended since (another reconciliation's
+    // accept, or the intake's) moved the sequence, so it is stale, refused with nothing written. One that races this
+    // accept after this read loses the commit's compare-and-set from that same value (below)
+    let seq = sequence(run)?;
+    if seq.value != r.corrections_seq {
+        tracing::warn!(
+            provider = "cp-023",
+            recorded = r.corrections_seq,
+            stored = seq.value,
+            "reconciliation route: corrections were appended since the reconciliation was created; its proposals are stale, refused, nothing written"
+        );
+        return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+    }
     // the XO's bound: one accept writes at most 16 corrections; more is refused with nothing written
     if r.proposals.len() > MAX_ACCEPT_CORRECTIONS {
         tracing::warn!(
@@ -615,17 +840,97 @@ fn accept(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         let seq = u64::try_from(i).map_err(|_| broken("a proposal index"))? + 1;
         rows.push(correction(run, &id, p, seq, cid, st));
     }
-    // SEAM-25 INV-BIL-32: the corrections through the intake's ONE writer path
+    // SEAM-25 INV-BIL-32: the corrections through the intake's ONE writer path, (S4.20 P5a, XO G1/G2) with their index
+    // rows and the sequence's compare-and-set from the value the create recorded
     let writer = NamespaceRun::for_route(run.request, run.forward, run.tenant, run.namespace);
     let mut writes = writer
-        .correction_inserts(&rows)
+        .correction_inserts(&rows, seq)
         .map_err(|_| broken("a usage correction its own check refuses"))?;
     writes.push(counter_write(run, &marker(run, &id), 1, None)?);
-    let a = run.commit(writes)?;
+    let a = match run.commit(writes) {
+        // SEAM-25 INV-BIL-12: (XO G1) another accept or the tick moved the sequence (or accepted this reconciliation)
+        // between the read and this commit: it lost the compare-and-set, nothing applied
+        Err(Stop::Answer(refused)) if inv::conflict(&refused) => {
+            tracing::warn!(
+                provider = "cp-023",
+                "reconciliation route: the correction sequence moved under the accept; refused, nothing written"
+            );
+            return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+        }
+        other => other?,
+    };
     tracing::info!(
         provider = "cp-023",
         corrections = rows.len(),
         "reconciliation route: reconciliation accepted"
     );
     answered(&d, true, 200, audit_bytes(&a)?)
+}
+
+#[cfg(not(test))]
+mod test_seam {
+    pub(super) const fn accept_enabled() -> bool {
+        false
+    }
+    pub(super) const fn create_enabled() -> bool {
+        false
+    }
+}
+
+/// (S4.20 P5a) The accept's interim refusal's one seam: the tests of the accept past it switch it, on their own thread
+/// only ([`test_seam::AcceptOn`]); a non-test build has no switch.
+#[cfg(test)]
+pub(super) mod test_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds the accept past its interim refusal on this thread until dropped (tests only: the shipped build has no
+    /// such switch, its `accept_enabled` is a const `false`).
+    pub(in crate::billing) struct AcceptOn(());
+
+    impl AcceptOn {
+        pub(in crate::billing) fn new() -> Self {
+            ON.with(|c| c.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for AcceptOn {
+        fn drop(&mut self) {
+            ON.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn accept_enabled() -> bool {
+        ON.with(Cell::get)
+    }
+
+    thread_local! {
+        static CREATE_OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds the create AT its interim refusal on this thread until dropped. The create's tests run past the refusal
+    /// by default (the route's behaviour stays covered for the change that re-enables it); the pin test holds this
+    /// to exercise the refusal. The shipped build has no switch: its `create_enabled` is a const `false`.
+    pub(in crate::billing) struct CreateOff(());
+
+    impl CreateOff {
+        pub(in crate::billing) fn new() -> Self {
+            CREATE_OFF.with(|c| c.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for CreateOff {
+        fn drop(&mut self) {
+            CREATE_OFF.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn create_enabled() -> bool {
+        !CREATE_OFF.with(Cell::get)
+    }
 }

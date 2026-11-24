@@ -10,10 +10,12 @@
 )] // an integration-test file; SEAM-01 §3.11
 
 use nv_stx_billing::records::{
-    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BILLING_SYSTEM_TENANT_LEN,
-    BillingSystem, INVOICE_SCHEMA_ID, Invoice, InvoiceKey, MAX_BILLING_SYSTEM_KEY,
-    billing_system_key_tenant, decode_billing_system, decode_invoice, encode_billing_system,
-    encode_invoice, invoice_state,
+    BILLING_SYSTEM_KIND_CORRECTION_INDEX, BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+    BILLING_SYSTEM_SCHEMA_ID, BILLING_SYSTEM_TENANT_LEN, BillingSystem, CORRECTION_INDEX_KEY_LEN,
+    CORRECTION_SEQUENCE_KEY_LEN, CorrectionIndexEntry, INVOICE_SCHEMA_ID, Invoice, InvoiceKey,
+    MAX_BILLING_SYSTEM_KEY, billing_system_key_namespace, billing_system_key_tenant,
+    correction_index_key, correction_index_seq, correction_sequence_key, decode_billing_system,
+    decode_invoice, encode_billing_system, encode_invoice, invoice_state,
 };
 use prost::Message as _;
 
@@ -41,6 +43,7 @@ fn counter() -> BillingSystem {
         key: prefix_of(TENANT, b"INV-2026"),
         last_number: 1,
         tenant_id: TENANT.to_vec(),
+        correction: None,
     }
 }
 
@@ -200,6 +203,110 @@ fn a_counter_breaking_the_rules_is_refused() {
             "MD_VALUE_MALFORMED"
         );
     }
+}
+
+/// (S4.20 P5a, XO G1/G2) A namespace's correction index row (kind 2) `TENANT ‖ NS ‖ seq`.
+fn index_row(seq: u64) -> BillingSystem {
+    BillingSystem {
+        kind: BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+        key: correction_index_key(&TENANT, &NS, seq),
+        last_number: seq,
+        tenant_id: TENANT.to_vec(),
+        correction: Some(CorrectionIndexEntry {
+            interval_start_ms: 1_790_812_800_000,
+            correction_id: vec![0x9C; 16],
+            meter_ordinal: 1,
+            bucket_id: vec![0xB1; 16],
+            level_delta: -40,
+        }),
+    }
+}
+
+const NS: [u8; 16] = [0x3C; 16];
+
+/// (S4.20 P5a, XO G1/G2) ALLOW: the `INV-UC` sequence counter is a kind-1 counter naming its namespace (38 bytes), and
+/// a kind-2 index row round-trips naming its namespace and seq. DENY: an index row whose key is not `tenant ‖ namespace
+/// ‖ seq` or whose `last_number` is not that seq, one with no entry, a counter carrying an entry, a zero correction ID
+/// or namespace, an entry's bucket of another width, and an interval past `i64::MAX`.
+#[test]
+fn s420p5a_the_correction_sequence_and_index_rows_keep_their_rules() {
+    let seq_key = correction_sequence_key(&TENANT, &NS);
+    assert_eq!(seq_key.len(), CORRECTION_SEQUENCE_KEY_LEN);
+    assert_eq!(
+        billing_system_key_namespace(BILLING_SYSTEM_KIND_INVOICE_NUMBER, &seq_key),
+        Some(NS)
+    );
+    let sequence = BillingSystem {
+        key: seq_key,
+        last_number: 7,
+        ..counter()
+    };
+    assert_eq!(
+        decode_billing_system(&encode_billing_system(&sequence).unwrap()).unwrap(),
+        sequence
+    );
+    // an invoice number counter names no namespace
+    assert_eq!(
+        billing_system_key_namespace(BILLING_SYSTEM_KIND_INVOICE_NUMBER, &counter().key),
+        None
+    );
+    let v = index_row(20_001);
+    let back = decode_billing_system(&encode_billing_system(&v).unwrap()).unwrap();
+    assert_eq!(back, v);
+    assert_eq!(back.key.len(), CORRECTION_INDEX_KEY_LEN);
+    assert_eq!(correction_index_seq(&back.key), Some(20_001));
+    assert_eq!(
+        billing_system_key_namespace(BILLING_SYSTEM_KIND_CORRECTION_INDEX, &back.key),
+        Some(NS)
+    );
+    let entry = |f: &dyn Fn(&mut CorrectionIndexEntry)| {
+        let mut v = index_row(3);
+        if let Some(e) = v.correction.as_mut() {
+            f(e);
+        }
+        v
+    };
+    let bad = [
+        BillingSystem {
+            last_number: 4,
+            ..index_row(3)
+        },
+        BillingSystem {
+            key: correction_index_key(&TENANT, &NS, 3)[..39].to_vec(),
+            ..index_row(3)
+        },
+        BillingSystem {
+            key: correction_index_key(&TENANT, &[0; 16], 3),
+            ..index_row(3)
+        },
+        BillingSystem {
+            key: correction_index_key(&FOREIGN, &NS, 3),
+            ..index_row(3)
+        },
+        BillingSystem {
+            correction: None,
+            ..index_row(3)
+        },
+        BillingSystem {
+            correction: index_row(3).correction,
+            ..counter()
+        },
+        entry(&|e| e.correction_id = vec![0; 16]),
+        entry(&|e| e.correction_id = vec![0x9C; 15]),
+        entry(&|e| e.bucket_id = vec![0xB1; 8]),
+        entry(&|e| e.interval_start_ms = u64::MAX),
+    ];
+    for v in bad {
+        assert_eq!(
+            decode_billing_system(&v.encode_to_vec())
+                .unwrap_err()
+                .code(),
+            "MD_VALUE_MALFORMED",
+            "{v:?}"
+        );
+    }
+    // ALLOW: an entry of no bucket (a namespace-level series)
+    assert!(encode_billing_system(&entry(&|e| e.bucket_id.clear())).is_ok());
 }
 
 /// (S4.20 P3) A finalized invoice carrying the model's fields: lines, pins, watermark, labels, FinalizationRecord.

@@ -3,29 +3,53 @@
 //
 // SEAM-25 §3.17 and §3.24 `BillingSystem` (ADMINISTRATIVE family 0x1F, system scope) value body v1, schema_id 0x1909
 // (OD-BIL-12; S4.20 P3 prerequisite, XO ruling of 23 November 2026). Key tuple after the family byte: `kind:u8`,
-// `key:esc` (schemas/records/bil/families.v1.toml); the key's administrative header is the system's `01 20 00`. v1
-// defines kind 1 only: the invoice number counter of one number prefix (`key` = the prefix), gap-free (OD-BIL-10),
-// assigned in the finalization transaction. Written only by CP-023's management ROUTE (records.commit, route origin):
-// insert-if-absent (the first number) and compare-and-set replace at the revision read (the next number); never a
-// plain put, never a delete. Two concurrent finalizations CAS the same revision: exactly one commits, the other is
-// MD_CONFLICT and retries. Rust: `nv_stx_billing::records` (hand-written from this file, prost).
+// `key:esc` (schemas/records/bil/families.v1.toml); the key's administrative header is the system's `01 20 00`. Kind 1
+// is the number counter of one number prefix (`key` = the prefix), gap-free (OD-BIL-10), assigned in the finalization
+// transaction. Written by CP-023's management ROUTE (records.commit, route origin): insert-if-absent (the first
+// number) and compare-and-set replace at the revision read (the next number); never a plain put, never a delete. Two
+// concurrent finalizations CAS the same revision: exactly one commits, the other is MD_CONFLICT and retries. Rust:
+// `nv_stx_billing::records` (hand-written from this file, prost).
+//
+// (S4.20 P5a, XO G1/G2 of 24 November 2026) The correction sequence and its index, written by CP-023's ONE
+// UsageCorrection writer (the tick's intake and a reconciliation accept's route alike), in every commit that inserts
+// UsageCorrection 0x1B rows and only there:
+// - the kind-1 counter keyed `tenant_id ‖ "INV-UC" ‖ namespace_id` (38 bytes): how many 0x1B rows the namespace ever
+//   inserted; a commit inserting n of them moves it by exactly n (insert at n, or compare-and-set from the value read);
+// - one kind-2 index row per correction, keyed `tenant_id ‖ namespace_id ‖ seq:u64be` (40 bytes), `last_number` = seq,
+//   `correction` naming the correction: inserted once, never replaced. The n index rows of a commit take exactly the
+//   seqs (old, old + n], each equal to one of the commit's corrections.
+// The storage host refuses a commit whose 0x1B inserts and sequence move disagree, an index row that does not match
+// its correction, and a namespaced key (these two shapes) naming another namespace than the dispatch chain's.
 //
 // Rules (`nv_stx_billing::records::decode_billing_system`, refusals are MD_VALUE_MALFORMED):
-// - `kind` is 1 (another kind is refused until it is defined); `kind` and `key` equal the key's (the storage host
+// - `kind` is 1 or 2 (another kind is refused until it is defined); `kind` and `key` equal the key's (the storage host
 //   refuses a write and releases no read where they differ);
 // - `key` is 16..=64 bytes and begins with the counter's tenant's 16-byte `tenant_id` (XO tenancy ruling of 23
 //   November 2026: a counter belongs to one tenant; the storage host refuses, concealed, a write or a read by key whose
 //   prefix does not begin with the dispatch chain's tenant);
 // - `tenant_id` is 16 non-zero bytes and equals the first 16 bytes of `key` (the storage host checks it is the
 //   dispatch chain's tenant on write and on read);
-// - `last_number` is the last number assigned under the prefix, never 0.
+// - `last_number` is the last number assigned under the prefix, never 0;
+// - kind 1 carries no `correction`; kind 2 carries one, its key is exactly `tenant ‖ namespace ‖ seq` with a non-zero
+//   namespace and `last_number` = seq, its `correction_id` 16 non-zero bytes, its `bucket_id` empty or 16 bytes and its
+//   `interval_start_ms` <= i64::MAX.
 syntax = "proto3";
 
 package nvstx.bil.v1;
 
 message BillingSystem {
-  uint32 kind = 1;                           // the key's kind: 1 = invoice number counter
-  bytes key = 2;                             // the key's esc component: the number prefix, tenant_id ‖ rest, 16..=64 bytes
-  uint64 last_number = 3;                    // the last number assigned under the prefix, >= 1
+  uint32 kind = 1;                           // the key's kind: 1 = number counter, 2 = correction index row
+  bytes key = 2;                             // the key's esc component: tenant_id ‖ rest, 16..=64 bytes
+  uint64 last_number = 3;                    // the last number assigned under the prefix (kind 2: the seq), >= 1
   bytes tenant_id = 4;                       // the counter's tenant: 16 bytes, non-zero, the key's first 16 bytes
+  CorrectionIndexEntry correction = 5;       // (S4.20 P5a) kind 2 only: the indexed UsageCorrection
+}
+
+// (S4.20 P5a) The UsageCorrection a kind-2 row indexes: its key's interval and ID, and the fields a level fold sums.
+message CorrectionIndexEntry {
+  uint64 interval_start_ms = 1;              // the correction key's interval_start_ms
+  bytes correction_id = 2;                   // the correction key's correction_id, 16 bytes
+  uint32 meter_ordinal = 3;                  // the correction's meter_ordinal
+  bytes bucket_id = 4;                       // the correction's bucket_id: empty or 16 bytes
+  sint64 level_delta = 5;                    // the correction's level_delta
 }
