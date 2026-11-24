@@ -1663,13 +1663,35 @@ fn s511_edited(from: &str, to: &str) -> String {
     S511_BASE.replacen(from, to, 1)
 }
 
-/// S5.11 PRESERVE: the base scenario, one of each isolation step, parses.
+/// S5.11 PRESERVE: the base and every shipped isolation scenario parse; the shipped ones each name a guard and a
+/// positive pair on every negative step, and the three with a case the product cannot be asked yet name it.
 #[test]
-fn s511_the_isolation_steps_parse() {
+fn s511_the_isolation_steps_and_scenarios_parse() {
     let sc = Scenario::parse(S511_BASE).unwrap();
     assert_eq!(sc.steps[5].op, Op::Limits);
     assert_eq!(sc.steps[5].expected_status(), 200);
     assert_eq!(sc.not_available[0].deny, "a-presigned");
+    for (name, not_available) in [
+        ("s3/two-namespace-forged-scope", 0),
+        ("s3/two-namespace-presigned-replay", 1),
+        ("s3/two-namespace-continuation-replay", 0),
+        ("lk/two-namespace-lock-token-replay", 0),
+        ("adm/two-namespace-quota", 2),
+        ("tr/two-namespace-buffer-reuse", 1),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{name}/scenario.toml"));
+        let sc = Scenario::load(&path).unwrap();
+        assert_eq!(sc.not_available.len(), not_available, "{name}");
+        let negatives: Vec<_> = sc.steps.iter().filter(|s| s.negative.is_some()).collect();
+        assert!(negatives.len() >= 2, "{name}");
+        // every refusal is pinned to its registered code by its <Message>
+        assert!(
+            negatives
+                .iter()
+                .all(|s| s.expect.as_ref().is_some_and(|x| x.message.is_some())),
+            "{name}"
+        );
+    }
 }
 
 /// S5.11 DENY: each isolation field outside its rule is refused.

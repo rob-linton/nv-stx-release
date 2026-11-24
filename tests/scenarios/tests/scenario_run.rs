@@ -128,9 +128,29 @@ struct Faults {
     /// read while up are recorded in `put_progress`), and a GET of an object while `stall-get` exists (removed on
     /// use) sends half the body, waits for the stop, then drops the connection.
     ctl_dir: Option<&'static str>,
+    /// S5.11, two-host double: answer a presigned request with this `<Message>` instead of the registered one.
+    presigned_message: Option<&'static str>,
+    /// S5.11, two-host double: serve a request in its SNI's namespace whatever its Host names (a leaking double).
+    host_unchecked: bool,
+    /// S5.11, two-host double: open a continuation token of any namespace (a leaking double).
+    token_any_namespace: bool,
+    /// S5.11, two-host double: admit this many bytes over a bucket's ceiling (a leaking double).
+    quota_slack: u64,
+}
+
+/// S5.11: the two-host double's writer locks, limits and token counter (`s511_decide`).
+#[derive(Default)]
+struct S511State {
+    /// Namespace (`<host>/`) -> (limits generation, `logical_total_bytes` ceiling).
+    limits: BTreeMap<String, (u64, Option<u64>)>,
+    /// Namespaced key -> its lock token.
+    locks: BTreeMap<String, String>,
+    next: u64,
 }
 
 struct Double {
+    /// S5.11 (`s511_decide`).
+    s511: Mutex<S511State>,
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     faults: Faults,
     tls: Arc<rustls::ServerConfig>,
@@ -164,6 +184,160 @@ async fn respond<W: AsyncWrite + Unpin>(
 fn s3_error(code: &str) -> Vec<u8> {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>m</Message></Error>")
         .into_bytes()
+}
+
+// S5.11: the registered <Message> templates main renders for these refusals (schemas/errors/*.v1.toml)
+const MSG_PRESIGNED: &str = "Presigned URL authentication is not implemented.";
+const MSG_UNSIGNED: &str = "An x-nv-stx header is present but not signed.";
+const MSG_MISDIRECTED: &str = "The request was sent on a connection bound to a different endpoint.";
+const MSG_TOKEN: &str = "The continuation token is invalid.";
+const MSG_LOCK_TOKEN: &str = "The lock token is not valid.";
+const MSG_QUOTA: &str = "The request would exceed a configured quota.";
+const MSG_DIMENSION: &str = "This limit dimension is not enforced here.";
+const MSG_REVISION: &str = "The expected revision does not match.";
+const MSG_NOT_FOUND: &str = "The resource does not exist.";
+
+/// An S3 error document with `code` and `message`.
+fn s3_refusal(code: &str, message: &str) -> Vec<u8> {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>{message}</Message></Error>")
+        .into_bytes()
+}
+
+/// An answer: (status line, extra headers, body).
+type Reply = (&'static str, Vec<(String, String)>, Vec<u8>);
+
+/// S5.11, the two-host double's model of what main answers (each namespace `ns` = `<host>/`, `key` namespaced):
+/// PutBucketLimits (an unenforced dimension 501 before the If-Match generation, then 412 on another generation), the
+/// writer-lock operations (a token is its namespace's lock of that key, else 400 LK_TOKEN_INVALID), a PUT carrying a
+/// token or under a ceiling (`logical_total_bytes`, checked and stored under one lock, so a race admits what fits),
+/// and a paged LIST (a token opens only in its own namespace, else 400 MD_TOKEN_INVALID). `None`: not one of these.
+fn s511_decide(
+    d: &Double,
+    req: &http1::RequestHead,
+    query: &str,
+    ns: &str,
+    key: Option<&str>,
+    body: &[u8],
+) -> Option<Reply> {
+    let refuse = |status: &'static str, code: &str, message: &str| {
+        Some((status, Vec::new(), s3_refusal(code, message)))
+    };
+    let token = http1::header(&req.headers, "x-nv-stx-lock-token");
+    let mut st = d.s511.lock().unwrap();
+    match (req.method.as_str(), key) {
+        ("PUT", None) if query == "x-nv-stx-limits" => {
+            let doc: serde_json::Value = serde_json::from_slice(body).ok()?;
+            let (generation, ceiling) = st.limits.get(ns).copied().unwrap_or((0, None));
+            let set = doc["set"].as_array().cloned().unwrap_or_default();
+            if set.iter().any(|s| s["dimension"] != "logical_total_bytes") {
+                return refuse("501 Not Implemented", "NotImplemented", MSG_DIMENSION);
+            }
+            if http1::header(&req.headers, "if-match") != Some(&format!("\"lim-{generation}\"")) {
+                return refuse(
+                    "412 Precondition Failed",
+                    "PreconditionFailed",
+                    MSG_REVISION,
+                );
+            }
+            let mut ceiling = ceiling;
+            for s in &set {
+                ceiling = s["ceiling"]["value"].as_str().and_then(|v| v.parse().ok());
+            }
+            if doc["unset"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|n| n == "logical_total_bytes"))
+            {
+                ceiling = None;
+            }
+            st.limits.insert(ns.to_owned(), (generation + 1, ceiling));
+            let etag = format!("\"lim-{}\"", generation + 1);
+            Some(("200 OK", vec![("etag".into(), etag)], Vec::new()))
+        }
+        ("POST", Some(k)) if query.starts_with("x-nv-stx-lock-") => {
+            if query == "x-nv-stx-lock-acquire" {
+                st.next += 1;
+                let t = format!("lt.{ns}{}", st.next);
+                st.locks.insert(k.to_owned(), t.clone());
+                let doc = format!(
+                    "<WriterLockResult><LockToken>{t}</LockToken><FencingCounter>{}</FencingCounter></WriterLockResult>",
+                    st.next
+                );
+                return Some(("200 OK", Vec::new(), doc.into_bytes()));
+            }
+            if token.is_none() || st.locks.get(k).map(String::as_str) != token {
+                return refuse("400 Bad Request", "InvalidArgument", MSG_LOCK_TOKEN);
+            }
+            if query == "x-nv-stx-lock-release" {
+                st.locks.remove(k);
+            }
+            Some(("200 OK", Vec::new(), b"<WriterLockResult/>".to_vec()))
+        }
+        ("PUT", Some(k)) if token.is_some() || st.limits.get(ns).is_some_and(|l| l.1.is_some()) => {
+            if token.is_some() && st.locks.get(k).map(String::as_str) != token {
+                return refuse("400 Bad Request", "InvalidArgument", MSG_LOCK_TOKEN);
+            }
+            let mut objects = d.objects.lock().unwrap();
+            if let Some((_, Some(ceiling))) = st.limits.get(ns) {
+                let used: u64 = objects
+                    .iter()
+                    .filter(|(o, _)| o.starts_with(ns) && o.as_str() != k)
+                    .map(|(_, v)| v.len() as u64)
+                    .sum();
+                if used + body.len() as u64 > ceiling + d.faults.quota_slack {
+                    return refuse("403 Forbidden", "QuotaExceeded", MSG_QUOTA);
+                }
+            }
+            objects.insert(k.to_owned(), body.to_vec());
+            Some(("200 OK", vec![("etag".into(), "\"e\"".into())], Vec::new()))
+        }
+        ("GET", None) if query.contains("max-keys=") || query.contains("continuation-token=") => {
+            let param = |n: &str| query.split('&').find_map(|p| p.strip_prefix(n));
+            let prefix = format!("{ns}{}", param("prefix=").unwrap_or("").replace("%2F", "/"));
+            let max: usize = param("max-keys=")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000);
+            let own = format!("ct.{}.", ns.trim_end_matches('/'));
+            let start = match param("continuation-token=") {
+                None => 0,
+                Some(t) => match t.strip_prefix(own.as_str()).and_then(|o| o.parse().ok()) {
+                    Some(o) => o,
+                    None if d.faults.token_any_namespace && t.starts_with("ct.") => t
+                        .rsplit('.')
+                        .next()
+                        .and_then(|o| o.parse().ok())
+                        .unwrap_or(0),
+                    None => return refuse("400 Bad Request", "InvalidArgument", MSG_TOKEN),
+                },
+            };
+            let keys: Vec<String> = d
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .map(|k| k[ns.len()..].to_owned())
+                .collect();
+            let page: String = keys
+                .iter()
+                .skip(start)
+                .take(max)
+                .map(|k| format!("<Contents><Key>{k}</Key></Contents>"))
+                .collect();
+            let next = if start + max < keys.len() {
+                format!(
+                    "<NextContinuationToken>{own}{}</NextContinuationToken>",
+                    start + max
+                )
+            } else {
+                String::new()
+            };
+            let doc = format!(
+                "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{next}{page}</ListBucketResult>"
+            );
+            Some(("200 OK", Vec::new(), doc.into_bytes()))
+        }
+        _ => None,
+    }
 }
 
 /// The in-flight double's service is down: its fake controller's state reads `stopped`.
@@ -228,6 +402,30 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             .split_once('?')
             .unwrap_or((req.target.as_str(), ""));
         let key = path.splitn(3, '/').nth(2).map(str::to_owned);
+        // S5.11, two-host double, as main's CP-021 answers before any lookup: presigned query authentication is 501
+        // S3_PRESIGNED_NOT_IMPLEMENTED (SEAM-07 INV-S3-22), an x-nv-stx-* header outside SignedHeaders 400
+        // S3_AUTHORITY_HEADER_UNSIGNED (INV-S3-25)
+        if !d.tenants.is_empty() {
+            if query.contains("X-Amz-Signature=") {
+                let m = d.faults.presigned_message.unwrap_or(MSG_PRESIGNED);
+                let e = s3_refusal("NotImplemented", m);
+                respond(&mut c, "501 Not Implemented", e.len(), &e).await?;
+                continue;
+            }
+            let signed_names = http1::header(&req.headers, "authorization")
+                .and_then(|a| a.split_once("SignedHeaders="))
+                .and_then(|(_, r)| r.split(',').next())
+                .unwrap_or("")
+                .to_owned();
+            if req.headers.iter().any(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                k.starts_with("x-nv-stx-") && !signed_names.split(';').any(|n| n == k)
+            }) {
+                let e = s3_refusal("InvalidRequest", MSG_UNSIGNED);
+                respond(&mut c, "400 Bad Request", e.len(), &e).await?;
+                continue;
+            }
+        }
         if !signed {
             let e = s3_error("AccessDenied");
             respond(&mut c, "403 Forbidden", e.len(), &e).await?;
@@ -236,13 +434,17 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
         // two-host double: the namespace is the host's (SNI == Host), confirmed by the credential (SEAM-07 §3.5)
         let mut ns = String::new();
         if !d.tenants.is_empty() {
-            let host = http1::header(&req.headers, "host").unwrap_or("").to_owned();
+            let host = match (d.faults.host_unchecked, &sni) {
+                (true, Some(s)) => s.clone(),
+                _ => http1::header(&req.headers, "host").unwrap_or("").to_owned(),
+            };
             let Some(bound) = d
                 .tenants
                 .get(&host)
                 .filter(|_| sni.as_deref() == Some(host.as_str()))
             else {
-                respond(&mut c, "421 Misdirected Request", 0, b"").await?;
+                let e = s3_refusal("MisdirectedRequest", MSG_MISDIRECTED);
+                respond(&mut c, "421 Misdirected Request", e.len(), &e).await?;
                 continue;
             };
             if access_key.as_deref() != Some(bound.as_str()) && !d.faults.cross_binding_accepted {
@@ -259,6 +461,17 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         let key = key.map(|k| format!("{ns}{k}"));
+        if !d.tenants.is_empty()
+            && let Some((status, headers, b)) =
+                s511_decide(d, &req, query, &ns, key.as_deref(), &body)
+        {
+            let mut h = headers;
+            h.push(("content-length".into(), b.len().to_string()));
+            http1::write_head(&mut c, &format!("HTTP/1.1 {status}"), &h).await?;
+            c.write_all(&b).await?;
+            c.flush().await?;
+            continue;
+        }
         if d.faults.hang == Some(req.method.as_str()) {
             std::future::pending::<()>().await;
         }
@@ -355,7 +568,7 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             }
             ("HEAD", Some(_), Some(obj)) => respond(&mut c, "200 OK", obj.len(), b"").await?,
             ("GET", Some(_), None) => {
-                let e = s3_error("NoSuchKey");
+                let e = s3_refusal("NoSuchKey", MSG_NOT_FOUND);
                 respond(&mut c, "404 Not Found", e.len(), &e).await?;
             }
             ("HEAD", Some(_), None) => respond(&mut c, "404 Not Found", 0, b"").await?,
@@ -415,6 +628,7 @@ fn serve(
         .build()
         .unwrap();
     let double = Arc::new(Double {
+        s511: Mutex::new(S511State::default()),
         objects: Mutex::new(BTreeMap::new()),
         faults,
         tls: tls::server(chain, key).unwrap(),
@@ -5186,4 +5400,234 @@ fn a_bind_refused_provider_missing_is_a_harness_failure_never_a_product_failure(
         (Some("bind-cp007"), Some(503))
     );
     assert_eq!(s3, 0);
+}
+
+// ---- S5.11 (WP-D4-11 single-card subset): the isolation scenarios against the two-host double ---------------------
+
+/// The shipped S5.11 isolation scenarios (code/name).
+const S511: [&str; 6] = [
+    "s3/two-namespace-forged-scope",
+    "s3/two-namespace-presigned-replay",
+    "s3/two-namespace-continuation-replay",
+    "lk/two-namespace-lock-token-replay",
+    "adm/two-namespace-quota",
+    "tr/two-namespace-buffer-reuse",
+];
+
+fn s511(name: &str) -> Scenario {
+    Scenario::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{name}/scenario.toml")))
+        .unwrap()
+}
+
+/// Runs a shipped S5.11 scenario against a two-host double with `faults`.
+fn s511_run(name: &str, faults: Faults) -> RunOutput {
+    let (b, actors) = bed2(faults);
+    b.rt.block_on(run::run_actors(&s511(name), &actors, &opts()))
+        .unwrap()
+}
+
+/// S5.11 PRESERVE: each shipped isolation scenario passes against the two-host double that models main's answers
+/// (`s511_decide`, the S5.11 branch of `conn`): every assertion passes, every negative is observed refused by its
+/// expected guard (and `expect.message`, checked by the driver), each has a positive pair, the record validates and
+/// pins `steps.json.raw`, which carries the scenario's `not_available` entries as written. This proves the files and
+/// the driver's new steps agree with the double, not with main: the product's answers are the card run's.
+#[test]
+fn s511_each_isolation_scenario_passes_against_the_modelled_double() {
+    for name in S511 {
+        let o = s511_run(name, Faults::default());
+        assert_eq!(o.record.outcome, Outcome::Pass, "{name}: {:#?}", o.steps);
+        assert!(o.record.assertions.iter().all(|a| a.passed), "{name}");
+        let negatives: Vec<_> = o
+            .record
+            .assertions
+            .iter()
+            .filter(|a| a.polarity == evidence::Polarity::Negative)
+            .collect();
+        assert!(negatives.len() >= 2, "{name}: deny cases");
+        for a in &negatives {
+            assert_eq!(a.observed_guard, a.expected_guard, "{name}: {}", a.id);
+            let pair = a.paired_positive.as_deref().unwrap();
+            assert!(
+                o.record.assertions.iter().any(|p| p.id == pair
+                    && p.polarity == evidence::Polarity::Positive
+                    && p.passed),
+                "{name}: {} pairs with a passing positive",
+                a.id
+            );
+        }
+        let (_, verdict) = validated(&o, &format!("s511-{}", name.replace('/', "-")));
+        assert!(verdict.no_data_reasons.is_empty(), "{name}: {verdict:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&o.steps_raw).unwrap();
+        let sc = s511(name);
+        assert_eq!(
+            raw["not_available"].as_array().map_or(0, Vec::len),
+            sc.not_available.len(),
+            "{name}"
+        );
+        for (k, na) in sc.not_available.iter().enumerate() {
+            assert_eq!(raw["not_available"][k]["missing"], na.missing.as_str());
+            assert_eq!(raw["not_available"][k]["deny"], na.deny.as_str());
+        }
+        no_tenant_secret(&o);
+    }
+}
+
+/// The negative assertion `id` of a run: (passed, observed guard).
+fn s511_negative(o: &RunOutput, id: &str) -> (bool, Option<String>) {
+    let a = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == id)
+        .unwrap_or_else(|| panic!("no assertion {id}: {:#?}", o.steps));
+    (a.passed, a.observed_guard.clone())
+}
+
+/// S5.11 DENY, one leaking double per scenario: each new step fails on the leak it exists to catch.
+/// - `host_of`: a double serving a Host other than the SNI answers 200, the forbidden request accepted;
+/// - continuation tokens: a double opening another namespace's token answers 200;
+/// - `concurrent`: a double admitting 128 KiB over the ceiling admits two of the four racing PUTs (a single over-limit
+///   PUT is still refused), so the race alone fails, observed accepted;
+/// - `expect.message`: a double refusing presigned requests with another `<Message>` (the same status and `<Code>`)
+///   leaves the guard unproven, NoData: the message pins the exact registered refusal.
+#[test]
+fn s511_a_leaking_double_fails_the_step_built_to_catch_it() {
+    let host = s511_run(
+        "s3/two-namespace-forged-scope",
+        Faults {
+            host_unchecked: true,
+            ..Faults::default()
+        },
+    );
+    assert_eq!(host.record.outcome, Outcome::ProductFailure);
+    assert_eq!(
+        s511_negative(&host, "b-host-of-a"),
+        (false, Some(evidence::OBSERVED_ACCEPTED.to_owned()))
+    );
+    let token = s511_run(
+        "s3/two-namespace-continuation-replay",
+        Faults {
+            token_any_namespace: true,
+            ..Faults::default()
+        },
+    );
+    assert_eq!(token.record.outcome, Outcome::ProductFailure);
+    assert_eq!(
+        s511_negative(&token, "b-replays-a-token"),
+        (false, Some(evidence::OBSERVED_ACCEPTED.to_owned()))
+    );
+    let race = s511_run(
+        "adm/two-namespace-quota",
+        Faults {
+            quota_slack: 128 << 10,
+            ..Faults::default()
+        },
+    );
+    assert_eq!(race.record.outcome, Outcome::ProductFailure);
+    assert!(s511_negative(&race, "a-over").0, "{:#?}", race.steps);
+    assert_eq!(
+        s511_negative(&race, "a-race"),
+        (false, Some(evidence::OBSERVED_ACCEPTED.to_owned()))
+    );
+    let a_race = race
+        .steps
+        .iter()
+        .find(|s| s.id.as_deref() == Some("a-race"))
+        .unwrap();
+    assert!(
+        a_race
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("2 of 4 admitted, 1 expected"),
+        "{a_race:?}"
+    );
+    // the run owns both admitted objects: cleanup deletes them (and the earlier ones) after the failure
+    assert_eq!(
+        race.cleanup
+            .iter()
+            .filter(|c| c.key.contains("/race-"))
+            .count(),
+        2,
+        "{:?}",
+        race.cleanup
+    );
+    let message = s511_run(
+        "s3/two-namespace-presigned-replay",
+        Faults {
+            presigned_message: Some("Not implemented."),
+            ..Faults::default()
+        },
+    );
+    assert_eq!(message.record.outcome, Outcome::NoData);
+    assert_eq!(
+        s511_negative(&message, "a-presigned-own"),
+        (false, Some("NotImplemented".to_owned()))
+    );
+}
+
+/// S5.11: a presigned step sends query authentication only (no Authorization, no x-amz-* header, host the only signed
+/// header), and a `host_of` step's Host is the named actor's while its TLS SNI stays its own endpoint's (the double
+/// records both: the request is answered 421 because they differ).
+#[test]
+fn s511_presigned_and_host_of_requests_are_what_the_steps_say() {
+    let (b, actors) = bed2(Faults::default());
+    let o =
+        b.rt.block_on(run::run_actors(
+            &s511("s3/two-namespace-presigned-replay"),
+            &actors,
+            &opts(),
+        ))
+        .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    let heads = b.double.heads.lock().unwrap().clone();
+    let pre: Vec<_> = heads
+        .iter()
+        .filter(|h| h.target.contains("X-Amz-Signature="))
+        .collect();
+    assert_eq!(pre.len(), 2);
+    for h in pre {
+        assert_eq!(h.method, "GET");
+        assert!(
+            h.target.contains("X-Amz-SignedHeaders=host&"),
+            "{}",
+            h.target
+        );
+        assert!(
+            h.target.contains(&format!("X-Amz-Credential={KEY_A}%2F")),
+            "{}",
+            h.target
+        );
+        let names: Vec<&str> = h.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["host"], "{names:?}");
+    }
+    let (b, actors) = bed2(Faults::default());
+    let o =
+        b.rt.block_on(run::run_actors(
+            &s511("s3/two-namespace-forged-scope"),
+            &actors,
+            &opts(),
+        ))
+        .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    let s = o
+        .steps
+        .iter()
+        .find(|s| s.id.as_deref() == Some("b-host-of-a"))
+        .unwrap();
+    assert_eq!(s.observed_status, Some(421));
+    let heads = b.double.heads.lock().unwrap().clone();
+    let auth_of = |h: &http1::RequestHead| {
+        http1::header(&h.headers, "authorization")
+            .unwrap_or("")
+            .to_owned()
+    };
+    // b's request (b's credential) named a's host, and signed it
+    assert!(
+        heads
+            .iter()
+            .any(|h| http1::header(&h.headers, "host") == Some(HOST_A)
+                && auth_of(h).contains(&format!("Credential={KEY_B}/"))
+                && auth_of(h).contains("SignedHeaders=host;"))
+    );
 }
