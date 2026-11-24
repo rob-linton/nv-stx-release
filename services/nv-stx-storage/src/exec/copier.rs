@@ -50,6 +50,7 @@ use nv_stx_types::topology::InstanceRef;
 
 use super::cross_server::{REFUSE_RETRY_AFTER_S, ResolvedPlacement, W1View, W6Refusal};
 use super::peer_client::breaker::{PeerHealth, Tuning};
+use super::peer_client::ec::{PeerEcStager, PieceLanes, PieceMint, PiecePlan, PieceScope};
 use super::peer_client::plan::{CopyPlan as PeerPlan, CopyTarget, Replace};
 use super::peer_client::{
     MintFor, Minted, PeerConnector, PeerScope, SlotOutcome, SlotRequest, abandon, stage_peer_slots,
@@ -909,6 +910,128 @@ pub(crate) fn prepare<'a>(
         pools,
         local_extra,
     })
+}
+
+impl Copier {
+    /// (S4.32 S5e part 3) Each PUT's C4 budget (ms): an EC PUT's member abandons run inside it.
+    pub(crate) fn put_budget_ms(&self) -> u64 {
+        self.put_budget_ms
+    }
+
+    /// (S4.32 S5e part 3) Whether `node`'s breaker admits it at `now` on this copier's clock; a peer with no lane yet
+    /// has a closed breaker. The lanes' lock is released on return; no lane is opened.
+    fn peer_eligible(&self, node: &NodeId, now: u64) -> bool {
+        let lane = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(node)
+            .cloned();
+        lane.is_none_or(|l| {
+            l.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .health
+                .eligible(node, now)
+        })
+    }
+
+    /// (S4.32 S5e part 3) The NAMED allocation of `scope`'s namespace on `node`'s pool `pool`, from the peers'
+    /// allocations source: an EC member is staged under its own allocation. A target-chosen location (the SEAM-08
+    /// marker) or another pool answers `None`, and the stripe is then refused (503), never written elsewhere.
+    pub(crate) fn named_allocation(
+        &self,
+        node: &NodeId,
+        pool: &DriveId,
+        scope: &NamespaceScope,
+    ) -> Option<AllocationId> {
+        match self.allocations.locate(node, Some(pool), scope)? {
+            PeerPool {
+                pool: p,
+                allocation: ReplicaAllocation::Named(a),
+            } if p == *pool => Some(a),
+            _ => None,
+        }
+    }
+}
+
+/// (S4.32 S5e part 3) The copier's per-peer lanes as an EC stripe's [`PieceLanes`]: a member's stage holds only its
+/// peer's lane (its C4 session and breaker) while it runs, as a copy's does (MED-2).
+struct CopierLanes(Arc<Copier>);
+
+impl PieceLanes for CopierLanes {
+    fn with_lane(
+        &mut self,
+        node: NodeId,
+        f: &mut dyn FnMut(&mut dyn PeerConnector, &mut PeerHealth),
+    ) {
+        let lane = self.0.lane(node);
+        let mut g = lane.lock().unwrap_or_else(PoisonError::into_inner);
+        let Lane { connector, health } = &mut *g;
+        f(connector.as_mut(), health);
+    }
+
+    fn eligible(&self, node: &NodeId, now: u64) -> bool {
+        self.0.peer_eligible(node, now)
+    }
+}
+
+/// (S4.32 S5e part 3) The C4 stager of one erasure-coded PUT's peer members (commit `commit` of `ctx`, pinned at
+/// placement generation `placement_generation`, written under `topology_generation`): `plan`'s members staged through
+/// this copier's lanes on its clock, each under a `ReplicaWrite` (kind 6) token the coordinator kernel mints for that
+/// member's NAMED allocation and its one record, held by the session's VERIFIED peer.
+pub(crate) fn ec_stager(
+    copier: &Arc<Copier>,
+    ctx: &Arc<RequestContext>,
+    commit: CommitId,
+    placement_generation: u64,
+    topology_generation: u64,
+    plan: PiecePlan,
+) -> PeerEcStager<'static> {
+    let clock = Arc::clone(copier);
+    let (ctx_m, issuer) = (Arc::clone(ctx), copier.issuer);
+    let mint = move |m: &PieceMint<'_>| -> Option<Minted> {
+        // SEAM-14 INV-AUZ-34: the token's holder is the session's VERIFIED peer, the member's node, never another
+        let target = m.replica_target?;
+        if target.service.node != m.node {
+            return None;
+        }
+        let placement = PlacementGeneration::new(placement_generation)?;
+        let stage_id = random16()?;
+        let capability_id = ScopedCapabilityId::from_bytes(random16()?).ok()?;
+        let issued = issue_replica_write(
+            &ReplicaWriteIssue {
+                ctx: &ctx_m,
+                commit_id: commit,
+                // SEAM-14 INV-AUZ-32: the member's named allocation, never the marker
+                allocation: ReplicaAllocation::Named(m.allocation),
+                placement,
+                record_ids: &[m.record_id],
+                target,
+                issuer,
+                issued_at_ms: 0,
+                ttl_ms: None,
+            },
+            capability_id,
+            m.cap_key,
+        )
+        .ok()?;
+        Some(Minted {
+            stage_id,
+            allocation: *m.allocation.as_bytes(),
+            capability: issued.token().to_vec(),
+        })
+    };
+    PeerEcStager::with_lanes(
+        plan,
+        PieceScope {
+            scope: peer_scope(ctx, commit),
+            placement_generation,
+            topology_generation,
+        },
+        Box::new(CopierLanes(Arc::clone(copier))),
+        Box::new(move || clock.now_ms()),
+        Box::new(mint),
+    )
 }
 
 /// The breaker tuning a copier starts with (the design's defaults).

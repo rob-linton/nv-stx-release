@@ -166,6 +166,7 @@ fn entry(
         stripe: stripe.map(|member_index| StripeRef {
             stripe_id: STRIPE.to_vec(),
             member_index,
+            member_count: 0,
         }),
         ..Default::default()
     }

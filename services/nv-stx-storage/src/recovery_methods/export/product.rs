@@ -611,6 +611,7 @@ where
             copies: None,
             release: None,
             held_marker: false,
+            coverage: None,
             dedup: None,
         };
         let answered = match Box::pin(publisher.publish(&req)).await {

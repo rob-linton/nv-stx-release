@@ -1756,13 +1756,15 @@ fn floor4(members: Vec<Member>) -> ClusterMembership {
 /// S4.32 S5a (SEAM-03 grant condition (d); SEAM-11 condition 2). DENY: a floor-4 cluster refuses a protocol-3 member:
 /// the M7 check a protocol-3 binary runs refuses the record (never joined, never acked on), and a protocol-3 entry
 /// that is in the record anyway keeps every other member from going Active (below the floor). ALLOW: a floor-3
-/// record still admits protocol 3 (the rollout's start), and this binary (protocol 4) joins the floor-4 record at 4.
+/// record still admits protocol 3 (the rollout's start), and this binary (protocol 4 or later; S4.32 S5e part 3 runs
+/// 5) joins the floor-4 record at its own protocol.
 #[test]
 fn s432_s5a_a_floor_4_cluster_refuses_a_protocol_3_member() {
     use super::membership::{active_check, refuse_protocol};
     use nv_stx_metadata::records::cluster_membership::COVERAGE_PROTOCOL;
-    assert_eq!(
-        MEMBERSHIP_PROTOCOL, COVERAGE_PROTOCOL,
+    // (S4.32 S5e part 3: this binary runs STRIPE_COVERAGE_PROTOCOL 5) decoding field 16 is protocol 4 OR LATER
+    const _: () = assert!(
+        MEMBERSHIP_PROTOCOL >= COVERAGE_PROTOCOL,
         "this binary decodes field 16"
     );
     // DENY: M7 at protocol 3 over floor 4

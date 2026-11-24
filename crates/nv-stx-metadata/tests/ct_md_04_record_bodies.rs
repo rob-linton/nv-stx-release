@@ -195,6 +195,7 @@ fn ct_md_04_record_directory_golden() {
                 stripe: Some(nv_stx_metadata::records::record_directory::StripeRef {
                     stripe_id: vec![0x45; 16],
                     member_index: 1,
+                    member_count: 0,
                 }),
                 ..live()
             };
@@ -511,6 +512,7 @@ fn r11_accepts_a_well_formed_stripe_under_ec_provisional() {
         stripe: Some(StripeRef {
             stripe_id,
             member_index,
+            member_count: 0,
         }),
         ..live()
     };
@@ -535,6 +537,7 @@ fn r11_refuses_every_stripe_without_ec_provisional() {
         stripe: Some(nv_stx_metadata::records::record_directory::StripeRef {
             stripe_id: vec![0x45; 16],
             member_index: 1,
+            member_count: 0,
         }),
         ..live()
     };
@@ -789,6 +792,129 @@ fn s432_s5a_coverage_is_writable_only_at_floor_4() {
     }
     for floor in [COVERAGE_PROTOCOL, COVERAGE_PROTOCOL + 1, u32::MAX] {
         assert!(coverage_writable(floor), "ALLOW floor {floor}");
+    }
+}
+
+/// The S5a coverage rule as a protocol-4 decoder holds it (placements only), mirrored here so the test shows why the
+/// stripe-row form needs its own floor.
+#[cfg(feature = "ec-provisional")]
+fn s5a_rule_accepts(c: &ProtectionCoverage, placements: usize) -> bool {
+    CoverageLevel::try_from(c.level).is_ok_and(|l| l != CoverageLevel::Unspecified)
+        && usize::try_from(c.distinct_servers).is_ok_and(|d| d <= placements)
+        && c.tolerated_servers < c.distinct_servers.max(1)
+}
+
+/// One erasure-coded member row (one placement) of a stripe naming `member_count` members (0: none), with `coverage`.
+#[cfg(feature = "ec-provisional")]
+fn stripe_row(member_count: u32, coverage: Option<ProtectionCoverage>) -> RecordDirectoryEntry {
+    RecordDirectoryEntry {
+        stripe: Some(StripeRef {
+            stripe_id: vec![0x45; 16],
+            member_index: 2,
+            member_count,
+        }),
+        coverage,
+        ..live()
+    }
+}
+
+/// Writer refuses (nothing written) and reader refuses the same bytes (`MD_VALUE_MALFORMED`).
+#[cfg(feature = "ec-provisional")]
+fn refused_both_ways(e: &RecordDirectoryEntry, what: &str) {
+    use prost::Message as _;
+    assert!(encode_body(e).is_err(), "{what}: writer refuses");
+    let mut out = Vec::new();
+    assert!(Record::encode_body(e, &mut out).is_err(), "{what}");
+    assert!(out.is_empty(), "{what}: nothing written");
+    let err = decode_body::<RecordDirectoryEntry>(&e.encode_to_vec()).expect_err(what);
+    assert_eq!(
+        nv_stx_errors::NvStxError::from(err).code(),
+        md::MD_VALUE_MALFORMED,
+        "{what}: reader refuses"
+    );
+}
+
+/// S4.32 S5e part 3 (the SEAM-03 owner's ruling and nv-stx7's condition (1), 24 November 2026): the coverage rule over
+/// the row's OWN shape, one check for writer and reader.
+/// - ALLOW: an E3 stripe row (one placement, `member_count` 6 = k + m) carries its stripe's coverage (Server, 3
+///   servers, tolerating 1), below policy too, written and read back by the new reader.
+/// - DENY: `distinct_servers` above the stripe's k + m (7 > 6) on a stripe row, on write and on read; a stripe row
+///   tolerating every server it names; a stripe row naming no member count falls back to the placements bound (3 > 1).
+/// - DENY (PRESERVE): `distinct_servers` above the placements on a copy (non-stripe) row, on write and on read.
+/// - RED (why the floor gates it): the protocol-4 rule refuses the same E3 stripe row (3 servers over 1 placement).
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn s432_s5e3_stripe_row_coverage_is_bound_by_the_stripe_not_the_placements() {
+    let e3 = coverage(false, 3, 1, CoverageLevel::Server);
+    // ALLOW
+    let row = stripe_row(6, Some(e3.clone()));
+    let bytes = encode_body(&row).expect("an E3 stripe row is written");
+    assert_eq!(decode_body::<RecordDirectoryEntry>(&bytes).unwrap(), row);
+    assert_eq!(row.coverage_bound(), 6);
+    let below = stripe_row(6, Some(coverage(true, 3, 1, CoverageLevel::Server)));
+    let bytes = encode_body(&below).expect("an E3 row below policy is written");
+    assert_eq!(decode_body::<RecordDirectoryEntry>(&bytes).unwrap(), below);
+    // RED: the protocol-4 decoder's rule refuses the stripe row
+    assert!(
+        !s5a_rule_accepts(&e3, row.placements.len()),
+        "the old rule refuses 3 servers over 1 placement"
+    );
+    // DENY: more servers than the stripe's k + m
+    refused_both_ways(
+        &stripe_row(6, Some(coverage(false, 7, 1, CoverageLevel::Server))),
+        "7 servers over a 6-member stripe",
+    );
+    // DENY: tolerating every server it names
+    refused_both_ways(
+        &stripe_row(6, Some(coverage(false, 3, 3, CoverageLevel::Server))),
+        "tolerates all 3",
+    );
+    // DENY: no member count on the row: the placements bound
+    refused_both_ways(&stripe_row(0, Some(e3.clone())), "stripe naming no count");
+    // DENY: a member count that does not name this member, or above a stripe's members
+    refused_both_ways(&stripe_row(2, None), "member_index 2 of 2");
+    refused_both_ways(&stripe_row(256, None), "256 members");
+    // DENY (PRESERVE): a copy row keeps the placements bound
+    refused_both_ways(
+        &RecordDirectoryEntry {
+            coverage: Some(e3),
+            ..live()
+        },
+        "3 servers over 1 copy",
+    );
+}
+
+/// S4.32 S5e part 3 (nv-stx7 condition (2), the XO's requirement): a stripe row written below floor 5 carries no
+/// field 16 and no member count, byte-identical to the row before S5e (the stripe-present golden's form: tags 1 and 2
+/// only).
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn s432_s5e3_a_stripe_row_without_coverage_is_byte_identical() {
+    let golden_row: RecordDirectoryEntry = decode_body(&golden("stripe-present")).unwrap();
+    assert_eq!(golden_row.stripe.as_ref().unwrap().member_count, 0);
+    assert!(golden_row.coverage.is_none());
+    assert_eq!(encode_body(&golden_row).unwrap(), golden("stripe-present"));
+}
+
+/// S4.32 S5e part 3: stripe-row coverage is writable only at a floor of `STRIPE_COVERAGE_PROTOCOL` (5, XO NUMBER
+/// REGISTER, 24 Nov 2026); copy rows keep `COVERAGE_PROTOCOL` (4).
+#[test]
+fn s432_s5e3_stripe_coverage_is_writable_only_at_floor_5() {
+    use nv_stx_metadata::records::cluster_membership::{
+        COVERAGE_PROTOCOL, STRIPE_COVERAGE_PROTOCOL,
+    };
+    use nv_stx_metadata::records::record_directory::{coverage_writable, stripe_coverage_writable};
+    assert_eq!(STRIPE_COVERAGE_PROTOCOL, 5);
+    for floor in [0, 3, COVERAGE_PROTOCOL] {
+        assert!(!stripe_coverage_writable(floor), "DENY floor {floor}");
+    }
+    assert!(coverage_writable(COVERAGE_PROTOCOL), "copy rows at 4");
+    for floor in [
+        STRIPE_COVERAGE_PROTOCOL,
+        STRIPE_COVERAGE_PROTOCOL + 1,
+        u32::MAX,
+    ] {
+        assert!(stripe_coverage_writable(floor), "ALLOW floor {floor}");
     }
 }
 

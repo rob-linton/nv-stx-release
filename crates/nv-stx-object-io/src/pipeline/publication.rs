@@ -70,8 +70,8 @@ use nv_stx_metadata::records::publication::{
     ReleaseStateCode, Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
-    RecordRepresentation, ReprTag,
+    ManifestPageBody, Placement, ProtectionCoverage, ProtectionState, RecordDirectoryEntry,
+    RecordOwner, RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, EncryptionSummary, RequestContext};
 use nv_stx_types::generation::{BindingSetGeneration, NamespaceEpoch};
@@ -220,6 +220,12 @@ pub struct PublishRequest<'a> {
     /// key's HeldKeyMarker `0x1D` row (absent: a no-op delete), so the key a returning node held stops answering 503 in
     /// the same commit that resolves it. Set by a restart replay's publication only; `false` for every client PUT.
     pub held_marker: bool,
+    /// S4.32 S5e part 3 (nv-stx7 condition (i), the SEAM-03 owner's ruling of 24 November 2026): field 16 of every
+    /// RecordDirectory `0x22` row this publication writes, BUILT by the storage EC write path (`exec::ec`, behind the
+    /// record floor, only after the W6 re-check of the stripe's durably staged pieces) and passed through here
+    /// unchanged: this module never computes a coverage. `None` (every copies, plain, part and non-EC publication)
+    /// writes the rows exactly as before.
+    pub coverage: Option<ProtectionCoverage>,
     /// S4.9 slice 1: a dedup PUT's records ([`super::put::PutReady::dedup`]): its reused records take their positions
     /// in the manifest with no directory row of their own and are held by this version's `Version` pin, converted from
     /// the PUT's `Staging` pin in the version transaction (G9); its fresh records are published with their fingerprint
@@ -271,6 +277,7 @@ impl<'a> PublishRequest<'a> {
             copies: None,
             release: None,
             held_marker: false,
+            coverage: None,
             dedup: None,
         }
     }
@@ -942,11 +949,13 @@ fn check_copies(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
 
 /// The RecordDirectory entry of one durable record (SEAM-03 §3.6.3, from the SEAM-04 receipt), with one placement for
 /// the receipt and (Rob q125) one more for each of its `copies` on other pools, in order (each the same record,
-/// checked by [`check_copies`]).
+/// checked by [`check_copies`]). (S4.32 S5e part 3) `coverage` is [`PublishRequest::coverage`], written as field 16
+/// unchanged; the row's codec checks it against the row's shape.
 fn directory_entry(
     r: &DurabilityReceipt,
     copies: &[DurabilityReceipt],
     placement_generation: u64,
+    coverage: Option<&ProtectionCoverage>,
 ) -> Result<RecordDirectoryEntry, NvStxError> {
     let placements = core::iter::once(r)
         .chain(copies)
@@ -969,6 +978,8 @@ fn directory_entry(
         protection_state: ProtectionState::Protected as i32,
         live_generation: 1,
         payload_crc32c: r.payload_crc32c,
+        // SEAM-03 INV-MD-38: (S4.32 S5e part 3, nv-stx7 condition (i)) field 16 as the caller built it, never computed here
+        coverage: coverage.cloned(),
         ..Default::default()
     })
 }
@@ -1575,6 +1586,7 @@ fn leaf_page(
                         r,
                         req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
                         req.placement_generation,
+                        req.coverage.as_ref(),
                     )?;
                     // S4.3 PR-B (SEAM-03 §3.6.3 L809): the creation envelope's key, for a sealed record only
                     if let Some((_, k)) = req.key_refs.iter().find(|(id, _)| *id == r.record_id) {

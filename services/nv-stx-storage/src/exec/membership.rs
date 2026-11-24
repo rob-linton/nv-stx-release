@@ -80,7 +80,7 @@ use nv_stx_errors::{NvStxError, err, md, tel};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{
     COVERAGE_PROTOCOL, ClusterMembership, Member, MemberState, PENDING_LIST_PROTOCOL,
-    WINDOWLESS_PROTOCOL,
+    STRIPE_COVERAGE_PROTOCOL, WINDOWLESS_PROTOCOL,
 };
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
@@ -99,16 +99,20 @@ use super::writer_lease::WriterLease;
 /// ([`COVERAGE_PROTOCOL`]), the first that decodes RecordDirectory `0x22` field 16 (`coverage`), advertised on this
 /// binary's own entry; but [`raise_floor`] lifts a record only to [`FLOOR_TARGET`] (3), never to 4, so an S5a node
 /// never locks an older (protocol-3) binary out of a record it created or joined. M7 ([`refuse_protocol`]) keeps every
-/// protocol-3 binary out of a floor-4 record once S4.32 S5 raises one. Nothing writes field 16 in this binary.
-pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 4;
+/// protocol-3 binary out of a floor-4 record once S4.32 S5 raises one. S4.32 S5e part 3 (the SEAM-03 owner's ruling of
+/// 24 November 2026; protocol 5: XO NUMBER REGISTER, 24 Nov 2026): 5 ([`STRIPE_COVERAGE_PROTOCOL`]), the first that
+/// decodes stripe-row coverage under the stripe-member bound; [`raise_floor`] still lifts a record only to
+/// [`FLOOR_TARGET`]. Field 16 is built only by `exec::ec` (behind the record floor), and only once the EC gate opens.
+pub(crate) const MEMBERSHIP_PROTOCOL: u32 = 5;
 const _: () = assert!(
     MEMBERSHIP_PROTOCOL >= nv_stx_metadata::records::cluster_membership::WINDOWLESS_PROTOCOL
         && MEMBERSHIP_PROTOCOL >= PENDING_LIST_PROTOCOL
         && MEMBERSHIP_PROTOCOL >= COVERAGE_PROTOCOL
+        && MEMBERSHIP_PROTOCOL >= STRIPE_COVERAGE_PROTOCOL
 );
 
 /// S4.32 S5a: the highest `protocol_floor` this binary raises a ClusterMembership record to ([`raise_floor`]):
-/// [`PENDING_LIST_PROTOCOL`] (3), below its own [`MEMBERSHIP_PROTOCOL`] (4). Safe because the ClusterMembership record
+/// [`PENDING_LIST_PROTOCOL`] (3), below its own [`MEMBERSHIP_PROTOCOL`] (5 since S4.32 S5e part 3). Safe because the ClusterMembership record
 /// gains no protocol-4 field (coverage lives in the RecordDirectory `0x22` row, not in this record), so a protocol-3
 /// writer of this record drops nothing; and a record kept at 3 stays joinable by a protocol-3 binary (a pinned older kit
 /// on a bed whose TiKV/PD state survives between runs). S4.32 S5 (the first coverage write) raises the floor to

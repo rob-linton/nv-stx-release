@@ -72,6 +72,7 @@ use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_topology::layout::{BodyClass, Case};
 use nv_stx_types::id::OutboxEventKind;
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
@@ -1259,11 +1260,45 @@ where
     // S4.12b C2b-2: the stripe descriptor authenticator, injected once the session takes its coded plan; (C3) borrowed
     // here, cloned only for a sealed session
     let descriptor_auth = a.ec.as_ref().and_then(|w| w.auth);
-    let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
+    // S4.32 S5e part 3 (the SEAM-03 owner's ruling of 24 November 2026, option A): the W1 view is read ONCE, here,
+    // before the session begins, and the W1 pin below resolves over the SAME view. Under an open EC gate a raw
+    // whole-object body above the inline size (never a part, a sealed or a compressed body, nor one on a node with a
+    // node-local `ec_layout`) is pre-selected at rotation 0 (the case and its policy depend on the eligible servers
+    // only; the rotation orders the fill): an EC layout sizes its records with `ec_limits(len, k)` (`n × k` records),
+    // any other body is Uncoded (C3 through the copier). With the gate closed nothing changes (`Coded`, as S5 passed)
+    let w1_view = a.cross_server.and_then(|s| s.view());
+    let gate_open = a.cross_server.is_some_and(super::cross_server::gate_open);
+    let coded_candidate = gate_open
+        && a.ec.is_none()
+        && !sealed
+        && codec.is_none()
+        && matches!(&a.admitted.target, super::AdmittedTarget::Put { declared_len, .. } if *declared_len > a.limits.inline_max);
+    let mut cluster_k: Option<(Case, u8)> = None;
+    let mut put_limits = a.limits;
+    if let (true, Some(v), super::AdmittedTarget::Put { declared_len, .. }) =
+        (coded_candidate, w1_view.as_ref(), &a.admitted.target)
+        && let Ok(pre) = v.resolve_at(0, gate_open, BodyClass::Coded)
+        && let Some(k) = super::ec::layout_k(pre.selected())
+        && let Ok(l) = nv_stx_object_io::pipeline::ec::ec_limits(*declared_len, k, &a.limits)
+    {
+        cluster_k = Some((pre.case(), k));
+        put_limits = l;
+    }
+    // a node-local `ec_layout` keeps `Coded` under an open gate, so a cluster EC layout there is refused at the W1 pin
+    // (never combined), as a bound copies one is
+    let body_class = if gate_open && cluster_k.is_none() && a.ec.is_none() {
+        BodyClass::Uncoded
+    } else {
+        BodyClass::Coded
+    };
+    let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, put_limits);
     let ec_layout = ec_choice.copies.is_some();
     // S4.32 S5 part 2: a bound copies PUT's cross-server copies (its peer drives), declared before the PUT session that
     // borrows them; the W1 pin below sets it
     let cross: Option<super::copier::Prepared<'_>>;
+    // S4.32 S5e part 3: an erasure-coded cross-server PUT's stripe (its pieces, coder, stager and W1 facts), declared
+    // before the PUT session whose EC plan borrows its stager; the W1 pin below sets it
+    let cluster_ec: Option<ClusterEc>;
     let put_ctx = Arc::clone(&a.admitted.ctx);
     let placement_generation = a.admitted.placement;
     let mut put = PutExec::accept_with(
@@ -1291,10 +1326,14 @@ where
     // with `retry_after_ms`; writes resume by themselves once a second server is eligible again. No bound view, U and
     // local-dev take main's path unchanged
     let mut copier: Option<(Arc<super::copier::Copier>, super::cross_server::W1View)> = None;
-    let placement = match a.cross_server.and_then(|s| s.view()) {
+    let placement = match w1_view.as_ref() {
         None => None,
         Some(v) => {
-            let r = v.resolve(put.commit_id());
+            let r = v.resolve_at(
+                super::cross_server::rotation(put.commit_id()),
+                gate_open,
+                body_class,
+            );
             super::cross_server::report_level(&r);
             match r {
                 // SEAM-05 INV-IO-17: a bound copies layout is never written as main's one local copy: (S4.32 S5 part 2)
@@ -1306,7 +1345,7 @@ where
                     .filter(|_| super::cross_server::COPIER_ACKS)
                 {
                     Some(c) => {
-                        copier = Some((c, v));
+                        copier = Some((c, v.clone()));
                         Some(p)
                     }
                     None => {
@@ -1314,6 +1353,26 @@ where
                         return Err(cross_refused());
                     }
                 },
+                // SEAM-05 INV-IO-17: (S4.32 S5e part 3) an EC placement is written only as the stripe its records were
+                // sized for at the pre-selection: another case or k (or none: a body not sized for EC, a node-local
+                // `ec_layout`) is refused retryable, never written as main's one local copy
+                Ok(p) if p.is_ec() => {
+                    let resolved = (p.case(), super::ec::layout_k(p.selected()));
+                    match cluster_k {
+                        Some((case, k)) if (case, Some(k)) == resolved => Some(p),
+                        _ => {
+                            tracing::warn!(
+                                pre_case = ?cluster_k.map(|(c, _)| c.as_str()),
+                                pre_k = ?cluster_k.map(|(_, k)| k),
+                                case = resolved.0.as_str(),
+                                k = ?resolved.1,
+                                "S4.32 S5e: an EC placement with no EC write sized for it (another case or k than the \
+                                 pre-selection, or a body not sized for EC); refused retryable before any byte"
+                            );
+                            return Err(cross_refused());
+                        }
+                    }
+                }
                 Ok(p) => Some(p),
                 Err(refused) => {
                     // SEAM-05 INV-IO-17: never acked on fewer than two servers, never a silent reduction
@@ -1371,6 +1430,37 @@ where
         }
         _ => None,
     };
+    // S4.32 S5e part 3 (nv-stx7 EC-chain ruling, 24 November 2026): an EC placement's stripe, keyed on the LAYOUT
+    // (`exec::ec::cluster_write`): its members placed by the cluster layout (this node's on its own pools, each peer's
+    // under its NAMED allocation), staged through the copier's C4 lanes, before any byte. No copier, no drive plan, a
+    // node-local EC layout, no parity coder or members outside the layout's caps refuse it retryable, never written
+    // as copies or one local copy
+    cluster_ec = match (&placement, w1_view.as_ref()) {
+        (Some(p), Some(v)) if p.is_ec() => {
+            match cluster_ec_for(
+                p,
+                v,
+                a.cross_server,
+                a.stripe
+                    .as_ref()
+                    .filter(|_| !ec_layout && ec_choice.coded.is_none()),
+                &put_ctx,
+                put.commit_id(),
+                placement_generation,
+            ) {
+                Ok(e) => Some(e),
+                Err(why) => {
+                    tracing::warn!(
+                        case = p.case().as_str(),
+                        reason = why,
+                        "S4.32 S5e: an EC placement has no stripe to write; refused retryable before any byte"
+                    );
+                    return Err(cross_refused());
+                }
+            }
+        }
+        _ => None,
+    };
     // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
     // FAILED with nothing written. S2.10 c: the whole W1 step is the `kernel.quota.reserve` span, with its outcome
     let w1_timer = super::spans::Timer::start();
@@ -1416,6 +1506,7 @@ where
     // S4.32 S5: a cross-server copied PUT is two-sync: it waits for every slot and never holds a record
     if w1.is_ok()
         && cross.is_none()
+        && cluster_ec.is_none()
         && !g_two_sync
         && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
@@ -1530,9 +1621,69 @@ where
         }
         _ => (false, ec_refused),
     };
+    // S4.32 S5e part 3: an EC placement's stripe is written through the session's EC plan over its members (this node's
+    // on its own pools, the peers' staged through the copier's C4 lanes); a session that does not take it (`Ok(false)`)
+    // is refused retryable, never written plain or as copies. Its W6 step re-checks the stripes' durable pieces against
+    // a view read again, runs the stage-pin confirm hook and only then builds field 16 (`exec::ec::w6_pieces`)
+    let (cluster_coded, ec_refused) = match (cluster_ec.as_ref(), a.stripe.as_ref()) {
+        (Some(e), Some(stripe)) if w1.is_ok() && ec_refused.is_none() => {
+            match super::ec::cluster_plan(
+                &e.pieces,
+                &e.coder,
+                stripe.drives,
+                &stripe.scopes,
+                &e.stager,
+                e.topology_generation,
+            )
+            .map(|plan| put.set_ec(plan))
+            {
+                Some(Ok(true)) => {
+                    let (w1_facts, stager, source) = (e.w1.clone(), &e.stager, a.cross_server);
+                    let deadline = put.deadline();
+                    put.set_pieces_check(Box::new(move |receipts, rows| {
+                        let fresh = source.and_then(|s| s.view());
+                        // (S4.32 S5e part 3 stage 2, #4068) the probe runs once, inside what is left of the PUT's
+                        // context deadline, which also bounds the commit that follows (PROBE_HOLD 120 s covers both)
+                        let confirm = || {
+                            let left = deadline
+                                .remaining(std::time::Instant::now())
+                                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                            stager.confirm(left)
+                        };
+                        match super::ec::w6_pieces(
+                            &w1_facts,
+                            receipts,
+                            rows,
+                            fresh.as_ref(),
+                            &confirm,
+                        ) {
+                            Ok(coverage) => Ok(coverage),
+                            Err(why) => {
+                                tracing::warn!(
+                                    reasons = ?why,
+                                    "S4.32 S5e: the W6 re-check refused an EC PUT's pieces; nothing is published"
+                                );
+                                Err(())
+                            }
+                        }
+                    }));
+                    (true, None)
+                }
+                Some(Ok(false)) | None => {
+                    tracing::warn!(
+                        "S4.32 S5e: the session did not take the EC placement's stripe; refused retryable"
+                    );
+                    (false, Some(cross_refused()))
+                }
+                Some(Err(e)) => (false, Some(ec_refusal(&e))),
+            }
+        }
+        (Some(_), _) => (false, ec_refused.or_else(|| w1.is_ok().then(cross_refused))),
+        (None, _) => (false, ec_refused),
+    };
     if let Some(plan) = a
         .stripe
-        .filter(|_| !coded && !copied && !cross_copied && ec_refused.is_none())
+        .filter(|_| !coded && !copied && !cross_copied && !cluster_coded && ec_refused.is_none())
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1579,6 +1730,20 @@ where
             }
         }
     }
+    // S4.32 S5e part 3: an EC PUT that did not commit abandons every member stage it holds (never one whose
+    // publication's outcome is still open), and its refusal is retryable with Retry-After, never an ack
+    if let Some(e) = cluster_ec.as_ref()
+        && let Err(f) = &mut out
+        && put.outcome() != Outcome::Publishing
+        && f.status != RpcStatus::OutcomeUnknown
+        && f.error.code() != nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+    {
+        e.stager.abandon_all(e.budget_ms);
+        // SEAM-05 INV-IO-17: the PUT is refused retryable with Retry-After
+        if f.error.code() == io::IO_ADMISSION_REJECTED {
+            *f = cross_refused();
+        }
+    }
     // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
     // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
     if let Err(f) = &out
@@ -1615,6 +1780,87 @@ where
 /// S4.32 S5 (DESIGN §3.6 R1, §3.5): a bound copies PUT that cannot be written with all its cross-server copies is
 /// FAILED `IO_ADMISSION_REJECTED` (the lb's 503 SlowDown) with `retry_after_ms` = `protection.refuse_retry_after_s` ×
 /// 1000, never acked with fewer copies.
+/// S4.32 S5e part 3: one erasure-coded cross-server PUT's stripe, fixed at its W1 pin: its members, the coder, the C4
+/// stager its EC plan borrows, the W1 facts its W6 re-check reads, and its C4 budget for an abandon.
+struct ClusterEc {
+    pieces: super::peer_client::ec::PiecePlan,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+    stager: super::peer_client::ec::PeerEcStager<'static>,
+    w1: super::ec::EcW1,
+    topology_generation: u64,
+    budget_ms: u64,
+}
+
+/// S4.32 S5e part 3: the [`ClusterEc`] of the EC placement `p` resolved over `v`, or why it cannot be written: no
+/// copier (or a product build, `COPIER_ACKS` false), no drive plan (or a node-local EC layout), no parity coder, or
+/// members outside the layout's caps or without a NAMED allocation (`exec::ec::cluster_write`).
+fn cluster_ec_for(
+    p: &super::cross_server::ResolvedPlacement,
+    v: &super::cross_server::W1View,
+    source: Option<&dyn super::cross_server::W1Source>,
+    stripe: Option<&nv_stx_object_io::pipeline::put::StripePlan<'_>>,
+    ctx: &Arc<RequestContext>,
+    commit: CommitId,
+    placement_generation: u64,
+) -> Result<ClusterEc, &'static str> {
+    use super::ec::ClusterWrite;
+    // SEAM-05 INV-IO-17: an EC PUT is acked only through the copier's lanes, where a bound copies one may be
+    let Some(copier) = source
+        .and_then(|s| s.copier())
+        .filter(|_| super::cross_server::COPIER_ACKS)
+    else {
+        super::cross_server::copier_missing(p);
+        return Err("no-copier");
+    };
+    let stripe = stripe.ok_or("no-drive-plan-or-node-local-ec")?;
+    let coder = source.and_then(|s| s.parity_coder());
+    let ns = *ctx.scope();
+    let alloc_of = |n: &nv_stx_types::id::NodeId,
+                    pool: &nv_stx_object_io::pipeline::drive_io::DriveId| {
+        if *n == v.coordinator {
+            // this node's member: its own WRITE scope's allocation on that pool
+            stripe
+                .scopes
+                .iter()
+                .find(|(d, _)| d == pool)
+                .map(|(_, s)| s.allocation)
+        } else {
+            copier.named_allocation(n, pool, &ns)
+        }
+    };
+    let pieces = match super::ec::cluster_write(
+        p.selected(),
+        coder.as_ref(),
+        &v.snapshot,
+        &v.eligible,
+        v.coordinator,
+        &alloc_of,
+    ) {
+        ClusterWrite::Pieces(pieces) => pieces,
+        ClusterWrite::Refused(why) => return Err(why),
+        ClusterWrite::NotEc => return Err("not-an-ec-layout"),
+    };
+    let coder = coder.ok_or("no-parity-coder")?;
+    let w1 = super::ec::EcW1::of(p.selected(), &v.snapshot).ok_or("not-an-ec-layout")?;
+    let topology_generation = super::topology_generation().get();
+    let stager = super::copier::ec_stager(
+        &copier,
+        ctx,
+        commit,
+        placement_generation,
+        topology_generation,
+        pieces.clone(),
+    );
+    Ok(ClusterEc {
+        pieces,
+        coder,
+        stager,
+        w1,
+        topology_generation,
+        budget_ms: copier.put_budget_ms(),
+    })
+}
+
 fn cross_refused() -> PutFailure {
     PutFailure {
         status: RpcStatus::Failed,

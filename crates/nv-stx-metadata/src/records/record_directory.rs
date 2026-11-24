@@ -156,6 +156,12 @@ pub struct StripeRef {
     pub stripe_id: Vec<u8>,
     #[prost(uint32, tag = "2")]
     pub member_index: u32,
+    /// S4.32 S5e part 3 (the SEAM-03 owner's ruling and nv-stx7's condition (1), 24 November 2026): the stripe's
+    /// member count `k + m`, the bound of a striped row's field-16 `distinct_servers`. Written only beside field 16,
+    /// so only at a floor of [`super::cluster_membership::STRIPE_COVERAGE_PROTOCOL`] (a protocol-4 decoder refuses the
+    /// unknown tag, R4); 0 (absent) on every other row, which then encodes byte-identical to before.
+    #[prost(uint32, tag = "3")]
+    pub member_count: u32,
 }
 
 /// `0x0307`, family `0x22`.
@@ -226,16 +232,20 @@ pub struct ProtectionCoverage {
 }
 
 impl ProtectionCoverage {
-    /// The S4.32 coverage rule (S5a; the docs PR numbers it in §3.6.11): `level` required and known; `distinct_servers`
-    /// at most `placements`; `tolerated_servers` below `distinct_servers` (0 when that is 0).
+    /// The S4.32 coverage rule (S5a; the docs PR numbers it in §3.6.11), over the row's own shape: `level` required and
+    /// known; `distinct_servers` at most the row's bound ([`RecordDirectoryEntry::coverage_bound`]: its stripe's member
+    /// count `k + m` for a row whose stripe names one, else its placements); `tolerated_servers` below
+    /// `distinct_servers` (0 when that is 0). One function serves writer and reader (the codec's `Body::check`).
     ///
     /// # Errors
     /// `MD_VALUE_MALFORMED` naming the rule broken.
-    fn check(&self, placements: usize) -> Result<(), MdCodecError> {
+    fn check(&self, bound: usize) -> Result<(), MdCodecError> {
         // SEAM-03 INV-MD-38: an absent or unknown level is refused, never read as some level
         required_enum::<CoverageLevel>(self.level, "coverage level unspecified or unknown")?;
-        if !usize::try_from(self.distinct_servers).is_ok_and(|d| d <= placements) {
-            return Err(bad("coverage distinct_servers above the placements"));
+        if !usize::try_from(self.distinct_servers).is_ok_and(|d| d <= bound) {
+            return Err(bad(
+                "coverage distinct_servers above the row's placements or stripe members",
+            ));
         }
         if self.tolerated_servers >= self.distinct_servers.max(1) {
             return Err(bad("coverage tolerated_servers not below distinct_servers"));
@@ -253,7 +263,35 @@ pub fn coverage_writable(floor: u32) -> bool {
     floor >= super::cluster_membership::COVERAGE_PROTOCOL
 }
 
+/// The most members one stripe has (a GF(2^8) stripe, `member_index` below 255; SEAM-04 §3.12's 255-member
+/// descriptor): the most a row's [`StripeRef::member_count`] may say.
+pub const STRIPE_MEMBERS_MAX: u32 = 255;
+
+/// S4.32 S5e part 3 (the SEAM-03 owner's ruling of 24 November 2026): whether a write may set
+/// [`RecordDirectoryEntry::coverage`] on a row WITH a stripe (an erasure-coded member, whose coverage is its stripe's and
+/// so may name more servers than the row's one placement), under a ClusterMembership `protocol_floor` of `floor`: only
+/// at [`super::cluster_membership::STRIPE_COVERAGE_PROTOCOL`] or above. A protocol-4 decoder holds every row to its
+/// placements and would refuse such a row, so below 5 a stripe row carries no field 16 (byte-identical to before). A
+/// row without a stripe keeps [`coverage_writable`].
+#[must_use]
+pub fn stripe_coverage_writable(floor: u32) -> bool {
+    floor >= super::cluster_membership::STRIPE_COVERAGE_PROTOCOL
+}
+
 impl RecordDirectoryEntry {
+    /// (S4.32 S5e part 3, nv-stx7 condition (1)) The most servers this row's field 16 may name, from the row's OWN
+    /// fields, never a caller's: its stripe's member count `k + m` when its stripe carries one
+    /// ([`StripeRef::member_count`], within [`STRIPE_MEMBERS_MAX`]); otherwise (no stripe, or a stripe naming no or an
+    /// out-of-range count) its placements, the S5a bound.
+    #[must_use]
+    pub fn coverage_bound(&self) -> usize {
+        match self.stripe.as_ref().map(|s| s.member_count) {
+            // SEAM-03 INV-MD-38: an erasure-coded member's coverage is its stripe's, bounded by the stripe's members
+            Some(n) if (1..=STRIPE_MEMBERS_MAX).contains(&n) => usize::try_from(n).unwrap_or(0),
+            _ => self.placements.len(),
+        }
+    }
+
     /// The decoded `protection_state`.
     ///
     /// # Errors
@@ -329,7 +367,7 @@ impl Body for RecordDirectoryEntry {
         }
         // the S4.32 coverage rule (S5a): field 16, when present
         if let Some(c) = &self.coverage {
-            c.check(self.placements.len())?;
+            c.check(self.coverage_bound())?;
         }
         Ok(())
     }
@@ -347,7 +385,17 @@ fn check_stripe(_s: &StripeRef) -> Result<(), MdCodecError> {
 #[cfg(feature = "ec-provisional")]
 fn check_stripe(s: &StripeRef) -> Result<(), MdCodecError> {
     id(&s.stripe_id, "stripe_id is not a 16-byte non-zero id")?;
-    in_range(s.member_index, 0, 254, "stripe member_index")
+    in_range(s.member_index, 0, 254, "stripe member_index")?;
+    // (S4.32 S5e part 3) a member count, when present, names this member among at most 255
+    if s.member_count != 0 {
+        in_range(
+            s.member_count,
+            s.member_index.saturating_add(1),
+            STRIPE_MEMBERS_MAX,
+            "stripe member_count",
+        )?;
+    }
+    Ok(())
 }
 
 /// `schema_id` of the StripeDescriptor `0x25` body: the SEAM-04 §3.12 descriptor bytes verbatim (S4.12 slice 1, in

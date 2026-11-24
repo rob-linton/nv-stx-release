@@ -273,6 +273,13 @@ pub(crate) struct NodeFault {
     /// (S4.32 S5 part 3, MED-2) When set, each `StageProtected` to this node first waits (at most its bound) at the
     /// rendezvous until every party has arrived: two slots' stages meet there only if both are in flight at once.
     pub(crate) rendezvous: std::sync::Mutex<Option<Arc<Rendezvous>>>,
+    /// (S4.32 S5e part 3 stage 2) `StageStatus` calls sent to this node (counted before any fault).
+    pub(crate) status_calls: std::sync::atomic::AtomicUsize,
+    /// (S4.32 S5e part 3 stage 2) The largest deadline a `StageStatus` call to this node was given, in ms.
+    pub(crate) status_deadline_ms: std::sync::atomic::AtomicU64,
+    /// (S4.32 S5e part 3 stage 2) When set, every `StageStatus` to this node goes unanswered (`CallError::Deadline`),
+    /// as a probe that timed out; nothing reaches the target.
+    pub(crate) fail_status: std::sync::atomic::AtomicBool,
 }
 
 /// (S4.32 S5 part 3, MED-2) `parties` stages meet here: each arrival waits until all have arrived or `bound` passed.
@@ -342,9 +349,16 @@ impl crate::exec::peer_client::PeerCall for InProcCall {
     fn call(
         &mut self,
         env: &proto::Envelope,
-        _deadline_ms: u64,
+        deadline_ms: u64,
     ) -> Result<proto::ResponseEnvelope, crate::exec::peer_client::CallError> {
         use std::sync::atomic::Ordering::SeqCst;
+        if env.method == method::STAGE_STATUS {
+            self.fault.status_calls.fetch_add(1, SeqCst);
+            self.fault.status_deadline_ms.fetch_max(deadline_ms, SeqCst);
+            if self.fault.fail_status.load(SeqCst) {
+                return Err(crate::exec::peer_client::CallError::Deadline);
+            }
+        }
         if env.method == method::STAGE_PROTECTED {
             let n = self.fault.fail_stage.load(SeqCst);
             if n > 0 {

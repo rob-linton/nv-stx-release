@@ -233,14 +233,34 @@ fn s432_s5a_no_writer_sets_coverage() {
     let all = packages();
     let named = naming(
         &all,
-        &["ProtectionCoverage", "CoverageLevel", "coverage_writable"],
+        &[
+            "ProtectionCoverage",
+            "CoverageLevel",
+            "coverage_writable",
+            "stripe_coverage_writable",
+        ],
     );
+    // S4.32 S5e part 3 (nv-stx7 condition (i)): exactly two non-test paths outside the owner: the storage EC write path
+    // BUILDS field 16 (behind coverage_writable / stripe_coverage_writable, after the W6 re-check), and the publication
+    // passes it through into the row, never computing one
     assert_eq!(
         named,
-        BTreeMap::from([(
-            OWNER.to_string(),
-            BTreeSet::from(["crates/nv-stx-metadata/src/records/record_directory.rs".to_string()])
-        )]),
-        "field 16 named outside its module: S5 owns the first writer, behind coverage_writable"
+        BTreeMap::from([
+            (
+                OWNER.to_string(),
+                BTreeSet::from([
+                    "crates/nv-stx-metadata/src/records/record_directory.rs".to_string()
+                ])
+            ),
+            (
+                "nv-stx-object-io".to_string(),
+                BTreeSet::from(["crates/nv-stx-object-io/src/pipeline/publication.rs".to_string()])
+            ),
+            (
+                "nv-stx-storage".to_string(),
+                BTreeSet::from(["services/nv-stx-storage/src/exec/ec.rs".to_string()])
+            ),
+        ]),
+        "field 16 named outside its three places: only exec/ec.rs builds it, publication.rs only passes it through"
     );
 }
