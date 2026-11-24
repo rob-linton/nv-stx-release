@@ -1401,6 +1401,113 @@ fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
     assert_eq!(handoffs(&md, &ctx).len(), before);
 }
 
+/// The logical length of the PUT [`complete_over_a_counted_put`] publishes before the Complete.
+const PUT_LEN: u64 = 5;
+
+/// Finding 4 harness: in a bucket limited to `ceiling` (`logical_total_bytes`), a `PUT_LEN`-byte PUT of KEY reserved at
+/// W1 and converted at E8 (as storage's PUT arm runs them), then parts 1 and 2 of an upload of KEY; the bucket then
+/// takes versioning `v` (an answering provider bound when not Unversioned, as in the Enabled test above) and the upload
+/// is completed over the PUT's version. Answers the Complete's result and the shard's (committed, reserved) after it; a
+/// refused Complete is checked to have written nothing.
+fn complete_over_a_counted_put(
+    v: Versioning,
+    ceiling: u64,
+) -> (Result<CompleteOutcome, NvStxError>, Option<(i64, u64)>) {
+    use crate::pipeline::quota::tests::{seed_limit, shard};
+    use crate::pipeline::quota::{ReserveRequest, reserve};
+    use crate::pipeline::versioning::tests::Aws;
+    use nv_stx_admission::LimitValue;
+    let answering = Aws { attachment: false };
+    let p = (v != Versioning::Unversioned).then_some(&answering as &dyn VersionPolicy);
+    let ctx = context();
+    let md = Mem::default();
+    let b = bucket_ctx().bucket;
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    seed_limit(&md, &ctx, b, LimitValue::Max(ceiling));
+    let case = Case::new(NULL_PUT, 0x61, &[PUT_LEN]);
+    let q = block_on(reserve(
+        &md,
+        &ReserveRequest {
+            ctx: &ctx,
+            put: &case.put,
+            anchor: case.commit,
+            reservation: nv_stx_types::id::ReservationId::from_bytes([0x63; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0x64; 16]).unwrap(),
+            pending: 0,
+            local: false,
+        },
+    ))
+    .unwrap();
+    assert!(
+        q.is_some(),
+        "harness: a limited bucket's PUT takes a W1 decision"
+    );
+    let req = PublishRequest {
+        quota: q,
+        ..case.req(&ctx)
+    };
+    block_on(crate::pipeline::publication::publish(&md, &req)).unwrap();
+    let put_len = i64::try_from(PUT_LEN).unwrap();
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((put_len, 0)),
+        "harness: the PUT is counted"
+    );
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, v);
+    let before = md.0.lock().unwrap().rows.clone();
+    let out = complete_bound(&md, &ctx, p);
+    if out.is_err() {
+        assert_eq!(
+            md.0.lock().unwrap().rows,
+            before,
+            "{v:?}: a refused Complete writes nothing"
+        );
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    }
+    (out, shard(&md, &ctx, b))
+}
+
+/// Finding 4 (SEAM-21 INV-ADM-12, INV-ADM-02; SEAM-21 owner ruling of 24 November 2026): a Complete over a key's
+/// current version charges as a PUT does (`quota::net_delta`). Enabled and Suspended: the full assembled length, the
+/// replaced version staying counted (retained as noncurrent; Suspended over-counts, never under). DENY: with the
+/// ceiling one byte below PUT + Complete the Complete is `ADM_QUOTA_EXCEEDED` and writes nothing (RED before the fix:
+/// it was admitted, net of the retained version, and the bucket held more than its ceiling). ALLOW at the ceiling: the
+/// shard counts both versions. ALLOW / PRESERVE, Unversioned: the replaced version is gone, so the shard ends at the
+/// Complete's length, and a ceiling of exactly that admits it.
+#[test]
+fn finding4_a_versioned_complete_keeps_the_replaced_version_counted() {
+    let l2 = MIN_PART_SIZE + 7;
+    let both = PUT_LEN + l2;
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let (out, after) = complete_over_a_counted_put(v, both - 1);
+        assert_eq!(
+            out.map(|o| o.generation).unwrap_err().code(),
+            nv_stx_errors::adm::ADM_QUOTA_EXCEEDED,
+            "{v:?}: a Complete past the ceiling is refused"
+        );
+        assert_eq!(
+            after,
+            Some((i64::try_from(PUT_LEN).unwrap(), 0)),
+            "{v:?}: the refused Complete charged nothing"
+        );
+        let (out, after) = complete_over_a_counted_put(v, both);
+        out.unwrap();
+        assert_eq!(
+            after,
+            Some((i64::try_from(both).unwrap(), 0)),
+            "{v:?}: both versions are retained and counted"
+        );
+    }
+    let (out, after) = complete_over_a_counted_put(Versioning::Unversioned, l2);
+    out.unwrap();
+    assert_eq!(
+        after,
+        Some((i64::try_from(l2).unwrap(), 0)),
+        "Unversioned: the replaced version's length is released"
+    );
+}
+
 /// Finding 6 (SEAM-21 INV-ADM-02; S4.19 PR-A, XO ruling Q1: with metering on, an unlimited bucket's net change is
 /// counted). A Complete storage answers one-sync (q87 MP2b) is planned from the request the storage arm builds, which
 /// carries the node's metering switch (`metered`, services/nv-stx-storage/src/exec/serve.rs:8670), and is then

@@ -2155,16 +2155,18 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
             return Err(super::publication::precondition_failed());
         }
         // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
-        // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
-        // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
-        let delta = super::quota::net_delta(a.total, true, current.as_ref());
+        // replaces, is charged here, W1 and E8 in this one transaction; a Complete that does not fit is
+        // ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit. SEAM-21 INV-ADM-12: (S4.20
+        // finding 4, SEAM-21 owner ruling of 24 November 2026) as a PUT publication charges (publication.rs, E8): only an
+        // Unversioned bucket's Complete replaces the current version (`+L_new − L_old`); an Enabled or Suspended one
+        // keeps it retained (`+L_new`; Suspended counted as versioned: over-counts, never under, `quota::net_delta`)
+        let unversioned = b.record.versioning == Versioning::Unversioned as i32;
+        let delta = super::quota::net_delta(a.total, unversioned, current.as_ref());
         // SEAM-25 INV-BIL-05: (S4.20) the Complete's lifecycle evidence, from values this transaction holds (the head read
         // for update above, the assembled length, the owner from its BucketRecord), captured as a PUT's is
         // (`resources::metering::capture_put`): a new current version (none replaced, or a versioning-Enabled bucket,
-        // which keeps the old one noncurrent) is `+L`, versions `+1`; an unversioned overwrite `+L_new − L_old`. The
-        // evidence bills that correct value even where the counter's `delta` above differs: nv-stx8's finding 4, a
-        // versioned two-sync Complete over a current version subtracts `L_old` from `0x0004` (`net_delta(.., true, ..)`
-        // regardless of versioning) although the old version is still retained; the counter fix is nv-stx8's
+        // which keeps the old one noncurrent) is `+L`, versions `+1`; an unversioned overwrite `+L_new − L_old`. Equal to
+        // the counter's `delta` above (finding 4); a metered Suspended Complete is refused before this (`metered_bucket`)
         let evidence = match metered {
             None => None,
             Some(m) => {
@@ -2743,7 +2745,11 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         let evidence = match metered {
             None => None,
             Some(m) => {
-                let delta = super::quota::net_delta(req.logical_length, true, current.as_ref());
+                // SEAM-21 INV-ADM-12: (S4.20 finding 4) the replaced version is freed only in an Unversioned bucket, as
+                // the two-sync Complete and a PUT charge it (`metered_bucket` refused a Suspended one above)
+                let unversioned = b.record.versioning == Versioning::Unversioned as i32;
+                let delta =
+                    super::quota::net_delta(req.logical_length, unversioned, current.as_ref());
                 super::quota::count_in(txn, req.bucket, req.commit_id, delta).await?;
                 // SEAM-25 INV-BIL-05: the Complete's lifecycle evidence, from values this transaction holds (the head
                 // read for update, the pinned assembled length, the owner from its BucketRecord), captured as the

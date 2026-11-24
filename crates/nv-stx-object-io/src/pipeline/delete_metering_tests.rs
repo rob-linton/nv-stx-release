@@ -612,18 +612,16 @@ fn s420_a_complete_then_a_delete_of_it_nets_the_billed_level_to_zero() {
     }
 }
 
-/// nv-stx8's finding 4 (SEAM-25 §3.8, INV-BIL-23): a versioned (Enabled) two-sync Complete over an existing 60-byte
-/// current version keeps that version as noncurrent, so it stays retained: the evidence bills `+L_new` and one version
-/// only, with NO `−60` (transition 1), and the billed level is 60 + L_new. The `0x0004` counter subtracts the old 60
-/// there today (`net_delta(.., true, ..)` whatever the versioning: finding 4); nv-stx8's own PR makes it `+L_new`
-/// (multipart.rs `charge_*` site), after which the two are equal. Until then this test pins the evidence to the correct
-/// value and makes no claim on the counter (a versioned Complete with no current version is asserted equal to the
-/// counter in [`s420_a_complete_then_a_delete_of_it_nets_the_billed_level_to_zero`]). PRESERVE (unversioned): the same Complete replaces
-/// the null version and frees it, billed as a PUT's overwrite (transition 2, `+L_new − 60`, versions 0), which equals
-/// the counter's move.
+/// nv-stx8's finding 4 (SEAM-25 §3.8, INV-BIL-23; SEAM-21 INV-ADM-12): a versioned (Enabled) two-sync Complete over an
+/// existing 60-byte current version keeps that version as noncurrent, so it stays retained: the evidence bills `+L_new`
+/// and one version only, with NO `−60` (transition 1), the billed level is 60 + L_new, and the `0x0004` counter moves by
+/// the same `+L_new` (RED before the fix: it moved `+L_new − 60`, `net_delta(.., true, ..)` whatever the versioning), so
+/// evidence == counter. PRESERVE (unversioned): the same Complete replaces the null version and frees it, billed as a
+/// PUT's overwrite (transition 2, `+L_new − 60`, versions 0), which equals the counter's move.
 #[test]
 fn s420_a_versioned_complete_over_a_current_version_bills_the_new_bytes_only() {
-    let (md, ctx, _) = upload_over(Versioning::Enabled, Some(60));
+    let (md, ctx, b) = upload_over(Versioning::Enabled, Some(60));
+    let counted0 = counted(&md, &ctx, b);
     let out = complete_m(&md, &ctx, BOTH, 0xC5, Some(&AWS), true).unwrap();
     let len = i64::try_from(out.logical_length).unwrap();
     let ev = evidence_of(&md, &ctx, commit(0xC5));
@@ -636,6 +634,16 @@ fn s420_a_versioned_complete_over_a_current_version_bills_the_new_bytes_only() {
         "the old version is still retained"
     );
     assert_eq!(billed(&md, &ctx, VERSIONS), 2);
+    assert_eq!(
+        counted(&md, &ctx, b) - counted0,
+        len,
+        "finding 4: the counter moves +L_new, the replaced version staying counted"
+    );
+    assert_eq!(
+        counted(&md, &ctx, b),
+        billed(&md, &ctx, LOGICAL),
+        "evidence == counter"
+    );
 
     let (md, ctx, b) = upload_over(Versioning::Unversioned, Some(60));
     let counted0 = counted(&md, &ctx, b);
