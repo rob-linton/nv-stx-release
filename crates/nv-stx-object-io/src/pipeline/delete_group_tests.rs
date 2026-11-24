@@ -7,7 +7,8 @@ use crate::pipeline::delete::{
     GroupDeleted, MAX_DELETE_GROUP, delete_group_ordered, may_group_delete, stripe_of,
 };
 use crate::pipeline::publication::tests::{context_as, context_with};
-use nv_stx_metadata::authority::UnstampedDeleteMarkKey;
+use nv_stx_metadata::authority::{UnstampedDeleteMarkKey, UsageCounterShardKey};
+use nv_stx_metadata::records::quota::UsageCounterShard;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::profile::TrustClass;
 use std::collections::BTreeMap;
@@ -414,4 +415,157 @@ fn q193_one_member_or_too_many_take_the_per_key_path() {
         assert!(out.iter().all(|g| matches!(g, GroupDeleted::PerKey)));
     }
     assert_eq!(md.0.lock().unwrap().begins, 0);
+}
+
+/// Member `i`'s object length in the metered tests (distinct per member, so a sum of the wrong members shows).
+fn len_of(i: u8) -> u64 {
+    10 + 7 * u64::from(i)
+}
+
+/// Publishes member `i`'s PUT of [`len_of`]`(i)` bytes with metering on: the bucket is unlimited, so it is counted as
+/// its commit's own UsageDelta row.
+fn put_metered(md: &Mem, ctx: &RequestContext, i: u8) {
+    use nv_stx_kernel::resources::metering::Metering;
+    let mut case = Case::new(0x41 + i, 0x11 + i, &[len_of(i)]);
+    case.put.key = key(i);
+    let mut r = case.req(ctx);
+    r.metering_event_id = Some(OutboxEventId::from_bytes([0x21 + i; 16]).unwrap());
+    block_on(crate::pipeline::publication::publish_metered(
+        md,
+        &r,
+        Metering::Enabled,
+    ))
+    .unwrap();
+}
+
+/// An unlimited bucket (no limits document) with `n` keys published with metering on. `exact`: shard 0 present with
+/// coverage SINCE_CREATE (a bucket created with metering on, the decrement's fast path); else no shard (the slow path's
+/// locked clamp).
+fn metered_store(ctx: &RequestContext, n: u8, exact: bool) -> Mem {
+    use nv_stx_metadata::records::quota::{COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET};
+    let md = Mem::default();
+    seed_bucket(&md, ctx, Versioning::Unversioned);
+    seed_stripes(&md, ctx, 1);
+    if exact {
+        let k = crate::pipeline::quota::shard_key(bucket_ctx().bucket);
+        let rec = UsageCounterShard {
+            scope_kind: SCOPE_KIND_BUCKET,
+            scope_id: bucket_ctx().bucket.as_bytes().to_vec(),
+            dimension: u32::from(k.dimension),
+            shard: u32::from(k.shard),
+            coverage: COVERAGE_SINCE_CREATE,
+            ..UsageCounterShard::default()
+        };
+        let mut body = Vec::new();
+        rec.encode_body(&mut body).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(encoded(ctx, &k), (body, 1));
+    }
+    for i in 0..n {
+        put_metered(&md, ctx, i);
+    }
+    md
+}
+
+/// The bucket's metered usage: Σ committed over its metered shards plus Σ of its unfolded UsageDelta rows.
+fn metered_usage(md: &Mem, ctx: &RequestContext) -> i64 {
+    use nv_stx_metadata::records::quota::METERED_SHARDS;
+    let b = bucket_ctx().bucket;
+    let zero = crate::pipeline::quota::shard_key(b);
+    let shards: i64 = (0..METERED_SHARDS)
+        .filter_map(|s| {
+            read::<UsageCounterShard>(md, ctx, &UsageCounterShardKey::bucket(b, zero.dimension, s))
+        })
+        .map(|v| v.record.committed)
+        .sum();
+    let deltas: i64 = crate::pipeline::quota::tests::deltas_of(md, ctx, b)
+        .iter()
+        .map(|d| d.1)
+        .sum();
+    shards + deltas
+}
+
+/// q193 (b), #4070 review L3: the group's metered free (metering on, an unlimited bucket). ALLOW: `n` grouped DELETEs
+/// commit in one transaction and the bucket's metered usage drops by exactly the deleted objects' summed bytes, each
+/// freed once (usage after = the one kept key's bytes, never negative); with exact coverage (the fast path) each member
+/// writes its own `-len` UsageDelta row, once. Oracle (the OFF twin): the same DELETEs on the per-key path, each its
+/// own transaction, end at the SAME usage and the same rows, on a bucket of each coverage regime.
+#[test]
+fn q193_a_metered_group_frees_the_deleted_bytes_once_as_per_key_deletes_do() {
+    let ctx = context();
+    let n = 5u8;
+    // key n is published and kept: its bytes stay counted
+    let keys: Vec<ObjectKey> = (0..=n).map(key).collect();
+    let reqs: Vec<DeleteRequest<'_>> = (0..n)
+        .map(|i| DeleteRequest {
+            metered: true,
+            ..req(&ctx, &keys[usize::from(i)], i, None)
+        })
+        .collect();
+    let before = i64::try_from((0..=n).map(len_of).sum::<u64>()).unwrap();
+    let deleted = i64::try_from((0..n).map(len_of).sum::<u64>()).unwrap();
+    let want = before - deleted;
+    assert_eq!(want, i64::try_from(len_of(n)).unwrap());
+    for exact in [true, false] {
+        let grouped = metered_store(&ctx, n + 1, exact);
+        assert_eq!(metered_usage(&grouped, &ctx), before, "exact={exact}");
+        reset_counts(&grouped);
+        for r in decided(group(&grouped, &reqs)) {
+            r.unwrap();
+        }
+        {
+            let s = grouped.0.lock().unwrap();
+            assert_eq!(
+                (s.begins, s.commits),
+                (1, 1),
+                "exact={exact}: one group transaction"
+            );
+        }
+        let got = metered_usage(&grouped, &ctx);
+        assert_eq!(
+            got, want,
+            "exact={exact}: the group frees the deleted bytes once"
+        );
+        assert!(got >= 0, "exact={exact}: usage never negative");
+
+        let per_key = metered_store(&ctx, n + 1, exact);
+        reset_counts(&per_key);
+        for r in &reqs {
+            block_on(delete_current_ordered(&per_key, r, OrderStamp::None)).unwrap();
+        }
+        assert_eq!(
+            per_key.0.lock().unwrap().begins,
+            usize::from(n),
+            "exact={exact}: oracle: one transaction per key"
+        );
+        assert_eq!(
+            metered_usage(&per_key, &ctx),
+            got,
+            "exact={exact}: the per-key DELETEs end at the group's usage"
+        );
+        assert_eq!(
+            bodies(&grouped, &ctx),
+            bodies(&per_key, &ctx),
+            "exact={exact}: the same rows"
+        );
+        let mut frees: Vec<(CommitId, i64)> =
+            crate::pipeline::quota::tests::deltas_of(&grouped, &ctx, bucket_ctx().bucket)
+                .into_iter()
+                .filter(|d| d.1 < 0)
+                .collect();
+        frees.sort();
+        if exact {
+            let mut expect: Vec<(CommitId, i64)> = reqs
+                .iter()
+                .zip(0u8..)
+                .map(|(r, i)| (r.commit_id, -i64::try_from(len_of(i)).unwrap()))
+                .collect();
+            expect.sort();
+            assert_eq!(frees, expect, "one -len row per member, each once");
+        } else {
+            assert_eq!(frees, vec![], "the slow path frees on the shards, no row");
+        }
+    }
 }
