@@ -61,7 +61,7 @@ pub const MAX_CHANGED_PATH_BYTES: usize = 256;
 /// per-path bound and not this one; such a change is refused `ERR_LIMIT_EXCEEDED`, nothing journalled.
 pub const MAX_CHANGED_PATHS_TEXT: usize = 4096;
 
-/// SEAM-17 §3.14.3 `ConfigChanges`: the request's change list (module doc, "Wire").
+/// The request's change list, SEAM-17 §3.14.3 `ConfigChanges` (module doc, "Wire").
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigChanges {
@@ -143,8 +143,8 @@ fn field_refusal(errors: &[FieldError]) -> ConfigRefusal {
 
 /// [`field_refusal`] for a request's `changes`: a pointer strictly under one of its `set` paths names a key that came
 /// from inside the caller's VALUE (an undeclared member of a set object), so the refusal names that `set` path instead.
-/// SEAM-17 (nv-stx3's field term (a), review M1): the problem field and the refusal log carry only the request's own
-/// path, never a key taken from a value.
+/// Under nv-stx3's SEAM-17 field term (a) (review M1), the problem field and the refusal log carry only the request's
+/// own path, never a key taken from a value.
 fn change_refusal(errors: &[FieldError], changes: &[Change]) -> ConfigRefusal {
     let mut r = field_refusal(errors);
     if let Some(p) = r.pointer.as_deref() {

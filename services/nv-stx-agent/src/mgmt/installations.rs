@@ -1597,8 +1597,8 @@ fn accept_config(
         changed_paths,
         truncated,
     };
-    // SEAM-19 INV-DEP-09, SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02: the version-6 record, its operation and its audit
-    // record land in one batch, and the 202 follows its fdatasync
+    // SEAM-19 INV-DEP-09: the version-6 record, its operation and its audit record land in one batch, and the 202
+    // follows its fdatasync (also SEAM-17 INV-MGT-07 and SEAM-18 INV-TEL-02)
     let batch = vec![
         record_entry_with(latest, Some(&audit.settings))?,
         op_entry(&op)?,
