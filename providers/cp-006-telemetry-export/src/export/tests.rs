@@ -280,12 +280,52 @@ fn test_env(
 }
 
 /// A loopback port nothing listens on: a collector that is down (every dial is refused).
+///
+/// It is chosen below the kernel's ephemeral range, which no `bind(0)` or `connect()` in any test process is ever given.
+/// An ephemeral down port, once freed, could be handed to a parallel test's collector: the down test's dials (made under
+/// its own CA) then failed TLS there but used up that collector's one scripted connection, and its own client was
+/// refused (the arm64 flake on main 1271f1a6a0: `deliver_audit_received_never_advances` read `Retry(None)` for
+/// `Received`).
 fn down_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    let low = ephemeral_low();
+    assert!(
+        low > DOWN_PORT_FLOOR + 1000,
+        "ephemeral range starts at {low}"
+    );
+    let span = u32::from(low - DOWN_PORT_FLOOR);
+    // a random start (std's per-process hash keys), so tests in parallel processes rarely pick the same port
+    let seed = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        u32::try_from(h.finish() >> 32).unwrap_or(0)
+    };
+    (0..span)
+        .map(|i| DOWN_PORT_FLOOR + u16::try_from((seed.wrapping_add(i)) % span).unwrap())
+        .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .expect("a free port below the ephemeral range")
+}
+
+/// The lowest port [`down_port`] picks.
+const DOWN_PORT_FLOOR: u16 = 10_000;
+
+/// The first port of the kernel's ephemeral range (Linux; the default 32768 elsewhere).
+fn ephemeral_low() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768)
+}
+
+/// The arm64 flake on main 1271f1a6a0 ([`down_port`]): a down port is never one the kernel can hand to a collector's
+/// `bind(0)`, in this process or another.
+#[test]
+fn a_down_port_is_below_the_ephemeral_range() {
+    let low = ephemeral_low();
+    for _ in 0..8 {
+        let p = down_port();
+        assert!((DOWN_PORT_FLOOR..low).contains(&p), "{p} not below {low}");
+    }
 }
 
 /// The `CONFIG_APPLY` body of one `otlp` metrics sink `otel` at `endpoint`.
