@@ -1576,3 +1576,225 @@ fn inflight_rules_are_enforced() {
         "not with [[actor]] declared",
     );
 }
+
+// S5.11 (WP-D4-11 single-card subset): the isolation steps. A small base scenario with one of each new step; each DENY
+// edits it once, so the PRESERVE (it parses) is the same fixture.
+
+const S511_BASE: &str = r#"schema = "nv-stx.scenario.v1"
+code = "s3"
+name = "s511-base"
+seed = 1
+purpose = "p"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[not_available]]
+case = "presigned-url-replay"
+missing = "providers/cp-021-s3/src/sigv4/mod.rs:248"
+deny = "a-presigned"
+
+[[step]]
+actor = "a"
+id = "a-own"
+op = "put"
+key = "k"
+size = 10
+
+[[step]]
+actor = "b"
+id = "b-host"
+op = "get"
+key = "k"
+host_of = "a"
+expect = { status = 421, message = "m" }
+negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "MisdirectedRequest", falsified_by = "known-invalid" }
+
+[[step]]
+actor = "a"
+id = "a-presigned"
+op = "get"
+key = "k"
+presigned = true
+expect = { status = 501 }
+negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "NotImplemented", falsified_by = "known-invalid" }
+
+[[step]]
+actor = "a"
+id = "a-page"
+op = "list"
+key = "p/"
+max_keys = 1
+save = { a_next = "NextContinuationToken" }
+
+[[step]]
+actor = "a"
+op = "list"
+key = "p/"
+continuation_token = "{a_next}"
+
+[[step]]
+actor = "a"
+id = "a-limit"
+op = "limits"
+body = { set = [{ dimension = "logical_total_bytes", ceiling = { mode = "max", value = "100" }, guaranteed = "0", burst = { mode = "none" } }] }
+if_match = '"lim-0"'
+save = { a_lim = "ETag" }
+
+[[step]]
+actor = "a"
+id = "a-race"
+op = "put"
+key = "r"
+size = 60
+concurrent = 2
+expect = { status = 403, admitted = 1 }
+negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "QuotaExceeded", falsified_by = "known-invalid" }
+"#;
+
+fn s511_edited(from: &str, to: &str) -> String {
+    assert!(S511_BASE.contains(from), "fixture drift: `{from}`");
+    S511_BASE.replacen(from, to, 1)
+}
+
+/// S5.11 PRESERVE: the base scenario, one of each isolation step, parses.
+#[test]
+fn s511_the_isolation_steps_parse() {
+    let sc = Scenario::parse(S511_BASE).unwrap();
+    assert_eq!(sc.steps[5].op, Op::Limits);
+    assert_eq!(sc.steps[5].expected_status(), 200);
+    assert_eq!(sc.not_available[0].deny, "a-presigned");
+}
+
+/// S5.11 DENY: each isolation field outside its rule is refused.
+#[test]
+fn s511_isolation_step_rules_are_enforced() {
+    for (from, to, why) in [
+        (
+            "host_of = \"a\"",
+            "host_of = \"c\"",
+            "host_of `c` is not a declared [[actor]]",
+        ),
+        (
+            "host_of = \"a\"",
+            "host_of = \"b\"",
+            "Host would equal the SNI",
+        ),
+        (
+            "op = \"get\"\nkey = \"k\"\npresigned",
+            "op = \"head\"\nkey = \"k\"\nhost_of = \"a\"\npresigned",
+            "Host would equal the SNI",
+        ),
+        (
+            "op = \"get\"\nkey = \"k\"\npresigned",
+            "op = \"delete\"\nkey = \"k\"\npresigned",
+            "`presigned` is for get and head only",
+        ),
+        (
+            "presigned = true",
+            "presigned = true\nlock_token = \"t\"",
+            "`lock_token` is for lock, put and mpu-* steps only",
+        ),
+        ("max_keys = 1", "max_keys = 0", "max_keys 0 is not 1..=1000"),
+        (
+            "max_keys = 1",
+            "max_keys = 1001",
+            "max_keys 1001 is not 1..=1000",
+        ),
+        (
+            "a_next = \"NextContinuationToken\"",
+            "a_next = \"Contents\"",
+            "a list saves `NextContinuationToken` only",
+        ),
+        (
+            "continuation_token = \"{a_next}\"",
+            "continuation_token = \"{a_next\"",
+            "continuation_token",
+        ),
+        (
+            "op = \"put\"\nkey = \"k\"\nsize = 10",
+            "op = \"put\"\nkey = \"k\"\nsize = 10\nmax_keys = 1",
+            "`max_keys` is for list steps only",
+        ),
+        (
+            "op = \"limits\"",
+            "op = \"limits\"\nkey = \"k\"",
+            "a limits step names no `key`",
+        ),
+        (
+            "if_match = '\"lim-0\"'",
+            "",
+            "a limits step needs `if_match`",
+        ),
+        (
+            "a_lim = \"ETag\"",
+            "a_lim = \"Generation\"",
+            "a limits step saves `ETag`",
+        ),
+        (
+            "concurrent = 2",
+            "concurrent = 1",
+            "concurrent 1 is not 2..=16",
+        ),
+        (
+            "concurrent = 2",
+            "concurrent = 17",
+            "concurrent 17 is not 2..=16",
+        ),
+        (
+            "admitted = 1",
+            "admitted = 2",
+            "expect.admitted 2 is not below concurrent 2",
+        ),
+        (
+            "expect = { status = 403, admitted = 1 }",
+            "expect = { status = 403 }",
+            "a concurrent put needs expect.admitted",
+        ),
+        (
+            "size = 10\n",
+            "size = 10\nconcurrent = 2\n",
+            "a concurrent put is a negative step",
+        ),
+        (
+            "expect = { status = 501 }",
+            "expect = { status = 501, admitted = 1 }",
+            "`expect.admitted` is for a concurrent put only",
+        ),
+        (
+            "size = 10\n",
+            "size = 10\nexpect = { status = 200, message = \"m\" }\n",
+            "`expect.message` is for negative S3 steps only",
+        ),
+        (
+            "deny = \"a-presigned\"",
+            "deny = \"a-own\"",
+            "is a positive step",
+        ),
+        (
+            "deny = \"a-presigned\"",
+            "deny = \"nobody\"",
+            "is no step's id",
+        ),
+        (
+            "case = \"presigned-url-replay\"",
+            "case = \"Presigned\"",
+            "is not 1-64 of [a-z0-9-]",
+        ),
+    ] {
+        refused(&s511_edited(from, to), why);
+    }
+    // a limits step without a body
+    let no_body = S511_BASE.replace(
+        "body = { set = [{ dimension = \"logical_total_bytes\", ceiling = { mode = \"max\", value = \"100\" }, guaranteed = \"0\", burst = { mode = \"none\" } }] }\n",
+        "",
+    );
+    assert_ne!(no_body, S511_BASE);
+    refused(&no_body, "a limits step needs `body`");
+}

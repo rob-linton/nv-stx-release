@@ -346,6 +346,57 @@
 //! `mgmt-endpoint-reachable` needs a bound management endpoint and `s3-endpoint-reachable` an S3 one; a run that lists
 //! a probe whose endpoint is not bound is refused before anything is sent ([`run::check_probes`]).
 //!
+//! Isolation steps, optional and additive (S5.11, WP-D4-11 single-card subset; a file without them parses and runs as
+//! before):
+//!
+//! ```toml
+//! [[step]]
+//! op       = "get"
+//! host_of  = "a"                   # S3 steps: the Host header (signed) is actor a's name, the TLS SNI stays the
+//!                                  # carrying endpoint's: a modified signed host (SEAM-07 INV-S3-04)
+//! presigned = true                 # get and head only: query authentication, no Authorization header
+//! expect   = { status = 501 }
+//! negative = { ..., guard = "NotImplemented" }
+//!
+//! [[step]]
+//! op                 = "list"
+//! max_keys           = 1                                     # 1..=1000
+//! continuation_token = "{a_next}"                            # with placeholders
+//! save               = { a_next = "NextContinuationToken" }  # a <ListBucketResult> element, from a 2xx answer
+//!
+//! [[step]]
+//! op       = "limits"              # PutBucketLimits: PUT /{bucket}?x-nv-stx-limits, a JSON body; no `key`
+//! body     = { set = [{ dimension = "logical_total_bytes", ceiling = { mode = "max", value = "1048576" },
+//!              guaranteed = "0", burst = { mode = "none" } }] }
+//! if_match = '"lim-0"'             # required by the operation; with placeholders
+//! save     = { a_lim = "ETag" }    # the answer's ETag header only
+//!
+//! [[step]]
+//! op         = "put"
+//! key        = "k"                 # the requests' keys are k-1 .. k-<n>
+//! size       = 307200
+//! concurrent = 4                   # 2..=16 PUTs started together; a negative step only
+//! expect     = { status = 403, admitted = 1, message = "The request would exceed a configured quota." }
+//! negative   = { ..., guard = "QuotaExceeded" }
+//! ```
+//!
+//! `expect.message` (negative S3 steps only): the error document's `<Message>` must be exactly this text. The S3
+//! `<Code>` is a kind's rendering and many registered codes share one; the message is the registered code's own
+//! template (CP-021 `render_error`), so it names the exact refusal on the wire. A `concurrent` put passes when
+//! exactly `expect.admitted` (0 to n-1) of its requests got a 2xx answer and every other one the step's status, guard
+//! and message; its admitted objects are owned by the run like any 2xx put's.
+//!
+//! A top-level `[[not_available]]` (additive) names a case the product cannot be asked yet, the missing piece by
+//! `file:line`, and the negative step that shows its refusal on the wire; the entries are copied into
+//! `steps.json.raw` (`not_available`) as written, so the run's record says what it did not prove:
+//!
+//! ```toml
+//! [[not_available]]
+//! case    = "presigned-url-replay"
+//! missing = "providers/cp-021-s3/src/sigv4/mod.rs:248-258 refuses every presigned request (SEAM-07 §3.6.1, DEV-1)"
+//! deny    = "a-presigned-on-b"
+//! ```
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod ctl;
@@ -391,6 +442,21 @@ pub struct Scenario {
     /// The steps, run in order.
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+    /// `[[not_available]]`: the cases this scenario cannot ask the product yet (module docs).
+    #[serde(default, rename = "not_available")]
+    pub not_available: Vec<NotAvailable>,
+}
+
+/// `[[not_available]]` (S5.11): a case the product cannot be asked yet, the missing piece and the refusal shown.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotAvailable {
+    /// A slug naming the case.
+    pub case: String,
+    /// What is missing, by `file:line`: 1-[`MAX_MISSING_BYTES`] printable ASCII bytes.
+    pub missing: String,
+    /// The `id` of the negative step that shows the refusal on the wire.
+    pub deny: String,
 }
 
 /// `[[actor]]`.
@@ -458,6 +524,8 @@ pub enum Op {
     /// AbortMultipartUpload (`DELETE /{bucket}/{key}?uploadId=<id>`).
     #[serde(rename = "mpu-abort")]
     MpuAbort,
+    /// PutBucketLimits (`PUT /{bucket}?x-nv-stx-limits`, S3 extension operation 64; SEAM-21 §3.20).
+    Limits,
 }
 
 impl Op {
@@ -474,7 +542,8 @@ impl Op {
             | Op::Lock
             | Op::MpuCreate
             | Op::MpuPart
-            | Op::MpuComplete => 200,
+            | Op::MpuComplete
+            | Op::Limits => 200,
             Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => 0,
         }
     }
@@ -484,7 +553,7 @@ impl Op {
     pub fn is_s3(self) -> bool {
         match self {
             Op::Put | Op::Get | Op::Head | Op::List | Op::Delete | Op::Lock => true,
-            Op::MpuCreate | Op::MpuPart | Op::MpuComplete | Op::MpuAbort => true,
+            Op::MpuCreate | Op::MpuPart | Op::MpuComplete | Op::MpuAbort | Op::Limits => true,
             Op::Mgmt | Op::Wait | Op::Fault | Op::Ctl => false,
         }
     }
@@ -514,6 +583,7 @@ impl Op {
             Op::MpuPart => "mpu-part",
             Op::MpuComplete => "mpu-complete",
             Op::MpuAbort => "mpu-abort",
+            Op::Limits => "limits",
         }
     }
 }
@@ -786,6 +856,18 @@ pub const MAX_META_VALUE_BYTES: usize = 256;
 pub const MAX_META_TOTAL_BYTES: usize = 2048;
 /// The longest `precondition.reason` or `precondition.absent`.
 pub const MAX_REASON_BYTES: usize = 256;
+/// The longest `[[not_available]]` `missing` text (S5.11).
+pub const MAX_MISSING_BYTES: usize = 512;
+/// The longest `expect.message` (S5.11): a registered message template is far shorter.
+pub const MAX_MESSAGE_BYTES: usize = 256;
+/// The most requests one `concurrent` put starts (S5.11).
+pub const MAX_CONCURRENT: u16 = 16;
+/// The largest LIST page a `max_keys` may ask for (SEAM-07 INV-S3-12).
+pub const MAX_LIST_KEYS: u32 = 1000;
+/// The longest continuation-token template and filled value (CP-021 `list::TOKEN_TEXT_MAX`).
+pub const MAX_TOKEN_TEXT_BYTES: usize = 4096;
+/// The largest `limits` body once encoded (nv-stx-admission `bucket::LIMITS_BODY_MAX`).
+pub const MAX_LIMITS_BODY_BYTES: usize = 4096;
 
 /// A `meta` key: 1-[`MAX_META_KEY_BYTES`] of `[a-z0-9-]`.
 pub fn valid_meta_key(k: &str) -> bool {
@@ -945,6 +1027,23 @@ pub struct Step {
     /// `put` only: user metadata, key -> value (with placeholders), each sent as the signed `x-amz-meta-<key>`.
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    /// S3 steps only (S5.11): the declared actor whose endpoint name is sent (and signed) as `Host`, while the TLS
+    /// SNI stays the carrying endpoint's.
+    #[serde(default)]
+    pub host_of: Option<String>,
+    /// `get` and `head` only (S5.11): SigV4 query authentication instead of the `Authorization` header.
+    #[serde(default)]
+    pub presigned: bool,
+    /// `list` only (S5.11): the page size, 1..=[`MAX_LIST_KEYS`].
+    #[serde(default)]
+    pub max_keys: Option<u32>,
+    /// `list` only (S5.11): the `continuation-token`, with placeholders.
+    #[serde(default)]
+    pub continuation_token: Option<String>,
+    /// `put` only, on a negative step (S5.11): this many PUTs (2..=[`MAX_CONCURRENT`]) of `<key>-1`..`<key>-<n>`,
+    /// started together.
+    #[serde(default)]
+    pub concurrent: Option<u16>,
     /// Positive `mgmt` only: what the answer must hold, once `expect` held, for the run to go on; else it ends as
     /// `HarnessFailure` (a setup problem, never a product verdict).
     #[serde(default)]
@@ -1034,6 +1133,12 @@ pub struct Expect {
     /// stdout must hold in this order, each on a later line than the one before ([`ctl::stdout_mismatch`]).
     #[serde(default)]
     pub stdout: Vec<String>,
+    /// Negative S3 steps only (S5.11): the error document's `<Message>`, exactly (the registered code's template).
+    #[serde(default)]
+    pub message: Option<String>,
+    /// A `concurrent` put only (S5.11): how many of its requests must get a 2xx answer, 0 to n-1.
+    #[serde(default)]
+    pub admitted: Option<u16>,
 }
 
 /// What a GET's body must be.
@@ -1386,6 +1491,7 @@ impl Scenario {
                     s.op.as_str()
                 ));
             }
+            isolation_errors(n, s, &actor_names, &mut e);
             match &s.precondition {
                 Some(_) if s.op != Op::Mgmt => e.push(format!(
                     "step {n}: `precondition` is for mgmt steps only, not {}",
@@ -1584,15 +1690,20 @@ impl Scenario {
                 for (field, set) in [
                     ("method", s.method.is_some()),
                     ("path", s.path.is_some()),
-                    ("body", s.body.is_some()),
+                    // a limits step sends its body and If-Match (`isolation_errors`)
+                    ("body", s.body.is_some() && s.op != Op::Limits),
                     ("idempotency_key", s.idempotency_key.is_some()),
-                    ("if_match", s.if_match.is_some()),
+                    ("if_match", s.if_match.is_some() && s.op != Op::Limits),
                     // a lock step saves from its <WriterLockResult> (`lock_errors`), an mpu-create from its
-                    // <InitiateMultipartUploadResult> and an mpu-part its ETag (`mpu_errors`)
+                    // <InitiateMultipartUploadResult> and an mpu-part its ETag (`mpu_errors`), a list its
+                    // <ListBucketResult> and a limits step its ETag (`isolation_errors`)
                     (
                         "save",
                         !s.save.is_empty()
-                            && !matches!(s.op, Op::Lock | Op::MpuCreate | Op::MpuPart),
+                            && !matches!(
+                                s.op,
+                                Op::Lock | Op::MpuCreate | Op::MpuPart | Op::List | Op::Limits
+                            ),
                     ),
                     ("expect.code", expect.is_some_and(|x| x.code.is_some())),
                     (
@@ -1609,7 +1720,21 @@ impl Scenario {
                     }
                 }
                 match &s.key {
+                    // PutBucketLimits addresses the bucket
+                    None if s.op == Op::Limits => {}
+                    Some(_) if s.op == Op::Limits => {
+                        e.push(format!("step {n}: a limits step names no `key`"))
+                    }
                     None => e.push(format!("step {n}: a {} needs `key`", s.op.as_str())),
+                    // a concurrent put's keys are `<key>-<i>`, so the longest must be valid too
+                    Some(k)
+                        if s.concurrent.is_some()
+                            && !valid_key(&format!("{k}-{}", s.concurrent.unwrap_or(0))) =>
+                    {
+                        e.push(format!(
+                            "step {n}: key `{k}` with its concurrent suffix is not a valid key"
+                        ))
+                    }
                     Some(k) if !valid_key(k) => e.push(format!(
                         "step {n}: key `{k}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9-._~/] without a leading `/` \
                          or a `.`/`..` segment"
@@ -1651,6 +1776,35 @@ impl Scenario {
                          after that put"
                     ));
                 }
+            }
+        }
+        // S5.11: a case not available names its missing piece and the negative step showing its refusal
+        for (k, na) in self.not_available.iter().enumerate() {
+            if !is_slug(&na.case) {
+                e.push(format!(
+                    "not_available[{k}]: case `{}` is not 1-64 of [a-z0-9-]",
+                    na.case
+                ));
+            }
+            if na.missing.len() > MAX_MISSING_BYTES || !valid_header_text(&na.missing) {
+                e.push(format!(
+                    "not_available[{k}]: missing is not 1-{MAX_MISSING_BYTES} printable ASCII bytes"
+                ));
+            }
+            match self
+                .steps
+                .iter()
+                .find(|s| s.id.as_deref() == Some(na.deny.as_str()))
+            {
+                Some(s) if s.negative.is_some() => {}
+                Some(_) => e.push(format!(
+                    "not_available[{k}]: deny `{}` is a positive step: the refusal is a negative one",
+                    na.deny
+                )),
+                None => e.push(format!(
+                    "not_available[{k}]: deny `{}` is no step's id",
+                    na.deny
+                )),
             }
         }
         if self.class == Some(Class::TierB) {
@@ -2457,6 +2611,145 @@ fn audit_match_errors(
 }
 
 /// The rules of a `mgmt` step (step `n`, 1-based) serde cannot express.
+/// The S5.11 isolation fields' rules (step `n`, 1-based; module docs "Isolation steps"), for every op: `host_of` on
+/// S3 steps naming another declared actor than the carrying endpoint's; `presigned` on get and head without any
+/// `x-nv-stx-*` header; `max_keys`, `continuation_token` and a `NextContinuationToken` save on list only; `body`,
+/// `if_match` and an `ETag` save on limits (both required); `concurrent` on a negative put with `expect.admitted`
+/// below it; `expect.message` on negative S3 steps only.
+fn isolation_errors(
+    n: usize,
+    s: &Step,
+    actors: &std::collections::BTreeSet<&str>,
+    e: &mut Vec<String>,
+) {
+    let op = s.op.as_str();
+    if let Some(h) = &s.host_of {
+        if !s.op.is_s3() {
+            e.push(format!(
+                "step {n}: `host_of` is for S3 steps only, not {op}"
+            ));
+        } else if !actors.contains(h.as_str()) {
+            e.push(format!(
+                "step {n}: host_of `{h}` is not a declared [[actor]]"
+            ));
+        } else if s.endpoint_actor() == Some(h.as_str()) {
+            e.push(format!(
+                "step {n}: host_of `{h}` is the carrying endpoint's own actor: Host would equal the SNI"
+            ));
+        }
+    }
+    if s.presigned {
+        if !matches!(s.op, Op::Get | Op::Head) {
+            e.push(format!(
+                "step {n}: `presigned` is for get and head only, not {op}"
+            ));
+        }
+        if s.lock_fields().next().is_some() || !s.unsigned_headers.is_empty() {
+            e.push(format!(
+                "step {n}: a presigned step sends no x-nv-stx-* header: its query signs host only"
+            ));
+        }
+    }
+    if s.op == Op::List {
+        if let Some(k) = s.max_keys
+            && !(1..=MAX_LIST_KEYS).contains(&k)
+        {
+            e.push(format!("step {n}: max_keys {k} is not 1..={MAX_LIST_KEYS}"));
+        }
+        if let Some(t) = &s.continuation_token {
+            if t.len() > MAX_TOKEN_TEXT_BYTES {
+                e.push(format!(
+                    "step {n}: continuation_token is longer than {MAX_TOKEN_TEXT_BYTES} bytes"
+                ));
+            }
+            header_template(n, "continuation_token", t, e);
+        }
+        for (var, what) in &s.save {
+            if what != "NextContinuationToken" {
+                e.push(format!(
+                    "step {n}: save {var}: a list saves `NextContinuationToken` only, not `{what}`"
+                ));
+            }
+        }
+        save_errors(n, s, "<ListBucketResult>", e);
+    } else {
+        for (field, set) in [
+            ("max_keys", s.max_keys.is_some()),
+            ("continuation_token", s.continuation_token.is_some()),
+        ] {
+            if set {
+                e.push(format!(
+                    "step {n}: `{field}` is for list steps only, not {op}"
+                ));
+            }
+        }
+    }
+    if s.op == Op::Limits {
+        match &s.body {
+            None => e.push(format!("step {n}: a limits step needs `body`")),
+            Some(b @ serde_json::Value::Object(_)) => {
+                match fill_json(b, &|_| Some("null".to_owned())) {
+                    Err(why) => e.push(format!("step {n}: body: {why}")),
+                    Ok(v) if v.to_string().len() > MAX_LIMITS_BODY_BYTES => e.push(format!(
+                        "step {n}: body is longer than {MAX_LIMITS_BODY_BYTES} bytes"
+                    )),
+                    Ok(_) => {}
+                }
+            }
+            Some(_) => e.push(format!("step {n}: `body` is not a table")),
+        }
+        // PutBucketLimits is conditional by construction (SEAM-21 §3.20), so the step names its If-Match
+        match &s.if_match {
+            None => e.push(format!("step {n}: a limits step needs `if_match`")),
+            Some(v) if v.is_empty() || !v.bytes().all(|b| (0x21..=0x7e).contains(&b)) => {
+                e.push(format!("step {n}: if_match is not 1 or more visible ASCII"))
+            }
+            Some(v) => header_template(n, "if_match", v, e),
+        }
+        for (var, what) in &s.save {
+            if what != "ETag" {
+                e.push(format!(
+                    "step {n}: save {var}: a limits step saves `ETag` (its answer's header) only, not `{what}`"
+                ));
+            }
+        }
+        save_errors(n, s, "PutBucketLimits answer", e);
+    }
+    let expect = s.expect.as_ref();
+    let admitted = expect.and_then(|x| x.admitted);
+    match (s.concurrent, admitted) {
+        (Some(_), _) if s.op != Op::Put => e.push(format!(
+            "step {n}: `concurrent` is for put steps only, not {op}"
+        )),
+        (Some(c), _) if !(2..=MAX_CONCURRENT).contains(&c) => e.push(format!(
+            "step {n}: concurrent {c} is not 2..={MAX_CONCURRENT}"
+        )),
+        (Some(_), _) if s.negative.is_none() => e.push(format!(
+            "step {n}: a concurrent put is a negative step: its refused requests name the guard"
+        )),
+        (Some(_), None) => e.push(format!("step {n}: a concurrent put needs expect.admitted")),
+        (Some(c), Some(a)) if a >= c => e.push(format!(
+            "step {n}: expect.admitted {a} is not below concurrent {c}: one request at least is refused"
+        )),
+        (None, Some(_)) => e.push(format!(
+            "step {n}: `expect.admitted` is for a concurrent put only"
+        )),
+        _ => {}
+    }
+    if let Some(m) = expect.and_then(|x| x.message.as_deref()) {
+        if !s.op.is_s3() || s.negative.is_none() {
+            e.push(format!(
+                "step {n}: `expect.message` is for negative S3 steps only, not this {op}"
+            ));
+        }
+        if m.len() > MAX_MESSAGE_BYTES || !valid_header_text(m) {
+            e.push(format!(
+                "step {n}: expect.message is not 1-{MAX_MESSAGE_BYTES} printable ASCII bytes"
+            ));
+        }
+    }
+}
+
 fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
     // a placeholder's syntax is checked here; its value only exists at run time
     let template = |field: &str, t: &str, e: &mut Vec<String>| {

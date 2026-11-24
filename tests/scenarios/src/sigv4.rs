@@ -460,10 +460,107 @@ impl ChunkSigner {
     }
 }
 
+/// SigV4 query authentication for S3 (a presigned URL; AWS S3 "Authenticating Requests: Using Query Parameters"): the
+/// query string to send, `X-Amz-Signature` last, signing `host` only with `UNSIGNED-PAYLOAD` and no `Authorization`.
+/// `path` is decoded, as [`Request::path`]; `host` is the `Host` header the request carries. S5.11: the scenario
+/// driver's `presigned` steps (SEAM-07 §3.6.1 answers them 501 before DEV-1).
+///
+/// # Errors
+/// [`SignError::BadDate`] for an `amz_date` that is not `YYYYMMDDTHHMMSSZ`.
+pub fn presign(
+    method: &str,
+    path: &str,
+    host: &str,
+    region: &str,
+    amz_date: &str,
+    expires_s: u32,
+    creds: &Credentials,
+) -> Result<String, SignError> {
+    let d = amz_date.as_bytes();
+    let date_ok = d.len() == 16
+        && d.get(8) == Some(&b'T')
+        && d.get(15) == Some(&b'Z')
+        && d.iter()
+            .enumerate()
+            .all(|(i, c)| i == 8 || i == 15 || c.is_ascii_digit());
+    let date = amz_date
+        .get(..8)
+        .filter(|_| date_ok)
+        .ok_or(SignError::BadDate)?;
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let query = canonical_query(&format!(
+        "X-Amz-Algorithm={ALGORITHM}&X-Amz-Credential={}&X-Amz-Date={amz_date}&X-Amz-Expires={expires_s}\
+         &X-Amz-SignedHeaders=host",
+        uri_encode(&format!("{}/{scope}", creds.access_key_id), false)
+    ));
+    let canonical_request = format!(
+        "{method}\n{}\n{query}\nhost:{}\n\nhost\n{UNSIGNED_PAYLOAD}",
+        canonical_uri(path, UriMode::S3),
+        header_value(host)
+    );
+    let string_to_sign = format!(
+        "{ALGORITHM}\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{}", creds.secret_access_key).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let signing_key = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    Ok(format!("{query}&X-Amz-Signature={signature}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The presigned GET example of the AWS S3 documentation ("Authenticating Requests: Using Query Parameters",
+    /// example `GET https://examplebucket.s3.amazonaws.com/test.txt`, 24 May 2013, 86400 s, AWS's published example
+    /// credentials): the independent oracle of [`presign`]. DENY: another secret, date or host gives another signature.
+    #[test]
+    fn s511_presign_matches_the_aws_s3_documentation_example() {
+        let creds = Credentials::new(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        let host = "examplebucket.s3.amazonaws.com";
+        let q = presign(
+            "GET",
+            "/test.txt",
+            host,
+            "us-east-1",
+            "20130524T000000Z",
+            86400,
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(
+            q,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2F\
+             aws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=\
+             aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+        let other = Credentials::new("AKIAIOSFODNN7EXAMPLE", "another-secret");
+        for (h, d, c) in [
+            (host, "20130524T000000Z", &other),
+            (host, "20130525T000000Z", &creds),
+            ("other.s3.amazonaws.com", "20130524T000000Z", &creds),
+        ] {
+            let q2 = presign("GET", "/test.txt", h, "us-east-1", d, 86400, c).unwrap();
+            assert_ne!(
+                q2.rsplit_once('=').unwrap().1,
+                q.rsplit_once('=').unwrap().1
+            );
+        }
+        assert_eq!(
+            presign("GET", "/t", host, "us-east-1", "2013-05-24", 1, &creds),
+            Err(SignError::BadDate)
+        );
+    }
 
     fn suite_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sigv4/aws-signing-test-suite/v4")
