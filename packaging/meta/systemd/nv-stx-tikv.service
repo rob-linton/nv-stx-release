@@ -6,7 +6,9 @@
 # The §3.5 role-unit sketch with the kms unit's hardening, each comment on its own line because systemd reads "#" only
 # at the start of a line. CPU, memory, LimitMEMLOCK, TasksMax and LimitNOFILE (at least the 13288 the pinned TiKV
 # checks at start, tikv-pd-METHOD.md §3.1 item 8) come from the rendered 50-nv-stx-preset.conf drop-in, never from
-# this file. Installed disabled: no [Install], started only through the helper's UnitControl.
+# this file. Installed disabled, and enabled only by the helper after its generation is activated (a successful
+# ActivateGeneration of role metadata-tikv), so the [Install] section below brings the member back after a reboot but
+# never starts one whose generation was not activated; started only through the helper's UnitControl.
 [Unit]
 Description=nv-stx metadata store member (TiKV, third-party runtime)
 # ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
@@ -59,3 +61,7 @@ LimitCORE=0
 OOMScoreAdjust=1000
 # IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
 IPAccounting=yes
+
+[Install]
+# read only by the helper's `systemctl enable`, after the role's generation is activated (TPR first install)
+WantedBy=multi-user.target

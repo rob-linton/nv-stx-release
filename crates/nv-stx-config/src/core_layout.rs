@@ -646,9 +646,12 @@ pub struct RoleAccountRow {
 /// The role accounts a data-service release brings (SEAM-19 §3.4; the XO's q134: a fresh node has them after the
 /// release's InstallRelease, with no operator step). Each row is the shipped fragment's ceiling: storage's account
 /// joins `nvstx-svcadmit` (the agent's service-admission socket) and its fragment creates group `nvstx-lb` (the group
-/// of `/run/nv-stx/storage`, which the lb reaches); the lb's account joins `nvstx-svcadmit`. No row names `root`,
-/// `wheel`, `sudo`, `adm` or any core administration group, and a fragment names nothing outside its row.
-pub const ROLE_ACCOUNTS: [RoleAccountRow; 2] = [
+/// of `/run/nv-stx/storage`, which the lb reaches); the lb's account joins `nvstx-svcadmit`. The TiKV and PD
+/// third-party-runtime releases (TPR first install) bring their one shared account, `nvstx-tikv`, which joins and
+/// creates nothing (`packaging/meta/sysusers.d/nv-stx-tikv.conf`, packed by `cargo xtask package-runtime`); a row per
+/// unit, as each release names one. No row names `root`, `wheel`, `sudo`, `adm` or any core administration group, and
+/// a fragment names nothing outside its row.
+pub const ROLE_ACCOUNTS: [RoleAccountRow; 4] = [
     RoleAccountRow {
         unit: "nv-stx-storage.service",
         account: "nvstx-storage",
@@ -661,7 +664,22 @@ pub const ROLE_ACCOUNTS: [RoleAccountRow; 2] = [
         member_of: &["nvstx-svcadmit"],
         creates: &[],
     },
+    RoleAccountRow {
+        unit: "nv-stx-tikv.service",
+        account: META_ACCOUNT,
+        member_of: &[],
+        creates: &[],
+    },
+    RoleAccountRow {
+        unit: "nv-stx-pd.service",
+        account: META_ACCOUNT,
+        member_of: &[],
+        creates: &[],
+    },
 ];
+
+/// The one account the TiKV and PD members share (SEAM-19 §3.4 table).
+const META_ACCOUNT: &str = "nvstx-tikv";
 
 /// The [`ROLE_ACCOUNTS`] row of `unit`, or `None`.
 #[must_use]
@@ -821,10 +839,11 @@ pub struct RoleTmpfilesRow {
     pub lines: &'static [RoleTmpfilesEntry],
 }
 
-/// The role `tmpfiles.d` rows: storage and lb, the [`ROLE_ACCOUNTS`] units. Q1: storage's `/srv/nv-stx/pools` is the
-/// one root-owned line; Q2: the agent owns exactly the role's services directory, `2750`, the role's group; every other
-/// line is the role account's.
-pub const ROLE_TMPFILES: [RoleTmpfilesRow; 2] = [
+/// The role `tmpfiles.d` rows: storage, lb, TiKV and PD, the [`ROLE_ACCOUNTS`] units. Q1: storage's
+/// `/srv/nv-stx/pools` is the one root-owned line; Q2: the agent owns exactly the role's services directory, `2750`,
+/// the role's group; every other line is the role account's. The TiKV and PD releases carry one shared fragment
+/// (`packaging/meta/tmpfiles.d/nv-stx-meta.conf`), so both rows hold its five lines.
+pub const ROLE_TMPFILES: [RoleTmpfilesRow; 4] = [
     RoleTmpfilesRow {
         unit: "nv-stx-storage.service",
         account: "nvstx-storage",
@@ -909,6 +928,41 @@ pub const ROLE_TMPFILES: [RoleTmpfilesRow; 2] = [
             dir("/run/nv-stx/lbworkers", 0o711, "nvstx-lb", "nvstx-lb"),
         ],
     },
+    RoleTmpfilesRow {
+        unit: "nv-stx-tikv.service",
+        account: META_ACCOUNT,
+        lines: &META_TMPFILES_LINES,
+    },
+    RoleTmpfilesRow {
+        unit: "nv-stx-pd.service",
+        account: META_ACCOUNT,
+        lines: &META_TMPFILES_LINES,
+    },
+];
+
+/// The TiKV and PD releases' shared `tmpfiles.d` row (SEAM-19 §3.9): both data directories and the keys directory the
+/// account's, and each member's services directory the agent's, `2750`, the account's group.
+const META_TMPFILES_LINES: [RoleTmpfilesEntry; 5] = [
+    dir("/var/lib/nv-stx/tikv", 0o700, META_ACCOUNT, META_ACCOUNT),
+    dir("/var/lib/nv-stx/pd", 0o700, META_ACCOUNT, META_ACCOUNT),
+    dir(
+        "/var/lib/nv-stx/keys/tikv",
+        0o700,
+        META_ACCOUNT,
+        META_ACCOUNT,
+    ),
+    dir(
+        "/var/lib/nv-stx/services/metadata-tikv",
+        0o2750,
+        AGENT_ACCOUNT,
+        META_ACCOUNT,
+    ),
+    dir(
+        "/var/lib/nv-stx/services/metadata-pd",
+        0o2750,
+        AGENT_ACCOUNT,
+        META_ACCOUNT,
+    ),
 ];
 
 /// The [`ROLE_TMPFILES`] row of `unit`, or `None`.

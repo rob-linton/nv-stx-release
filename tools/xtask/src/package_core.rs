@@ -1676,6 +1676,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// TPR first install (XO, 24 Nov 2026): the PD/TiKV units now carry `[Install]` and are enabled only by the helper
+    /// after a successful activation, so the shipped core preset must leave every meta unit disabled under
+    /// `systemctl preset-all`. Oracle: the unit files on disk under `packaging/meta/systemd/` (not a compiled list),
+    /// each matched by a `disable` glob of the real `90-nv-stx.preset`, and the preset holds no `enable` line. systemd
+    /// applies the first matching line, so with only `disable` lines any match is the verdict.
+    #[test]
+    fn preset_all_leaves_the_meta_units_disabled() {
+        fn glob(p: &[u8], s: &[u8]) -> bool {
+            match (p.first(), s.first()) {
+                (None, None) => true,
+                (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+                (Some(a), Some(b)) if a == b => glob(&p[1..], &s[1..]),
+                _ => false,
+            }
+        }
+        let root = crate::root();
+        let preset =
+            std::fs::read_to_string(root.join("packaging/core/system-preset/90-nv-stx.preset"))
+                .unwrap();
+        let rules: Vec<(&str, &str)> = preset
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.split_once(' ').expect("`<verb> <pattern>`"))
+            .collect();
+        assert!(
+            rules.iter().all(|(verb, _)| *verb == "disable"),
+            "{rules:?}"
+        );
+        let mut units: Vec<String> = std::fs::read_dir(root.join("packaging/meta/systemd"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".service"))
+            .collect();
+        units.sort();
+        assert_eq!(units, ["nv-stx-pd.service", "nv-stx-tikv.service"]);
+        for u in &units {
+            assert!(
+                rules
+                    .iter()
+                    .any(|(_, p)| glob(p.trim().as_bytes(), u.as_bytes())),
+                "{u} is not disabled by the core preset"
+            );
+        }
+        // PRESERVE: the matcher is not vacuous
+        assert!(!glob(b"nv-stx-agent.service", b"nv-stx-pd.service"));
+    }
+
     /// #437 review N5: a symlink under packaging/ is refused, not followed. PRESERVE: the regular file lays out.
     #[cfg(unix)]
     #[test]

@@ -911,22 +911,34 @@ fn ex_d0_08_the_role_account_table_is_the_role_units_and_names_no_privileged_gro
         "nvstx-recovery",
         "nvstx-mdadmin",
     ];
-    for row in &ROLE_ACCOUNTS {
+    use nv_stx_package::manifest::ArtifactKind::{DataService, ThirdPartyRuntime};
+    // the kind of each row's releases, written out: storage and lb data-service, TiKV and PD (TPR first install)
+    // third-party-runtime
+    let kinds = [
+        ("nv-stx-storage.service", DataService),
+        ("nv-stx-lb.service", DataService),
+        ("nv-stx-tikv.service", ThirdPartyRuntime),
+        ("nv-stx-pd.service", ThirdPartyRuntime),
+    ];
+    assert_eq!(ROLE_ACCOUNTS.len(), kinds.len());
+    for (row, (unit_name, kind)) in ROLE_ACCOUNTS.iter().zip(kinds) {
+        assert_eq!(row.unit, unit_name);
         let unit = crate::unit_control::role_unit(row.unit).unwrap();
-        assert_eq!(
-            unit.kind,
-            nv_stx_package::manifest::ArtifactKind::DataService
-        );
+        assert_eq!(unit.kind, kind, "{}", row.unit);
         assert_eq!(unit.account, row.account);
         for g in row.member_of.iter().chain(row.creates) {
             assert!(!PRIVILEGED.contains(g), "{}: {g}", row.unit);
         }
         assert!(!PRIVILEGED.contains(&row.account));
     }
-    let written: Vec<_> = [&STORAGE_ROLE, &LB_ROLE]
+    let none: &[&str] = &[];
+    let mut written: Vec<_> = [&STORAGE_ROLE, &LB_ROLE]
         .iter()
         .map(|c| (c.unit, c.account, c.joins, c.creates))
         .collect();
+    // TPR first install: the members' one account, which joins and creates nothing
+    written.push(("nv-stx-tikv.service", "nvstx-tikv", none, none));
+    written.push(("nv-stx-pd.service", "nvstx-tikv", none, none));
     let compiled: Vec<_> = ROLE_ACCOUNTS
         .iter()
         .map(|r| (r.unit, r.account, r.member_of, r.creates))

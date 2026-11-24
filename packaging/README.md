@@ -99,15 +99,17 @@ digest-checked, only where this node is a metadata member. Each release packs it
 
 | File | Installed as | SEAM-19 |
 |---|---|---|
-| `systemd/nv-stx-tikv.service` | `/usr/local/lib/systemd/system/`, never enabled (no `[Install]`) | §3.5 role unit: `Type=simple` as `nvstx-tikv` in `nvstx-meta.slice`, the kms unit's hardening, empty `CapabilityBoundingSet=`, `LimitCORE=0`, `OOMScoreAdjust=1000`, write access only to `/var/lib/nv-stx/tikv`; `ExecStart` is `roles/metadata-tikv/active/bin/tikv-server --config /var/lib/nv-stx/services/metadata-tikv/tikv.toml`; budgets (and `LimitNOFILE`) only from the preset drop-in |
+| `systemd/nv-stx-tikv.service` | `/usr/local/lib/systemd/system/` by the helper's InstallRelease (its compiled copy), installed disabled; enabled (`[Install]` `WantedBy=multi-user.target`) only by the helper after its role's generation is activated | §3.5 role unit: `Type=simple` as `nvstx-tikv` in `nvstx-meta.slice`, the kms unit's hardening, empty `CapabilityBoundingSet=`, `LimitCORE=0`, `OOMScoreAdjust=1000`, write access only to `/var/lib/nv-stx/tikv`; `ExecStart` is `roles/metadata-tikv/active/bin/tikv-server --config /var/lib/nv-stx/services/metadata-tikv/tikv.toml`; budgets (and `LimitNOFILE`) only from the preset drop-in |
 | `systemd/nv-stx-pd.service` | the same | the same for `pd-server`, `roles/metadata-pd/`, `/var/lib/nv-stx/pd` and `pd.toml` |
-| `sysusers.d/nv-stx-tikv.conf` | the releases' sysusers fragment | §3.4: `nvstx-tikv`, shared by TiKV and PD, system-allocated id, no group lines |
-| `tmpfiles.d/nv-stx-meta.conf` | the releases' tmpfiles fragment | §3.9: `tikv/`, `pd/` and `keys/tikv/` (`nvstx-tikv 0700`), and `services/metadata-{tikv,pd}/` (`nvstx-agent:nvstx-tikv 2750`) |
+| `sysusers.d/nv-stx-tikv.conf` | the releases' sysusers fragment (packed as `share/sysusers.d/nv-stx-role.conf`; no home directory, the helper's grammar) | §3.4: `nvstx-tikv`, shared by TiKV and PD, system-allocated id, no group lines |
+| `tmpfiles.d/nv-stx-meta.conf` | the releases' tmpfiles fragment (packed as `share/tmpfiles.d/nv-stx-role.conf`) | §3.9: `tikv/`, `pd/` and `keys/tikv/` (`nvstx-tikv 0700`), and `services/metadata-{tikv,pd}/` (`nvstx-agent:nvstx-tikv 2750`) |
 
 A development card keeps its TiKV/PD data on the data disk beside the pool root (§3.9 `nv-stx-meta/{tikv,pd}/`, D24); that
 placement is its rendered configuration's `data-dir` plus a drop-in adding the path to `ReadWritePaths=`, never another
 unit text. `crates/nv-stx-config/tests/ct_dep_meta_role_units.rs` holds the four files to these rules, reading the
-account and slice from SEAM-19's own tables. Nothing here starts a member: the roll is OQ-D0-17 (B) slice 3.
+account and slice from SEAM-19's own tables. Nothing here starts a member: the roll is OQ-D0-17 (B) slice 3, and the
+first install (TPR first install) lays the unit and applies both fragments at InstallRelease and enables the unit only
+after a successful ActivateGeneration of its role.
 
 ## providers/: a provider release's own account (SEAM-19 §3.2 account rule, §3.4; F1 of the EX-D0-04 generic-host run)
 
