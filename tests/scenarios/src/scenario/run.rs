@@ -185,13 +185,13 @@ use super::ctl::CtlReport;
 use super::fault::FaultReport;
 use super::{
     AUDIT_PATH, BodyExpect, Class, Inflight, InflightOp, LockAction, MAX_MPU_TEXT_BYTES,
-    NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step, UNSIGNED_PREFIX, fill,
-    fill_json, meta_header, meta_limit_refusal, object_index_for, part_index_for,
-    tier_b_path_refusal, valid_header_text,
+    MAX_TOKEN_TEXT_BYTES, NegativeFalsification, NegativePairing, Op, Probe, Scenario, Step,
+    UNSIGNED_PREFIX, fill, fill_json, meta_header, meta_limit_refusal, object_index_for,
+    part_index_for, tier_b_path_refusal, valid_header_text,
 };
 use crate::mgmt::HttpsClient;
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
-use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
+use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, presign, sign};
 use nv_stx_testkit::evidence::{
     AssertionRecord, BlobRef, Falsification, FaultRecord, FixtureRef, HealthProbe, Level, NodeRef,
     OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
@@ -839,6 +839,8 @@ struct Answer {
     not_implemented: bool,
     /// A non-2xx answer's S3 error `<Code>`, else its `x-nv-stx-error-code` header.
     code: Option<String>,
+    /// A non-2xx answer's error document `<Message>` (S5.11 `expect.message`).
+    message: Option<String>,
     /// The body's first [`ERROR_BODY_KEPT`] bytes (a `<WriterLockResult>`, an error document).
     head: Vec<u8>,
     /// The answer carries a `Retry-After` header.
@@ -923,11 +925,18 @@ async fn talk(
         Op::Head => ("HEAD", Some(key), String::new()),
         Op::Delete => ("DELETE", Some(key), String::new()),
         // a key is unreserved characters and `/` (`valid_key`); `/` is encoded in a query value (SigV4)
-        Op::List => (
-            "GET",
-            None,
-            format!("list-type=2&prefix={}", key.replace('/', "%2F")),
-        ),
+        Op::List => {
+            let mut q = format!("list-type=2&prefix={}", key.replace('/', "%2F"));
+            if let Some(k) = mpu.max_keys {
+                q.push_str(&format!("&max-keys={k}"));
+            }
+            // SEAM-07 INV-S3-13: the token is opaque bytes to the client too, sent as it was received
+            if let Some(t) = &mpu.token {
+                q.push_str(&format!("&continuation-token={}", encode_path(t)));
+            }
+            ("GET", None, q)
+        }
+        Op::Limits => ("PUT", None, "x-nv-stx-limits".to_owned()),
         Op::Lock => match lock {
             Some(l) => ("POST", Some(key), l.query().to_owned()),
             None => return Err("a lock step names no `lock`".to_owned()),
@@ -954,22 +963,42 @@ async fn talk(
         // a lock operation and a CreateMultipartUpload have no body (CP-021 accepts none or a zero length)
         Op::Lock | Op::MpuCreate => Some(0),
         Op::MpuComplete => Some(mpu.complete_body.len() as u64),
+        Op::Limits => Some(mpu.limits_body.len() as u64),
         _ => None,
     };
-    let (first, headers) = request_head(
-        ep,
-        &HeadSpec {
-            method,
-            key: obj,
-            query: &query,
-            len: body_len,
-            extra,
-            unsigned,
-        },
-    )?;
+    // S5.11 `host_of`: the request is signed for, and names, another endpoint's Host on this endpoint's TLS session
+    // (the SNI was fixed by `connect`); a modified signed host, SEAM-07 INV-S3-04
+    let renamed;
+    let ep = match &mpu.host {
+        Some(h) => {
+            renamed = Endpoint {
+                host: h.clone(),
+                ..ep.clone()
+            };
+            &renamed
+        }
+        None => ep,
+    };
+    let (first, headers) = if mpu.presigned {
+        presigned_head(ep, method, obj)?
+    } else {
+        request_head(
+            ep,
+            &HeadSpec {
+                method,
+                key: obj,
+                query: &query,
+                len: body_len,
+                extra,
+                unsigned,
+            },
+        )?
+    };
     http1::write_head(c, &first, &headers).await.map_err(e)?;
     if op == Op::MpuComplete {
         c.write_all(&mpu.complete_body).await.map_err(e)?;
+    } else if op == Op::Limits {
+        c.write_all(&mpu.limits_body).await.map_err(e)?;
     } else if let Some(n) = body_len {
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(n).unwrap_or(BLOCK))];
         let mut off = 0u64;
@@ -1012,16 +1041,52 @@ async fn talk(
             .filter(|c| !c.is_empty())
             .or_else(|| http1::header(&r.headers, "x-nv-stx-error-code").map(str::to_owned))
     };
+    let message = if (200..300).contains(&r.status) {
+        None
+    } else {
+        xml_element(&String::from_utf8_lossy(&kept), "Message")
+    };
     Ok(Answer {
         status: r.status,
         body_bytes,
         body_sha256,
         not_implemented,
         code,
+        message,
         head: kept,
         retry_after: http1::header(&r.headers, "retry-after").is_some(),
         etag: http1::header(&r.headers, "etag").map(str::to_owned),
     })
+}
+
+/// S5.11: a `presigned` step's request head: the request line with the query authentication ([`presign`], expiring
+/// after [`PRESIGN_EXPIRES_S`]) and `Host` only; no `Authorization`, no `x-amz-*` header.
+fn presigned_head(
+    ep: &Endpoint,
+    method: &str,
+    key: Option<&str>,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let path = match key {
+        Some(k) => format!("/{}/{k}", ep.bucket),
+        None => format!("/{}", ep.bucket),
+    };
+    // the signing date is this test client's own wall clock (as `request_head`); the server judges it
+    #[allow(clippy::disallowed_methods)]
+    let date = amz_date(SystemTime::now());
+    let query = presign(
+        method,
+        &path,
+        &ep.host,
+        &ep.region,
+        &date,
+        PRESIGN_EXPIRES_S,
+        &ep.creds,
+    )
+    .map_err(|e| format!("presign: {e}"))?;
+    Ok((
+        format!("{method} {path}?{query} HTTP/1.1"),
+        vec![("host".to_owned(), ep.host.clone())],
+    ))
 }
 
 /// Where an in-flight request pauses: at `at` body bytes it reports the count on `reached`, then waits for `resume`.
@@ -1953,7 +2018,20 @@ fn answer_saves(s: &Step, a: &Answer) -> Result<Vec<(String, String)>, String> {
     match s.op {
         Op::Lock => lock_saves(s, &a.head),
         Op::MpuCreate => result_saves(s, "InitiateMultipartUploadResult", &a.head),
-        Op::MpuPart => s
+        // S5.11: a list's NextContinuationToken (it precedes every <Contents>, so it is within the kept bytes)
+        Op::List => {
+            let saved = result_saves(s, "ListBucketResult", &a.head)?;
+            match saved
+                .iter()
+                .find(|(_, v)| !valid_header_text(v) || v.len() > MAX_TOKEN_TEXT_BYTES)
+            {
+                Some((var, _)) => Err(format!(
+                    "save {var}: the token is not 1-{MAX_TOKEN_TEXT_BYTES} printable ASCII bytes"
+                )),
+                None => Ok(saved),
+            }
+        }
+        Op::MpuPart | Op::Limits => s
             .save
             .keys()
             .map(|var| match a.etag.as_deref() {
@@ -1976,6 +2054,16 @@ struct MpuFilled {
     part_number: Option<u16>,
     /// An `mpu-complete`'s `<CompleteMultipartUpload>` body; empty for every other step.
     complete_body: Vec<u8>,
+    /// S5.11 ([`iso_fill`]): the `Host` sent (and signed) instead of the carrying endpoint's name (`host_of`).
+    host: Option<String>,
+    /// S5.11: query authentication (`presigned`).
+    presigned: bool,
+    /// S5.11: a list's `max-keys`.
+    max_keys: Option<u32>,
+    /// S5.11: a list's `continuation-token`, filled.
+    token: Option<String>,
+    /// S5.11: a limits step's JSON body, filled.
+    limits_body: Vec<u8>,
 }
 
 /// `v` with the XML text specials escaped (`&`, `<`, `>`).
@@ -2026,7 +2114,43 @@ fn mpu_fill(s: &Step, vars: &BTreeMap<String, String>) -> Result<MpuFilled, Stri
         upload_id,
         part_number: s.part_number,
         complete_body,
+        ..MpuFilled::default()
     })
+}
+
+/// The lifetime of a `presigned` step's query authentication (`X-Amz-Expires`).
+const PRESIGN_EXPIRES_S: u32 = 300;
+
+/// S5.11: a step's isolation values filled into `f` (module docs of [`super`], "Isolation steps"): `presigned`,
+/// `max_keys`, the filled `continuation_token` (checked again: 1-[`MAX_TOKEN_TEXT_BYTES`] printable ASCII), and a
+/// limits step's body and `If-Match` (the latter appended to `extra`, so it is signed). `host` names the `host_of`
+/// actor's endpoint name. The error names the field and placeholder, never a value.
+fn iso_fill(
+    s: &Step,
+    vars: &BTreeMap<String, String>,
+    host: Option<String>,
+    f: &mut MpuFilled,
+    extra: &mut Headers,
+) -> Result<(), String> {
+    f.host = host;
+    f.presigned = s.presigned;
+    f.max_keys = s.max_keys;
+    if let Some(t) = &s.continuation_token {
+        let v =
+            fill(t, |n| vars.get(n).cloned()).map_err(|e| format!("continuation_token: {e}"))?;
+        if !valid_header_text(&v) || v.len() > MAX_TOKEN_TEXT_BYTES {
+            return Err(format!(
+                "continuation_token: the filled value is not 1-{MAX_TOKEN_TEXT_BYTES} printable ASCII bytes"
+            ));
+        }
+        f.token = Some(v);
+    }
+    if s.op == Op::Limits {
+        let m = mgmt_request(s, vars)?;
+        f.limits_body = m.body.unwrap_or_default();
+        extra.extend(m.headers.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    }
+    Ok(())
 }
 
 /// Request headers: (name, value).
@@ -2192,6 +2316,131 @@ fn retry_after_mismatch(want: Option<bool>, a: &Answer) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// S5.11 `expect.message` against the answer: why it does not hold, or `None` (also when the step names none). The
+/// detail quotes the registered template the step expects, never the answer's text.
+fn message_mismatch(want: Option<&str>, a: &Answer) -> Option<String> {
+    match want {
+        Some(w) if a.message.as_deref() != Some(w) => Some(format!(
+            "status {} {}: the <Message> is not the expected registered refusal \"{w}\"",
+            a.status,
+            a.code.as_deref().unwrap_or("(no error code)")
+        )),
+        _ => None,
+    }
+}
+
+/// What a `concurrent` put expects of its requests (S5.11).
+struct ConcurrentWant<'a> {
+    status: u16,
+    guard: &'a str,
+    message: Option<&'a str>,
+    admitted: u16,
+}
+
+/// Judges a `concurrent` put's answers (key, answer), each refusal by [`judge_negative`] and
+/// [`message_mismatch`]: (result, detail, observed guard). More 2xx answers than `admitted` is the forbidden request
+/// accepted ([`OBSERVED_ACCEPTED`]); fewer is a mismatch; a refusal other than the guard leaves it unproven; an
+/// unreached or broken request is the step's own fault.
+fn judge_concurrent(
+    want: &ConcurrentWant<'_>,
+    answers: &[(String, Result<Answer, Fault>)],
+) -> (StepResult, Option<String>, Option<String>) {
+    let n = answers.len();
+    let mut ok = 0u16;
+    let mut observed = None;
+    for (key, a) in answers {
+        let a = match a {
+            Ok(a) => a,
+            Err(Fault::NotReached(d)) => {
+                return (StepResult::NotReached, Some(format!("{key}: {d}")), None);
+            }
+            Err(Fault::Broken(d)) => {
+                return (StepResult::Broken, Some(format!("{key}: {d}")), None);
+            }
+        };
+        if (200..300).contains(&a.status) {
+            ok += 1;
+            continue;
+        }
+        let (result, detail, guard) = judge_negative(want.status, want.guard, a);
+        if result != StepResult::AsExpected {
+            return (result, detail.map(|d| format!("{key}: {d}")), guard);
+        }
+        if let Some(m) = message_mismatch(want.message, a) {
+            return (
+                StepResult::GuardUnproven,
+                Some(format!("{key}: {m}")),
+                guard,
+            );
+        }
+        observed = guard.or(observed);
+    }
+    let counts = format!("{ok} of {n} admitted, {} expected", want.admitted);
+    match ok.cmp(&want.admitted) {
+        std::cmp::Ordering::Equal => (StepResult::AsExpected, None, observed),
+        std::cmp::Ordering::Greater => (
+            StepResult::Mismatch,
+            Some(format!("{counts}: a request over the limit was accepted")),
+            Some(OBSERVED_ACCEPTED.to_owned()),
+        ),
+        std::cmp::Ordering::Less => (
+            StepResult::Mismatch,
+            Some(format!("{counts}: a permitted request was refused")),
+            observed,
+        ),
+    }
+}
+
+/// S5.11: the PUTs of a `concurrent` step, one connection each, started together; (key, answer) in key order. Each
+/// object's bytes are `(seed, actor, key)`'s, as a single put's.
+async fn concurrent_puts(
+    ep: &Endpoint,
+    (seed, actor): (u64, Option<&str>),
+    keys: &[String],
+    size: u64,
+    (extra, unsigned): (&Headers, &Headers),
+    timeout: Duration,
+) -> Vec<(String, Result<Answer, Fault>)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (k, key) in keys.iter().enumerate() {
+        let (ep, key, extra, unsigned) = (ep.clone(), key.clone(), extra.clone(), unsigned.clone());
+        let oi = object_index_for(actor, &key);
+        set.spawn(async move {
+            let mpu = MpuFilled::default();
+            let ask = Ask {
+                op: Op::Put,
+                key: &key,
+                size: Some(size),
+                want_len: None,
+                lock: None,
+                headers: &extra,
+                unsigned: &unsigned,
+                mpu: &mpu,
+            };
+            (k, exchange(&ep, (seed, oi), ask, timeout).await)
+        });
+    }
+    let mut out: Vec<(String, Result<Answer, Fault>)> = keys
+        .iter()
+        .map(|k| {
+            (
+                k.clone(),
+                Err(Fault::Broken(
+                    "the request's task ended without an answer".to_owned(),
+                )),
+            )
+        })
+        .collect();
+    while let Some(done) = set.join_next().await {
+        if let Ok((k, a)) = done
+            && let Some(slot) = out.get_mut(k)
+        {
+            slot.1 = a;
+        }
+    }
+    out
 }
 
 /// `v` percent-encoded outside the URI unreserved characters, for a path segment.
@@ -2448,6 +2697,7 @@ async fn mgmt_step(
                 body_sha256: [0; 32],
                 not_implemented: false,
                 code,
+                message: None,
                 head: Vec::new(),
                 retry_after: false,
                 etag: None,
@@ -2826,15 +3076,23 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                 steps[i].result = StepResult::AsExpected;
                 continue;
             }
-            let (extra, mpu) =
-                match step_headers(s, &vars).and_then(|h| Ok((h, mpu_fill(s, &vars)?))) {
-                    Ok(h) => h,
-                    Err(d) => {
-                        steps[i].result = StepResult::NotSent;
-                        steps[i].detail = Some(d);
-                        break;
-                    }
-                };
+            // S5.11 `host_of`: the named actor's endpoint name, sent as Host on this step's own TLS session
+            let host_of = s
+                .host_of
+                .as_deref()
+                .map(|h| bound[idx(Some(h))].1.host.clone());
+            let (extra, mpu) = match step_headers(s, &vars).and_then(|mut h| {
+                let mut m = mpu_fill(s, &vars)?;
+                iso_fill(s, &vars, host_of, &mut m, &mut h)?;
+                Ok((h, m))
+            }) {
+                Ok(h) => h,
+                Err(d) => {
+                    steps[i].result = StepResult::NotSent;
+                    steps[i].detail = Some(d);
+                    break;
+                }
+            };
             let (extra, unsigned) = split_unsigned(s, extra);
             let key = s.key.as_deref().unwrap_or_default();
             let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
@@ -2850,6 +3108,44 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     .map(|n| (n, gen_data::sha256(sc.seed, oi, n))),
                 None => None,
             };
+            // S5.11: a concurrent put, judged as one negative assertion over all its requests
+            if let (Some(c), Some(neg)) = (s.concurrent, &s.negative) {
+                let keys: Vec<String> = (1..=c).map(|k| format!("{key}-{k}")).collect();
+                let answers = concurrent_puts(
+                    &ep,
+                    (sc.seed, s.actor.as_deref()),
+                    &keys,
+                    s.size.unwrap_or_default(),
+                    (&extra, &unsigned),
+                    opts.step_timeout,
+                )
+                .await;
+                let r = &mut steps[i];
+                let want = ConcurrentWant {
+                    status: r.expected_status,
+                    guard: &neg.guard,
+                    message: s.expect.as_ref().and_then(|x| x.message.as_deref()),
+                    admitted: s.expect.as_ref().and_then(|x| x.admitted).unwrap_or(0),
+                };
+                (r.result, r.detail, r.observed_guard) = judge_concurrent(&want, &answers);
+                r.observed_status = answers.iter().find_map(|(_, a)| match a {
+                    Ok(a) if !(200..300).contains(&a.status) => Some(a.status),
+                    _ => None,
+                });
+                // each admitted object is the run's (cleanup may delete it); an ambiguous one is only recorded
+                for (k, a) in answers {
+                    match a {
+                        Ok(a) if (200..300).contains(&a.status) => live.push((ai, vi, k)),
+                        Ok(a) if (400..500).contains(&a.status) => {}
+                        Err(Fault::NotReached(_)) => {}
+                        _ => unverified.push((ai, vi, k)),
+                    }
+                }
+                if r.result != StepResult::AsExpected {
+                    break;
+                }
+                continue;
+            }
             let r = &mut steps[i];
             let ask = Ask {
                 op: s.op,
@@ -2877,6 +3173,16 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                         && let Some(d) = retry_after_mismatch(r.expected_retry_after, &a)
                     {
                         result = StepResult::Mismatch;
+                        detail = Some(d);
+                    }
+                    // S5.11 `expect.message`: the exact registered refusal, once the status and guard held
+                    if result == StepResult::AsExpected
+                        && let Some(d) = message_mismatch(
+                            s.expect.as_ref().and_then(|x| x.message.as_deref()),
+                            &a,
+                        )
+                    {
+                        result = StepResult::GuardUnproven;
                         detail = Some(d);
                     }
                     // a lock, mpu-create or mpu-part step's saves come from the answer it was judged on (a negative
@@ -3141,6 +3447,10 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         "steps": steps,
         "cleanup": cleanup,
     });
+    // S5.11, additive: the cases the scenario says it could not ask, with the missing piece and the refusal shown
+    if !sc.not_available.is_empty() {
+        raw["not_available"] = serde_json::json!(sc.not_available);
+    }
     // additive: present for a tier-b scenario only, so every other scenario's raw result is unchanged
     if tier_b {
         raw["class"] = serde_json::json!("tier-b");
@@ -3586,6 +3896,7 @@ mod tests {
             body_sha256: [0; 32],
             not_implemented: false,
             code: Some("OperationAborted".to_owned()),
+            message: None,
             head: Vec::new(),
             retry_after,
             etag: None,
