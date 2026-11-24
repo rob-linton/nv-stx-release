@@ -675,8 +675,8 @@ impl LbLauncher {
         self.activate(artifact)
     }
 
-    /// Whether a launch is owed to the relaunch ticker.
-    #[cfg(test)]
+    /// Whether a launch is owed to the relaunch ticker (a data-service upgrade whose launch holds no token fails
+    /// unless it is: `package::service_upgrades`).
     pub(crate) fn launch_is_owed(&self) -> bool {
         self.relaunch.owed.load(Ordering::SeqCst)
     }
