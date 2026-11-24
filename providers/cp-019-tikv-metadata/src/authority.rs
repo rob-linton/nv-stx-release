@@ -1173,9 +1173,15 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         // SEAM-03 INV-MD-05: (S3.6 slice 2, nv-stx's M1 ruling (ii)) the tenant user create's AdminIdempotency 0x0B,
         // keyed under its tenant's administrative header, is owned by the tenant with no namespace; every other record
         // a PrincipalAdmin scope writes (its namespace rows) keeps the scope's (tenant, namespace)
+        // SEAM-03 INV-MD-05: (S3.6 MAJOR, tenancy) and so is the new user's Principal 0x04 it inserts, keyed under the
+        // same tenant header (the tenant root's row is stamped (tenant, 0) alike)
         (_, Some(t), _)
             if R::DOMAIN == DomainClass::Administrative
-                && R::FAMILY == nv_stx_metadata::authority::FAMILY_ADMIN_IDEMPOTENCY
+                && matches!(
+                    R::FAMILY,
+                    nv_stx_metadata::authority::FAMILY_ADMIN_IDEMPOTENCY
+                        | nv_stx_metadata::authority::FAMILY_PRINCIPAL
+                )
                 && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::PrincipalAdmin =>
         {
             (*t.as_bytes(), [0u8; 16])

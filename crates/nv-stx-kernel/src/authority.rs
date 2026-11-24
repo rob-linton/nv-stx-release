@@ -3253,7 +3253,8 @@ pub fn mint_tenant_user_authz_read_grant(
 /// (the path's) and namespace (the body's) and CommitId. Neither the tenant nor the namespace is read here (nv-stx's
 /// Q4: no pre-mint read): CP-019 point-reads the namespace's own record in the write's transaction and refuses,
 /// concealed, a namespace that is not the tenant's or not Active. The deadline is the dispatch's own, cut to
-/// [`NAMESPACE_PROFILE_GRANT_MAX`].
+/// [`NAMESPACE_PROFILE_GRANT_MAX`]. (S3.6 MAJOR, tenancy) `user` is the new principal the dispatch drew; the grant's op
+/// ([`TenantUserGrantOp::CreateUser`]) names it, so its scope inserts that one principal's Principal `0x04` and no other.
 ///
 /// # Errors
 /// - `ScopeMismatch` (concealed): `origin` is not CP-023 under `0x0101`; the allow is for another action or cluster;
@@ -3261,6 +3262,7 @@ pub fn mint_tenant_user_authz_read_grant(
 /// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
 // SEAM-14 INV-AUZ-22: only an explicit, typed allow of this exact write grants; SEAM-14 INV-AUZ-34: CP-023, now
 #[cfg(feature = "namespace-profile-mint")]
+#[allow(clippy::too_many_arguments)]
 pub fn mint_tenant_user_create_grant(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -3268,6 +3270,7 @@ pub fn mint_tenant_user_create_grant(
     allow: SystemWriteAllow,
     cluster: ClusterId,
     target: TenantUserTarget,
+    user: nv_stx_types::id::PrincipalId,
     deadline: Deadline,
 ) -> Result<TenantUserCreateGrant, DomainError> {
     // SEAM-03 INV-MD-02: kernel-minted for CP-023's forwarded dispatch only
@@ -3300,6 +3303,7 @@ pub fn mint_tenant_user_create_grant(
         &SEAL,
         allow,
         target,
+        user,
         local.issuer,
         deadline,
     ))
@@ -7254,6 +7258,8 @@ mod tests {
             };
             // independent oracle: the action text as SEAM-14's catalogue spells it
             assert_eq!(TENANT_USERS_CREATE_ACTION, "mgmt:tenants.users.create");
+            // (S3.6 MAJOR) the drawn principal the grant's op names
+            let user = PrincipalId::from_bytes([0x62; 16]).unwrap();
             // ALLOW
             let far = Deadline::after(Instant::now(), Duration::from_secs(60));
             let g = mint_tenant_user_create_grant(
@@ -7263,10 +7269,12 @@ mod tests {
                 allow(TENANT_USERS_CREATE_ACTION, here),
                 here,
                 target,
+                user,
                 far,
             )
             .unwrap();
             assert_eq!(g.minted_by(), local().issuer);
+            assert_eq!(g.op(), TenantUserGrantOp::CreateUser { user });
             assert_eq!(
                 (g.actor(), g.tenant(), g.namespace(), g.commit()),
                 (actor, target.tenant, target.namespace, target.commit)
@@ -7304,6 +7312,8 @@ mod tests {
             );
             assert_eq!(s.profile_actor(), Some(&actor));
             assert_eq!(s.self_marked_commit(), Some(&target.commit));
+            // (S3.6 MAJOR) the scope carries the one principal whose 0x04 it may insert
+            assert_eq!(s.tenant_user_created_principal(), Some(user));
             // the evaluate's read grant: CP-023 only
             let r = mint_tenant_user_authz_read_grant(&l, &local(), cp_023, actor, far).unwrap();
             assert_eq!(r.subject(), actor);
@@ -7327,6 +7337,7 @@ mod tests {
                         allow(TENANT_USERS_CREATE_ACTION, here),
                         here,
                         target,
+                        user,
                         deadline()
                     )
                     .unwrap_err(),
@@ -7354,6 +7365,7 @@ mod tests {
                         allow(action, cluster),
                         here,
                         target,
+                        user,
                         deadline()
                     )
                     .unwrap_err(),
@@ -7383,6 +7395,7 @@ mod tests {
                         allow(TENANT_USERS_CREATE_ACTION, here),
                         here,
                         target,
+                        user,
                         d
                     )
                     .unwrap_err(),
@@ -7456,6 +7469,7 @@ mod tests {
                     allow(TENANT_USERS_CREATE_ACTION, here),
                     here,
                     target,
+                    user,
                     far,
                 )
                 .unwrap()
@@ -7482,9 +7496,12 @@ mod tests {
                 (Some(target.tenant), Some(target.namespace))
             );
             assert_eq!(s.tenant_user_allow().map(|f| f.principal), Some(actor));
-            assert_eq!(create().op(), TenantUserGrantOp::CreateUser);
+            assert_eq!(create().op(), TenantUserGrantOp::CreateUser { user });
             let c = MetadataScope::for_tenant_user_create(create()).unwrap();
             assert_eq!(c.tenant_user_credential_principal(), None);
+            // (S3.6 MAJOR) only a create-user scope names a principal to create
+            assert_eq!(c.tenant_user_created_principal(), Some(user));
+            assert_eq!(s.tenant_user_created_principal(), None);
             // DENY: a create-user grant consumed as add-credential, and the reverse
             assert_eq!(
                 MetadataScope::for_tenant_user_s3_credential_create(create())
@@ -7528,6 +7545,7 @@ mod tests {
                     allow(TENANT_USERS_S3_CREDENTIALS_CREATE_ACTION, here),
                     here,
                     target,
+                    user,
                     deadline()
                 )
                 .unwrap_err(),
@@ -7668,6 +7686,7 @@ mod tests {
                     allow(TENANT_USERS_CREATE_ACTION, here),
                     here,
                     target,
+                    user,
                     far,
                 )
                 .unwrap()
@@ -7787,6 +7806,7 @@ mod tests {
                     allow(TENANT_USERS_S3_CREDENTIALS_REVOKE_ACTION, here),
                     here,
                     target,
+                    user,
                     deadline()
                 )
                 .unwrap_err(),

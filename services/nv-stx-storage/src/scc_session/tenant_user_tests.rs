@@ -152,9 +152,27 @@ fn s36u_a_super_admin_creates_a_user_and_its_first_key_once() {
         audit.stream.unwrap().stream_kind,
         nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
     );
-    // the mirror, the coupled credential rows, the outbox event and its head, the idempotency record
+    // the mirror, (S3.6 MAJOR) the user's Principal 0x04, the coupled credential rows, the outbox event and its head,
+    // the idempotency record
     let after = rows(&d);
-    assert_eq!(after.len(), before + 6);
+    assert_eq!(after.len(), before + 7);
+    // (S3.6 MAJOR) the user's 0x04, homed in tenant A: the row a namespace role binding reads (written out from its
+    // layout: `01 20 01 ‖ tenant ‖ 04 ‖ principal`)
+    let user_id = nv_stx_types::id::PrincipalId::parse_text(user).unwrap();
+    let mut principal_key = vec![0x01, 0x20, 0x01];
+    principal_key.extend_from_slice(&TENANT_A);
+    principal_key.push(0x04);
+    principal_key.extend_from_slice(user_id.as_bytes());
+    type P = nv_stx_metadata::records::cluster_session::PrincipalRecord;
+    let p = <P as nv_stx_metadata::authority::Record>::decode_body(
+        after.get(&principal_key).expect("the user's 0x04"),
+        <P as nv_stx_metadata::authority::Record>::SCHEMA_VERSION,
+    )
+    .unwrap();
+    assert_eq!(
+        (p.home_tenant_id.as_slice(), p.state, p.state_generation),
+        (TENANT_A.as_slice(), 1, 1)
+    );
     // SEAM-14 INV-AUZ-42: the clear secret is stored nowhere (only its sealed form)
     let clear = secret.as_bytes();
     assert!(
