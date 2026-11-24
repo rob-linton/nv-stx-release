@@ -432,22 +432,62 @@ pub const CELL_FAIL: &str = "fail";
 /// A deny cell's grade: no verdict, because its paired allow did not pass (failed, not reached or not run) or the
 /// deny itself did not reach a verdict; never a pass and never a deny failure.
 pub const CELL_NO_DATA: &str = "no-data";
+/// A deny cell's grade: the deny a `[[not_available]]` entry names showed its expected refusal with its paired allow
+/// passed. It shows only that the case cannot be asked yet, never isolation: it is not a [`CELL_PASS`] and
+/// [`CellCounts`] counts it apart.
+pub const CELL_NOT_AVAILABLE: &str = "not-available";
 
 /// One deny cell in `steps.json.raw` `cells` (S5.11): the negative step, its paired allow and the pair's grade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairCell {
     pub deny: String,
     pub allow: String,
-    /// [`CELL_PASS`], [`CELL_FAIL`] or [`CELL_NO_DATA`].
+    /// [`CELL_PASS`], [`CELL_NOT_AVAILABLE`], [`CELL_FAIL`] or [`CELL_NO_DATA`].
     pub cell: &'static str,
-    /// Why a cell is not `pass`: the allow's or the deny's result.
+    /// Why a cell is not `pass`: the allow's or the deny's result, or the `[[not_available]]` case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
 
+/// A run's deny cells by grade (S5.11), `steps.json.raw` `cell_counts` and the scenario's summary line: only `pass`
+/// is isolation shown; `not_available` cells are never counted with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CellCounts {
+    pub pass: usize,
+    pub not_available: usize,
+    pub fail: usize,
+    pub no_data: usize,
+}
+
+impl CellCounts {
+    pub fn of(cells: &[PairCell]) -> Self {
+        let mut n = Self::default();
+        for c in cells {
+            match c.cell {
+                CELL_PASS => n.pass += 1,
+                CELL_NOT_AVAILABLE => n.not_available += 1,
+                CELL_FAIL => n.fail += 1,
+                _ => n.no_data += 1,
+            }
+        }
+        n
+    }
+}
+
+impl std::fmt::Display for CellCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cells: pass {}, not-available {}, fail {}, no-data {}",
+            self.pass, self.not_available, self.fail, self.no_data
+        )
+    }
+}
+
 /// The deny cells of a run (S5.11): each negative step graded with the step its `paired_positive` names. `pass` only
-/// when both are as expected; `fail` when the allow passed and the deny's answer was a product verdict against it
-/// (a mismatch: accepted, or refused at another status); `no-data` otherwise.
+/// when both are as expected and no `[[not_available]]` entry names the deny (then `not-available`); `fail` when the
+/// allow passed and the deny's answer was a product verdict against it (a mismatch: accepted, or refused at another
+/// status); `no-data` otherwise.
 pub fn pair_cells(sc: &Scenario, steps: &[StepReport]) -> Vec<PairCell> {
     sc.steps
         .iter()
@@ -461,11 +501,22 @@ pub fn pair_cells(sc: &Scenario, steps: &[StepReport]) -> Vec<PairCell> {
                 .position(|p| p.id.as_deref() == Some(neg.paired_positive.as_str()))
                 .and_then(|j| steps.get(j));
             let deny_id = s.assertion_id(i + 1);
+            let not_available = sc
+                .not_available
+                .iter()
+                .find(|na| s.id.as_deref() == Some(na.deny.as_str()));
             let (cell, why) = match allow.map(|a| a.result) {
-                Some(StepResult::AsExpected) => match deny.result {
-                    StepResult::AsExpected => (CELL_PASS, None),
-                    StepResult::Mismatch => (CELL_FAIL, None),
-                    r => (CELL_NO_DATA, Some(format!("the deny ended {r:?}"))),
+                Some(StepResult::AsExpected) => match (deny.result, not_available) {
+                    (StepResult::AsExpected, Some(na)) => (
+                        CELL_NOT_AVAILABLE,
+                        Some(format!(
+                            "not_available case {}: the expected refusal shown, no isolation verdict",
+                            na.case
+                        )),
+                    ),
+                    (StepResult::AsExpected, None) => (CELL_PASS, None),
+                    (StepResult::Mismatch, _) => (CELL_FAIL, None),
+                    (r, _) => (CELL_NO_DATA, Some(format!("the deny ended {r:?}"))),
                 },
                 Some(r) => (
                     CELL_NO_DATA,
@@ -611,6 +662,8 @@ pub struct RunOutput {
     pub cleanup: Vec<CleanupReport>,
     /// The bytes of `steps.json.raw`, which `record.raw_results` pins.
     pub steps_raw: Vec<u8>,
+    /// S5.11: the deny cells, as `steps.json.raw` `cells` (empty without a negative step).
+    pub cells: Vec<PairCell>,
 }
 
 impl RunOutput {
@@ -3494,11 +3547,12 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     // allow, an earlier step, passed: `Scenario::errors`), and the testkit refuses a record whose negative passed
     // without its paired positive (SEAM-01 INV-WS-25, nv-stx-testkit evidence.rs `validate`). The cells say it
     // per deny in steps.json.raw; and should a Pass ever hold a cell that is not `pass`, it is no Pass (a harness
-    // failure naming the cells), never a deny proven by an absent allow.
+    // failure naming the cells), never a deny proven by an absent allow. A `not-available` cell showed its expected
+    // refusal with its allow passed: it keeps a Pass, and is counted apart from the passes (`cell_counts`).
     let cells = pair_cells(sc, &steps);
     let unpaired: Vec<&str> = cells
         .iter()
-        .filter(|c| c.cell != CELL_PASS)
+        .filter(|c| c.cell != CELL_PASS && c.cell != CELL_NOT_AVAILABLE)
         .map(|c| c.deny.as_str())
         .collect();
     let (outcome, harness_failure) = match outcome {
@@ -3552,6 +3606,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     // S5.11, additive: each deny cell with its paired allow (present when the scenario has a negative step)
     if !cells.is_empty() {
         raw["cells"] = serde_json::json!(cells);
+        raw["cell_counts"] = serde_json::json!(CellCounts::of(&cells));
     }
     // S5.11, additive: the cases the scenario says it could not ask, with the missing piece and the refusal shown
     if !sc.not_available.is_empty() {
@@ -3636,6 +3691,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         steps,
         cleanup,
         steps_raw,
+        cells,
     }
 }
 

@@ -1709,7 +1709,7 @@ fn the_cli_binds_actors_and_refuses_mixed_flags() {
     let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
     assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
     assert!(
-        stdout.contains("scenario s3/two-namespace-isolation: Pass; record"),
+        stdout.contains("scenario s3/two-namespace-isolation: Pass; cells: pass 3, not-available 0, fail 0, no-data 0; record"),
         "{stdout}"
     );
     for s in [SECRET_A, SECRET_B] {
@@ -2542,7 +2542,7 @@ fn the_cli_reads_the_mgmt_token_from_a_0600_file_and_never_prints_it() {
     let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
     assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
     assert!(
-        stdout.contains("scenario mgt/plugin-installation: Pass; record"),
+        stdout.contains("scenario mgt/plugin-installation: Pass; cells: pass 1, not-available 0, fail 0, no-data 0; record"),
         "{stdout}"
     );
     assert!(!stdout.contains(MGMT_TOKEN) && !stderr.contains(MGMT_TOKEN));
@@ -5637,6 +5637,67 @@ fn s511_presigned_and_host_of_requests_are_what_the_steps_say() {
             .any(|h| http1::header(&h.headers, "host") == Some(HOST_A)
                 && auth_of(h).contains(&format!("Credential={KEY_B}/"))
                 && auth_of(h).contains("SignedHeaders=host;"))
+    );
+}
+
+/// S5.11 (XO MAJOR, 24 Nov): a deny a `[[not_available]]` entry names is no isolation proof. ALLOW: against the
+/// double, the presigned replay deny `a-presigned-on-b` answered its expected 501 reads `not-available`, never `pass`,
+/// keeps the run's Pass, and `cell_counts` and the summary count it apart from the passes. DENY: a refusal that is
+/// not the expected one (another `<Message>`) is never `not-available`: the run is NoData, no cell passes.
+#[test]
+fn s511_not_available_cell_is_counted_apart_never_a_pass() {
+    let name = "s3/two-namespace-presigned-replay";
+    let o = s511_run(name, Faults::default());
+    assert_eq!(o.record.outcome, Outcome::Pass);
+    let raw: serde_json::Value = serde_json::from_slice(&o.steps_raw).unwrap();
+    let cells = raw["cells"].as_array().unwrap();
+    let replay = cells
+        .iter()
+        .find(|c| c["deny"] == "a-presigned-on-b")
+        .unwrap();
+    assert_eq!(replay["cell"], run::CELL_NOT_AVAILABLE, "{replay}");
+    assert!(
+        replay["why"]
+            .as_str()
+            .unwrap()
+            .contains("presigned-url-replay"),
+        "{replay}"
+    );
+    let step = o
+        .steps
+        .iter()
+        .find(|s| s.id.as_deref() == Some("a-presigned-on-b"))
+        .unwrap();
+    assert_eq!(step.observed_status, Some(501));
+    // the scenario's other presigned deny is named by no entry: graded as before
+    let own = cells
+        .iter()
+        .find(|c| c["deny"] == "a-presigned-own")
+        .unwrap();
+    assert_eq!(own["cell"], run::CELL_PASS, "{own}");
+    assert_eq!(
+        raw["cell_counts"],
+        serde_json::json!({ "pass": 1, "not_available": 1, "fail": 0, "no_data": 0 })
+    );
+    let counts = run::CellCounts::of(&o.cells);
+    assert_eq!(
+        counts.to_string(),
+        "cells: pass 1, not-available 1, fail 0, no-data 0"
+    );
+    let o = s511_run(
+        name,
+        Faults {
+            presigned_message: Some("Some other refusal."),
+            ..Faults::default()
+        },
+    );
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    assert!(
+        o.cells
+            .iter()
+            .all(|c| c.cell != run::CELL_NOT_AVAILABLE && c.cell != run::CELL_PASS),
+        "{:?}",
+        o.cells
     );
 }
 
