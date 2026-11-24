@@ -1823,6 +1823,8 @@ fn s422_the_helper_start_check_reads_systemctl_show() {
 
 // S2.2 task 5b: the update route, and both routes and the operation read over the console channel
 mod channel;
+// EX-D0-04 configure: settings at create and by PATCH (ALLOW, DENY, the log rule)
+mod configure;
 mod plugin;
 mod provider_edge;
 mod removal;

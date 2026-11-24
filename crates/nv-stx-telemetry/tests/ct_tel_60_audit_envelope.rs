@@ -1448,6 +1448,19 @@ impl Flat {
                     );
                     f.u(&format!("{p}changed_count"), u64::from(x.changed_count));
                 }
+                Some(Details::ExtInstallationConfigured(x)) => {
+                    let p = f.m("details.ext_installation_configured");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.u(&format!("{p}old_revision"), x.old_revision);
+                    f.u(&format!("{p}new_revision"), x.new_revision);
+                    f.b(&format!("{p}old_settings_digest"), &x.old_settings_digest);
+                    f.b(&format!("{p}new_settings_digest"), &x.new_settings_digest);
+                    f.b(&format!("{p}schema_digest"), &x.schema_digest);
+                    f.s(&format!("{p}changed_paths"), &x.changed_paths);
+                    f.t(&format!("{p}paths_truncated"), x.paths_truncated);
+                }
                 Some(Details::ExtTenantInstallationCreated(x)) => {
                     let p = f.m("details.ext_tenant_installation_created");
                     f.b(&format!("{p}installation_id"), &x.installation_id);

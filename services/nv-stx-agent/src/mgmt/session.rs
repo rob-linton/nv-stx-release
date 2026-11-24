@@ -462,10 +462,16 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
             status,
             field,
             reconcile,
-        }) => {
-            super::local::problem_body_reconciled(code, status, field, &rq, None, None, reconcile)
-                .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
-        }
+        }) => super::local::problem_body_reconciled(
+            code,
+            status,
+            field.as_deref(),
+            &rq,
+            None,
+            None,
+            reconcile,
+        )
+        .map(|(st, b)| response(st, reason(st), "application/problem+json", &b)),
         Answer::RefusedWith(code, params) => {
             super::local::problem_body_with(code, None, None, &rq, None, Some(params))
                 .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))

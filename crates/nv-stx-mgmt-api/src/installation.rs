@@ -4,7 +4,12 @@
 //! SEAM-17 owner ruling (10 November 2026; code first, the seam rows in the PR body): `InstallationCreate` v1 is
 //! `{release: {artifact_digest}, target_instance, expected_generation, desired_state}`.
 //! - `release.package_id` and `release.release_id` may be present and are then refused `unsupported_feature`: package
-//!   registration is not served (API-B29 Planned). So are `initial_config` and `resources`.
+//!   registration is not served (API-B29 Planned). So is `resources`.
+//! - `initial_config` (EX-D0-04 "configure", the storage half; the owner conditions of 24 November 2026, nv-stx
+//!   (1)-(8), nv-stx3, nv-stx6 (a)-(f)) is a [`ConfigChanges`] list applied to `{}` and checked as the complete
+//!   candidate against the staged release descriptor's `system` scope ([`crate::installation_config`]); a change of
+//!   any other shape is `validation_failed` naming `initial_config`. The `PATCH`'s `config` is the same list applied
+//!   to the stored settings. `{}` (no change) is a no-op in both.
 //! - `desired_state` must be `"active"`; anything else is `unsupported_feature`.
 //! - `expected_generation` is a canonical decimal string, the installation generation `n` the caller expects current.
 //! - `target_instance` is checked here for its shape only; the agent admits only an entry of SEAM-19's closed
@@ -29,8 +34,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::WarningView;
 use crate::config::DesiredGeneration;
+pub use crate::installation_config::ConfigChanges;
 use crate::meta::Revision;
 use crate::operation::Operation;
+use crate::pcfg::settings::Change;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::InstallationId;
 
@@ -86,9 +93,9 @@ pub struct InstallationCreate {
     pub expected_generation: DesiredGeneration,
     /// Must be [`DESIRED_ACTIVE`].
     pub desired_state: String,
-    /// Refused when present (`unsupported_feature`).
+    /// The `system`-scope settings to install with, as changes applied to `{}` (module doc); absent or `{}` is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_config: Option<serde_json::Value>,
+    pub initial_config: Option<ConfigChanges>,
     /// Refused when present (`unsupported_feature`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<serde_json::Value>,
@@ -120,7 +127,6 @@ impl InstallationCreate {
         for (present, field) in [
             (self.release.package_id.is_some(), "release.package_id"),
             (self.release.release_id.is_some(), "release.release_id"),
-            (self.initial_config.is_some(), "initial_config"),
             (self.resources.is_some(), "resources"),
         ] {
             if present {
@@ -129,6 +135,9 @@ impl InstallationCreate {
         }
         if self.desired_state != DESIRED_ACTIVE {
             return Err(CreateRefusal::Unsupported("desired_state"));
+        }
+        if self.initial_changes().is_none() {
+            return Err(CreateRefusal::Field("initial_config"));
         }
         // S2.7 3e B1: absent is the plugin form; whether the release's kind allows absence is the agent's check
         if let Some(t) = self.target_instance.as_deref().map(str::as_bytes) {
@@ -144,6 +153,14 @@ impl InstallationCreate {
             return Err(CreateRefusal::Field("expected_generation"));
         }
         Ok(())
+    }
+
+    /// `initial_config`'s changes (none when it is absent); `None` when one is not a `set` or `unset` of the PCFG form.
+    #[must_use]
+    pub fn initial_changes(&self) -> Option<Vec<Change>> {
+        self.initial_config
+            .as_ref()
+            .map_or(Some(Vec::new()), ConfigChanges::to_changes)
     }
 }
 
@@ -169,8 +186,12 @@ pub fn installation_path(id: &InstallationId) -> String {
 /// `"<n>"`).
 /// - `desired_state` is required: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] is
 ///   `unsupported_feature` (removal is the DELETE, not served); any other value is `validation_failed`.
-/// - `release` and `config` may be present and are then `unsupported_feature`: a release change goes through a new
-///   `POST` at the next generation, and PCFG configuration is not served.
+/// - `release` may be present and is then `unsupported_feature`: a release change goes through a new `POST` at the next
+///   generation (with its own `initial_config`).
+/// - `config` (EX-D0-04 configure) is a [`ConfigChanges`] list applied to the stored `system`-scope settings
+///   ([`crate::installation_config`]); a change of another shape is `validation_failed` naming `config`. One PATCH
+///   changes the desired state or the settings, never both: both present is `unsupported_feature` naming `config` (each
+///   is its own record). With `config`, `desired_state` may be absent.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationPatch {
@@ -180,12 +201,12 @@ pub struct InstallationPatch {
     /// Refused when present (`unsupported_feature`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<serde_json::Value>,
-    /// Refused when present (`unsupported_feature`).
+    /// The settings changes; `{}` is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<serde_json::Value>,
+    pub config: Option<ConfigChanges>,
 }
 
-/// What a checked [`InstallationPatch`] asks for.
+/// A desired-state change a checked [`InstallationPatch`] asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesiredChange {
     /// `enabled`: the desired state becomes enabled, for the current pinned release at its current generation.
@@ -194,23 +215,37 @@ pub enum DesiredChange {
     Disable,
 }
 
+/// What a checked [`InstallationPatch`] asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatchChange {
+    /// A desired-state change.
+    Desired(DesiredChange),
+    /// A settings change (possibly empty: the no-op).
+    Config(Vec<Change>),
+}
+
 impl InstallationPatch {
-    /// The v1 checks, in order: the members v1 does not serve, then `desired_state`.
+    /// The v1 checks, in order: the members v1 does not serve, then `config` (its shape, and never beside
+    /// `desired_state`), then `desired_state`.
     ///
     /// # Errors
     /// The first [`CreateRefusal`].
-    pub fn check(&self) -> Result<DesiredChange, CreateRefusal> {
-        for (present, field) in [
-            (self.release.is_some(), "release"),
-            (self.config.is_some(), "config"),
-        ] {
-            if present {
-                return Err(CreateRefusal::Unsupported(field));
+    pub fn check(&self) -> Result<PatchChange, CreateRefusal> {
+        if self.release.is_some() {
+            return Err(CreateRefusal::Unsupported("release"));
+        }
+        if let Some(c) = &self.config {
+            if self.desired_state.is_some() {
+                return Err(CreateRefusal::Unsupported("config"));
             }
+            return c
+                .to_changes()
+                .map(PatchChange::Config)
+                .ok_or(CreateRefusal::Field("config"));
         }
         match self.desired_state.as_deref() {
-            Some(DESIRED_ENABLED) => Ok(DesiredChange::Enable),
-            Some(DESIRED_DISABLED) => Ok(DesiredChange::Disable),
+            Some(DESIRED_ENABLED) => Ok(PatchChange::Desired(DesiredChange::Enable)),
+            Some(DESIRED_DISABLED) => Ok(PatchChange::Desired(DesiredChange::Disable)),
             Some(DESIRED_REMOVED) => Err(CreateRefusal::Unsupported("desired_state")),
             _ => Err(CreateRefusal::Field("desired_state")),
         }
@@ -442,6 +477,27 @@ pub struct InstallationView {
     /// A revoked installation's reason, as its revoke received it (`0x8032` key 25); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The stored `system`-scope settings (`0x8032` version 6 key 26), present exactly when the installation's latest
+    /// record carries settings; absent for a configless installation, whose view is unchanged (PRESERVE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    /// With `config`: `sha256:<64 lowercase hex>` over its canonical text (key 27).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+    /// With `config`: the release descriptor's `schema_digest` the settings were validated against (key 28).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema_digest: Option<String>,
+    /// With `config`: always `false` in this slice (nv-stx's condition (7)): the settings are stored, and nothing
+    /// delivers them to a running provider yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_applied: Option<bool>,
+}
+
+/// The view's `sha256:<hex>` text of a 32-byte digest.
+#[must_use]
+pub fn digest_text(d: &[u8; 32]) -> String {
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// `GET /v1/system/plugin-installations`'s operation name (SEAM-17 §3.14.3 "GET lists/reads").
@@ -517,15 +573,33 @@ mod tests {
             let r: InstallationCreate = serde_json::from_str(&body(extra)).unwrap();
             assert_eq!(r.check(), Err(CreateRefusal::Unsupported(field)));
         }
-        for (key, field) in [
-            ("initial_config", "initial_config"),
-            ("resources", "resources"),
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["resources"] = serde_json::json!({});
+        let r: InstallationCreate = serde_json::from_value(v).unwrap();
+        assert_eq!(r.check(), Err(CreateRefusal::Unsupported("resources")));
+        // EX-D0-04 configure. ALLOW: initial_config `{}` and a set read and check; DENY: a change of another shape names
+        // initial_config, and a non-object initial_config does not read
+        for (cfg, changes) in [
+            (serde_json::json!({}), 0),
+            (
+                serde_json::json!({"changes": [{"op": "set", "path": "/level", "value": 3}]}),
+                1,
+            ),
         ] {
             let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
-            v[key] = serde_json::json!({});
+            v["initial_config"] = cfg;
             let r: InstallationCreate = serde_json::from_value(v).unwrap();
-            assert_eq!(r.check(), Err(CreateRefusal::Unsupported(field)));
+            assert_eq!(r.check(), Ok(()));
+            assert_eq!(r.initial_changes().map(|c| c.len()), Some(changes));
         }
+        assert_eq!(ok.initial_changes(), Some(vec![]));
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["initial_config"] = serde_json::json!({"changes": [{"op": "set", "path": "/level"}]});
+        let r: InstallationCreate = serde_json::from_value(v).unwrap();
+        assert_eq!(r.check(), Err(CreateRefusal::Field("initial_config")));
+        let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
+        v["initial_config"] = serde_json::json!("changes");
+        assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
         for state in ["enabled", "disabled", "Active", ""] {
             let mut r = ok.clone();
             r.desired_state = state.to_owned();
@@ -595,18 +669,32 @@ mod tests {
         }
     }
 
-    /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check. DENY: `removed`, `release` and `config` are
-    /// unsupported; a missing or unknown desired state names the field; an unknown member does not read.
+    /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check; (EX-D0-04 configure) `config` alone reads as its
+    /// changes, `{}` as none. DENY: `removed` and `release` are unsupported, and so is `config` beside a desired state;
+    /// a `config` change of another shape names `config`; a missing or unknown desired state names the field; an
+    /// unknown member does not read.
     #[test]
     fn the_v1_patch_and_its_refusals() {
         let p = |s: &str| serde_json::from_str::<InstallationPatch>(s);
         assert_eq!(
             p(r#"{"desired_state":"enabled"}"#).unwrap().check(),
-            Ok(DesiredChange::Enable)
+            Ok(PatchChange::Desired(DesiredChange::Enable))
         );
         assert_eq!(
             p(r#"{"desired_state":"disabled"}"#).unwrap().check(),
-            Ok(DesiredChange::Disable)
+            Ok(PatchChange::Desired(DesiredChange::Disable))
+        );
+        assert_eq!(
+            p(r#"{"config":{}}"#).unwrap().check(),
+            Ok(PatchChange::Config(vec![]))
+        );
+        assert_eq!(
+            p(r#"{"config":{"changes":[{"op":"unset","path":"/level"}]}}"#)
+                .unwrap()
+                .check(),
+            Ok(PatchChange::Config(vec![Change::Unset {
+                path: "/level".into()
+            }]))
         );
         for (body, want) in [
             (
@@ -620,6 +708,10 @@ mod tests {
             (
                 r#"{"desired_state":"disabled","config":{}}"#,
                 CreateRefusal::Unsupported("config"),
+            ),
+            (
+                r#"{"config":{"changes":[{"op":"set","path":"/level"}]}}"#,
+                CreateRefusal::Field("config"),
             ),
             (r"{}", CreateRefusal::Field("desired_state")),
             (

@@ -1310,3 +1310,93 @@ fn ct_err_13_an_unknown_claim_info_renewal_reconciles_by_its_request_id() {
         "no request reference outside the batch"
     );
 }
+
+/// The problem document of `r`, a [`Refusal::Problem`], as JSON and as its raw text.
+fn rendered(r: &Refusal) -> (serde_json::Value, String) {
+    let Refusal::Problem {
+        code,
+        status,
+        field,
+        reconcile,
+    } = r
+    else {
+        panic!("not a problem: {r:?}");
+    };
+    let rq = RequestId::from_bytes([0x41; 16]).unwrap().to_text();
+    let (_, body) = problem_body_reconciled(
+        *code,
+        *status,
+        field.as_deref(),
+        &rq,
+        None,
+        None,
+        reconcile.clone(),
+    )
+    .unwrap();
+    let text = String::from_utf8(body).unwrap();
+    (serde_json::from_str(&text).unwrap(), text)
+}
+
+/// EX-D0-04 configure (SEAM-17 §3.8; the coordinator's terms (a)-(e) of 24 November 2026): a problem's `field` carries a
+/// JSON Pointer built at run time. ALLOW: a pointer with `/`, `~1` and a quote renders as `field_id` and `pointer`
+/// unchanged, escaped as a JSON string (the raw text holds `\"`); a declared path (`/level`) and an undeclared one
+/// (`/nope/deeper`) render as sent; a pointer of exactly 256 bytes renders whole. DENY: a pointer of 257 bytes, one
+/// that is not a pointer (`level`, `""`), one with a bad escape (`/a~2`) and one with a control character render the
+/// fixed placeholder, never cut short and never the input. PRESERVE: a static member field still renders as its
+/// pointer form (`release.artifact_digest` → `/release/artifact_digest`).
+#[test]
+fn a_problem_field_carries_a_bounded_escaped_json_pointer() {
+    let quoted = "/a~1b/\"q";
+    let (v, text) = rendered(&Refusal::pointer(mgt::MGT_FIELD_INVALID, quoted));
+    assert_eq!(v["detail_code"], "MGT_FIELD_INVALID", "{text}");
+    assert_eq!(v["field_errors"][0]["field_id"], quoted, "{text}");
+    assert_eq!(v["field_errors"][0]["pointer"], quoted, "{text}");
+    assert!(
+        text.contains(r#""/a~1b/\"q""#),
+        "escaped as a JSON string: {text}"
+    );
+    let longest = format!("/{}", "a".repeat(MAX_FIELD_POINTER_BYTES - 1));
+    for sent in ["/level", "/nope/deeper", longest.as_str()] {
+        let (v, text) = rendered(&Refusal::pointer(mgt::MGT_PATCH_PATH_INVALID, sent));
+        assert_eq!(v["field_errors"][0]["field_id"], sent, "{text}");
+        assert_eq!(v["field_errors"][0]["pointer"], sent, "{text}");
+    }
+    let over = format!("/{}", "a".repeat(MAX_FIELD_POINTER_BYTES));
+    for sent in [
+        over.as_str(),
+        "level",
+        "",
+        "/a~2",
+        "/a~",
+        "/a\u{1}b",
+        "/a\nb",
+    ] {
+        assert_eq!(problem_pointer(sent), FIELD_POINTER_PLACEHOLDER, "{sent:?}");
+        let (v, text) = rendered(&Refusal::pointer(mgt::MGT_PATCH_PATH_INVALID, sent));
+        assert_eq!(
+            v["field_errors"][0]["field_id"], FIELD_POINTER_PLACEHOLDER,
+            "{text}"
+        );
+        assert_eq!(
+            v["field_errors"][0]["pointer"], FIELD_POINTER_PLACEHOLDER,
+            "{text}"
+        );
+        // the distinctive inputs (a word such as `level` may be in the registry's message)
+        if sent.starts_with('/') {
+            assert!(
+                !text.contains(sent),
+                "the refused input is never echoed: {text}"
+            );
+        }
+    }
+    // PRESERVE: a member name keeps its rendering
+    let (v, text) = rendered(&Refusal::field("release.artifact_digest"));
+    assert_eq!(
+        v["field_errors"][0]["field_id"], "release.artifact_digest",
+        "{text}"
+    );
+    assert_eq!(
+        v["field_errors"][0]["pointer"], "/release/artifact_digest",
+        "{text}"
+    );
+}

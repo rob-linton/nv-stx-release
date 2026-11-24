@@ -563,8 +563,9 @@ def render() -> str:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any payload_version but 1..5 is refused by type, before its bytes are read (§5).
-    for version in (0, 6):
+    # A valid v1 body under any payload_version but 1..6 is refused by type, before its bytes are read (§5). Version 6
+    # (EX-D0-04 configure: version 5's plugin record plus keys 26-28) is a known version, so the unknown one is 7.
+    for version in (0, 7):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec(ACTIVE)))}")
     for label, code, value in ACCEPT_V2:
         lines.append(f"accept-v2 {label} {code} {packed(enc(value))}")

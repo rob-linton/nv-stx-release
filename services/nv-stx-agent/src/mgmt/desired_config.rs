@@ -532,7 +532,7 @@ fn refused_document(e: DocumentError) -> Answer {
         DocumentError::Planned(section) => Refusal::Problem {
             code: err::ERR_FEATURE_PLANNED,
             status: None,
-            field: Some(section),
+            field: Some(section.into()),
             reconcile: None,
         },
         DocumentError::Field(p) | DocumentError::Secret(p) => Refusal::field(p),

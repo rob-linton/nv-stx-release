@@ -1292,6 +1292,30 @@ def validate_member(name, m):
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")
         need(m.get("changed_count", 0) <= 256, "details.changed_count")
+    elif name == "ext_installation_configured":
+        # EX-D0-04 configure (nv-stx3's SEAM-18 bounds of 24 November 2026): the installation (not all-zero), the
+        # artifact (32 B), the generation (>= 1), new_revision = old_revision + 1, the old settings digest empty or 32 B
+        # (empty at old_revision 0), the new settings and schema digests (32 B), 1-32 changed JSON Pointers joined by
+        # LF, each 1-256 B, starting "/", no control character, every "~" followed by "0" or "1", strictly increasing;
+        # paths_truncated only with exactly 32. Never a value
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        old = m.get("old_revision", 0)
+        need(m.get("new_revision", 0) == old + 1, "details.new_revision")
+        od = m.get("old_settings_digest", b"")
+        need(len(od) in (0, 32) and (old >= 1 or not od), "details.old_settings_digest")
+        need(len(m.get("new_settings_digest", b"")) == 32, "details.new_settings_digest")
+        need(len(m.get("schema_digest", b"")) == 32, "details.schema_digest")
+        paths = m.get("changed_paths", "").split("\n")
+
+        def pointer_ok(p):
+            return (0 < len(p.encode()) <= 256 and p.startswith("/")
+                    and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in p)
+                    and all(p[i + 1:i + 2] in ("0", "1") for i, c in enumerate(p) if c == "~"))
+        need(len(paths) <= 32 and all(pointer_ok(p) for p in paths)
+             and all(a.encode() < b.encode() for a, b in zip(paths, paths[1:])), "details.changed_paths")
+        need(not m.get("paths_truncated", False) or len(paths) == 32, "details.paths_truncated")
     elif name == "ext_tenant_installation_created":
         # S2.7 task 3: the installation, its release (not all-zero) and schema digest (32 B), the allowed hook codes
         # packed one per byte (1..=26 of them, each 1..=27, strictly increasing) and the generation (>= 1)
@@ -1858,6 +1882,10 @@ PLUGIN_INSTALLATIONS_REVOKE = 77
 # S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
 # (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
 K_INST_INSTALLED = 0x00080011
+# EX-D0-04 configure (nv-stx3's SEAM-18 grant, 24 November 2026): a plugin installation's system-scope settings changed,
+# in the batch of its 0x8032 version-6 record (ExtInstallationConfigured); action 74 for a PATCH, 73 for a create's
+# initial_config
+K_INST_CONFIGURED = 0x00080019
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -2408,6 +2436,30 @@ def goldens():
               target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
               details={"ext_installation_installed": {"instance": "plugin", "artifact": ARTIFACT, "generation": 1}})
     g["kind-ext-installation-installed"] = ev
+    # EX-D0-04 configure: a PATCH config changed a plugin installation's settings from revision 2 to 3 (the old and new
+    # settings digests, the descriptor's schema digest, one changed path); the node.admin principal as the actor, the
+    # installation as the target, action 74; digests and paths only, never a value
+    ev = base(201, K_INST_CONFIGURED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_configured": {
+                  "installation_id": INSTALLATION, "artifact": ARTIFACT, "generation": 1, "old_revision": 2,
+                  "new_revision": 3, "old_settings_digest": bytes([0x51] * 32),
+                  "new_settings_digest": bytes([0x52] * 32), "schema_digest": bytes([0x53] * 32),
+                  "changed_paths": "/level"}})
+    g["kind-ext-installation-configured"] = ev
+    # ... and a create's initial_config (action 73, beside the batch's ext.installation.installed): revision 0 to 1, no
+    # old settings digest
+    ev = base(202, K_INST_CONFIGURED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_configured": {
+                  "installation_id": INSTALLATION, "artifact": ARTIFACT, "generation": 1, "old_revision": 0,
+                  "new_revision": 1, "new_settings_digest": bytes([0x52] * 32),
+                  "schema_digest": bytes([0x53] * 32), "changed_paths": "/a~1b"}})
+    g["installation-configured-create"] = ev
     # InstallStateCode 6 installed is a removal's prior state the codec accepts: S2.7 3e removal writes it for a plugin
     # installation removed once its create settled
     ev = base(71, K_INST_REMOVED)
@@ -4260,6 +4312,30 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
     mutate("refuse-installation-code-on-installed", "kind-ext-installation-installed", "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_installed"].update(code="DEP_HELPER_REFUSED"))
+    # EX-D0-04 configure (nv-stx3's SEAM-18 bounds): ExtInstallationConfigured's path list, flag, digests and revisions
+    icv, icw = "kind-ext-installation-configured", "ext_installation_configured"
+    many = [f"/p{i:02}" for i in range(33)]
+    for case, reason, change in (
+            ("unsorted", "changed_paths", {"changed_paths": "/note\n/level"}),
+            ("duplicated", "changed_paths", {"changed_paths": "/level\n/level"}),
+            ("33-paths", "changed_paths", {"changed_paths": "\n".join(many)}),
+            ("path-257", "changed_paths", {"changed_paths": "/" + "p" * 256}),
+            ("path-empty", "changed_paths", {"changed_paths": ""}),
+            ("path-not-pointer", "changed_paths", {"changed_paths": "level"}),
+            ("path-bad-escape", "changed_paths", {"changed_paths": "/a~2"}),
+            ("path-control", "changed_paths", {"changed_paths": "/a\tb"}),
+            ("truncated-31", "paths_truncated", {"changed_paths": "\n".join(many[:31]), "paths_truncated": True}),
+            ("truncated-1", "paths_truncated", {"paths_truncated": True}),
+            ("new-digest-31", "new_settings_digest", {"new_settings_digest": bytes(31)}),
+            ("old-digest-33", "old_settings_digest", {"old_settings_digest": bytes(33)}),
+            ("old-digest-at-revision-0", "old_settings_digest", {"old_revision": 0, "new_revision": 1}),
+            ("schema-digest-empty", "schema_digest", {"schema_digest": b""}),
+            ("revision-skips", "new_revision", {"new_revision": 4}),
+            ("generation-zero", "generation", {"generation": 0}),
+            ("id-zero", "installation_id", {"installation_id": bytes(16)}),
+    ):
+        mutate(f"refuse-installation-configured-{case}", icv, f"Invalid(details.{reason})",
+               lambda e, c=change: e["details"][icw].update(c))
     mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_failed"].pop("code"))
     mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
