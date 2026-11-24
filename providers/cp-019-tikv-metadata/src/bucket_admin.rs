@@ -1642,6 +1642,55 @@ pub struct RevokeDestinationGrantRequest<'a> {
     pub commit_id: CommitId,
 }
 
+/// The fields of a new DestinationGrant ([`new_grant_body`]).
+pub(crate) struct NewGrant {
+    pub(crate) grant: DestinationGrantId,
+    pub(crate) bucket: BucketId,
+    pub(crate) release_digest: [u8; 32],
+    pub(crate) allow_delete: bool,
+    pub(crate) granted_by: PrincipalId,
+    pub(crate) created_ms: u64,
+    pub(crate) source_bucket: Option<BucketId>,
+    pub(crate) grantee: Option<PrincipalId>,
+}
+
+/// The body a new grant is written with: `Active`, generation 1, no expiry, no binding, action
+/// `nvstx:derived.create` (and `nvstx:mutation.delete` when `allow_delete`), checked by its own rules. The create's one
+/// constructor; the bed grant seed (`bed_source::seed_grant`) uses it too.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a body its own rules refuse.
+pub(crate) fn new_grant_body(n: &NewGrant) -> Result<DestinationGrant, MdError> {
+    // S4.25: a write-only grant never names the delete action; the owner opts in per grant
+    let mut actions = vec![ACTION_DERIVED_CREATE.to_owned()];
+    if n.allow_delete {
+        actions.push(ACTION_MUTATION_DELETE.to_owned());
+    }
+    let grant = DestinationGrant {
+        grant_id: n.grant.as_bytes().to_vec(),
+        bucket: n.bucket.as_bytes().to_vec(),
+        release_digest: n.release_digest.to_vec(),
+        binding_id: Vec::new(),
+        binding_generation: 0,
+        actions,
+        granted_by: n.granted_by.as_bytes().to_vec(),
+        created_ms: n.created_ms,
+        expires_at_ms: 0,
+        generation: 1,
+        state: u32::from(GrantState::Active.code()),
+        revoked_ms: 0,
+        // S3.9 1b (nv-stx5 condition 3): written once at create, by ID; no update path writes either field
+        source_bucket: n
+            .source_bucket
+            .map(|b| b.as_bytes().to_vec())
+            .unwrap_or_default(),
+        grantee: n.grantee.map(|p| p.as_bytes().to_vec()).unwrap_or_default(),
+    };
+    // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
+    grant.check()?;
+    Ok(grant)
+}
+
 async fn stage_create_grant<T: BucketAdminTxn>(
     txn: &mut T,
     req: &CreateDestinationGrantRequest<'_>,
@@ -1700,37 +1749,17 @@ async fn stage_create_grant<T: BucketAdminTxn>(
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
     }
-    // S4.25: a write-only grant never names the delete action; the owner opts in per grant
-    let mut actions = vec![ACTION_DERIVED_CREATE.to_owned()];
-    if req.allow_delete {
-        actions.push(ACTION_MUTATION_DELETE.to_owned());
-    }
-    let grant = DestinationGrant {
-        grant_id: req.grant.as_bytes().to_vec(),
+    let grant = new_grant_body(&NewGrant {
+        grant: req.grant,
         // SEAM-14 INV-AUZ-36: the grant names the context's bucket, never a bucket the request names
-        bucket: req.bucket.as_bytes().to_vec(),
-        release_digest: req.release_digest.to_vec(),
-        binding_id: Vec::new(),
-        binding_generation: 0,
-        actions,
-        granted_by: granted_by.as_bytes().to_vec(),
+        bucket: req.bucket,
+        release_digest: req.release_digest,
+        allow_delete: req.allow_delete,
+        granted_by,
         created_ms: req.created_ms,
-        expires_at_ms: 0,
-        generation: 1,
-        state: u32::from(GrantState::Active.code()),
-        revoked_ms: 0,
-        // S3.9 1b (nv-stx5 condition 3): written once here, by ID; no update path writes either field
-        source_bucket: req
-            .source_bucket
-            .map(|b| b.as_bytes().to_vec())
-            .unwrap_or_default(),
-        grantee: req
-            .grantee
-            .map(|p| p.as_bytes().to_vec())
-            .unwrap_or_default(),
-    };
-    // SEAM-03 INV-MD-38: the body's own rules before it is queued (a writer never stores what a reader refuses)
-    grant.check()?;
+        source_bucket: req.source_bucket,
+        grantee: req.grantee,
+    })?;
     // SEAM-03 INV-MD-16: insert-if-absent, so a reused grant ID conflicts instead of overwriting
     txn.put_if_revision(&DestinationGrantKey { grant: req.grant }, &grant, None)?;
     Ok(marker(req.bucket, req.commit_id))

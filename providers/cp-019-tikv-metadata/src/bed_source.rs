@@ -1271,6 +1271,110 @@ pub async fn seed_binding(
     }
 }
 
+/// One bed DestinationGrant `0x44` to write (s39cp8 step 8): the grant the product create writes for `bucket` of
+/// `scope` and `release_digest`, with `nvstx:derived.create` only, tied to no binding, `Active`. Its grantor is the
+/// bucket's owner, as a bucket owner's create names itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantSeed {
+    /// The bucket's namespace, which the grant is stored under.
+    pub scope: NamespaceScope,
+    /// The bucket, which must be an `Active` bucket of `scope` (`bed-seed-bucket`).
+    pub bucket: BucketId,
+    pub grant: nv_stx_types::id::DestinationGrantId,
+    /// The release the grant names: the dev gate's `release_digest` on a bed.
+    pub release_digest: [u8; 32],
+    /// The creation time in Unix milliseconds (the tool's host clock), at least 1.
+    pub created_ms: u64,
+}
+
+/// What the grant seed did. Only `Written` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantSeedOutcome {
+    Written,
+    /// The namespace has no `Active` bucket of this ID; nothing was written.
+    BucketAbsent,
+    /// The namespace already has a grant of this ID; nothing was written.
+    GrantExists,
+}
+
+/// [`seed_grant`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
+///
+/// # Errors
+/// As [`seed_grant`].
+pub async fn seed_grant_in<T: SeedTxn>(
+    txn: &mut T,
+    seed: &GrantSeed,
+) -> Result<GrantSeedOutcome, MdError> {
+    use nv_stx_metadata::authority::DestinationGrantKey;
+    use nv_stx_metadata::records::policy_state::BucketState;
+    let rk = BucketRecordKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-03: the key derives from the seed's namespace, so another namespace's bucket of this ID is absent
+    let Some(v) = txn.get(&rk).await? else {
+        return Ok(GrantSeedOutcome::BucketAbsent);
+    };
+    let bucket = crate::authority::decode_record::<BucketRecord>(&rk, &v)?.record;
+    if bucket.state != BucketState::Active as i32 {
+        return Ok(GrantSeedOutcome::BucketAbsent);
+    }
+    let owner = <[u8; 16]>::try_from(bucket.owner_principal.as_slice())
+        .ok()
+        .and_then(|b| PrincipalId::from_bytes(b).ok())
+        .ok_or(MdCodecError::ValueMalformed(
+            "a bucket record names no owner",
+        ))?;
+    // SEAM-14 INV-AUZ-36: the product create's one constructor: this bucket and release, derived.create only, Active
+    let body = crate::bucket_admin::new_grant_body(&crate::bucket_admin::NewGrant {
+        grant: seed.grant,
+        bucket: seed.bucket,
+        release_digest: seed.release_digest,
+        allow_delete: false,
+        granted_by: owner,
+        created_ms: seed.created_ms,
+        source_bucket: None,
+        grantee: None,
+    })?;
+    let gk = DestinationGrantKey { grant: seed.grant }.encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-16: a grant ID is never reused or overwritten
+    if txn.get(&gk).await?.is_some() {
+        return Ok(GrantSeedOutcome::GrantExists);
+    }
+    let gv = crate::record_value::encode_owned(&seed.scope, &gk, &body)?;
+    txn.insert(gk, gv).await?;
+    Ok(GrantSeedOutcome::Written)
+}
+
+/// Writes one bed DestinationGrant in one TiKV transaction (bed tooling only, like [`seed_binding`]).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` for a body its own rules refuse (`created_ms` 0) or for malformed stored
+/// state, or the store's failure class; nothing is written.
+pub async fn seed_grant(
+    client: &tikv_client::TransactionClient,
+    seed: &GrantSeed,
+) -> Result<GrantSeedOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match seed_grant_in(&mut txn, seed).await {
+        Ok(GrantSeedOutcome::Written) => match txn.commit().await {
+            Ok(_) => Ok(GrantSeedOutcome::Written),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
 /// [`SeedTxn`] with the overwrite, delete and bounded range read a binding change needs (bed tooling only, like
 /// [`SeedTxn`]: TiKV's optimistic transaction, or the tests' in-memory double).
 pub trait BindingChangeTxn: SeedTxn {

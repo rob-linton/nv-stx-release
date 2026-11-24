@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BindingChange, BindingChangeOutcome, BindingEvent, BindingSeed, BindingSeedOutcome, BucketSeed,
-    BucketSeedOutcome, NamespaceStripes, PolicyStripes, change_binding_in, seed_binding_in,
-    seed_bucket_in, seed_credential_in,
+    BucketSeedOutcome, GrantSeed, GrantSeedOutcome, NamespaceStripes, PolicyStripes,
+    change_binding_in, seed_binding_in, seed_bucket_in, seed_credential_in, seed_grant_in,
 };
 use nv_stx_metadata::authority::{
     NamespaceKey, OutboxEventKey, OutboxPartitionHeadKey, PluginBindingKey,
@@ -147,6 +147,17 @@ impl seed::BindingWriter for Recording {
         if matches!(out, BindingChangeOutcome::Changed { .. }) {
             t.commit();
             self.events.lock().unwrap().push(event);
+        }
+        Ok(out)
+    }
+    fn grant(&self, _a: &seed::Args, s: &GrantSeed) -> Result<GrantSeedOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut store = self.store.lock().unwrap();
+        let mut t = MemTxn::new(&mut store);
+        let out = block_on(seed_grant_in(&mut t, s))
+            .map_err(|e| format!("the store refused: {:?}", e.code()))?;
+        if out == GrantSeedOutcome::Written {
+            t.commit();
         }
         Ok(out)
     }
@@ -814,5 +825,180 @@ mod output_grant {
         let (code, out, err) = run_with(argv(&i, &[]), &rec);
         assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
         assert!(report(&out)["output_grant"].is_null());
+    }
+}
+
+/// s39cp8 step 8: the `grant` verb seeds the DestinationGrant `create --output-grant` names, as the product create
+/// writes it.
+mod grant_verb {
+    use super::*;
+    use nv_stx_metadata::authority::DestinationGrantKey;
+    use nv_stx_metadata::records::destination_grant::{
+        ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
+    };
+    use nv_stx_types::id::DestinationGrantId;
+
+    const GRANT: &str = "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7";
+
+    fn grant_key(ns: &NamespaceScope) -> Vec<u8> {
+        DestinationGrantKey {
+            grant: DestinationGrantId::from_bytes([0xE7; 16]).unwrap(),
+        }
+        .encode_in(ns)
+        .unwrap()
+    }
+
+    fn other() -> NamespaceScope {
+        NamespaceScope {
+            namespace: NamespaceId::from_bytes([0x9D; 16]).unwrap(),
+            ..scope()
+        }
+    }
+
+    /// `grant` with the common flags, `--release-digest` and `extra`.
+    fn grant_args(i: &Inputs, extra: &[(&str, &str)]) -> Vec<OsString> {
+        let mut a = vec![OsString::from("grant")];
+        a.extend(argv(i, &[&[("--grant-id", GRANT)], extra].concat()));
+        a
+    }
+
+    /// ALLOW: the seeded grant decodes through nv-stx-metadata's decoder (the body's own rules included) as the
+    /// product create's shape, and covers an output of the release into the bucket (`DestinationGrant::covers`, the
+    /// rule the storage-side publication applies to the row it reads); `create --output-grant` then names it, end to
+    /// end through the tool.
+    #[test]
+    fn allow_a_seeded_grant_is_named_by_create_output_grant() {
+        let rec = Recording::seeded();
+        let before = rec.snapshot().len();
+        let i = inputs("grant", "dev-t1");
+        let (code, out, err) = run_with(grant_args(&i, &[]), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+        let r = report(&out);
+        assert_eq!(r["grant"], GRANT);
+        assert_eq!(r["release_digest"], DIGEST);
+        let store = rec.snapshot();
+        assert_eq!(store.len(), before + 1, "exactly the grant row");
+        let g: DestinationGrant = decode(&grant_key(&scope()), &store[&grant_key(&scope())]);
+        assert_eq!(g.grant_id, vec![0xE7; 16]);
+        assert_eq!(g.bucket, bucket().as_bytes().to_vec());
+        assert_eq!(g.release_digest, vec![0xAA; 32]);
+        assert_eq!(g.actions, vec![ACTION_DERIVED_CREATE.to_string()]);
+        assert!(g.binding_id.is_empty() && g.binding_generation == 0);
+        assert_eq!(g.grant_state(), Some(GrantState::Active));
+        assert_eq!((g.generation, g.expires_at_ms, g.revoked_ms), (1, 0, 0));
+        // the bucket owner (the bucket seed's principal) is the grantor
+        assert_eq!(g.granted_by, vec![0x94; 16]);
+        assert_eq!(r["created_ms"].as_u64(), Some(g.created_ms));
+        assert!(g.source_bucket.is_empty() && g.grantee.is_empty());
+        g.covers(bucket().as_bytes(), &[0xAA; 32], g.created_ms)
+            .unwrap();
+        // the binding names it
+        let (code, out, err) = run_with(argv(&i, &[("--output-grant", GRANT)]), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+        assert_eq!(report(&out)["output_grant"], GRANT);
+    }
+
+    /// `--help` lists every verb, `grant` with its pinned flags, on stdout with exit 0, and never reaches the writer.
+    #[test]
+    fn help_lists_the_grant_verb_and_writes_nothing() {
+        let rec = Recording::seeded();
+        let before = rec.snapshot();
+        for args in [vec!["--help"], vec!["grant", "--help"], vec!["-h"]] {
+            let (code, out, err) = run_with(args.iter().map(OsString::from).collect(), &rec);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            assert!(err.is_empty(), "{args:?}");
+            for want in [
+                "bed-seed-binding grant <common> --release-digest <64 hex> --grant-id <32 hex>",
+                "--namespace <ns_",
+                "--bucket <bk_",
+                "bed-seed-binding enable",
+                "bed-seed-binding disable",
+                "bed-seed-binding [create]",
+            ] {
+                assert!(out.contains(want), "{args:?} lacks {want}: {out}");
+            }
+        }
+        assert_eq!(rec.calls(), 0);
+        assert_eq!(rec.snapshot(), before);
+    }
+
+    /// DENY: a bucket of another namespace is refused (the bucket exists only in `scope()`), nothing written in
+    /// either namespace.
+    #[test]
+    fn deny_a_bucket_of_another_namespace_is_refused_and_nothing_written() {
+        let rec = Recording::seeded();
+        let before = rec.snapshot();
+        let i = inputs("grant-ns", "dev-t1");
+        let ns = other().namespace.to_text();
+        let (code, out, err) = run_with(grant_args(&i, &[("--namespace", ns.as_str())]), &rec);
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(err.contains("no such active bucket"), "{err}");
+        assert!(out.is_empty());
+        assert_eq!(rec.calls(), 1);
+        assert_eq!(rec.snapshot(), before, "the refused run wrote");
+        assert!(!rec.snapshot().contains_key(&grant_key(&other())));
+        assert!(!rec.snapshot().contains_key(&grant_key(&scope())));
+    }
+
+    /// DENY: a grant ID the namespace already holds is refused and the stored grant is left byte for byte.
+    #[test]
+    fn deny_an_existing_grant_id_is_refused_and_nothing_written() {
+        let rec = Recording::seeded();
+        let i = inputs("grant-dup", "dev-t1");
+        let (code, _, err) = run_with(grant_args(&i, &[]), &rec);
+        assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+        let before = rec.snapshot();
+        // another release under the same ID: never an overwrite
+        let other_release = "ab".repeat(32);
+        let (code, out, err) = run_with(
+            grant_args(&i, &[("--release-digest", other_release.as_str())]),
+            &rec,
+        );
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(err.contains("already has a grant"), "{err}");
+        assert!(out.is_empty());
+        assert_eq!(rec.snapshot(), before, "the refused run wrote");
+    }
+
+    /// DENY: an all-zero or malformed `--grant-id`, a missing one, and a flag of another verb are usage errors that
+    /// never reach the writer; `create` takes no `--grant-id`.
+    #[test]
+    fn deny_malformed_or_all_zero_grant_ids_are_usage_errors() {
+        let rec = Recording::seeded();
+        let before = rec.snapshot();
+        let i = inputs("grant-usage", "dev-t1");
+        let zero = "0".repeat(32);
+        let upper = GRANT.to_uppercase();
+        let non_hex = format!("{}z", &GRANT[..31]);
+        let long = format!("{GRANT}e");
+        for bad in [
+            zero.as_str(),
+            &GRANT[..31],
+            &GRANT[..30],
+            long.as_str(),
+            upper.as_str(),
+            non_hex.as_str(),
+            "",
+            "-",
+        ] {
+            let (code, out, err) = run_with(grant_args(&i, &[("--grant-id", bad)]), &rec);
+            assert_eq!(code, seed::EXIT_USAGE, "{bad:?}: {err}");
+            assert!(err.contains("--grant-id"), "{bad:?}: {err}");
+            assert!(out.is_empty());
+        }
+        for extra in [
+            vec![("--hooks", "put.admit")],
+            vec![("--output-grant", GRANT)],
+            vec![("--binding", "bd_x")],
+            vec![("--release-digest", "-")],
+        ] {
+            let (code, _, err) = run_with(grant_args(&i, &extra), &rec);
+            assert_eq!(code, seed::EXIT_USAGE, "{extra:?}: {err}");
+        }
+        let (code, _, err) = run_with(argv(&i, &[("--grant-id", GRANT)]), &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "{err}");
+        assert!(err.contains("--grant-id is not a flag of create"), "{err}");
+        assert_eq!(rec.calls(), 0, "a usage error reached the writer");
+        assert_eq!(rec.snapshot(), before);
     }
 }
