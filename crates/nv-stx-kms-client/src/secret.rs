@@ -187,8 +187,8 @@ fn derive_in_place(
             return false;
         }
         // SEAM-15 OD-KEY-23: HKDF-Extract runs first, on the DEK in the locked software slot (before any engine import,
-        // SEAM-10 included); aws-lc-rs keeps its own copy of the input in a zeroize-on-drop heap box until `prk` drops
-        // below, and aws-lc's HKDF cleanses its pseudo-random key on its stack
+        // a DOCA one included); aws-lc-rs keeps its own copy of the input in a zeroize-on-drop heap box until `prk`
+        // drops below, and aws-lc's HKDF cleanses its pseudo-random key on its stack
         let prk = Salt::new(HKDF_SHA256, label.salt).extract(b);
         if let Some(s) = sink {
             s.import(b);

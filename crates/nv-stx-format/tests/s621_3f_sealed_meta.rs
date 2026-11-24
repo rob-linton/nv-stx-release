@@ -168,8 +168,10 @@ mod with_feature {
     }
 
     fn refused(h: &RecordHeaderV1, why: &str) {
-        let e = encode(h).map(|_| ()).unwrap_err();
-        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED", "{why}: {e:?}");
+        match encode(h) {
+            Ok(_) => panic!("{why}: encoded, not refused"),
+            Err(e) => assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED", "{why}: {e:?}"),
+        }
     }
 
     /// The type is the next free §3.9 code, 0x000C, and the bounds are the header budget's.
