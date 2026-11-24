@@ -2,10 +2,10 @@
 //! thread is not a runtime thread).
 //!
 //! - **CP-019 calls** (`restore_staging_record`, `restore_stage_batch`, `restore_complete_stage`,
-//!   `restore_fail_staging`) run under a `RestoreStage` scope of that one restore, from a kernel-minted grant on a live
+//!   `restore_verify_stage` (d2), `restore_fail_staging`) run under a `RestoreStage` scope of that one restore, from a kernel-minted grant on a live
 //!   view of this instance's admission now (`port.rs`'s rule, `MetadataScope::for_restore_stage`), never a request field.
-//! - **Audit rows**: `bak.restore.staged` (CP-019's completion) and `bak.restore.stage_failed` (a content refusal, with
-//!   the failed step) are T1 `audit.required` events of the namespace (partition 0) in the same transaction as the
+//! - **Audit rows**: `bak.restore.staged` (CP-019's completion), (d2) `bak.restore.verified` (T4-3b's verification) and
+//!   `bak.restore.stage_failed` (a content refusal or a verification refusal, with the failed step) are T1 `audit.required` events of the namespace (partition 0) in the same transaction as the
 //!   record, actor `nv-stx-storage` (the kernel ran the step), target the restore, action 161
 //!   (`namespaces.restores.stage`).
 //! - **The restore read path** ([`StagePort::read_object`], [`restore_read`]; nv-stx7's Q-6) authorizes as the
@@ -31,6 +31,7 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_cp_019_tikv_metadata::restore_stage::{
     ACTION_RESTORES_STAGE, StageWritten, StagedFacts, StagingFailedFacts,
 };
+use nv_stx_cp_019_tikv_metadata::restore_verify::{NoTrueUp, VerifiedFacts};
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{ErrorCode, NvStxError, err};
 use nv_stx_metadata::authority::{MdError, OutboxEventDraft};
@@ -48,7 +49,7 @@ use nv_stx_errors::Deadline;
 #[cfg(feature = "backup-loopback")]
 use nv_stx_types::id::RepositoryId;
 
-use super::{FailStep, StageLease, StagePort};
+use super::{FailStep, StageLease, StagePort, Verification};
 use crate::exec::source::ExecSource;
 use crate::recovery_methods::BlockingWriter;
 use crate::recovery_methods::port::{AuditAt, kernel_audit};
@@ -251,6 +252,48 @@ pub(crate) fn staged_draft(
     )
 }
 
+/// (d2) The `bak.restore.verified` row of `f` (T4-3b's kind 0x00090010) in `ns`: the restored totals summed over its
+/// per-bucket levels (the levels themselves stay in the RestoreRecord).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the codec refuses the event or a total overflows: nothing commits.
+pub(crate) fn verified_draft(
+    at: &AuditAt,
+    ns: NamespaceScope,
+    f: &VerifiedFacts,
+) -> Result<OutboxEventDraft, MdError> {
+    let overflow = || NvStxError::builder(err::ERR_INTERNAL).build();
+    let (versions, bytes) = f
+        .levels
+        .iter()
+        .try_fold((0u64, 0u64), |(v, b), l| {
+            Some((
+                v.checked_add(l.versions)?,
+                b.checked_add(l.logical_total_bytes)?,
+            ))
+        })
+        .ok_or_else(overflow)?;
+    // SEAM-24 INV-BAK-10: identifiers and numbers only
+    kernel_audit(
+        at,
+        ns,
+        nv_stx_telemetry::audit::kinds::BAK_RESTORE_VERIFIED,
+        ("restore", f.restore.as_bytes()),
+        ACTION_RESTORES_STAGE,
+        Outcome::Succeeded(proto::Succeeded {}),
+        Details::BakRestoreVerified(proto::BakRestoreVerified {
+            restore_id: f.restore.as_bytes().to_vec(),
+            policy_id: f.policy.as_bytes().to_vec(),
+            stage_generation: f.stage_generation.get(),
+            plan_digest: f.plan_digest.to_vec(),
+            rows: f.rows,
+            buckets: u32::try_from(f.levels.len()).map_err(|_| overflow())?,
+            versions,
+            logical_total_bytes: bytes,
+        }),
+    )
+}
+
 /// The `bak.restore.stage_failed` row of `f` (the nv-stx3 SEAM-18 ruling of 23 November 2026) at `step` in `ns`.
 ///
 /// # Errors
@@ -429,6 +472,30 @@ where
                     staged_draft(&at, ns, f)
                 })
                 .await
+                .map_err(|e| code(&e))
+        })
+    }
+
+    fn verify(&self, lease: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode> {
+        let w = &self.writer.writer;
+        let ns = lease.scope;
+        self.writer.rt.block_on(async {
+            let (scope, at) = w.restore_stage_scope(ns, lease.restore).await?;
+            // no V7 true-up yet: T4-3e passes its hook in place of NoTrueUp, which writes nothing
+            w.meta
+                .authority()
+                .restore_verify_stage(
+                    &scope,
+                    fence,
+                    &NoTrueUp,
+                    |f: &VerifiedFacts| verified_draft(&at, ns, f),
+                    |f: &StagingFailedFacts| stage_failed_draft(&at, ns, f, FailStep::Verify),
+                )
+                .await
+                .map(|v| Verification {
+                    state: v.written.state,
+                    refused: v.refused.map(super::stage_code),
+                })
                 .map_err(|e| code(&e))
         })
     }

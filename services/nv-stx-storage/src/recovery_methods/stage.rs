@@ -34,9 +34,16 @@
 //!   SHA-256 the manifest's and its container this repository's (else the staging fails, step 1); batch `i` of the
 //!   kernel's own deterministic plan (`plan_batches`) staged by CP-019's `stage_batch`, whose content refusal fails the
 //!   staging too.
-//! - **`CompleteStage` (0x0221)**: the same checks (the record may also be `Staged` at the same generation, for a
-//!   replay); a report other than the record's cursor fails the staging (step 2, `BAK_REPOSITORY_INTEGRITY`); then
-//!   CP-019's `complete_stage` with the `bak.restore.staged` row. T4-3b's verify is d2's.
+//! - **`CompleteStage` (0x0221)**: the same checks (the record may also be `Staged` or `Verified` at the same generation
+//!   and plan digest, for a replay: ruling M2); a report other than the record's cursor fails the staging (step 2,
+//!   `BAK_REPOSITORY_INTEGRITY`); then CP-019's `complete_stage` with the `bak.restore.staged` row, committed on its
+//!   own; then (d2, ruling L1) T4-3b's `verify_stage` in a transaction of its own, so a verify that does not complete
+//!   never loses `Staged`: the lease is kept and a replayed `CompleteStage` verifies again. A verification refusal is
+//!   CP-019's `Failed{code}` with `bak.restore.stage_failed` step 3, answered with that code.
+//! - **Dispatch** (d2): the restore start records the lease ([`OpenStages::kernel_started`], carrying the batch bases
+//!   of the same verified parts from an older lease, ruling Q-4's resume) and sends `StageRestore` on the session; the
+//!   lease is *live* while that dispatch runs, at most [`STAGE_LEASE_TTL`] (ruling Q-9: a replayed start re-dispatches
+//!   only when no live lease holds the restore at its generation).
 //!
 //! The restore read path's own authorization (the restore's `requested_by` under the RestoreStage grant, nv-stx7's
 //! Q-6) is the product [`StagePort::read_object`]'s; this module reads only through it.
@@ -45,6 +52,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nv_stx_backup::recovery_family::{BEGIN_STAGE, COMPLETE_STAGE, STAGE_METADATA};
 use nv_stx_backup::restore::{self as plan, PlanInput, RestoreState, StageFence};
@@ -70,6 +78,10 @@ use crate::recovery_host::{RecoveryMethods, SessionAdmission};
 
 /// A restore handle's lifetime (ruling Q-4): the `StageRestore` dispatch's deadline; never renewed.
 pub(crate) const HANDLE_TTL_MS: u64 = 300_000;
+
+/// (d2) How long a started restore's `StageRestore` dispatch may run, and so how long its lease stays live: the handle's
+/// lifetime (ruling Q-4); never renewed (a resume is a new start).
+pub(crate) const STAGE_LEASE_TTL: Duration = Duration::from_millis(HANDLE_TTL_MS);
 
 /// The kernel's clock for restore handles (the product's is `product_start::RestoreHandleClock`).
 pub(crate) trait StageClock: Send + Sync {
@@ -145,6 +157,9 @@ struct Held {
     bases: Vec<u32>,
     /// The last part read (a part spans several batches, so it is read once).
     loaded: Option<LoadedPart>,
+    /// (d2) The verified parts `bases` were computed over: a re-adopting `BeginStage` (a fresh handle, or a new start's
+    /// generation) keeps `bases` only when its own verified parts are exactly these.
+    bases_parts: Vec<StagePart>,
 }
 
 /// Whom a restore stages for (nv-stx7's Q-6): the restore start's verified caller, as the start's dispatch carried it
@@ -175,6 +190,8 @@ pub(crate) struct StageLease {
     pub(crate) requester: StageRequester,
     session: Option<u64>,
     held: Arc<Mutex<Held>>,
+    /// (d2) Until when its `StageRestore` dispatch may still run (`None`: none runs).
+    live_until: Option<Instant>,
 }
 
 /// The restores the kernel started and holds, by restore ID (module docs "Leases"). One per process.
@@ -186,35 +203,85 @@ pub(crate) struct OpenStages {
 impl OpenStages {
     /// Records that the kernel started `restore` of `scope` at `generation` for `requester` (d2's start): a lease no
     /// session holds yet. A newer generation replaces the older lease, so the older generation's session stops at its
-    /// next call.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "d2's restore start records the lease")
-    )]
+    /// next call; the batch bases the older lease computed are carried, for the same verified parts only (`Held`'s
+    /// `bases_parts`). `false` (nothing recorded) when a lease of a newer generation is held.
     pub(crate) fn kernel_started(
         &self,
         scope: NamespaceScope,
         restore: RestoreId,
         generation: NonZeroU64,
         requester: StageRequester,
-    ) {
-        if let Ok(mut m) = self.held.lock() {
-            m.insert(
-                *restore.as_bytes(),
-                StageLease {
-                    scope,
-                    restore,
-                    generation,
-                    requester,
-                    session: None,
-                    held: Arc::default(),
-                },
-            );
+    ) -> bool {
+        let newer = |m: &HashMap<[u8; 16], StageLease>| {
+            m.get(restore.as_bytes())
+                .is_some_and(|l| l.generation > generation)
+        };
+        // the map's lock is never held while a lease's `held` is locked (`complete` forgets under `held`)
+        let old = {
+            let Ok(m) = self.held.lock() else {
+                return false;
+            };
+            if newer(&m) {
+                return false;
+            }
+            m.get(restore.as_bytes()).map(|l| Arc::clone(&l.held))
+        };
+        let mut held = Held::default();
+        // a session busy with the old lease (a part read under its lock) never holds the start up: the bases are then
+        // recomputed at the next BeginStage
+        if let Some(old) = old
+            && let Ok(h) = old.try_lock()
+        {
+            held.bases.clone_from(&h.bases);
+            held.bases_parts.clone_from(&h.bases_parts);
+        }
+        let Ok(mut m) = self.held.lock() else {
+            return false;
+        };
+        if newer(&m) {
+            return false;
+        }
+        m.insert(
+            *restore.as_bytes(),
+            StageLease {
+                scope,
+                restore,
+                generation,
+                requester,
+                session: None,
+                held: Arc::new(Mutex::new(held)),
+                live_until: None,
+            },
+        );
+        true
+    }
+
+    /// (d2, ruling Q-9) Whether a `StageRestore` dispatch of `restore` at `generation` may still be running.
+    pub(crate) fn live(&self, restore: &RestoreId, generation: NonZeroU64) -> bool {
+        self.get(restore).is_some_and(|l| {
+            l.generation == generation && l.live_until.is_some_and(|t| Instant::now() < t)
+        })
+    }
+
+    /// (d2) Marks `restore`'s lease at `generation` live (`Some`: its dispatch was handed to the session, for at most
+    /// [`STAGE_LEASE_TTL`]) or not (`None`: the dispatch ended or was never sent).
+    pub(crate) fn set_live(&self, restore: &RestoreId, generation: NonZeroU64, live: bool) {
+        if let Ok(mut m) = self.held.lock()
+            && let Some(l) = m.get_mut(restore.as_bytes())
+            && l.generation == generation
+        {
+            l.live_until = live.then(|| Instant::now() + STAGE_LEASE_TTL);
         }
     }
 
     fn get(&self, restore: &RestoreId) -> Option<StageLease> {
         self.held.lock().ok()?.get(restore.as_bytes()).cloned()
+    }
+
+    /// The lease of `restore` held now (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn lease(&self, restore: &RestoreId) -> Option<StageLease> {
+        self.get(restore)
     }
 
     /// The lease of `restore` the session `epoch` adopted.
@@ -262,6 +329,17 @@ pub(crate) enum FailStep {
     Stage = 1,
     /// The completion (`CompleteStage`).
     Complete = 2,
+    /// (d2) T4-3b's verification after the completion committed.
+    Verify = 3,
+}
+
+/// (d2) What T4-3b's verification left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Verification {
+    /// The record's state now (`Verified`, or `Failed` by the refusal).
+    pub(crate) state: RestoreRecordState,
+    /// The refusal it failed the restore with, when it did now.
+    pub(crate) refused: Option<ErrorCode>,
 }
 
 /// CP-019, the restore read path and the ring behind the methods (the product's is `product`; tests script one).
@@ -317,6 +395,12 @@ pub(crate) trait StagePort: Send + Sync {
         fence: &StageFence,
         report: &CompleteReport,
     ) -> Result<StageWritten, ErrorCode>;
+    /// (d2) CP-019's `verify_stage` of the `Staged` restore at `fence`, in its own transaction (ruling L1), with the
+    /// `bak.restore.verified` row, or `Failed{code}` with the `bak.restore.stage_failed` row of step 3.
+    ///
+    /// # Errors
+    /// CP-019's code (nothing written; the restore stays `Staged`).
+    fn verify(&self, lease: &StageLease, fence: &StageFence) -> Result<Verification, ErrorCode>;
     /// CP-019's `fail_staging` with `code` and the `bak.restore.stage_failed` row of `step`.
     ///
     /// # Errors
@@ -462,7 +546,7 @@ impl<P: StagePort> StageMethods<P> {
         }
     }
 
-    /// The record now at `fence` in `state` (or, with `replay`, `Staged`).
+    /// The record now at `fence` in `state` (or, with `replay`, `Staged` or `Verified`: ruling M2).
     fn current(
         &self,
         lease: &StageLease,
@@ -474,7 +558,9 @@ impl<P: StagePort> StageMethods<P> {
             .record(lease)?
             .ok_or(bak::BAK_RESTORE_STATE_CONFLICT)?;
         if fenced(&record, fence, RestoreRecordState::Staging)
-            || (replay && fenced(&record, fence, RestoreRecordState::Staged))
+            || (replay
+                && (fenced(&record, fence, RestoreRecordState::Staged)
+                    || fenced(&record, fence, RestoreRecordState::Verified)))
         {
             Ok(record)
         } else {
@@ -591,6 +677,15 @@ impl<P: StagePort> StageMethods<P> {
             .map_err(|s| self.stopped(&lease, &fence, s))?;
         let cursor = cursor_of(&record)?;
         let mut held = Held::default();
+        // SEAM-24 INV-BAK-12: (d2) a re-adoption keeps the batch bases only over exactly the parts verified now (keys,
+        // sizes, SHA-256), so no completion check ever counts a part plan other than this one's
+        if let Ok(old) = lease.held.lock()
+            && old.bases_parts == plan.parts
+            && old.bases.len() <= plan.parts.len() + 1
+        {
+            held.bases.clone_from(&old.bases);
+        }
+        held.bases_parts.clone_from(&plan.parts);
         let resume = self
             .locate(&lease, &record, &plan, &mut held, cursor.batches)
             .map_err(|s| self.stopped(&lease, &fence, s))?;
@@ -894,24 +989,75 @@ impl<P: StagePort> StageMethods<P> {
                 return Err(bak::BAK_RESTORE_STATE_CONFLICT);
             }
         }
+        // SEAM-24 INV-BAK-12: (ruling L1) Staged commits in CP-019's completion transaction, on its own, before the verify
         let w = self
             .port
             .complete(&lease, &fence, &report)
             .map_err(|c| self.stopped(&lease, &fence, Stop::Answer(c)))?;
-        self.stages.forget(&lease);
         tracing::info!(
             restore = %lease.restore.to_text(),
             stage_generation = fence.generation.get(),
             batches = report.batches,
             rows = report.rows,
             replayed = w.replayed,
+            state = ?w.state,
             "recovery: a restore is staged"
         );
+        let state = match w.state {
+            RestoreRecordState::Staged => self.verified(&lease, &fence)?,
+            s => s,
+        };
+        self.stages.forget(&lease);
         Ok(StageCompleted {
-            state: u32::try_from(w.state as i32).unwrap_or(0),
+            state: u32::try_from(state as i32).unwrap_or(0),
             stage_generation: w.stage_generation,
         }
         .encode_to_vec())
+    }
+
+    /// (d2) T4-3b's verification of the `Staged` restore at `fence`, in its own transaction (ruling L1): `Verified`; a
+    /// refusal (CP-019 failed the restore, step 3) answers its code and forgets the lease; a verify that did not complete
+    /// answers its code and keeps the lease, the restore `Staged`, so a replayed `CompleteStage` verifies again.
+    fn verified(
+        &self,
+        lease: &StageLease,
+        fence: &StageFence,
+    ) -> Result<RestoreRecordState, ErrorCode> {
+        match self.port.verify(lease, fence) {
+            Ok(Verification {
+                state: RestoreRecordState::Verified,
+                ..
+            }) => {
+                tracing::info!(
+                    restore = %lease.restore.to_text(),
+                    stage_generation = fence.generation.get(),
+                    "recovery: a staged restore is verified"
+                );
+                Ok(RestoreRecordState::Verified)
+            }
+            Ok(v) => {
+                let code = v.refused.unwrap_or(bak::BAK_RESTORE_STATE_CONFLICT);
+                tracing::warn!(
+                    restore = %lease.restore.to_text(),
+                    stage_generation = fence.generation.get(),
+                    state = ?v.state,
+                    code = %code,
+                    step = FailStep::Verify as u8,
+                    "recovery: a staged restore failed its verification; the restore fails"
+                );
+                self.stages.forget(lease);
+                Err(code)
+            }
+            Err(c) => {
+                tracing::warn!(
+                    restore = %lease.restore.to_text(),
+                    stage_generation = fence.generation.get(),
+                    code = %c,
+                    "recovery: a staged restore's verification did not complete; it stays staged"
+                );
+                Err(self.stopped(lease, fence, Stop::Answer(c)))
+            }
+        }
     }
 }
 
