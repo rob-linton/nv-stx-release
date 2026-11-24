@@ -518,6 +518,85 @@ fn deny_a_dist_recording_a_bed_only_or_dev_feature_is_refused_by_name() {
     }
 }
 
+/// The storage dist fixture with `binary` in place of its bytes, its record still clean and bound to them.
+fn storage_dist_of(binary: Vec<u8>) -> DistOutput {
+    let mut d = storage_dist();
+    d.record.binary.sha256 = crate::util::sha256_hex(&binary);
+    d.record.binary.size_bytes = binary.len() as u64;
+    d.record_bytes = serde_json::to_vec(&d.record).unwrap();
+    d.binary = binary;
+    d
+}
+
+/// s39cp8 (the XO's condition; nv-stx's SEAM-01 conditions (4)-(6)): the shipped storage can never reach the bed slot
+/// launcher. DENY: a synthetic storage binary holding the marker, under a clean release record (no bed or development
+/// feature named), is refused by name, for the bluefield (`default`) and the `generic` profile alike. PRESERVE: the
+/// same binary without the marker passes. The oracle is the binary's bytes, never the record.
+#[test]
+fn s39cp8_deny_a_storage_binary_holding_the_bed_launcher_marker_preserve_one_without() {
+    let r = role("storage").unwrap();
+    let elf = storage_dist().binary;
+    let mut marked = elf.clone();
+    marked.extend_from_slice(b"\0tracing field ");
+    marked.extend_from_slice(BED_SLOT_LAUNCH_MARKER.as_bytes());
+    marked.extend_from_slice(b"\0");
+    let mut tail = elf.clone();
+    tail.extend_from_slice(b"\0tracing field BED_SLOT_LAUNCH_MARKER 6f1c2b7e\0");
+    for features in [vec!["default"], vec!["default", "generic"]] {
+        let with = |binary: Vec<u8>| {
+            let mut d = storage_dist_of(binary);
+            d.record.features = features.iter().map(|f| (*f).to_string()).collect();
+            d.record_bytes = serde_json::to_vec(&d.record).unwrap();
+            d
+        };
+        let f = check_dist(&with(marked.clone()), r, None);
+        assert!(
+            f.has(&format!("{BED_LAUNCHER_REFUSED}: {STORAGE}:")),
+            "{features:?}: {:?}",
+            f.errors
+        );
+        assert_eq!(
+            f.errors.len(),
+            1,
+            "{features:?}: only the marker: {:?}",
+            f.errors
+        );
+        // PRESERVE: the same binary without the marker (a prefix of it included) passes
+        for clean in [elf.clone(), tail.clone()] {
+            let f = check_dist(&with(clean), r, None);
+            assert!(f.ok(), "{features:?}: {:?}", f.errors);
+        }
+    }
+}
+
+/// s39cp8: xtask's marker is storage's, byte for byte (the `ROLE_SYSUSERS_PATH` precedent: spelled out on both sides,
+/// pinned by a test), and a fixed UUID makes it a literal nothing else contains.
+#[test]
+fn s39cp8_the_bed_launcher_marker_is_storages_byte_for_byte() {
+    const BED: &str = include_str!("../../../../services/nv-stx-storage/src/exec/resolver/bed.rs");
+    let decl = "pub(crate) const BED_SLOT_LAUNCH_MARKER: &str =";
+    let at = BED.find(decl).expect("storage declares the marker") + decl.len();
+    let rest = BED[at..].trim_start();
+    let lit = rest
+        .strip_prefix('"')
+        .and_then(|r| r.split_once('"'))
+        .map(|(l, _)| l)
+        .expect("a string literal");
+    assert_eq!(lit.as_bytes(), BED_SLOT_LAUNCH_MARKER.as_bytes());
+    assert_eq!(BED.matches(decl).count(), 1);
+    // the s39cp8 kit greps a bed binary for the name; the fixed UUID after it is what no other text holds
+    let (uuid, _) = BED_SLOT_LAUNCH_MARKER
+        .strip_prefix("BED_SLOT_LAUNCH_MARKER ")
+        .and_then(|r| r.split_once(':'))
+        .expect("the name, then the UUID");
+    let groups: Vec<usize> = uuid.split('-').map(str::len).collect();
+    assert_eq!(groups, [8, 4, 4, 4, 12], "{uuid}");
+    assert!(
+        uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit()),
+        "{uuid}"
+    );
+}
+
 /// A clean generic-host x86_64 release record of `nv-stx-lb` with `features`.
 fn lb_dist(features: &[&str]) -> DistOutput {
     dist_with(

@@ -113,7 +113,8 @@ pub struct LocalDevWorker {
     reaped: bool,
     /// (S3.8) The correlation of the request the next gates are for, set with its context by [`Self::set_request`].
     request: Option<[u8; crate::broker::state::CORRELATION_LEN]>,
-    /// The SHA-256 of the executed bytes: the pinned and launched digest, and `dev --serve`'s `HELLO` release digest.
+    /// The pinned and launched digest, and `dev --serve`'s `HELLO` release digest: the SHA-256 of the executed bytes,
+    /// or (s39cp8, [`launch_release`]) the release those bytes belong to.
     digest: [u8; 32],
 }
 
@@ -173,6 +174,36 @@ pub fn launch_configured(
     pinned: Option<[u8; 32]>,
     config: &BindingConfigOffer,
 ) -> Result<LocalDevWorker, LaunchError> {
+    launch_offering(exe, scratch, pinned, None, config)
+}
+
+/// (s39cp8) [`launch_configured`] of a release's executable, as the unit route launches one: `exe.path`'s bytes must be
+/// `exe.file_digest` (its manifest's `files[]` entry), checked on the descriptor that is executed before anything is
+/// spawned, and the worker's session is pinned to `exe.release` (pinned and launched digest both), the manifest digest
+/// the binding pins. [`LocalDevWorker::digest`] is then `exe.release`. Local development, never isolation evidence.
+pub fn launch_release(
+    exe: &super::unit_launch::PinnedExecutable,
+    scratch: &Path,
+    config: &BindingConfigOffer,
+) -> Result<LocalDevWorker, LaunchError> {
+    launch_offering(
+        &exe.path,
+        scratch,
+        Some(exe.file_digest),
+        Some(exe.release),
+        config,
+    )
+}
+
+/// The launch: `pinned` is what the executed bytes must hash to; `release` is the digest the session offers (pinned
+/// and launched), `None` the bytes' own.
+fn launch_offering(
+    exe: &Path,
+    scratch: &Path,
+    pinned: Option<[u8; 32]>,
+    release: Option<[u8; 32]>,
+    config: &BindingConfigOffer,
+) -> Result<LocalDevWorker, LaunchError> {
     // the session would refuse them at start; refusing here runs nothing
     config
         .check()
@@ -205,6 +236,8 @@ pub fn launch_configured(
     if pinned.is_some_and(|p| p != digest) {
         return Err(LaunchError::DigestMismatch);
     }
+    // SEAM-16 INV-EXT-59: a release launch's session is bound to the release whose files[] entry the bytes just matched
+    let digest = release.unwrap_or(digest);
     let mut nonce = [0u8; 32];
     aws_lc_rs::rand::fill(&mut nonce).map_err(|_| LaunchError::Entropy)?;
     let offer = BrokerOffer {
@@ -269,7 +302,8 @@ impl LocalDevWorker {
         self.worker.pid()
     }
 
-    /// The SHA-256 of the bytes the worker was executed from.
+    /// The digest the worker's session is pinned to: the SHA-256 of the bytes it was executed from, or (s39cp8,
+    /// [`launch_release`]) their release's.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -941,6 +975,50 @@ mod pin_tests {
             "the pinned bytes were refused"
         );
         drop(pinned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// s39cp8 (SEAM-16 INV-EXT-59): a release launch checks the bytes against the release's `files[]` entry before the
+    /// spawn. DENY: tampered bytes (not the entry) answer `DigestMismatch`, which only the pre-spawn check answers, so
+    /// nothing was executed. ALLOW twin: the entry's bytes under a release digest that is not their own pass the check
+    /// and reach the spawn (which these bytes, not a worker, then fail).
+    #[test]
+    fn a_release_launch_refuses_tampered_bytes_before_the_spawn() {
+        use super::super::unit_launch::PinnedExecutable;
+        let dir = std::env::temp_dir().join(format!("nvstx-rel-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        let exe = dir.join("worker");
+        let bytes = b"the release's entry\n";
+        std::fs::write(&exe, bytes).unwrap();
+        let entry = sha256(bytes);
+        let release = [0x5A; 32];
+        assert_ne!(
+            release, entry,
+            "harness: the release digest is not the bytes'"
+        );
+        let cfg = BindingConfigOffer::default();
+        let mut tampered = entry;
+        tampered[0] ^= 1;
+        match launch_release(
+            &PinnedExecutable::of_release(exe.clone(), tampered, release),
+            &dir.join("scratch"),
+            &cfg,
+        ) {
+            Err(LaunchError::DigestMismatch) => {}
+            Err(e) => panic!("tampered bytes must refuse before the spawn, got {e}"),
+            Ok(_) => panic!("tampered bytes launched a worker"),
+        }
+        let ok = launch_release(
+            &PinnedExecutable::of_release(exe, entry, release),
+            &dir.join("scratch"),
+            &cfg,
+        );
+        assert!(
+            !matches!(ok, Err(LaunchError::DigestMismatch)),
+            "the entry's bytes were refused"
+        );
+        drop(ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

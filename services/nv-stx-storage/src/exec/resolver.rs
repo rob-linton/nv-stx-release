@@ -850,5 +850,15 @@ impl HookDispatcher for BoundWorker {
     }
 }
 
+// s39cp8: the bed resolver and its local slot launcher, in a bed build with dev-failpoints and dev-worker only (the
+// storage main.rs test holds this gate line and this one declaration)
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+pub(crate) mod bed;
+
 #[cfg(test)]
 pub(crate) mod tests;
