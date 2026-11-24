@@ -788,6 +788,13 @@ fn s420_p1b3b2_a_tick_carries_sixteen_fresh_lent_gap_ids_and_two_ticks_disjoint_
                 count: 16,
                 family: 0x1B,
                 component: "correction_id",
+            },
+            // (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4))
+            Lend {
+                kind: 0x009A,
+                count: 4,
+                family: 0x1E,
+                component: "doc_id",
             }
         ]
     );
@@ -800,17 +807,17 @@ fn s420_p1b3b2_a_tick_carries_sixteen_fresh_lent_gap_ids_and_two_ticks_disjoint_
         let lent = lent_of(r);
         assert_eq!(
             lent.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
-            [0x009B, 0x009C]
+            [0x009B, 0x009C, 0x009A]
         );
-        for (_, ids) in &lent {
-            assert_eq!(ids.len(), 16);
+        for (kind, ids) in &lent {
+            assert_eq!(ids.len(), if *kind == 0x009A { 4 } else { 16 });
             for id in ids {
                 assert_ne!(id, &[0u8; 16]);
                 assert!(seen.insert(*id), "an ID lent twice");
             }
         }
     }
-    assert_eq!(seen.len(), 2 * 16 * sent.len());
+    assert_eq!(seen.len(), (2 * 16 + 4) * sent.len());
 }
 
 /// A provider without a lend row (no ceiling row, or a row with an empty lend set) is lent nothing: its tick body
@@ -1138,4 +1145,155 @@ fn s420p4a_the_tick_relay_refuses_a_nested_request_carrying_lent_ids() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].2, plain);
     assert!(f[0].3.route_operation.is_empty());
+}
+
+// ---- S4.20 P5a c3: the lent ReconciliationIds (XO ruling 24 Nov (0x009A tick lend, ≤4))
+
+/// A nested `records.commit` inside `tick` inserting BillingDocument 0x1E doc_kind 4 rows `4 ‖ namespace ‖ id` for each
+/// of `ids` (the relay reads the `doc_id` component).
+fn reconciliation_commit(tick: &DispatchRequest, ids: &[[u8; 16]]) -> Vec<u8> {
+    let writes: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            let mut k = nv_stx_metadata::key::KeyBuf::administrative(
+                nv_stx_metadata::key::AdminScope::Tenant([0x11; 16]),
+                0x1E,
+            )
+            .unwrap();
+            k.u8(4).id(&[0x22; 16]).unwrap().id(id).unwrap();
+            json!({"family": 0x1E, "key": hex(&k.finish().unwrap()), "value": "00", "kind": "insert"})
+        })
+        .collect();
+    let mut n = nested_of(tick, "records.commit");
+    n.body = serde_json::to_vec(&json!({ "writes": writes })).unwrap();
+    n.encode_to_vec()
+}
+
+/// The relay's key reading: the `doc_id` of a 0x1E key is the third component (`doc_kind ‖ namespace ‖ doc_id`).
+#[test]
+fn s420p5a_c3_the_relay_reads_a_reconciliations_doc_id() {
+    let mut k = nv_stx_metadata::key::KeyBuf::administrative(
+        nv_stx_metadata::key::AdminScope::Tenant([0x11; 16]),
+        0x1E,
+    )
+    .unwrap();
+    k.u8(4).id(&[0x22; 16]).unwrap().id(&[0x9A; 16]).unwrap();
+    assert_eq!(
+        nv_stx_metadata::families::tuple_id(&k.finish().unwrap(), "doc_id").unwrap(),
+        Some([0x9A; 16])
+    );
+}
+
+/// DENY (XO ruling 24 Nov (0x009A tick lend, ≤4)): a tick is lent exactly 4 ReconciliationIds; a commit carrying a 5th
+/// beside the 4 is refused, and so is a 5th in a later commit of the same tick (the 4 consumed), nothing forwarded.
+/// ALLOW: the 4 lent ones in one commit are relayed byte for byte.
+#[test]
+fn s420p5a_c3_a_fifth_reconciliation_id_in_one_tick_is_refused() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let rec = of_kind(&lent, 0x009A);
+    assert_eq!(rec.len(), 4);
+    let fifth = os_lend(0x009A).unwrap();
+    assert!(!rec.contains(&fifth));
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let five = [rec[0], rec[1], rec[2], rec[3], fifth];
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&reconciliation_commit(&t, &five)),
+    ));
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let four = reconciliation_commit(&t, &rec);
+    relayed(&mut relay, &four);
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&reconciliation_commit(&t, &[fifth])),
+    ));
+    denied(&relay(
+        &DIGEST,
+        relay_nested(&reconciliation_commit(&t, &[rec[0]])),
+    ));
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, four);
+}
+
+/// DENY: a 0x1E doc_kind 4 insert whose doc_id this tick did not lend (a fabricated one, the previous tick's, one drawn
+/// for a route dispatch and not this tick, a GapRecordId of this tick), a lent ReconciliationId written twice in one
+/// commit or on the gap family 0x1A; each refused `EXT_CAPABILITY_DENIED`, nothing forwarded. ALLOW: a lent one.
+#[test]
+fn s420p5a_c3_the_relay_refuses_a_reconciliation_id_this_tick_did_not_lend() {
+    let g = granted(&TICK_CAPABILITIES);
+    let (_, previous) = lending_tick();
+    let (t, lent) = lending_tick();
+    let own = OwnTick::lending(&t, &lent);
+    let rec = of_kind(&lent, 0x009A);
+    let gaps = of_kind(&lent, 0x009B);
+    let stale = of_kind(&previous, 0x009A)[0];
+    // what the agent's kernel draws for a reconciliation create ROUTE dispatch (`cluster_dispatch::ROUTE_LEND`)
+    let a_routes = os_lend(0x009A).unwrap();
+    assert!(!rec.contains(&stale) && !rec.contains(&a_routes));
+    let storage = Storage::default();
+    {
+        let mut relay = tick_relay(&storage, CP023, &g, &own);
+        for body in [
+            reconciliation_commit(&t, &[[0x77; 16]]),
+            reconciliation_commit(&t, &[stale]),
+            reconciliation_commit(&t, &[a_routes]),
+            reconciliation_commit(&t, &[gaps[0]]),
+            reconciliation_commit(&t, &[rec[0], rec[0]]),
+            gap_commit(&t, rec[1]),
+        ] {
+            denied(&relay(&DIGEST, relay_nested(&body)));
+        }
+    }
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    let mut relay = tick_relay(&storage, CP023, &g, &own);
+    let ok = reconciliation_commit(&t, &[rec[2]]);
+    relayed(&mut relay, &ok);
+    let f = storage.forwards.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].2, ok);
+}
+
+/// DENY (outside cp-023's tick, or by another provider): a provider whose ceiling row lends nothing (no row, or a row
+/// with an empty lend set) is lent no ReconciliationId, and its tick's 0x1E insert, also under an ID cp-023's tick was
+/// lent, is refused at the relay (a lent family written in a tick that lent none of it), as are its 0x1A and 0x1B
+/// writes; nothing forwarded. ALLOW: the same tick's other commit (no lent family) is relayed.
+#[test]
+fn s420p5a_c3_a_reconciliation_id_outside_cp023s_tick_is_refused() {
+    let (_, cp023_lent) = lending_tick();
+    let theirs = of_kind(&cp023_lent, 0x009A)[0];
+    let lent = draw_lent(lend_of("cp-005", &TICK_CEILING), &mut os_lend).unwrap();
+    assert!(lent.is_empty());
+    let t = tick_request(&rid(), tick_principal("cp-005", &DIGEST, node()), &lent);
+    let own = OwnTick::lending(&t, &lent);
+    let g = granted(&TICK_CAPABILITIES);
+    let storage = Storage::default();
+    let mut relay = tick_relay(&storage, "cp-005", &g, &own);
+    for body in [
+        reconciliation_commit(&t, &[theirs]),
+        reconciliation_commit(&t, &[[0x77; 16]]),
+        gap_commit(&t, [0x78; 16]),
+        correction_commit(&t, &[[0x79; 16]]),
+    ] {
+        denied(&relay(&DIGEST, relay_nested(&body)));
+    }
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    // cp-023 itself, in a tick whose plan lent nothing (a ceiling row with an empty lend set), is refused alike
+    let (t2, _) = lending_tick();
+    let own2 = OwnTick::lending(&t2, &Lent::new());
+    let mut relay2 = tick_relay(&storage, CP023, &g, &own2);
+    denied(&relay2(
+        &DIGEST,
+        relay_nested(&reconciliation_commit(&t2, &[theirs])),
+    ));
+    assert!(storage.forwards.lock().unwrap().is_empty());
+    // a commit naming no lent family still passes (storage judges it)
+    let mut plain = nested_of(&t, "records.commit");
+    plain.body = serde_json::to_vec(&json!({"writes": []})).unwrap();
+    let plain = plain.encode_to_vec();
+    relayed(&mut relay, &plain);
+    assert_eq!(storage.forwards.lock().unwrap().len(), 1);
 }

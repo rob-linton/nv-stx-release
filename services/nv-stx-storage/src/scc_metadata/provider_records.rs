@@ -82,7 +82,10 @@
 //!   finalization's Invoice CAS and counter CAS are one `records.commit`, one
 //!   transaction: both or neither. A tenant-homed route principal acts only in its own tenant (the read's C5 check);
 //!   every scope refusal of a route commit is the concealed not-found, as a route read's. The route reads Invoice by key
-//!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only.
+//!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only,
+//!   (S4.20 P5a c4) but for one range, the tick's and the route's alike: exactly the dispatch namespace's correction
+//!   index rows (`2 ‖ esc(tenant ‖ namespace)`, [`nv_stx_metadata::authority::correction_index_prefix`]), paged by an
+//!   own index-row cursor.
 //!   The chain stays `[Tenant, Namespace]` (the grant is minted for one Active namespace of the tenant).
 //! - (S4.20 P3) A ROUTE `records.commit` is audited by storage, not by the provider ([`route_audit`]): it carries the
 //!   route's principal and idempotency binding (fields 4 and 9, the agent's inner hop copies them), names exactly one
@@ -329,7 +332,9 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
     // doc_kind ‖ invoice_id ‖ doc_id`, names no namespace), written by CP-023's management ROUTE only, INSERT-ONLY
     // (append-only credit notes and payment records, SEAM-25 INV-BIL-10; the gate also admits doc_kind 2 and 3 only);
     // the value names its key's tenant, doc_kind, invoice_id and doc_id, and its namespace is checked against the chain
-    // by `route_audit`
+    // by `route_audit`. (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4)) The TICK writes it too, but only an
+    // intake-made reconciliation (doc_kind 4) of the chain's namespace with its ReconcileDelta source
+    // (`tick_reconciliation`); its ID is one the agent's relay checked was lent to that tick
     FamilyRow {
         family: 0x1E,
         provider: super::CP_023,
@@ -339,14 +344,16 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(billing_document_names_key),
         body_tenant: Some(billing_document_tenant),
-        writers: &[Caller::Route],
+        writers: &[Caller::Tick, Caller::Route],
         key_tenant: None,
     },
     // BillingSystem kind 1 (the invoice number counter of one prefix): SYSTEM scope (`01 20 00 ‖ 0x1F ‖ kind ‖ key`),
     // insert-if-absent (the first number) and compare-and-set (the next); the CAS is what keeps two concurrent
     // finalizations gap-free (OD-BIL-10): one commits, the other is MD_CONFLICT and retries. The value names its key.
     // (XO tenancy ruling of 23 November 2026) The prefix begins with its tenant's 16-byte tenant_id, which must be the
-    // dispatch chain's (checked on the key before any write or read), and the value names the same tenant
+    // dispatch chain's (checked on the key before any write or read), and the value names the same tenant. (S4.20 P5a,
+    // XO G1/G2) The TICK writes it too, but only the correction sequence counter and index rows of its own namespace,
+    // in a commit inserting their corrections (`correction_seq`); a namespaced key naming another namespace is refused
     FamilyRow {
         family: 0x1F,
         provider: super::CP_023,
@@ -356,7 +363,7 @@ pub(crate) const FAMILIES: &[FamilyRow] = &[
         body_namespace: None,
         body_key: Some(billing_system_names_key),
         body_tenant: Some(billing_system_tenant),
-        writers: &[Caller::Route],
+        writers: &[Caller::Tick, Caller::Route],
         key_tenant: Some(billing_system_key_tenant),
     },
 ];
@@ -508,9 +515,28 @@ fn check_key_tenant(family: u8, key: &[u8], ns: &NamespaceScope) -> Result<(), R
     // SEAM-03 INV-MD-02: (XO tenancy ruling of 23 November 2026) a system-scope counter is bound to the dispatch
     // chain's tenant at the gate: a route acting in tenant A never inserts, compare-and-sets or reads tenant B's
     match of(key) {
-        Ok(t) if &t == ns.tenant.as_bytes() => Ok(()),
-        _ => Err(Refusal::KeyNotOwned),
+        Ok(t) if &t == ns.tenant.as_bytes() => {}
+        _ => return Err(Refusal::KeyNotOwned),
     }
+    // SEAM-03 INV-MD-02: (S4.20 P5a) a namespaced BillingSystem key (a correction sequence counter or index row) names
+    // the dispatch chain's namespace: another namespace's is never written or read
+    match billing_system_key_namespace_of(key) {
+        Some(n) if &n != ns.namespace.as_bytes() => Err(Refusal::OtherNamespace),
+        _ => Ok(()),
+    }
+}
+
+/// (S4.20 P5a) The namespace a whole BillingSystem `0x1F` key names, for its two namespaced shapes
+/// ([`nv_stx_billing::records::billing_system_key_namespace`]); `None` for any other key or family.
+pub(crate) fn billing_system_key_namespace_of(key: &[u8]) -> Option<[u8; 16]> {
+    let (h, mut r) = nv_stx_metadata::key::read_header(key).ok()?;
+    if h.family != 0x1F {
+        return None;
+    }
+    let kind = r.byte().ok()?;
+    let prefix = r.esc().ok()?;
+    r.finish().ok()?;
+    nv_stx_billing::records::billing_system_key_namespace(u32::from(kind), &prefix)
 }
 
 /// (S4.20 P3 prerequisite) `body`, of `row`'s family, names `tenant` in its value too, when the family's value names
@@ -694,12 +720,14 @@ pub(crate) const READS: &[ReadRow] = &[
     // IntervalUsage rows its plan names by key (the 0x15 batches are written, never read back). (S4.20 P2-2,
     // nv-stx5's Q3) The closer reads IntervalStatus, LevelCarry and GapRecord in any shape, and an interval's
     // IntervalUsage level series by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id`
-    // (S4.20 P2-5, nv-stx5's Q4 (4)) and one interval's UsageCorrections by exactly `namespace_id ‖ interval_start_ms`
+    // (S4.20 P2-5, nv-stx5's Q4 (4)) and one interval's UsageCorrections by exactly `namespace_id ‖ interval_start_ms`;
+    // (S4.20 P5a) and its own namespace's correction sequence counter by key, (c4) and its index rows by key or as
+    // exactly their range (the closer's fold; `check_records_read`)
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Tick,
-        families: &[0x14, 0x16, 0x17, 0x18, 0x1A, 0x1B],
-        keys_only: &[],
+        families: &[0x14, 0x16, 0x17, 0x18, 0x1A, 0x1B, 0x1F],
+        keys_only: &[0x1F],
         exact_prefix: &[0x16],
         prefix_only: &[(0x1B, UsageCorrectionKey::PREFIX_LEN)],
     },
@@ -859,6 +887,13 @@ pub(crate) enum Refusal {
     /// do not admit: a write over a Finalized invoice, a finalization of a row not Draft, a counter not moving by one,
     /// or a document against an invoice that is not this namespace's Finalized one ([`route_audit`]).
     StoredState,
+    /// (S4.20 P5a, XO G1/G2) A commit whose UsageCorrection `0x1B` inserts, correction sequence move and index rows
+    /// disagree, an index row that does not match its correction, a sequence moved from another value than the stored
+    /// one, or a carry whose `corrections_seq` goes backwards or past the sequence ([`correction_seq`]).
+    CorrectionSequence,
+    /// (S4.20 P5a c3) A tick commit's BillingDocument `0x1E` write that is not an intake-made reconciliation: another
+    /// doc_kind, no ReconcileDelta source, or a body whose proposals are not its source's drift ([`tick_reconciliation`]).
+    TickReconciliation,
 }
 
 impl Refusal {
@@ -890,6 +925,8 @@ impl Refusal {
             Self::PrefixNotExact => "prefix_not_exact",
             Self::Unaudited => "route_commit_unaudited",
             Self::StoredState => "route_stored_state",
+            Self::CorrectionSequence => "correction_sequence",
+            Self::TickReconciliation => "tick_reconciliation",
         }
     }
 
@@ -919,7 +956,9 @@ impl Refusal {
             | Self::KeysOnly
             | Self::PrefixNotExact
             | Self::Unaudited
-            | Self::StoredState => md::MD_SCOPE_VIOLATION,
+            | Self::StoredState
+            | Self::CorrectionSequence
+            | Self::TickReconciliation => md::MD_SCOPE_VIOLATION,
         }
     }
 }
@@ -1031,6 +1070,9 @@ pub(crate) struct CheckedCommit {
     pub(crate) writes: Vec<CheckedWrite>,
     pub(crate) ack: Option<CheckedAck>,
     pub(crate) consumer: &'static str,
+    /// (S4.20 P5a) The dispatch chain's namespace the writes were checked against (the correction sequence's, judged
+    /// again inside the transaction: [`correction_seq::check_stored`]).
+    pub(crate) ns: NamespaceScope,
 }
 
 /// An ack's checks: the consumer is `provider`'s, the partition exists and a named namespace is `ns`'s.
@@ -1167,6 +1209,13 @@ pub(crate) fn check_commit(
         .iter()
         .map(|w| check_write(provider, caller, ns, w))
         .collect::<Result<Vec<_>, _>>()?;
+    // SEAM-25 INV-BIL-32: (S4.20 P5a, XO G1/G2) the commit's UsageCorrection inserts, its correction sequence move and
+    // its index rows agree, before any grant; the move's base is judged again in the transaction
+    correction_seq::check_shape(caller, ns, &writes)?;
+    // SEAM-25 INV-BIL-12: (S4.20 P5a c3) a tick commit's 0x1E writes are intake-made reconciliations of this namespace
+    if caller == Caller::Tick {
+        tick_reconciliation::check(ns, &writes)?;
+    }
     let ack = c
         .ack
         .as_ref()
@@ -1187,6 +1236,7 @@ pub(crate) fn check_commit(
         writes,
         ack,
         consumer,
+        ns: *ns,
     })
 }
 
@@ -1202,6 +1252,7 @@ pub(crate) fn check_ack_only(
         writes: Vec::new(),
         consumer: ack.consumer,
         ack: Some(ack),
+        ns: *ns,
     })
 }
 
@@ -1469,6 +1520,9 @@ pub(crate) async fn commit_records<M: MetadataAuthority>(
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let queued = async {
+        // SEAM-25 INV-BIL-32: (S4.20 P5a, XO G1/G2) the sequence moves from its stored value by exactly the commit's
+        // corrections, and no carry's fold goes backwards, read in this same transaction
+        correction_seq::check_stored(&mut t, &c.writes, &c.ns).await?;
         for w in &c.writes {
             put_row(&mut t, w)?;
         }
@@ -2042,7 +2096,17 @@ pub(crate) fn check_records_read(
     // SEAM-03 INV-MD-02: (nv-stx5's C1 amendment) a keys-only family of the row takes point reads by key, never a
     // prefix or a cursor, refused before any read
     let keys_only = read_row(provider, caller).is_some_and(|row| row.keys_only.contains(&r.family));
-    if keys_only && (r.prefix.is_some() || r.after.is_some()) {
+    // SEAM-03 INV-MD-07: (S4.20 P5a c4, review MED-1) the one range of the keys-only BillingSystem 0x1F: exactly the
+    // dispatch namespace's correction index rows (`2 ‖ esc(tenant ‖ namespace)`), the sparse index the closer's fold
+    // and the reconciliation's ledger levels scan past a seq; its cursor is checked as one own row below
+    let index_prefix = nv_stx_metadata::authority::correction_index_prefix(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+    );
+    let index_range = r.family == 0x1F
+        && r.keys.is_none()
+        && r.prefix.as_deref().and_then(unhex).as_deref() == Some(index_prefix.as_slice());
+    if keys_only && !index_range && (r.prefix.is_some() || r.after.is_some()) {
         return Err(Refusal::KeysOnly);
     }
     // SEAM-03 INV-MD-02: (S4.20 P2-2, nv-stx5's Q3) an exact-prefix family of the row takes point reads, or a range
@@ -2082,6 +2146,14 @@ pub(crate) fn check_records_read(
             let mut out = Vec::with_capacity(keys.len());
             for k in &keys {
                 let s = unhex(k).ok_or(Refusal::Shape)?;
+                // SEAM-03 INV-MD-02: (S4.20 P5a) the tick reads a BillingSystem row only as its namespace's correction
+                // sequence counter or index row (the closer's fold), never a number counter or a marker
+                if caller == Caller::Tick
+                    && r.family == 0x1F
+                    && billing_system_key_namespace_of(&whole(&s)).is_none()
+                {
+                    return Err(Refusal::KeyNotOwned);
+                }
                 // SEAM-03 INV-MD-02: (C2) a suffix that does not decode as one own row is refused before any read
                 let foreign = match check_owned_key(&whole(&s), ns, r.family) {
                     Ok(()) => false,
@@ -2124,6 +2196,26 @@ pub(crate) fn check_records_read(
                 }
             };
             ReadMode::Range { prefix, after }
+        }
+        // SEAM-03 INV-MD-07: (S4.20 P5a c4) a system-scope family's one range, the namespace's correction index (above),
+        // its cursor one index row of that namespace under that prefix, never another
+        (None, Some(_), after) if index_range => {
+            let after = match after {
+                None => None,
+                Some(a) => {
+                    let a = unhex(&a).ok_or(Refusal::Shape)?;
+                    check_owned_key(&whole(&a), ns, r.family)?;
+                    // SEAM-03 INV-MD-07: a cursor leaving the prefix is refused, never clamped
+                    if !a.starts_with(&index_prefix) {
+                        return Err(Refusal::KeyNotOwned);
+                    }
+                    Some(a)
+                }
+            };
+            ReadMode::Range {
+                prefix: index_prefix,
+                after,
+            }
         }
         (None, Some(prefix), after) => {
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;
@@ -2506,6 +2598,12 @@ pub(crate) fn answer_records_read<D: ProviderOpsDeps>(
 
 // (S4.20 P3) a ROUTE commit's audit and idempotency rows
 mod route_audit;
+
+// (S4.20 P5a) the namespace's UsageCorrection sequence, its index rows and the carries' fold
+mod correction_seq;
+
+// (S4.20 P5a c3) the tick's intake-made reconciliations (BillingDocument 0x1E doc_kind 4)
+mod tick_reconciliation;
 
 // (S4.20 P4b2) the reconciliation create's mapped ADM levels (purpose 9)
 pub(crate) mod metering_levels;

@@ -290,12 +290,22 @@ fn level_carry_round_trips_the_hand_laid_bytes_and_refuses_bad_fields() {
         principal_kind: 2,
         through_interval_start_ms: 60_000,
         namespace_id: NS.to_vec(),
+        corrections_seq: 0,
     };
     // field 1 sint64 zigzag(-3) = 5; field 2 varint 2; field 3 varint 60000; (S4.20 P2-2) field 4 length-delimited 16
     let mut wire = vec![0x08, 0x05, 0x10, 0x02, 0x18, 0xE0, 0xD4, 0x03, 0x22, 0x10];
     wire.extend_from_slice(&NS);
     assert_eq!(encode_level_carry(&c).unwrap(), wire);
     assert_eq!(decode_level_carry(&wire).unwrap(), c);
+    // (S4.20 P5a) field 5 varint corrections_seq, after the same bytes: 300 = 0xAC 0x02
+    let folded = LevelCarry {
+        corrections_seq: 300,
+        ..c.clone()
+    };
+    let mut wire5 = wire.clone();
+    wire5.extend_from_slice(&[0x28, 0xAC, 0x02]);
+    assert_eq!(encode_level_carry(&folded).unwrap(), wire5);
+    assert_eq!(decode_level_carry(&wire5).unwrap(), folded);
     for bad in [
         LevelCarry {
             principal_kind: 0,

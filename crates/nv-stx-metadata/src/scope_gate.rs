@@ -345,7 +345,9 @@
 //! write (never a tick's scope, never a range), so storage judges each billing transition from the stored row in the
 //! same transaction; it writes BillingDocument `0x1E` rows only by insert-if-absent and only of `doc_kind` 2 (a credit
 //! note) or 3 (a payment record), under its own tenant header ((S4.20 P4b1) the key `doc_kind ‖ invoice_id ‖ doc_id`,
-//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only; and (nv-stx5's L1 on
+//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only ((S4.20 P5a c3) a TICK
+//! scope, no actor, writes one kind of `0x1E` row: an intake-made reconciliation, doc_kind 4, by insert-if-absent only,
+//! keyed `4 ‖ namespace_id ‖ reconciliation_id` with its own namespace); and (nv-stx5's L1 on
 //! #4059) its T1 emit is held as the
 //! ProtectionAudit arm's: one `audit.required` event on partition 0 at the order the head this transaction read gives
 //! next, the head moved once by compare-and-set at the revision read by exactly one order, and
@@ -583,6 +585,17 @@ const FAMILY_BILLING_DOCUMENT: u8 = 0x1E;
 /// (S4.20 P4b1) SEAM-25 §3.24 InvoiceInputPage `0x1D` (administrative, tenant scope, `invoice_id ‖ page:u32`): a ROUTE
 /// commit inserts it, never replaces it.
 const FAMILY_INVOICE_INPUT_PAGE: u8 = 0x1D;
+/// (S4.20 P5a) SEAM-25 §3.24 UsageCorrection `0x1B` of the ADMINISTRATIVE domain (not the namespace-domain NodeWindow):
+/// a provider commit inserts it, never replaces it.
+const FAMILY_USAGE_CORRECTION: u8 = 0x1B;
+/// (S4.20 P5a) SEAM-25 §3.24 LevelCarry `0x18` (administrative, tenant scope): a tick commit may point-read its own.
+const FAMILY_LEVEL_CARRY: u8 = 0x18;
+/// (S4.20 P5a) SEAM-25 §3.24 BillingSystem `0x1F` (administrative, system scope): a tick commit may point-read its own
+/// namespace's correction sequence counter, and no other row of the family.
+const FAMILY_BILLING_SYSTEM: u8 = 0x1F;
+/// (S4.20 P5a) SEAM-25's correction sequence counter prefix (`nv_stx_billing::records::CORRECTION_SEQUENCE_PREFIX`, a
+/// crate this L1 one does not link): the counter's key is `tenant ‖ "INV-UC" ‖ namespace`.
+const CORRECTION_SEQUENCE_PREFIX: &[u8] = b"INV-UC";
 /// (S4.20 P4b2) BillingDocument `doc_kind` 1, an adjustment of a draft invoice.
 const BILLING_DOC_ADJUSTMENT: u8 = 1;
 /// (S4.20 P4a) BillingDocument `doc_kind` 2, a credit note.
@@ -1714,6 +1727,8 @@ struct OwnedRows {
     families: Vec<u8>,
     /// The scope's own namespace.
     namespace: [u8; 16],
+    /// (S4.20 P5a) The scope's own tenant (its `header`'s), for the one BillingSystem row a tick commit may read.
+    tenant: [u8; 16],
 }
 
 /// `FeedDelivery` (S3.7 task 4a): a transaction's job step and its one `ext.job.finished` audit event.
@@ -2283,6 +2298,7 @@ impl ScopeGate {
                 system_header: admin_header(AdminScope::System)?,
                 families: scope.owned_families().to_vec(),
                 namespace: *n.as_bytes(),
+                tenant: *t.as_bytes(),
             })),
             _ => None,
         };
@@ -3692,11 +3708,18 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: (S4.20 P4a, P3's storage MED) a ROUTE commit point-reads exactly the rows it may write (one
         // row of its own families under its own tenant or the system header), so storage judges each transition from
-        // the stored row in the same transaction; a tick's commit reads none
+        // the stored row in the same transaction; (S4.20 P5a) a tick's commit reads only its own LevelCarry 0x18 rows
+        // (a carry's fold never goes backwards) and its own namespace's correction sequence counter, the one
+        // BillingSystem 0x1F row it moves, and nothing else
         if self.purpose == ScopePurpose::ProviderOwnedRecords
             && R::DOMAIN == DomainClass::Administrative
         {
-            if !self.route_scope() {
+            let tick_read = match R::FAMILY {
+                FAMILY_LEVEL_CARRY => true,
+                FAMILY_BILLING_SYSTEM => self.own_sequence_key().as_deref() == Some(key),
+                _ => false,
+            };
+            if !self.route_scope() && !tick_read {
                 return Err(violation());
             }
             return self.owned_admin_key(R::FAMILY, key);
@@ -3801,11 +3824,54 @@ impl ScopeGate {
         self.purpose == ScopePurpose::ProviderOwnedRecords && self.profile_idem.is_some()
     }
 
+    /// (S4.20 P5a) The whole key of the scope's own namespace's correction sequence counter: BillingSystem `0x1F` kind 1,
+    /// `tenant ‖ "INV-UC" ‖ namespace` (SEAM-25 §3.24); `None` without provider-owned rows.
+    fn own_sequence_key(&self) -> Option<Vec<u8>> {
+        let o = self.owned.as_deref()?;
+        let mut k =
+            crate::key::KeyBuf::administrative(AdminScope::System, FAMILY_BILLING_SYSTEM).ok()?;
+        k.u8(1)
+            .esc(&[&o.tenant[..], CORRECTION_SEQUENCE_PREFIX, &o.namespace[..]].concat());
+        k.finish().ok()
+    }
+
+    /// (S4.20 P5a c6, nv-stx5's M1 on #4138) Whether `key` (a BillingSystem `0x1F` key already checked by
+    /// `owned_admin_key`) is one a TICK scope may write: exactly [`Self::own_sequence_key`], or a row strictly under
+    /// `system header ‖ 0x1F ‖ correction_index_prefix(own tenant, own namespace)` (its own namespace's index rows).
+    fn own_correction_row(&self, key: &[u8]) -> bool {
+        let Some(o) = self.owned.as_deref() else {
+            return false;
+        };
+        if self.own_sequence_key().as_deref() == Some(key) {
+            return true;
+        }
+        let mut p = o.system_header.clone();
+        p.push(FAMILY_BILLING_SYSTEM);
+        p.extend_from_slice(&crate::authority::correction_index_prefix(
+            &o.tenant,
+            &o.namespace,
+        ));
+        key.len() > p.len() && key.starts_with(&p)
+    }
+
     /// (S4.20 P4a) The `doc_kind` byte of a BillingDocument `0x1E` `key` already checked to be this scope's own row
     /// (`owned_admin_key`): the byte after its tenant header and family.
     fn billing_doc_kind(&self, key: &[u8]) -> Option<u8> {
         let o = self.owned.as_deref()?;
         key.get(o.header.len().checked_add(1)?).copied()
+    }
+
+    /// (S4.20 P5a c3) Whether `key` (a BillingDocument `0x1E` key already checked to be this scope's own tenant's row) is
+    /// one a TICK scope (purpose 47, no actor) may insert: an intake-made reconciliation, doc_kind 4, whose key names
+    /// the scope's own namespace (`4 ‖ namespace_id ‖ reconciliation_id`, the registry's `invoice_id` slot).
+    fn tick_reconciliation(&self, key: &[u8]) -> bool {
+        let Some(o) = self.owned.as_deref() else {
+            return false;
+        };
+        self.purpose == ScopePurpose::ProviderOwnedRecords
+            && self.profile_idem.is_none()
+            && self.billing_doc_kind(key) == Some(BILLING_DOC_RECONCILIATION)
+            && crate::families::tuple_id(key, "invoice_id").ok() == Some(Some(o.namespace))
     }
 
     /// (S4.20 P4a, nv-stx5's L1 on #4059) Under a ROUTE scope: a write of `v` (`R`) at `key` (already checked by
@@ -3921,6 +3987,24 @@ impl ScopeGate {
                 };
                 let ok = o.families.contains(&family)
                     && range.start.starts_with(&fam)
+                    && range.end.as_slice() <= limit.as_slice()
+                    && range.start < range.end;
+                return if ok { Ok(()) } else { Err(violation()) };
+            }
+            // SEAM-03 INV-MD-07: (S4.20 P5a c4, review MED-1) a system-scope family is never range-read, but for exactly
+            // one range: the scope's own namespace's BillingSystem 0x1F correction index rows under the system header
+            Some(crate::authority::OwnedKeyScope::System) if family == FAMILY_BILLING_SYSTEM => {
+                let mut p = o.system_header.clone();
+                p.push(family);
+                p.extend_from_slice(&crate::authority::correction_index_prefix(
+                    &o.tenant,
+                    &o.namespace,
+                ));
+                let Ok(limit) = crate::key::strinc(&p) else {
+                    return Err(violation());
+                };
+                let ok = o.families.contains(&family)
+                    && range.start.starts_with(&p)
                     && range.end.as_slice() <= limit.as_slice()
                     && range.start < range.end;
                 return if ok { Ok(()) } else { Err(violation()) };
@@ -4697,19 +4781,22 @@ impl ScopeGate {
             }
             // SEAM-03 INV-MD-16: (S4.20 P4a) a BillingDocument 0x1E row is a ROUTE's only, inserted only (append-only
             // per INV-BIL-10 of SEAM-25), and only a credit note (doc_kind 2) or a payment record (doc_kind 3), (S4.20
-            // P4b2) an adjustment (doc_kind 1) or a reconciliation (doc_kind 4)
+            // P4b2) an adjustment (doc_kind 1) or a reconciliation (doc_kind 4). (S4.20 P5a c3; XO ruling 24 Nov (0x009A
+            // tick lend, ≤4)) A TICK scope (no actor) inserts only an intake-made reconciliation: doc_kind 4, insert-if-
+            // absent, its key's namespace (`4 ‖ namespace_id ‖ reconciliation_id`) the scope's own; never another kind,
+            // never a Replace or compare-and-set
+            let route_doc = self.route_scope()
+                && self.billing_doc_kind(key).is_some_and(|k| {
+                    matches!(
+                        k,
+                        BILLING_DOC_ADJUSTMENT
+                            | BILLING_DOC_CREDIT_NOTE
+                            | BILLING_DOC_PAYMENT_RECORD
+                            | BILLING_DOC_RECONCILIATION
+                    )
+                });
             if R::FAMILY == FAMILY_BILLING_DOCUMENT
-                && !(self.route_scope()
-                    && expected == Some(None)
-                    && self.billing_doc_kind(key).is_some_and(|k| {
-                        matches!(
-                            k,
-                            BILLING_DOC_ADJUSTMENT
-                                | BILLING_DOC_CREDIT_NOTE
-                                | BILLING_DOC_PAYMENT_RECORD
-                                | BILLING_DOC_RECONCILIATION
-                        )
-                    }))
+                && !(expected == Some(None) && (route_doc || self.tick_reconciliation(key)))
             {
                 return Err(violation());
             }
@@ -4717,6 +4804,22 @@ impl ScopeGate {
             // once at finalization, SEAM-25 §3.24); the key is a whole own-tenant row (owned_admin_key above)
             if R::FAMILY == FAMILY_INVOICE_INPUT_PAGE
                 && !(self.route_scope() && expected == Some(None))
+            {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-16: (S4.20 P5a, nv-stx5's MED on #4107) an administrative UsageCorrection 0x1B row is
+            // appended only (SEAM-25 INV-BIL-32): a ROUTE scope (a reconciliation accept's) and the tick alike insert it
+            // if absent, and never compare-and-set or replace a stored one
+            if R::FAMILY == FAMILY_USAGE_CORRECTION && expected != Some(None) {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-02: (S4.20 P5a c6, nv-stx5's M1 on #4138) a TICK scope (no actor) writes exactly the
+            // BillingSystem 0x1F rows its commit moves, as its read is narrowed: its own namespace's correction sequence
+            // counter and that namespace's correction index rows; never another tenant's or namespace's row, nor an
+            // invoice or credit-note counter (those are ROUTE writes, whose rules are unchanged)
+            if R::FAMILY == FAMILY_BILLING_SYSTEM
+                && !self.route_scope()
+                && !self.own_correction_row(key)
             {
                 return Err(violation());
             }

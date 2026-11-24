@@ -242,6 +242,12 @@ pub struct LevelCarry {
     /// never zero.
     #[prost(bytes = "vec", tag = "4")]
     pub namespace_id: Vec<u8>,
+    /// (S4.20 P5a, XO G2 of 24 November 2026) The namespace's correction sequence (the `INV-UC` counter,
+    /// [`CORRECTION_SEQUENCE_PREFIX`]) this carry has folded through: every UsageCorrection of this series' bucket and
+    /// meter with `seq` at or below it that moves a level is in `level` (SEAM-25 §3.12.3: δ enters the opening level).
+    /// 0 before any fold. Never moves backwards (the storage host refuses a carry write that would).
+    #[prost(uint64, tag = "5")]
+    pub corrections_seq: u64,
 }
 
 /// `0x1B` UsageCorrection (S4.20 P2-5, SEAM-25 §3.12.3): late evidence for a CLOSED interval, as one insert-only row per
@@ -389,6 +395,64 @@ pub mod invoice_state {
 
 /// `BillingSystem.kind` 1: the invoice number counter of one number prefix (§3.17, OD-BIL-10 gap-free).
 pub const BILLING_SYSTEM_KIND_INVOICE_NUMBER: u32 = 1;
+/// (S4.20 P5a, XO G2 of 24 November 2026) `BillingSystem.kind` 2: one UsageCorrection's index row, keyed
+/// `tenant_id ‖ namespace_id ‖ seq:u64be` ([`correction_index_key`]), naming the correction's key and the fields a level
+/// fold reads ([`CorrectionIndexEntry`]). Inserted once, in the commit that inserts its correction and moves the
+/// namespace's [`CORRECTION_SEQUENCE_PREFIX`] counter to `seq` or past it; never replaced.
+pub const BILLING_SYSTEM_KIND_CORRECTION_INDEX: u32 = 2;
+/// (S4.20 P5a, XO G1 of 24 November 2026) The correction sequence counter's prefix: the BillingSystem kind 1 row keyed
+/// `tenant_id ‖ "INV-UC" ‖ namespace_id` ([`correction_sequence_key`]) holds how many UsageCorrection `0x1B` rows were
+/// ever inserted in the namespace. Every commit that inserts n of them moves it by exactly n (insert at n, or
+/// compare-and-set from the value read), so two writers racing on the namespace's corrections serialize on it. Never an
+/// invoice number counter (an invoice prefix is `A-Z0-9` only).
+pub const CORRECTION_SEQUENCE_PREFIX: &str = "INV-UC";
+/// (S4.20 P5a) The length of a kind-1 [`CORRECTION_SEQUENCE_PREFIX`] counter key (`tenant ‖ "INV-UC" ‖ namespace`).
+pub const CORRECTION_SEQUENCE_KEY_LEN: usize = 38;
+/// (S4.20 P5a) The length of a kind-2 index key (`tenant ‖ namespace ‖ seq`).
+pub const CORRECTION_INDEX_KEY_LEN: usize = 40;
+
+/// (S4.20 P5a) The namespace's correction sequence counter key (kind 1): `tenant ‖ "INV-UC" ‖ namespace`.
+#[must_use]
+pub fn correction_sequence_key(tenant: &[u8; 16], namespace: &[u8; 16]) -> Vec<u8> {
+    [
+        &tenant[..],
+        CORRECTION_SEQUENCE_PREFIX.as_bytes(),
+        &namespace[..],
+    ]
+    .concat()
+}
+
+/// (S4.20 P5a) The correction index key (kind 2) of the namespace's `seq`-th correction: `tenant ‖ namespace ‖ seq`.
+#[must_use]
+pub fn correction_index_key(tenant: &[u8; 16], namespace: &[u8; 16], seq: u64) -> Vec<u8> {
+    [&tenant[..], &namespace[..], &seq.to_be_bytes()[..]].concat()
+}
+
+/// (S4.20 P5a) The namespace a BillingSystem `kind ‖ key` names, for the two namespaced shapes: a kind-1
+/// [`CORRECTION_SEQUENCE_PREFIX`] counter and a kind-2 correction index row; `None` for every other row (a number
+/// counter, a marker). The storage host holds a named namespace to the dispatch chain's on write and on read.
+#[must_use]
+pub fn billing_system_key_namespace(kind: u32, key: &[u8]) -> Option<[u8; 16]> {
+    let rest = key.get(BILLING_SYSTEM_TENANT_LEN..)?;
+    let ns = match kind {
+        BILLING_SYSTEM_KIND_INVOICE_NUMBER if key.len() == CORRECTION_SEQUENCE_KEY_LEN => {
+            rest.strip_prefix(CORRECTION_SEQUENCE_PREFIX.as_bytes())?
+        }
+        BILLING_SYSTEM_KIND_CORRECTION_INDEX => rest.get(..16)?,
+        _ => return None,
+    };
+    <[u8; 16]>::try_from(ns).ok()
+}
+
+/// (S4.20 P5a) The `seq` a kind-2 index key names (its last 8 bytes); `None` for a key of another length.
+#[must_use]
+pub fn correction_index_seq(key: &[u8]) -> Option<u64> {
+    if key.len() != CORRECTION_INDEX_KEY_LEN {
+        return None;
+    }
+    let tail = key.get(CORRECTION_INDEX_KEY_LEN - 8..)?;
+    Some(u64::from_be_bytes(<[u8; 8]>::try_from(tail).ok()?))
+}
 /// The longest `BillingSystem.key` (a number prefix) v1 admits.
 pub const MAX_BILLING_SYSTEM_KEY: usize = 64;
 /// (S4.20 P3; XO tenancy ruling of 23 November 2026) The bytes a kind-1 `BillingSystem.key` begins with: its tenant's
@@ -722,7 +786,9 @@ impl Invoice {
 }
 
 /// `0x1F` BillingSystem (S4.20 P3 prerequisite; SEAM-25 §3.17, §3.24): ADMINISTRATIVE domain, SYSTEM scope (header
-/// `01 20 00`), key tuple `kind:u8 ‖ key:esc`. v1 defines kind 1 only, the invoice number counter of one prefix.
+/// `01 20 00`), key tuple `kind:u8 ‖ key:esc`. Kind 1 is a number counter of one prefix (an invoice prefix, the
+/// credit notes', a marker, (S4.20 P5a) a namespace's [`CORRECTION_SEQUENCE_PREFIX`] counter); (S4.20 P5a) kind 2 a
+/// correction index row ([`BILLING_SYSTEM_KIND_CORRECTION_INDEX`]).
 /// (XO tenancy ruling of 23 November 2026) A kind-1 prefix begins with its tenant's 16-byte `tenant_id`, which the
 /// value names too, so one tenant's counter is never another's.
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -740,6 +806,45 @@ pub struct BillingSystem {
     /// The counter's tenant, 16 bytes, never zero: the first 16 bytes of `key`.
     #[prost(bytes = "vec", tag = "4")]
     pub tenant_id: Vec<u8>,
+    /// (S4.20 P5a) Kind 2 only: the indexed correction ([`BILLING_SYSTEM_KIND_CORRECTION_INDEX`]); absent in kind 1.
+    #[prost(message, optional, tag = "5")]
+    pub correction: Option<CorrectionIndexEntry>,
+}
+
+/// (S4.20 P5a, XO G2 of 24 November 2026) A kind-2 BillingSystem row's entry: the UsageCorrection `0x1B` it indexes
+/// (its key: the index key's namespace, `interval_start_ms` and `correction_id`) and the fields a level fold sums. The
+/// storage host admits the row only in the commit that inserts that correction, with every field equal to it.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CorrectionIndexEntry {
+    /// The correction's closed interval (its key's `interval_start_ms`), at most `i64::MAX`.
+    #[prost(uint64, tag = "1")]
+    pub interval_start_ms: u64,
+    /// The correction's ID (its key's `correction_id`), 16 non-zero bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub correction_id: Vec<u8>,
+    /// The correction's `meter_ordinal`.
+    #[prost(uint32, tag = "3")]
+    pub meter_ordinal: u32,
+    /// The correction's `bucket_id`: empty or 16 bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub bucket_id: Vec<u8>,
+    /// The correction's `level_delta`.
+    #[prost(sint64, tag = "5")]
+    pub level_delta: i64,
+}
+
+impl CorrectionIndexEntry {
+    /// (S4.20 P5a) The entry of correction `c`.
+    #[must_use]
+    pub fn of(c: &UsageCorrection) -> Self {
+        Self {
+            interval_start_ms: c.interval_start_ms,
+            correction_id: c.correction_id.clone(),
+            meter_ordinal: c.meter_ordinal,
+            bucket_id: c.bucket_id.clone(),
+            level_delta: c.level_delta,
+        }
+    }
 }
 
 impl BillingSystem {
@@ -816,8 +921,35 @@ impl Invoice {
 /// # Errors
 /// [`RecordError`].
 pub fn check_billing_system(v: &BillingSystem) -> Result<(), RecordError> {
-    if v.kind != BILLING_SYSTEM_KIND_INVOICE_NUMBER {
-        return Err(RecordError("unknown BillingSystem kind"));
+    match (v.kind, &v.correction) {
+        (BILLING_SYSTEM_KIND_INVOICE_NUMBER, None) => {}
+        // (S4.20 P5a) a correction index row: `tenant ‖ namespace ‖ seq`, `last_number` its seq, naming its correction
+        (BILLING_SYSTEM_KIND_CORRECTION_INDEX, Some(e)) => {
+            if v.key.len() != CORRECTION_INDEX_KEY_LEN
+                || correction_index_seq(&v.key) != Some(v.last_number)
+            {
+                return Err(RecordError(
+                    "a correction index key is not tenant, namespace and its seq",
+                ));
+            }
+            let ns = v
+                .key
+                .get(BILLING_SYSTEM_TENANT_LEN..BILLING_SYSTEM_TENANT_LEN + 16)
+                .ok_or(RecordError("a correction index key"))?;
+            nonzero_id(ns, "a correction index key's namespace_id is zero")?;
+            nonzero_id(&e.correction_id, "correction_id is not 16 non-zero bytes")?;
+            if i64::try_from(e.interval_start_ms).is_err()
+                || !(e.bucket_id.is_empty() || e.bucket_id.len() == 16)
+            {
+                return Err(RecordError("a correction index entry out of range"));
+            }
+        }
+        (BILLING_SYSTEM_KIND_INVOICE_NUMBER | BILLING_SYSTEM_KIND_CORRECTION_INDEX, _) => {
+            return Err(RecordError(
+                "a correction index entry on a counter, or none on an index row",
+            ));
+        }
+        _ => return Err(RecordError("unknown BillingSystem kind")),
     }
     if v.key.is_empty() || v.key.len() > MAX_BILLING_SYSTEM_KEY {
         return Err(RecordError("BillingSystem key is not 1..=64 bytes"));

@@ -10165,6 +10165,23 @@ pub fn owned_namespace_lead(family: u8) -> Option<core::ops::Range<usize>> {
 /// rows with `scope = "system"`): their keys sit under the system header `01 20 00`, never a tenant's.
 pub const ADMIN_SYSTEM_FAMILIES: &[u8] = &[0x10, 0x11, 0x1F];
 
+/// (S4.20 P5a c4) SEAM-25 §3.24 BillingSystem `0x1F`, the one system-scope family with a range read.
+const FAMILY_BILLING_SYSTEM: u8 = 0x1F;
+/// (S4.20 P5a c4) BillingSystem kind 2, a correction index row `tenant ‖ namespace ‖ seq:u64be`
+/// (`nv_stx_billing::records::BILLING_SYSTEM_KIND_CORRECTION_INDEX`, a crate this L1 one does not link).
+const BILLING_SYSTEM_KIND_CORRECTION_INDEX: u8 = 2;
+
+/// (S4.20 P5a c4, review MED-1) The family-relative tuple prefix (after `system header ‖ 0x1F`) of every correction
+/// index row of `namespace` in `tenant`: `0x02 ‖ esc(tenant ‖ namespace)` without the terminator, so the escaped
+/// `tenant ‖ namespace ‖ seq` keys of that namespace extend it, in seq order, and no other row does. The index is
+/// sparse (a row per level correction only), so its readers scan it past a seq instead of reading every seq by key.
+#[must_use]
+pub fn correction_index_prefix(tenant: &[u8; 16], namespace: &[u8; 16]) -> Vec<u8> {
+    let mut out = vec![BILLING_SYSTEM_KIND_CORRECTION_INDEX];
+    crate::key::esc_into(&mut out, &[&tenant[..], &namespace[..]].concat(), false);
+    out
+}
+
 /// (S4.20 P3 prerequisite; XO ruling of 23 November 2026) How a provider-owned administrative family's keys are scoped,
 /// from the registry: what [`crate::records::provider_owned::ProviderOwnedKey`] and the `ProviderOwnedRecords` /
 /// `ProviderOwnedRead` gate check a key against.
@@ -10416,6 +10433,7 @@ impl<R: Record> ScopedRange<R> {
         {
             return Err(violation());
         }
+        let mut header_scope = crate::key::AdminScope::Tenant(*tenant.as_bytes());
         match owned_key_scope(R::FAMILY) {
             Some(OwnedKeyScope::Namespace(lead)) => {
                 if suffix.get(lead) != Some(namespace.as_bytes().as_slice()) {
@@ -10423,16 +10441,22 @@ impl<R: Record> ScopedRange<R> {
                 }
             }
             // SEAM-03 INV-MD-07: (S4.20 P3 prerequisite) a tenant-scope family's range is inside the scope's own tenant
-            // header, whatever its suffix; a system-scope family is never range-read
+            // header, whatever its suffix
             Some(OwnedKeyScope::Tenant) => {}
+            // SEAM-03 INV-MD-07: (S4.20 P5a c4) a system-scope family is never range-read, but for exactly one range:
+            // the scope's own namespace's BillingSystem correction index rows under the system header
+            Some(OwnedKeyScope::System)
+                if R::FAMILY == FAMILY_BILLING_SYSTEM
+                    && suffix
+                        == correction_index_prefix(tenant.as_bytes(), namespace.as_bytes()) =>
+            {
+                header_scope = crate::key::AdminScope::System;
+            }
             _ => return Err(violation()),
         }
-        let mut prefix = KeyBuf::administrative(
-            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
-            R::FAMILY,
-        )?
-        .as_bytes()
-        .to_vec();
+        let mut prefix = KeyBuf::administrative(header_scope, R::FAMILY)?
+            .as_bytes()
+            .to_vec();
         prefix.extend_from_slice(suffix);
         let end = crate::key::strinc(&prefix)?;
         let start = match &self.after {

@@ -7,6 +7,12 @@
 //! others `1 ‖ invoice_id ‖ adjustment_id`; and a reconciliation (`doc_kind` 4, [`ReconciliationBody`]) of one
 //! namespace, keyed `4 ‖ namespace_id ‖ reconciliation_id`: its key's second ID is the body's `namespace_id` (a
 //! reconciliation is issued against no invoice; its body's `invoice_id` and `currency` are empty).
+//!
+//! (S4.20 P5a c3, CT-BIL-41 intake half) A reconciliation is created by the route (`POST …/reconciliations`) or by the
+//! intake from a SEAM-21 `ReconcileDelta` (SEAM-25 §3.11, §3.13). An intake-made one records its source
+//! ([`ReconciliationBody::source_reconciliation_id`] and the fields after it), carries no idempotency key (no client
+//! request made it), and proposes only the delta's drift: one proposal per drifted reconciled meter of the source bucket,
+//! in the one interval holding `effective_ms`, with no ledger or ADM level (both 0).
 
 use prost::Message;
 
@@ -39,6 +45,11 @@ pub const MAX_ADJUSTMENT_TEXT: usize = 1024;
 pub const MAX_ADJUSTMENT_GAPS: usize = 16;
 /// (S4.20 P4b2) The most proposed corrections one reconciliation holds (two mapped meters per bucket with a
 /// difference); more differences refuse the reconciliation, nothing written.
+///
+/// (S4.20 P5a, nv-stx5 review) Deliberately above CP-023's 16 corrections per accept (the UsageCorrectionIds one accept
+/// is lent): a reconciliation is an advisory report first, and a namespace with 9..=32 drifted buckets is shown whole
+/// rather than refused with no report at all. Its accept still writes at most 16 and refuses a larger one with
+/// `ERR_LIMIT_EXCEEDED`, nothing written, so the bound never lets more than 16 corrections into one commit.
 pub const MAX_RECONCILIATION_PROPOSALS: usize = 64;
 
 /// (S4.20 P4b2) `AdjustmentBody.kind` codes (§3.18 `AdjustmentKind`; v1's money kinds).
@@ -171,6 +182,35 @@ pub struct ReconciliationBody {
     /// Storage's trusted time of the creating read, Unix ms.
     #[prost(int64, tag = "5")]
     pub created_at_ms: i64,
+    /// (S4.20 P5a, XO G1 of 24 November 2026) The namespace's correction sequence (its
+    /// [`super::CORRECTION_SEQUENCE_PREFIX`] counter, 0 when absent) the create read: its ledger levels fold every
+    /// UsageCorrection up to it. The accept compare-and-sets the counter from exactly this value, so a correction
+    /// appended since (another accept, or the intake), or a concurrent accept, fails it and nothing is written.
+    #[prost(uint64, tag = "6")]
+    pub corrections_seq: u64,
+    /// (S4.20 P5a c3) An intake-made reconciliation's source: the SEAM-21 `QuotaReconciliationId` (0x00B2) of the
+    /// `ReconcileDelta` it was made from, 16 non-zero bytes. Empty for a route-created reconciliation, whose other source
+    /// fields are then zero or empty.
+    #[prost(bytes = "vec", tag = "7")]
+    pub source_reconciliation_id: Vec<u8>,
+    /// (S4.20 P5a c3) The source delta's SEAM-21 `UsageReconciliation` generation.
+    #[prost(uint64, tag = "8")]
+    pub source_generation: u64,
+    /// (S4.20 P5a c3) The source delta's `effective_ms` (the trusted time of its snapshot), inside
+    /// `[interval_start_ms, interval_end_ms)`.
+    #[prost(int64, tag = "9")]
+    pub source_effective_ms: i64,
+    /// (S4.20 P5a c3) The source delta's bucket, 16 non-zero bytes: every proposal is of it.
+    #[prost(bytes = "vec", tag = "10")]
+    pub source_bucket_id: Vec<u8>,
+}
+
+impl ReconciliationBody {
+    /// (S4.20 P5a c3) Whether the intake made it from a `ReconcileDelta` (it records a source).
+    #[must_use]
+    pub fn has_source(&self) -> bool {
+        !self.source_reconciliation_id.is_empty()
+    }
 }
 
 /// (S4.20 P4b2) One proposed `UsageCorrection` of a [`ReconciliationBody`]: `(meter, bucket, interval_start, δ)` with the
@@ -436,7 +476,18 @@ pub fn check_billing_document(v: &BillingDocument) -> Result<(), RecordError> {
             return Err(RecordError("currency is not three upper-case letters"));
         }
     }
-    if v.idempotency_key.len() != 16
+    // (S4.20 P5a c3) an intake-made reconciliation answers no client request: it carries no idempotency key
+    let intake_made = v.doc_kind == DOC_KIND_RECONCILIATION
+        && v.reconciliation
+            .as_ref()
+            .is_some_and(ReconciliationBody::has_source);
+    if intake_made {
+        if !v.idempotency_key.is_empty() {
+            return Err(RecordError(
+                "an intake-made reconciliation carries an idempotency_key",
+            ));
+        }
+    } else if v.idempotency_key.len() != 16
         || !v
             .idempotency_key
             .bytes()
@@ -521,6 +572,31 @@ fn check_reconciliation(r: &ReconciliationBody) -> Result<(), RecordError> {
     if r.proposals.len() > MAX_RECONCILIATION_PROPOSALS {
         return Err(RecordError("more proposals than a reconciliation holds"));
     }
+    let source = r.has_source();
+    if source {
+        // SEAM-25 INV-BIL-12: (S4.20 P5a c3, §3.13) an intake-made reconciliation names the ReconcileDelta it was made
+        // from: its QuotaReconciliationId, its bucket and an effective_ms inside the one reconciled interval
+        nonzero_id(
+            &r.source_reconciliation_id,
+            "source_reconciliation_id is not 16 non-zero bytes",
+        )?;
+        nonzero_id(
+            &r.source_bucket_id,
+            "source_bucket_id is not 16 non-zero bytes",
+        )?;
+        let inside = u64::try_from(r.source_effective_ms)
+            .is_ok_and(|t| r.interval_start_ms <= t && t < r.interval_end_ms);
+        if !inside || r.buckets_compared != 1 {
+            return Err(RecordError(
+                "an intake-made reconciliation outside its source's interval or bucket",
+            ));
+        }
+    } else if !r.source_bucket_id.is_empty()
+        || r.source_generation != 0
+        || r.source_effective_ms != 0
+    {
+        return Err(RecordError("source fields without a source"));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for p in &r.proposals {
         let ordinal = u16::try_from(p.meter_ordinal)
@@ -541,7 +617,20 @@ fn check_reconciliation(r: &ReconciliationBody) -> Result<(), RecordError> {
         if p.interval_start_ms < r.interval_start_ms || p.interval_start_ms >= r.interval_end_ms {
             return Err(RecordError("a proposal outside the reconciled range"));
         }
-        if p.delta == 0 || p.adm_level.checked_sub(p.ledger_level) != Some(p.delta) {
+        if source {
+            // SEAM-25 INV-BIL-12: (S4.20 P5a c3) a drift proposal: of the source bucket, δ = the drift (never 0), in
+            // the interval holding effective_ms; no ledger or ADM level was read for it, so both are 0
+            if p.bucket_id != r.source_bucket_id
+                || p.interval_start_ms != r.interval_start_ms
+                || p.delta == 0
+                || p.ledger_level != 0
+                || p.adm_level != 0
+            {
+                return Err(RecordError(
+                    "a drift proposal not of its source's bucket and interval",
+                ));
+            }
+        } else if p.delta == 0 || p.adm_level.checked_sub(p.ledger_level) != Some(p.delta) {
             return Err(RecordError(
                 "a proposal's delta is not adm_level - ledger_level",
             ));

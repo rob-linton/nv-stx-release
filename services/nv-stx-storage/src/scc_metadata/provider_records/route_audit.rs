@@ -31,7 +31,9 @@
 //!   invoice. `reconciliations.create` may only insert one reconciliation (doc_kind 4; `bil.reconciliation.created`,
 //!   200). `reconciliations.accept` may only insert UsageCorrection `0x1B` rows (source kind 4, at most
 //!   [`MAX_ACCEPT_CORRECTIONS`]) that match the stored reconciliation's proposals one for one, and its marker `tenant ‖
-//!   "INV-RA" ‖ reconciliation id` at 1 (`bil.reconciliation.accepted`, 200). A `0x1B` row in any other route commit,
+//!   "INV-RA" ‖ reconciliation id` at 1 (`bil.reconciliation.accepted`, 200), (S4.20 P5a, XO G1/G2) with the
+//!   namespace's correction sequence move and one index row per correction (`correction_seq`: the move from the stored
+//!   value by exactly the corrections, so a stale or concurrent second accept fails). A `0x1B` row in any other route commit,
 //!   and (#4091 M1) a finalization of `input_pages` 0 or whose pages do not hold every line past the inline ones, are
 //!   refused;
 //! - a commit of no writes is a replay PROBE: it reads the actor's record and writes nothing;
@@ -56,8 +58,9 @@ use super::{
     NamespaceScope, NvStxError, Refusal, TxnOptions, err, hex, put_row,
 };
 use nv_stx_billing::records::{
-    ADJUSTMENT_REVERSAL_MARKER_PREFIX, BILLING_DOCUMENT_SCHEMA_ID, BILLING_SYSTEM_SCHEMA_ID,
-    BillingDocument, CORRECTION_SOURCE_RECONCILIATION, CREDIT_NOTE_PREFIX, DOC_KIND_ADJUSTMENT,
+    ADJUSTMENT_REVERSAL_MARKER_PREFIX, BILLING_DOCUMENT_SCHEMA_ID,
+    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingDocument,
+    CORRECTION_SOURCE_RECONCILIATION, CREDIT_NOTE_PREFIX, DOC_KIND_ADJUSTMENT,
     DOC_KIND_CREDIT_NOTE, DOC_KIND_PAYMENT_RECORD, DOC_KIND_RECONCILIATION, INVOICE_SCHEMA_ID,
     Invoice, MAX_INVOICE_LINES, RECONCILIATION_ACCEPT_MARKER_PREFIX, REVERSAL_MARKER_PREFIX,
     UsageCorrection, adjustment_kind, decode_billing_document, decode_billing_system,
@@ -364,6 +367,8 @@ fn accept_of(
     let mut marker = None;
     for w in &checked.writes {
         match w.family {
+            // (S4.20 P5a, XO G1/G2) the correction sequence's move and index rows: `correction_seq` judges them
+            FAMILY_COUNTER if super::correction_seq::is_sequence_row(w, ns) => {}
             FAMILY_CORRECTION if w.expected.is_none() => {
                 let c = decode_usage_correction(&w.body).map_err(|_| Refusal::Undecodable)?;
                 if c.namespace_id.as_slice() != ns.namespace.as_bytes().as_slice()
@@ -448,7 +453,10 @@ fn counter_bound(
     let mut counters = checked.writes.iter().filter(|w| w.family == FAMILY_COUNTER);
     let one = |prefix: &[u8], seq: u64, w: &CheckedWrite| -> Result<bool, Refusal> {
         let c = decode_billing_system(&w.body).map_err(|_| Refusal::Undecodable)?;
-        Ok(c.key == [ns.tenant.as_bytes().as_slice(), prefix].concat() && c.last_number == seq)
+        // (S4.20 P5a) a number counter or marker is kind 1, never a correction index row
+        Ok(c.kind == BILLING_SYSTEM_KIND_INVOICE_NUMBER
+            && c.key == [ns.tenant.as_bytes().as_slice(), prefix].concat()
+            && c.last_number == seq)
     };
     let ok = match transition {
         None => checked.writes.is_empty(),
@@ -498,24 +506,27 @@ fn counter_bound(
             }
         }
         // (S4.20 P4b2) an accept inserts its reconciliation's marker, `tenant ‖ "INV-RA" ‖ id` at 1: a second accept
-        // collides on it
+        // collides on it; (S4.20 P5a) beside its correction sequence move and index rows (`correction_seq`'s)
         Some((
             Transition::ReconciliationAccepted,
             Written::Accepted {
                 reconciliation_id, ..
             },
-        )) => match (counters.next(), counters.next()) {
-            (Some(w), None) if w.expected.is_none() => one(
-                &[
-                    RECONCILIATION_ACCEPT_MARKER_PREFIX.as_bytes(),
-                    reconciliation_id.as_slice(),
-                ]
-                .concat(),
-                1,
-                w,
-            )?,
-            _ => false,
-        },
+        )) => {
+            let mut markers = counters.filter(|w| !super::correction_seq::is_sequence_row(w, ns));
+            match (markers.next(), markers.next()) {
+                (Some(w), None) if w.expected.is_none() => one(
+                    &[
+                        RECONCILIATION_ACCEPT_MARKER_PREFIX.as_bytes(),
+                        reconciliation_id.as_slice(),
+                    ]
+                    .concat(),
+                    1,
+                    w,
+                )?,
+                _ => false,
+            }
+        }
         Some((
             Transition::Drafted
             | Transition::PaymentRecorded
@@ -1014,8 +1025,13 @@ async fn stored_rules<T: GuardedTxn>(
         );
         Failure::Refused(Refusal::StoredState)
     };
+    // SEAM-25 INV-BIL-12: (S4.20 P5a, XO G1) an accept's correction sequence moves from the stored value by exactly
+    // its corrections: a stale accept, or the second of two concurrent ones, is refused or loses the CAS
+    super::correction_seq::check_stored(t, &c.writes, ns).await?;
     for w in &c.writes {
         match w.family {
+            // (S4.20 P5a) judged by `correction_seq` above
+            FAMILY_COUNTER if super::correction_seq::is_sequence_row(w, ns) => {}
             FAMILY_INVOICE => {
                 let Some((body, revision)) =
                     stored::<T, FAMILY_INVOICE, INVOICE_SCHEMA_ID>(t, &w.key).await?

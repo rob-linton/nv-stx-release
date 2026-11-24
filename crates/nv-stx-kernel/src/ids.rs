@@ -681,7 +681,9 @@ impl IssuedBy<Storage> for nv_stx_types::id::ImportKind {}
 /// `ROUTE_LEND` rows, relay-checked: each used once, at most one per commit). (S4.20 P4b2; XO ruling 24 Nov (mint
 /// 0x0096/0x009A/0x009C route)) And 0x0096 `AdjustmentId` and 0x009A `ReconciliationId`, one per CP-023 adjustment or
 /// reconciliation create dispatch, lent the same way (0x009C `UsageCorrectionId` is also lent to the reconciliation
-/// accept route, at most 16 per accept, from this same list).
+/// accept route, at most 16 per accept, from this same list). (S4.20 P5a c3; XO ruling 24 Nov (0x009A tick lend, ≤4))
+/// 0x009A `ReconciliationId` is also lent to the CP-023 provider tick, at most 4 per tick (the agent's static tick
+/// ceiling row, relay-checked like 0x009B and 0x009C), one per intake-made reconciliation; the list itself is unchanged.
 ///
 /// DENY: the agent marker still refuses another BIL kind, here 0x0090 `BillingAccountId`:
 ///
