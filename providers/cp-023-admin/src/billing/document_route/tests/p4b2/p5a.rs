@@ -236,6 +236,35 @@ fn s420p5a_deny_the_accept_is_disabled_until_the_barrier_read() {
     assert!(s.calls().is_empty(), "nothing read or committed");
 }
 
+/// DENY (the XO's ruling of 24 November 2026, M1 Step 0; INV-BIL-12): while the mapped ADM dimensions `0x0001`-`0x0003`
+/// are not maintained the create refuses first: `ERR_FAILED_PREREQUISITE`, nothing read, nothing written, no commit, so
+/// no `δ = −ledger` document is ever stored. ALLOW: with the create past its refusal (the test seam's default, not the
+/// shipped build) the same request answers its proposal.
+#[test]
+fn s420p5a_deny_the_create_is_disabled_while_adm_0x0001_3_are_not_maintained() {
+    const { assert!(reconcile_route::CREATE_DISABLED) };
+    let s = drifted();
+    let before = s.snapshot();
+    s.clear_log();
+    {
+        let _off = reconcile_route::test_seam::CreateOff::new();
+        let r = run(&s, &rec_create(0x60, rn(1)));
+        refused_nothing_written(
+            &s,
+            &r,
+            err::ERR_FAILED_PREREQUISITE,
+            &before,
+            "the create while ADM 0x0001-3 are not maintained",
+        );
+        assert!(s.calls().is_empty(), "nothing read or committed");
+    }
+    let c = run(&s, &rec_create(0x60, rn(1)));
+    assert_eq!(
+        proposals(&c),
+        vec![(LR.to_owned(), "100".into(), "1000".into(), "1100".into())]
+    );
+}
+
 /// DENY (XO M2, INV-BIL-12): drift an accept already corrected is not proposed again: create (δ = +100), accept, then
 /// create again over the same range with ADM unchanged answers no proposal and no discrepancy (its ledger level is the
 /// carry plus the accepted correction, read through the index), and writes only its document.

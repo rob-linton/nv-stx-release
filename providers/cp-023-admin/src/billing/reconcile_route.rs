@@ -25,6 +25,9 @@
 //!   (`corrections_seq`). A proposal is never a correction row until accepted. (S4.20 P5a, XO interim ruling of 24
 //!   November 2026) A reconciliation is ADVISORY until the M1 barrier read lands: its ADM levels and its ledger levels
 //!   are not read at one barrier, so its proposals are a report to look at, and its accept is disabled (below).
+//! - (S4.20 P5a, XO ruling of 24 November 2026) **Create DISABLED**: refused `ERR_FAILED_PREREQUISITE`, nothing read or
+//!   written, with one WARN, behind [`CREATE_DISABLED`]: no product path maintains the ADM dimensions `0x0001`-`0x0003`
+//!   the mapping above reads, so every proposal would be `δ = −ledger`. The create's own tests run past it (test seam).
 //! - (S4.20 P5a c3) **Intake-made.** The billing intake also writes reconciliations, one per SEAM-21 `ReconcileDelta`
 //!   (`super::intake`, module docs "Reconciliations"): same family, key and doc_kind, with its source recorded, drift
 //!   proposals (levels 0) and no idempotency key. Get and Accept below treat both kinds alike.
@@ -107,6 +110,12 @@ const FAMILY_CARRY: u8 = 0x18;
 /// check refuses it (`ERR_FAILED_PREREQUISITE`, nothing read or written, one WARN). The M1 change removes this constant
 /// and that one check; nothing else of the accept changes.
 pub const ACCEPT_DISABLED: bool = true;
+/// (S4.20 P5a; the XO's ruling of 24 November 2026, M1 Step 0) The create is disabled too: no product path maintains the
+/// ADM dimensions `0x0001`-`0x0003` the §3.13 mapping reads (`nv-stx-admission` `dims.rs`: the production set is
+/// `0x0004` only), so its ADM sums are always 0 and every proposal would be `δ = −ledger`. Its first check refuses it
+/// (`ERR_FAILED_PREREQUISITE`, nothing read or written, one WARN) until the ADM side is settled (XO (a2)/(a3)); the change
+/// that settles it removes this constant and that one check.
+pub const CREATE_DISABLED: bool = true;
 /// The two reconciled meters (SEAM-25 §3.13: `storage.versions` has no ADM counter).
 const LOGICAL_RETAINED: &str = "storage.logical_retained";
 const STAGED: &str = "storage.staged";
@@ -564,6 +573,15 @@ fn closed_starts(
 }
 
 fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
+    // SEAM-25 INV-BIL-12: (S4.20 P5a; the XO's ruling of 24 November 2026) the first check: no create while the mapped
+    // ADM dimensions are not maintained, refused with nothing read or written (`CREATE_DISABLED`)
+    if CREATE_DISABLED && !test_seam::create_enabled() {
+        tracing::warn!(
+            provider = "cp-023",
+            "reconciliation create disabled: ADM counters 0x0001-3 not maintained"
+        );
+        return Err(Stop::Code(err::ERR_FAILED_PREREQUISITE));
+    }
     let b: CreateBody = serde_json::from_slice(&run.request.body).map_err(|_| malformed())?;
     same_namespace(run, &b.namespace_id)?;
     let (t0, t1) = (
@@ -854,6 +872,9 @@ mod test_seam {
     pub(super) const fn accept_enabled() -> bool {
         false
     }
+    pub(super) const fn create_enabled() -> bool {
+        false
+    }
 }
 
 /// (S4.20 P5a) The accept's interim refusal's one seam: the tests of the accept past it switch it, on their own thread
@@ -885,5 +906,31 @@ pub(super) mod test_seam {
 
     pub(super) fn accept_enabled() -> bool {
         ON.with(Cell::get)
+    }
+
+    thread_local! {
+        static CREATE_OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds the create AT its interim refusal on this thread until dropped. The create's tests run past the refusal
+    /// by default (the route's behaviour stays covered for the change that re-enables it); the pin test holds this
+    /// to exercise the refusal. The shipped build has no switch: its `create_enabled` is a const `false`.
+    pub(in crate::billing) struct CreateOff(());
+
+    impl CreateOff {
+        pub(in crate::billing) fn new() -> Self {
+            CREATE_OFF.with(|c| c.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for CreateOff {
+        fn drop(&mut self) {
+            CREATE_OFF.with(|c| c.set(false));
+        }
+    }
+
+    pub(super) fn create_enabled() -> bool {
+        !CREATE_OFF.with(Cell::get)
     }
 }
