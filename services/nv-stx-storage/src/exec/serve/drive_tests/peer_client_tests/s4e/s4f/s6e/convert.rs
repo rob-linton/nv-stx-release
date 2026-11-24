@@ -1286,6 +1286,30 @@ fn s432_s6e_convert_m2_a_copy_on_a_failed_pool_is_not_counted() {
     s.abandon(staged);
 }
 
+/// ALLOW (#4127 review M1, XO MAJOR): as the 3-server case, with the lost data server's node gone from the snapshot
+/// (neither it nor its pools named, so its server is unknown). The rebuild still has no target, and ConvertToCopies
+/// still converts the stripe fully (7 actions, the parity retired last; field 16 distinct 2, tolerating 1, below
+/// policy): the forgotten node stops neither step.
+#[test]
+fn s432_s6e_convert_allow_3_servers_the_lost_node_missing_from_the_snapshot_still_converts() {
+    let b = bed3("s6ec-allow3f", true);
+    let lost = b.holder_of(2);
+    let mut w = Watch::new(&b, COORD);
+    let mut f = facts3(&b, &[lost]);
+    f.snapshot.nodes.retain(|x| x.node != node(lost));
+    f.snapshot.pools.retain(|p| p.node != node(lost));
+    let mut u = b.unit();
+    assert!(
+        !rebuilder(&b).applies(&u, &f.view(5)),
+        "the rebuild has no target"
+    );
+    b.ledger.lock().unwrap().clear();
+    let done = convert_all(&b, &f, &mut u, &mut w, None);
+    assert_eq!(done.len(), 7, "{done:?}");
+    assert_eq!(done[6], Did::Retire, "the parity is retired last");
+    assert_converted(&b, &f, &u, (true, 2, 1));
+}
+
 /// The 4-server facts of [`s432_s6e_convert_allow_4_servers_2_2_1_1_losing_a_2_pool_server`]: the node holding data
 /// members 2 and 3 lost, and each one-member survivor's spare pool not Active (so the rebuild has no target).
 fn facts4(b: &Bed6) -> (Facts, [u8; 16]) {

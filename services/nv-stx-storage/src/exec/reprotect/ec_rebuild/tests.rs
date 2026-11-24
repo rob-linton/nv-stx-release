@@ -268,8 +268,13 @@ impl RebuildIo for NoIo {
 
 /// The [`E3`] stripe's six member rows.
 fn unit() -> Unit {
+    unit_of(&E3)
+}
+
+/// A stripe's six member rows, member `i` on node `layout[i].0`'s pool `layout[i].1`.
+fn unit_of(layout: &[(u8, u8)]) -> Unit {
     Unit {
-        rows: E3
+        rows: layout
             .iter()
             .enumerate()
             .map(|(i, &(b, j))| {
@@ -452,4 +457,39 @@ fn local_copy_key_is_minted_only_by_stage_local() {
         1,
         "the key is built once, in stage_local"
     );
+}
+
+/// ALLOW (#4127 two-lost review M2, XO MAJOR: both steps make progress): `ec4p2-server2` (one member per server) over
+/// servers 1..6, a seventh node on server 6. Members 4 (node 5) and 5 (node 6) are lost. Member 4 has no target: every
+/// other server holds a member (server 6 counts the lost member 5 where it is), while member 5 has one (node 7, on its
+/// own server, then empty). ConvertToCopies stands down while any lost member has a target, so the rebuild applies for
+/// member 5 instead of stopping at member 4.
+#[test]
+fn s432_s6e_applies_for_a_later_lost_member_when_the_first_has_no_target() {
+    let e6 = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)];
+    let u = unit_of(&e6);
+    let f = Facts::new(&[1, 2, 3, 4, 5, 6, 7], |b| Some(if b == 7 { 6 } else { b }))
+        .lose(5)
+        .lose(6);
+    let v = f.view();
+    let members: Vec<Member> = e6
+        .iter()
+        .map(|&(b, j)| Member {
+            node: node(b),
+            pool: pool(b, j),
+            allocation: AllocationId::from_bytes([0xA0 ^ b; 16]).unwrap(),
+            server: v.server(&node(b)),
+            live: v.is_live(&node(b)),
+        })
+        .collect();
+    assert!(
+        rebuild_target(&members, 4, 1, node(1), &v, 0).is_none(),
+        "harness: the first lost member has no target"
+    );
+    assert_eq!(
+        rebuild_target(&members, 5, 1, node(1), &v, 0).map(|t| t.node),
+        Some(node(7)),
+        "harness: the later lost member has one"
+    );
+    assert!(step(1, ProtectionPolicyId::Ec4p2Server2).applies(&u, &v));
 }
