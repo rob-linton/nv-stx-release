@@ -389,28 +389,69 @@ pub(crate) fn layout_k(selected: &Selected) -> Option<u8> {
     }
 }
 
-/// S4.32 S5e part 3: what one erasure-coded PUT's W1 pin fixed for its W6 re-check: the layout's policy and coverage,
-/// and the W1 snapshot the layout was SELECTED from (`W1View::snapshot`; [`recheck_pieces`] takes each member's
-/// placement epoch from it).
+/// S4.32 S5e part 3: what one erasure-coded PUT's W1 pin fixed for its W6 re-check: the layout's policy, the PUT's
+/// target policy, and the W1 snapshot the layout was SELECTED from (`W1View::snapshot`; [`recheck_pieces`] takes each
+/// member's placement epoch from it). (The XO's M3 ruling) It keeps no coverage: field 16 is counted at W6 from the
+/// members as written ([`written_coverage`]), never carried from the selection.
 #[derive(Clone, Debug)]
 pub(crate) struct EcW1 {
     policy: ProtectionPolicyId,
-    coverage: Coverage,
+    target: ProtectionPolicyId,
     selected_at: TopologySnapshot,
 }
 
 impl EcW1 {
-    /// The W1 facts of `selected` (an EC layout) chosen from `selected_at`; `None` for any other layout.
-    pub(crate) fn of(selected: &Selected, selected_at: &TopologySnapshot) -> Option<Self> {
+    /// The W1 facts of `selected` (an EC layout) chosen from `selected_at` for a PUT under target `target`; `None` for
+    /// any other layout.
+    pub(crate) fn of(
+        selected: &Selected,
+        selected_at: &TopologySnapshot,
+        target: ProtectionPolicyId,
+    ) -> Option<Self> {
         let Layout::Ec(ec) = &selected.layout else {
             return None;
         };
         Some(Self {
             policy: ec.policy.id,
-            coverage: selected.coverage,
+            target,
             selected_at: selected_at.clone(),
         })
     }
+}
+
+/// S4.32 S5e part 3 (the XO's M3 ruling, 24 November 2026: a stored row that overstates server spread can hide a
+/// below-policy stripe): the coverage of a PUT's stripes as WRITTEN, each stripe's members (`(node, pool)`, as its
+/// receipts name them, a re-placed member at its new node) mapped to their servers in `fresh`, the view the W6
+/// re-check passed, and counted under `w1`'s target by `nv_stx_topology::layout::ec_coverage`. One field 16 serves
+/// every row of the PUT, so it is the worst stripe's: fewest distinct and tolerated servers, below policy if any
+/// stripe is. `None` (no field 16) for no stripes, an unknown policy, or a member with no server in `fresh`.
+fn written_coverage(
+    w1: &EcW1,
+    stripes: &[Vec<(NodeId, DriveId)>],
+    fresh: &TopologySnapshot,
+) -> Option<Coverage> {
+    let target = ProtectionPolicy::catalogue(w1.target)?;
+    let policy = ProtectionPolicy::catalogue(w1.policy)?;
+    let mut worst: Option<Coverage> = None;
+    for members in stripes {
+        // SEAM-11 INV-TOP-04: a member whose server the view does not name is never counted as a distinct one
+        let servers = members
+            .iter()
+            .map(|(node, _)| fresh.node(node).and_then(|n| n.server))
+            .collect::<Option<Vec<_>>>()?;
+        let c = nv_stx_topology::layout::ec_coverage(&target, &policy, &servers)?;
+        worst = Some(match worst {
+            None => c,
+            Some(w) => Coverage {
+                below_policy: w.below_policy || c.below_policy,
+                distinct_servers: w.distinct_servers.min(c.distinct_servers),
+                max_per_server: w.max_per_server.max(c.max_per_server),
+                tolerated_servers: w.tolerated_servers.min(c.tolerated_servers),
+                level: w.level,
+            },
+        });
+    }
+    worst
 }
 
 /// S4.32 S5e part 3 (nv-stx7 condition (i)): field 16 of an erasure-coded PUT's rows, built ONLY here, by
@@ -496,6 +537,7 @@ pub(crate) fn w6_pieces(
         .filter(|k| *k > 0 && k.checked_mul(stripes.len()) == Some(receipts.len()))
         .ok_or_else(Vec::new)?;
     let mut width = 0;
+    let mut written = Vec::with_capacity(stripes.len());
     for (data, s) in receipts.chunks_exact(k).zip(stripes) {
         let members: Vec<(NodeId, DriveId)> = data
             .iter()
@@ -510,6 +552,7 @@ pub(crate) fn w6_pieces(
             &w1.selected_at,
             fresh.map(|v| &v.snapshot),
         )?;
+        written.push(members);
     }
     // SEAM-05 INV-IO-01: (S4.32 S5e part 3 stage 2, #4068) the stage-pin confirm at commit time: every staged peer
     // member answered Durable (its pin held PROBE_HOLD from this one probe), or nothing is published
@@ -520,7 +563,11 @@ pub(crate) fn w6_pieces(
         );
         Vec::new()
     })?;
-    Ok(fresh.and_then(|v| stripe_coverage(&w1.coverage, width, v.protocol_floor)))
+    // SEAM-03 INV-MD-38: (the XO's M3 ruling) field 16 counts the members as written, never the W1 selection's
+    Ok(fresh.and_then(|v| {
+        let coverage = written_coverage(w1, &written, &v.snapshot)?;
+        stripe_coverage(&coverage, width, v.protocol_floor)
+    }))
 }
 
 /// Rob q125: the `m + 1` copy pools of one PUT, the home pool `h` first and then the next pools of the same rotation
