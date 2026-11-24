@@ -87,6 +87,77 @@ pub(crate) trait MetaHost: Send + Sync {
     fn services_root(&self) -> PathBuf;
     /// Waits `ms` (readiness polls, enable back-off).
     fn wait(&self, ms: u64);
+    /// Whether `unit` (a compiled member unit name) is enabled now, for the service-upgrade view's `member_enabled`:
+    /// `Some(true)` enabled, `Some(false)` any other `is-enabled` word, `None` when it cannot be read within
+    /// [`IS_ENABLED_BOUND`]. Read live at each view, never journalled.
+    fn unit_enabled(&self, unit: &str) -> Option<bool>;
+}
+
+/// The most a view's `systemctl is-enabled` may take; the child is killed after it.
+pub(crate) const IS_ENABLED_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `member_enabled` of a `systemctl is-enabled` stdout: `enabled` is `Some(true)`, any other word `Some(false)`,
+/// nothing `None`.
+pub(crate) fn enabled_word(stdout: &str) -> Option<bool> {
+    let word = stdout.lines().next()?.trim();
+    (!word.is_empty()).then(|| word == "enabled")
+}
+
+/// The one program the view's enable read runs (EX-D0-07 pins it).
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// `systemctl is-enabled -- <unit>` (fixed argv, cleared environment, no shell), bounded by `bound`: the child is
+/// killed and reaped when it runs past it. `None` on a spawn error, a timeout or unreadable output.
+fn is_enabled_bounded(unit: &str, bound: std::time::Duration) -> Option<bool> {
+    let mut cmd = std::process::Command::new(SYSTEMCTL);
+    cmd.args(["is-enabled", "--", unit]);
+    let enabled = bounded_word(cmd, bound);
+    if enabled.is_none() {
+        tracing::warn!(
+            f.unit = unit,
+            "service upgrade: systemctl is-enabled gave no answer in time; member_enabled unknown"
+        );
+    }
+    enabled
+}
+
+/// [`enabled_word`] of `cmd`'s stdout (environment cleared, no stdin, stderr dropped), the child killed and reaped when
+/// it runs past `bound`. `None` on a spawn error, a timeout or unreadable output.
+pub(crate) fn bounded_word(
+    mut cmd: std::process::Command,
+    bound: std::time::Duration,
+) -> Option<bool> {
+    use std::io::Read as _;
+    let mut child = cmd
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    // its stdout is one short word: the child has exited, so the pipe reads to its end at once
+    child
+        .stdout
+        .take()?
+        .take(256)
+        .read_to_string(&mut out)
+        .ok()?;
+    enabled_word(&out)
 }
 
 /// The card's host facts: `roles/` through `crate::release::role_state`, systemd through the footprint's
@@ -119,6 +190,10 @@ impl MetaHost for CardMetaHost {
 
     fn wait(&self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    fn unit_enabled(&self, unit: &str) -> Option<bool> {
+        is_enabled_bounded(unit, IS_ENABLED_BOUND)
     }
 }
 

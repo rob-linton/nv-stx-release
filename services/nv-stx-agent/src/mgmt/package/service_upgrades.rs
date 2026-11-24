@@ -576,8 +576,9 @@ fn problem_of(code: ErrorCode, request: &RequestId) -> Option<nv_stx_mgmt_api::P
 /// What a rendered view answers (module doc, "Warning").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answered {
-    /// `GET /{upgrade_id}`: no warning.
-    View,
+    /// `GET /{upgrade_id}`: no warning; (TPR first install) the member unit's enable status read live before the
+    /// store's hold ([`member_enabled_of`]), shown only on a third-party-runtime upgrade that ended `activated`.
+    View(Option<bool>),
     /// The plan's 201 or the start's 202, first or replayed: the plugin-change warning.
     Change,
 }
@@ -664,7 +665,17 @@ fn view(
         // routes' own value, with nothing to confirm; the view is no change and carries none
         warnings: match answered {
             Answered::Change => vec![plugin_change_warning()],
-            Answered::View => Vec::new(),
+            Answered::View(_) => Vec::new(),
+        },
+        // read live, never journalled: only a third-party-runtime upgrade that ended activated has a member to show
+        member_enabled: match answered {
+            Answered::View(enabled)
+                if artifact_kind == ArtifactKind::ThirdPartyRuntime
+                    && state == ServiceUpgradeState::Activated =>
+            {
+                enabled
+            }
+            _ => None,
         },
     };
     // the card's own rules, the warning rule included: a reader no longer judges the warnings (SEAM-23 INV-CON-50)
@@ -1100,6 +1111,42 @@ fn start(
     }
 }
 
+/// (TPR first install) The view's `member_enabled` of upgrade `id`: for a third-party-runtime upgrade `principal` may
+/// see that ended `succeeded` (shown `activated`), whether its member unit (the compiled name its kept manifest
+/// selects) is enabled, read live through the host facts (`meta_first::MetaHost::unit_enabled`, bounded by
+/// `meta_first::IS_ENABLED_BOUND`). Read before the store's hold, which is taken only for the short peek; `None` for
+/// every other upgrade, without host facts, or when systemd does not answer.
+fn member_enabled_of(
+    p: &PackageHost,
+    principal: PrincipalId,
+    admin: bool,
+    id: &OperationId,
+) -> Option<bool> {
+    let host = p.meta_host()?;
+    let digest = p
+        .install_txn(|t| {
+            let frames = t.journal.frames();
+            Ok(history(frames, id)
+                .pop()
+                .filter(|(_, r)| {
+                    r.kind == OperationKind::ServiceUpgrade
+                        && r.state == OperationState::Succeeded
+                        && visible(r, principal, admin)
+                })
+                .and_then(|(_, r)| digest_of_target(&r.target))
+                .filter(|d| {
+                    kind_of(t.staged.get(&d.0), frames, d) == ArtifactKind::ThirdPartyRuntime
+                }))
+        })
+        .ok()
+        .flatten()?;
+    let unit = match roll_safety::roll_target(p, &digest).ok()? {
+        nv_stx_topology::meta_quorum::MetaRollTarget::Pd => roll_safety::PD_UNIT,
+        nv_stx_topology::meta_quorum::MetaRollTarget::Tikv => roll_safety::TIKV_UNIT,
+    };
+    host.unit_enabled(unit)
+}
+
 fn get(
     p: &PackageHost,
     principal: PrincipalId,
@@ -1107,6 +1154,7 @@ fn get(
     id: &OperationId,
     request: &RequestId,
 ) -> Answer {
+    let member_enabled = member_enabled_of(p, principal, admin, id);
     let decided = decide(p, |t| {
         let code = Refusal::problem;
         if t.ops.unreadable() {
@@ -1131,7 +1179,7 @@ fn get(
             rec,
             &node_id,
             request,
-            Answered::View,
+            Answered::View(member_enabled),
         )
         .map_err(code)?;
         Ok(Decided::Answer(Answer::Tagged(200, body, tag)))

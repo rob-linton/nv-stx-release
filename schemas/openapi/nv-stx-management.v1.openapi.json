@@ -4668,10 +4668,11 @@
         "type": "object"
       },
       "ServiceUpgradeView": {
-        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
+        "description": "A native-dependency or data-service service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b; storage admission, the XO's q134): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed is a native-dependency's end and activated a data-service's (only once the storage role's active RoleActivation record is journalled; SEAM-19 INV-DEP-21), never the other kind's; installed_path is present exactly in installed, failure exactly in failed. member_enabled is present only on a third-party-runtime upgrade that ended activated (TPR first install): whether its member unit is enabled and so returns after a reboot, read live from systemctl is-enabled at each GET within a 2 s bound, never journalled; absent when systemd does not answer. warnings is present exactly in the plan's 201 and the start's 202 (and their replays): the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim, with no confirmation step (INV-MGT-21; a service upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026); GET carries none",
         "properties": {
           "failure": { "$ref": "#/components/schemas/Problem" },
           "installed_path": { "type": "string" },
+          "member_enabled": { "type": "boolean" },
           "provenance_status": { "type": "string" },
           "release": {
             "additionalProperties": false,

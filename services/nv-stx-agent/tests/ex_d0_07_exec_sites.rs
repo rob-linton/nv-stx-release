@@ -178,6 +178,18 @@ const EXPECTED: &[Site] = &[
         why: "the agent's footprint source: systemctl show -p <props> -- <unit>, env_clear",
     },
     Site {
+        file: "services/nv-stx-agent/src/mgmt/package/meta_first.rs",
+        primitive: "Command::new",
+        count: 1,
+        programs: &[Prog::Const {
+            file: "services/nv-stx-agent/src/mgmt/package/meta_first.rs",
+            name: "SYSTEMCTL",
+            path: "/usr/bin/systemctl",
+        }],
+        why: "TPR first install, the service-upgrade view's member_enabled: systemctl is-enabled -- <compiled member \
+              unit>, env_clear, killed after 2 s (the /bin/sh stand-ins are #[cfg(test)])",
+    },
+    Site {
         file: "crates/nv-stx-extension/src/sandbox/unit_launch/worker_ctl.rs",
         primitive: "Command::new",
         count: 1,

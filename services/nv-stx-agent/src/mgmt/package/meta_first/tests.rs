@@ -157,6 +157,9 @@ impl MetaHost for Script {
         PathBuf::new()
     }
     fn wait(&self, _: u64) {}
+    fn unit_enabled(&self, _: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// Readiness: [`READY_STABLE`] consecutive active polls; a drop resets the count; never stable is refused.
@@ -173,4 +176,44 @@ fn readiness_needs_the_unit_to_stay_active() {
     }
     assert!(ready(&Script(Mutex::new(crash_loop)), PD_UNIT).is_err());
     assert!(ready(&Script(Mutex::new(vec![false])), PD_UNIT).is_err());
+}
+
+fn sh(script: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("/bin/sh");
+    c.args(["-c", script]);
+    c
+}
+
+/// `member_enabled`'s production read, over stand-in children: `enabled` is true; `disabled`, `static`, `masked` are
+/// false (whatever the exit status, as `systemctl is-enabled` exits 1 for them); no output, a missing program and a
+/// child past the bound are `None`, and the bound kills the child (the call returns well before it would end).
+#[test]
+fn is_enabled_maps_words_and_kills_at_the_bound() {
+    let b = std::time::Duration::from_secs(2);
+    assert_eq!(bounded_word(sh("echo enabled"), b), Some(true));
+    for w in ["disabled", "static", "masked"] {
+        assert_eq!(
+            bounded_word(sh(&format!("echo {w}; exit 1")), b),
+            Some(false),
+            "{w}"
+        );
+    }
+    assert_eq!(bounded_word(sh("exit 1"), b), None);
+    assert_eq!(
+        bounded_word(std::process::Command::new("/nonexistent/systemctl"), b),
+        None
+    );
+    let t = std::time::Instant::now();
+    assert_eq!(
+        bounded_word(sh("exec sleep 30"), std::time::Duration::from_millis(200)),
+        None
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(enabled_word("enabled\n"), Some(true));
+    assert_eq!(enabled_word("  \n"), None);
+    assert_eq!(IS_ENABLED_BOUND, std::time::Duration::from_secs(2));
 }

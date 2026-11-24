@@ -118,6 +118,11 @@ pub struct ServiceUpgradeView {
     /// upgrade is a plugin/provider change, SEAM-17 owner ruling of 13 November 2026). Absent from the view (`GET`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<WarningView>,
+    /// (TPR first install) A third-party-runtime upgrade that ended `activated` only: whether its member unit is enabled
+    /// (returns after a reboot), read live from systemd at each `GET`, never journalled; absent when it cannot be read
+    /// and for every other kind and state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_enabled: Option<bool>,
 }
 
 /// A cross-field rule a `ServiceUpgradeView` breaks.
@@ -443,5 +448,32 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// TPR first install, `member_enabled`: a view written before the member existed (no member) still parses, as
+    /// `None`, and serializes without it; `true` and `false` round-trip; a non-boolean does not parse.
+    #[test]
+    fn member_enabled_is_optional_on_the_wire() {
+        let old = view("planned", json!({}));
+        let v = parse(&old);
+        assert_eq!(v.member_enabled, None);
+        assert_eq!(
+            serde_json::to_value(&v).unwrap(),
+            old,
+            "absent stays absent"
+        );
+        for b in [true, false] {
+            let with = view("planned", json!({ "member_enabled": b }));
+            let v = parse(&with);
+            assert_eq!(v.member_enabled, Some(b));
+            assert_eq!(serde_json::to_value(&v).unwrap(), with);
+        }
+        assert!(
+            serde_json::from_value::<ServiceUpgradeView>(view(
+                "planned",
+                json!({"member_enabled": "yes"})
+            ))
+            .is_err()
+        );
     }
 }

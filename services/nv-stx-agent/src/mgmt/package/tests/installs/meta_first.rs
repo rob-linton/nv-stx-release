@@ -15,8 +15,8 @@ use nv_stx_types::id::OperationId;
 use nv_stx_types::topology::ServiceRole;
 
 use super::service_upgrades::{
-    PD_RT, START_KEY, SU_KEY, TIKV_RT, gate_view, plan, plan_body, settled_upgrade, start, su_ops,
-    upgrade_id,
+    NATIVE, PD_RT, START_KEY, SU_KEY, TIKV_RT, gate_view, native, plan, plan_body, settled_upgrade,
+    show, start, su_ops, upgrade_id,
 };
 use super::*;
 use crate::mgmt::package::meta_first::{self, Activated, MetaHost, UnitSeen};
@@ -42,6 +42,9 @@ struct FakeHost {
     root: PathBuf,
     started: Arc<Mutex<Option<&'static str>>>,
     waits: Mutex<Vec<u64>>,
+    /// What `unit_enabled` answers, and the units it was asked for.
+    enabled: Mutex<Option<bool>>,
+    asked_enabled: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -56,6 +59,8 @@ impl FakeHost {
             root,
             started: Arc::new(Mutex::new(None)),
             waits: Mutex::new(Vec::new()),
+            enabled: Mutex::new(None),
+            asked_enabled: Mutex::new(Vec::new()),
         })
     }
 
@@ -88,6 +93,11 @@ impl MetaHost for FakeHost {
 
     fn wait(&self, ms: u64) {
         self.waits.lock().unwrap().push(ms);
+    }
+
+    fn unit_enabled(&self, unit: &str) -> Option<bool> {
+        self.asked_enabled.lock().unwrap().push(unit.to_owned());
+        *self.enabled.lock().unwrap()
     }
 }
 
@@ -577,4 +587,81 @@ fn tpr_a_first_install_whose_enable_always_fails_ends_activated() {
             .count(),
         1 + meta_first::ENABLE_BACKOFF_MS.len()
     );
+}
+
+/// The view's `member_enabled`, read live through the host port (XO option 2). ALLOW: a PD first install that ended
+/// `activated` shows `true` while the port says enabled and `false` while it says disabled (or any other word). DENY:
+/// while the port cannot answer (a timeout or a spawn error) the member is absent from the JSON, never guessed; a
+/// planned upgrade shows none and the port is not asked; every ask names the compiled member unit. PRESERVE: a
+/// native-dependency upgrade on a host whose port answers enabled shows no member at all, and the port is never asked.
+#[test]
+fn tpr_the_view_shows_member_enabled_read_live_only_for_an_activated_member() {
+    let (d, h, host, admin) = first_host("tpr-view-enabled");
+    let _helper = first_helper(&d.0, &host);
+    *host.enabled.lock().unwrap() = Some(true);
+    let (s, b) = plan_rt(&h, &admin, SU_KEY, PD_RT);
+    assert_eq!(s, 201, "{b}");
+    assert!(json(&b).get("member_enabled").is_none(), "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(s, 200, "{b}");
+    assert!(json(&b).get("member_enabled").is_none(), "planned: {b}");
+    assert!(
+        host.asked_enabled.lock().unwrap().is_empty(),
+        "a planned upgrade asks nothing"
+    );
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    assert!(
+        json(&b).get("member_enabled").is_none(),
+        "the start's answer: {b}"
+    );
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    for (answer, want) in [
+        (Some(true), Some(true)),
+        (Some(false), Some(false)),
+        (None, None),
+    ] {
+        *host.enabled.lock().unwrap() = answer;
+        let (s, _, b) = show(&h, Some(&admin), &id);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(
+            json(&b)
+                .get("member_enabled")
+                .and_then(serde_json::Value::as_bool),
+            want,
+            "{answer:?}: {b}"
+        );
+        if want.is_none() {
+            assert!(!b.contains("member_enabled"), "not serialized: {b}");
+        }
+    }
+    let asked = host.asked_enabled.lock().unwrap().clone();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|u| u == PD_UNIT),
+        "{asked:?}"
+    );
+    // PRESERVE: a native dependency never shows a member
+    let d = tmp("tpr-view-native");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let host = FakeHost::new(&d.0);
+    *host.enabled.lock().unwrap() = Some(true);
+    h.packages.as_ref().unwrap().set_meta_host(host.clone());
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &native().to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "installed", "{v}");
+    assert!(v.get("member_enabled").is_none(), "{v}");
+    assert!(host.asked_enabled.lock().unwrap().is_empty());
 }
