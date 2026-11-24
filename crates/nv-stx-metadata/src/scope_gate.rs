@@ -465,6 +465,7 @@ use crate::authority::FAMILY_BUCKET_RECORD;
 use crate::authority::FAMILY_BUDGET_GRANT;
 use crate::authority::FAMILY_CLUSTER_BOOTSTRAP;
 use crate::authority::FAMILY_CREDENTIAL_HASH_INDEX;
+use crate::authority::FAMILY_CREDENTIAL_RESET;
 use crate::authority::FAMILY_DESTINATION;
 use crate::authority::FAMILY_DESTINATION_GRANT;
 use crate::authority::FAMILY_GRANT_INSTANCE;
@@ -661,6 +662,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::ClusterSessionRead
             | ScopePurpose::ClusterSessionRevoke
+            | ScopePurpose::CredentialReset
             | ScopePurpose::FeedDelivery
             | ScopePurpose::HeldKeyMarker
             | ScopePurpose::ImportAdmit
@@ -739,6 +741,8 @@ pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
                 | FAMILY_PRINCIPAL_BY_LOGIN_NAME
                 | FAMILY_SYSTEM_ROOT
         ),
+        // (S4.10 P2 (a)) a redeem's PrincipalByLoginName 0x05 is a System row, as the bootstrap's is
+        ScopePurpose::CredentialReset => family == FAMILY_PRINCIPAL_BY_LOGIN_NAME,
         // (S3.6 slice 1a) the TenantCreate scope writes its new tenant's 0x01 and root 0x04 under that tenant, and its
         // system-scope rows (the name index, its actor's AdminIdempotency and the system T2 event and head) all-zero
         ScopePurpose::TenantCreate => matches!(
@@ -910,6 +914,21 @@ pub fn family_admitted(
                 (family, op),
                 (FAMILY_LOCAL_CREDENTIAL | FAMILY_PRINCIPAL, Get)
                     | (FAMILY_SESSION | FAMILY_CREDENTIAL_HASH_INDEX, Put)
+            );
+    }
+    if purpose == ScopePurpose::CredentialReset {
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) the target's principal read; its credentials read, range-read (its own
+        // prefix, `ScopeGate::scan_range`) and written; the tenant's resets read and written; System login names read
+        // and written (`ScopeGate::put` narrows every write to insert-if-absent or compare-and-set); no delete
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_PRINCIPAL, Get)
+                    | (FAMILY_LOCAL_CREDENTIAL, Get | Scan | Put)
+                    | (
+                        FAMILY_CREDENTIAL_RESET | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+                        Get | Put
+                    )
             );
     }
     if purpose == ScopePurpose::ClusterSessionRevoke {
@@ -1473,6 +1492,9 @@ fn violation() -> MdError {
 #[derive(Debug)]
 pub struct ScopeGate {
     purpose: ScopePurpose,
+    /// (S4.10 P2 (a)) `CredentialReset`: its tenant and its target principal, to which every key is pinned (boxed: the
+    /// gate lives in every transaction future).
+    reset_target: Option<Box<([u8; 16], [u8; 16])>>,
     /// The scope's own namespace key header (`key_format, 0x30, tenant, namespace`): under a grant purpose every key
     /// must be `header ‖ R::FAMILY ‖ …`, whatever its `RecordKey` impl claims.
     header: Vec<u8>,
@@ -1844,6 +1866,13 @@ impl ScopeGate {
         // (S2.7, nv-stx3's L1) an InstallationAdmin scope is always one tenant's: a tenantless one would take the
         // system audit header, so it is refused outright (only a test can build one)
         if scope.purpose() == ScopePurpose::InstallationAdmin && scope.tenant_id().is_none() {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) a CredentialReset scope is always one tenant's Administrative scope with a
+        // target and a self-marked commit: any other shape opens no transaction (only a test can build one)
+        let reset_target = crate::authority::reset_target(scope)
+            .map(|(t, p)| Box::new((*t.as_bytes(), *p.as_bytes())));
+        if scope.purpose() == ScopePurpose::CredentialReset && reset_target.is_none() {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C2) a TenantInventoryRead scope is
@@ -2499,6 +2528,7 @@ impl ScopeGate {
             stage,
             namespace_create,
             purpose: scope.purpose(),
+            reset_target,
             header,
             limits_namespace,
             own_cursor,
@@ -3046,6 +3076,12 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        if self.purpose == ScopePurpose::CredentialReset {
+            return match self.reset_target.as_deref() {
+                Some((t, p)) if exact_reset_key(t, p, family, key) => Ok(()),
+                _ => Err(violation()),
+            };
         }
         // SEAM-03 INV-MD-02: (S85, nv-stx5's ruling) a BindingState scope names only its own binding's 0x85 rows and its
         // own binding's 0x80 rows in its bucket; another binding's, bucket's or namespace's key is refused
@@ -4220,8 +4256,12 @@ impl ScopeGate {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 3, nv-stx5's yes, 18 Nov, purpose 42, C2) an inventory range read needs its
-        // bounds checked (`scan_range`); one asked without them is refused, never widened
-        if self.purpose == ScopePurpose::TenantInventoryRead {
+        // bounds checked (`scan_range`); one asked without them is refused, never widened; (S4.10 P2 (a)) likewise a
+        // CredentialReset scope's
+        if matches!(
+            self.purpose,
+            ScopePurpose::TenantInventoryRead | ScopePurpose::CredentialReset
+        ) {
             return Err(violation());
         }
         // SEAM-03 INV-MD-02: (S4.19 T1 slice 5, purpose 44) the system inventory's range read needs its bounds checked
@@ -4296,6 +4336,21 @@ impl ScopeGate {
                 Some(b) => b.batch_scan(range),
                 None => Err(violation()),
             };
+        }
+        if self.purpose == ScopePurpose::CredentialReset {
+            // SEAM-03 INV-MD-07: (S4.10 P2 (a), nv-stx7's condition (a2)) exactly its target's whole 0x25 prefix under its
+            // own tenant: another principal, home, family, a narrowed or a widened range never reaches the store
+            let Some(&(t, p)) = self.reset_target.as_deref() else {
+                return Err(violation());
+            };
+            let mut k =
+                crate::key::KeyBuf::administrative(AdminScope::Tenant(t), FAMILY_LOCAL_CREDENTIAL)?;
+            k.id(&p)?;
+            let prefix = k.as_bytes().to_vec();
+            let exact = R::FAMILY == FAMILY_LOCAL_CREDENTIAL
+                && range.start == prefix
+                && range.end == crate::key::strinc(&prefix)?;
+            return if exact { Ok(()) } else { Err(violation()) };
         }
         if self.purpose == ScopePurpose::BindingAdmin {
             // SEAM-03 INV-MD-02: a BindingAdmin scope range-reads its own bucket's binding rows only
@@ -4788,6 +4843,19 @@ impl ScopeGate {
         // overwritten: an existing 0x29 (another session under the same hash) or 0x28 refuses the commit
         if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
             return Err(violation());
+        }
+        // SEAM-03 INV-MD-16: (S4.10 P2 (a), nv-stx7's condition (a1)) a login name is inserted, never overwritten (an
+        // existing 0x05 refuses the commit, so two redeems racing for one name never both commit); a credential and a
+        // reset are inserted or replaced by a compare-and-set, never by a plain put
+        if self.purpose == ScopePurpose::CredentialReset {
+            let ok = if R::FAMILY == FAMILY_PRINCIPAL_BY_LOGIN_NAME {
+                expected == Some(None)
+            } else {
+                expected.is_some()
+            };
+            if !ok {
+                return Err(violation());
+            }
         }
         // SEAM-03 INV-MD-16: (S5.8 slice 2, nv-stx5's ruling (D)) a group is written only by compare-and-put: created
         // expected absent, replaced at the revision this transaction read; never a plain put
@@ -5352,6 +5420,8 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionIssue
             // (S4.21 cluster logout) self-marked as the issue is
             | ScopePurpose::ClusterSessionRevoke
+            // (S4.10 P2 (a)) self-marked: the 0x27 row records its issue's and its redeem's CommitId
+            | ScopePurpose::CredentialReset
             | ScopePurpose::RoleBindingAdmin
             // (S4.19 T3) self-marked as a role binding write is
             | ScopePurpose::BucketOwnershipAdmin
@@ -5668,6 +5738,33 @@ fn exact_account_key(family: u8, key: &[u8]) -> bool {
         }
         FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
         FAMILY_LOCAL_CREDENTIAL => h.admin_scope.is_some() && r.id().is_ok() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
+}
+
+/// Under `CredentialReset` (S4.10 P2 (a)): `key` is exactly one row of `family` the scope may name. A `0x04` key is
+/// `01 20 01 ‖ tenant ‖ 04 ‖ target`; a `0x25` key `01 20 01 ‖ tenant ‖ 25 ‖ target ‖ credential_id`; a `0x27` key
+/// `01 20 01 ‖ tenant ‖ 27 ‖ credential_id`; a `0x05` key the system scope's with one realm ID and one non-empty
+/// escaped login. Nothing may follow the tuple, so no key names a range, a prefix, another principal or another home.
+// SEAM-03 INV-MD-02: (S4.10 P2 (a)) a forged or widened key never reaches the store
+fn exact_reset_key(tenant: &[u8; 16], target: &[u8; 16], family: u8, key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let own = h.admin_scope == Some(AdminScope::Tenant(*tenant));
+    let tuple = match family {
+        FAMILY_PRINCIPAL => own && r.id().is_ok_and(|p| p == *target),
+        FAMILY_LOCAL_CREDENTIAL => own && r.id().is_ok_and(|p| p == *target) && r.id().is_ok(),
+        FAMILY_CREDENTIAL_RESET => own && r.id().is_ok(),
+        FAMILY_PRINCIPAL_BY_LOGIN_NAME => {
+            h.admin_scope == Some(AdminScope::System)
+                && r.id().is_ok()
+                && r.esc().is_ok_and(|l| !l.is_empty())
+        }
         _ => false,
     };
     tuple && r.finish().is_ok()

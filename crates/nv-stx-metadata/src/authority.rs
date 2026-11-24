@@ -699,6 +699,17 @@ pub enum ScopePurpose {
     /// restore, domain, plain overwrite and marker is `MD_SCOPE_VIOLATION`. Self-marked. `Restore` (7) is untouched. An
     /// in-process tag, not a wire value.
     RestoreStage = 60,
+    /// (S4.10 P2 (a); SEAM-14 §3.4 "Administrative reset", the XO's rulings of 23 November 2026 and nv-stx7's SEAM-14
+    /// conditions (a1)-(a3); 61, the next free number on main) CP-019's `credential_reset` issue and redeem
+    /// transactions for ONE tenant principal ([`MetadataScope::for_test_credential_reset`]; the product constructor
+    /// from a kernel-minted grant arrives with the routes, parts (b) and (c)): an Administrative scope of that
+    /// principal's home tenant, naming the principal as its target. It reaches that principal's Principal `0x04` row
+    /// (point get), its LocalCredential `0x25` rows (point get, the one range read of that principal's `0x25` prefix,
+    /// insert-if-absent or compare-and-set at the revision read), the tenant's CredentialReset `0x27` rows (point get,
+    /// insert-if-absent or compare-and-set) and System PrincipalByLoginName `0x05` rows (point get, insert-if-absent);
+    /// every other family, principal, home, plain put, delete and marker is `MD_SCOPE_VIOLATION`
+    /// ([`crate::scope_gate`]). Self-marked. An in-process tag, not a wire value.
+    CredentialReset = 61,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -4069,6 +4080,26 @@ impl MetadataScope {
         Self::tenant_inventory_read(tenant, deadline, actor)
     }
 
+    /// (S4.10 P2 (a)) A test `CredentialReset` scope that no kernel minted: Administrative, of `tenant` (`None` builds
+    /// the tenantless shape the gate refuses), naming `target` and self-marked with `commit`. The product constructor
+    /// arrives with parts (b) and (c) from a kernel-minted grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_credential_reset(
+        tenant: Option<TenantId>,
+        target: PrincipalId,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        Self {
+            purpose: ScopePurpose::CredentialReset,
+            profile_actor: None,
+            self_marked: Some(commit),
+            target_user: Some(target),
+            ..Self::tenant_inventory_read(tenant, deadline, target)
+        }
+    }
+
     fn tenant_inventory_read(
         tenant: Option<TenantId>,
         deadline: Deadline,
@@ -6818,11 +6849,25 @@ impl RecordKey for PrincipalKey {
             && !system_grant
             && !tenant_create
             && !namespace_create
+            // SEAM-03 INV-MD-02: (S4.10 P2 (a)) a CredentialReset scope names exactly its target's row, under its own
+            // tenant: never another principal or home
+            && !self.home.zip(Some(self.principal)).is_some_and(|k| reset_target(scope) == Some(k))
         {
             cluster_session_scope(scope)?;
         }
         self.key_bytes()
     }
+}
+
+/// (S4.10 P2 (a)) The `(home tenant, target principal)` of a `CredentialReset` scope of its one exact shape:
+/// Administrative, a tenant, no namespace, a target and a self-marked commit. `None` for every other scope.
+pub(crate) fn reset_target(scope: &MetadataScope) -> Option<(TenantId, PrincipalId)> {
+    (scope.purpose == ScopePurpose::CredentialReset
+        && scope.domain == DomainClass::Administrative
+        && scope.namespace.is_none()
+        && scope.self_marked.is_some())
+    .then_some(scope.tenant.zip(scope.target_user))
+    .flatten()
 }
 
 impl PrincipalKey {
@@ -7072,9 +7117,12 @@ impl RecordKey for LoginNameKey {
         // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1: 9b-3 writes 0x05 at System) only the tenant-rows bootstrap
         // scope and (Q2) the account lookup's scope name a login-name row here, and (S4.2-D) the system-root step's
         // scope (the system root's own login, insert-if-absent)
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a), nv-stx7's condition (a1)) and a CredentialReset scope: the login's
+        // uniqueness read at issue, and at redeem that read plus the first credential's insert-if-absent
         if account_rows_tenant(scope).is_none()
             && !account_lookup_scope(scope)
             && !system_root_scope(scope)
+            && reset_target(scope).is_none()
         {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
@@ -7124,10 +7172,120 @@ impl RecordKey for LocalCredentialKey {
                 ScopePurpose::ClusterSessionIssue,
             ],
         );
-        if !bootstrap && !issuer {
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) a CredentialReset scope names its target's credential rows only, under its
+        // own tenant
+        let reset = self
+            .home
+            .is_some_and(|h| reset_target(scope) == Some((h, self.principal)));
+        if !bootstrap && !issuer && !reset {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
+    }
+}
+
+// SEAM-03 INV-MD-02: (S4.10 P2 (a), nv-stx7's condition (a2)) a scanned credential key is parsed only after its header is
+// proven to be the CredentialReset scope's own tenant's 0x25 header and its principal the scope's target; the default
+// `decode_under` reads namespace headers only
+impl ScanKey for LocalCredentialKey {
+    const FAMILY: u8 = FAMILY_LOCAL_CREDENTIAL;
+    /// A `0x25` key's home is its header's, which only [`Self::decode_under`] can prove against the scope.
+    fn decode_tail(_: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Err(MdCodecError::KeyMalformed("a credential key's home is its header's").into())
+    }
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        let Some((home, target)) = reset_target(scope).filter(|(t, _)| {
+            h.admin_scope == Some(crate::key::AdminScope::Tenant(*t.as_bytes()))
+                && h.domain == DomainClass::Administrative
+                && h.family == FAMILY_LOCAL_CREDENTIAL
+                && h.record_family == FAMILY_LOCAL_CREDENTIAL
+        }) else {
+            return Err(MdCodecError::KeyMalformed(
+                "scanned key outside the reset target's 0x25 header",
+            )
+            .into());
+        };
+        let principal = PrincipalId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("principal_id is not a PrincipalId"))?;
+        let credential = CredentialId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("credential_id is not a CredentialId"))?;
+        r.finish()?;
+        if principal != target {
+            return Err(MdCodecError::KeyMalformed("scanned key of another principal").into());
+        }
+        Ok(Self {
+            home: Some(home),
+            principal,
+            credential,
+        })
+    }
+}
+
+/// (S4.10 P2 (a)) The administrative CredentialReset family tag (§3.4.6 row `0x27`, tuple `credential_id:id128`,
+/// tenant or system scope).
+pub const FAMILY_CREDENTIAL_RESET: u8 = 0x27;
+
+/// CredentialReset `0x27` key: under the target's home, `01 20 01 ‖ tenant ‖ 27 ‖ credential_id`. Only a
+/// `CredentialReset` scope of that same tenant builds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialResetKey {
+    pub home: TenantId,
+    pub credential: CredentialId,
+}
+
+impl CredentialResetKey {
+    /// The key bytes, with no scope check: a store read or write goes through [`RecordKey::encode`].
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the key codec.
+    pub fn key_bytes(&self) -> Result<Vec<u8>, MdError> {
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*self.home.as_bytes()),
+            FAMILY_CREDENTIAL_RESET,
+        )?;
+        k.id(self.credential.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl RecordKey for CredentialResetKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (S4.10 P2 (a)) only a CredentialReset scope names a reset row, under its own tenant
+        if reset_target(scope).is_none_or(|(t, _)| t != self.home) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        self.key_bytes()
+    }
+}
+
+impl Record for crate::records::credential_reset::CredentialReset {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_CREDENTIAL_RESET;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::credential_reset::CREDENTIAL_RESET_SCHEMA_VERSION;
+    type Key = CredentialResetKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-38: R9, a reset row is read only under its own home and credential_id
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        let (h, mut r) = crate::key::read_header(key)?;
+        let home = <[u8; 16]>::try_from(self.home_tenant_id.as_slice()).ok();
+        if h.domain != DomainClass::Administrative
+            || h.family != FAMILY_CREDENTIAL_RESET
+            || home.is_none_or(|t| h.admin_scope != Some(crate::key::AdminScope::Tenant(t)))
+        {
+            return Ok(false);
+        }
+        let credential = r.id()?;
+        r.finish()?;
+        Ok(credential.as_slice() == self.credential_id.as_slice())
     }
 }
 
@@ -9958,7 +10116,23 @@ pub struct ScopedRange<R: Record> {
     /// (S4.19 T3) The one infrastructure range: a BudgetGrantAdmin scope's own tenant's BudgetGrant `0x0A` prefix
     /// ([`ScopedRange::tenant_budgets`]).
     tenant_budgets: bool,
+    /// (S4.10 P2 (a)) A CredentialReset scope's one range: its target's LocalCredential `0x25` prefix
+    /// ([`ScopedRange::reset_target_credentials`]).
+    reset_credentials: bool,
     _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl ScopedRange<crate::records::local_account::LocalCredentialBody> {
+    /// (S4.10 P2 (a), nv-stx7's condition (a2)) The LocalCredential `0x25` rows of a `CredentialReset` scope's target,
+    /// `01 20 01 ‖ tenant ‖ 25 ‖ principal_id ‖ …`: the tenant and the principal are the scope's own, never a caller's
+    /// ([`Self::bounds`]).
+    #[must_use]
+    pub fn reset_target_credentials() -> Self {
+        Self {
+            reset_credentials: true,
+            ..Self::family()
+        }
+    }
 }
 
 impl<const F: u8, const S: u16>
@@ -10070,6 +10244,7 @@ impl<R: Record> ScopedRange<R> {
             owned_prefix: None,
             after: None,
             tenant_budgets: false,
+            reset_credentials: false,
             _record: core::marker::PhantomData,
         }
     }
@@ -10116,6 +10291,26 @@ impl<R: Record> ScopedRange<R> {
         // BudgetGrant 0x0A prefix, built from the scope alone (`budget::tenant_budget_bounds` refuses every other shape)
         if self.tenant_budgets {
             return budget::tenant_budget_bounds(scope, self);
+        }
+        // SEAM-03 INV-MD-07: (S4.10 P2 (a)) a CredentialReset scope's one range, its target's 0x25 prefix, built from the
+        // scope alone; any other scope, a lead or a resume point is refused
+        if self.reset_credentials {
+            let Some((t, p)) = reset_target(scope).filter(|_| {
+                R::FAMILY == FAMILY_LOCAL_CREDENTIAL
+                    && self.lead.is_none()
+                    && self.lead_byte.is_none()
+                    && self.after.is_none()
+            }) else {
+                return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+            };
+            let mut k = KeyBuf::administrative(
+                crate::key::AdminScope::Tenant(*t.as_bytes()),
+                FAMILY_LOCAL_CREDENTIAL,
+            )?;
+            k.id(p.as_bytes())?;
+            let start = k.as_bytes().to_vec();
+            let end = crate::key::strinc(&start)?;
+            return Ok(crate::key::KeyRange { start, end });
         }
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,
         // nv-stx5's ruling of 15 November 2026, item 4 (b)) the one administrative range: a RoleBindingRead scope's
@@ -11152,6 +11347,26 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<ScanRows<crate::records::record_directory::RecordPin>, MdError>>
     + Send {
         let _ = (record, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// (S4.10 P2 (a), review HIGH) At most `limit` (1..=[`MAX_SCAN_READ`]) LocalCredential `0x25` rows of a
+    /// `CredentialReset` scope's target, over [`ScopedRange::reset_target_credentials`] only, read (not locked) at the
+    /// transaction's LATEST lock timestamp, as [`Self::record_pins_locked`]: the caller takes the target's Principal
+    /// `0x04` row for update first, so every credential a concurrent redeem committed before that lock was granted is
+    /// seen (a read at the start timestamp would miss it, and that redeem's inserts are keys this one never writes).
+    /// Rows this transaction has queued are not reflected. Implementors without the read refuse with
+    /// `ERR_FEATURE_DISABLED`, so a redeem there writes nothing.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); the scan limit rule; `MD_SCOPE_VIOLATION` outside a `CredentialReset`
+    /// scope; the store's failure class; `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn reset_target_credentials_locked(
+        &mut self,
+        limit: u32,
+    ) -> impl Future<
+        Output = Result<ScanRows<crate::records::local_account::LocalCredentialBody>, MdError>,
+    > + Send {
+        let _ = limit;
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// S4.2 (d) backfill: at most `limit` (≤ [`MAX_OUTBOX_READ`]) ObjectHead `0x10` rows of `bucket` in this
