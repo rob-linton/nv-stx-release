@@ -267,7 +267,17 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             #[cfg(feature = "data-path")]
             {
                 let p = ec::protection(cfg.ec_layout);
+                // nv-stx7 MINOR (24 Nov 2026): `copies` and `servers_tolerated` are this node's own; a bed with a
+                // server binding writes bound PUTs to the W1 view's cross-server target, named here
+                #[cfg(feature = "bed-config-source")]
+                let cross_server_target = exec::bed_servers::cross_server_target(
+                    cfg.server.is_some(),
+                    !cfg.storage_peers.is_empty(),
+                );
+                #[cfg(not(feature = "bed-config-source"))]
+                let cross_server_target = "none";
                 tracing::info!(
+                    protection.cross_server_target = cross_server_target,
                     protection.layout = p.layout,
                     protection.copies = p.copies,
                     protection.ec_k = p.ec_k,
