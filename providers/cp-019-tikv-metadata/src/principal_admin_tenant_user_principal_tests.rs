@@ -235,7 +235,7 @@ fn tenant_by_product_writer(mem: &Mem, t: u8, name: &str) {
         authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
     };
     let deadline = || Deadline::after(Instant::now(), Duration::from_secs(5));
-    let boot = MetadataScope::for_test_cluster_bootstrap(ctx.clone(), deadline(), commit(0x31));
+    let boot = MetadataScope::for_test_cluster_bootstrap(ctx, deadline(), commit(0x31));
     let latch = BootstrapLatch {
         statement_digest: [0xD5; 32],
         tenant: tid(t),
