@@ -470,6 +470,7 @@ fn copier_over_the_real_dial(tag: &str, target_chosen: bool) {
         voters: members.iter().map(|(n, _, _)| node(*n)).collect(),
         target: ProtectionPolicyId::Replica3Server1,
         default_layout: nv_stx_topology::layout::DefaultLayout::default(),
+        protocol_floor: 0,
     };
     let commit = CommitId::from_bytes(COMMIT).unwrap();
     let placement = view.resolve(commit).expect("C3 on three servers");

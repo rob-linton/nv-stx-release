@@ -180,6 +180,13 @@ pub(crate) fn stamp_records(
         return Err(refuse(err::ERR_INTERNAL));
     }
     let index = |i: usize| u32::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL));
+    // SEAM-03 INV-MD-38: (S4.32 S5e part 3, nv-stx7 condition (1)) a stripe row names its k + m (the bound of its
+    // field 16) exactly when it carries field 16 (built by the caller at floor >= 5); otherwise none, byte-identical
+    let members = if req.coverage.is_some() {
+        index(k.saturating_add(usize::from(ec.m)))?
+    } else {
+        0
+    };
     for (i, (key, entry)) in (first..).zip(staged.directory.iter_mut()) {
         let s = ec
             .stripes
@@ -192,14 +199,17 @@ pub(crate) fn stamp_records(
         entry.stripe = Some(StripeRef {
             stripe_id: s.stripe_id.as_bytes().to_vec(),
             member_index: index(i % k)?,
+            member_count: members,
         });
     }
     for s in ec.stripes.get(closing(k, first, end)).unwrap_or(&[]) {
         for (j, p) in s.parity.iter().enumerate() {
-            let mut entry = directory_entry(p, &[], req.placement_generation)?;
+            let mut entry =
+                directory_entry(p, &[], req.placement_generation, req.coverage.as_ref())?;
             entry.stripe = Some(StripeRef {
                 stripe_id: s.stripe_id.as_bytes().to_vec(),
                 member_index: index(k.saturating_add(j))?,
+                member_count: members,
             });
             // D37 K2: the parity entry sits in its object's group, beside the data entries
             staged.directory.push((

@@ -25,20 +25,24 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::StoreScope;
+use nv_stx_metadata::records::record_directory::{
+    CoverageLevel, ProtectionCoverage, coverage_writable, stripe_coverage_writable,
+};
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::ec::{
-    CopyPlan, EcMember, EcPlain, EcPlan, ParityCoder, PeerPieces, ec_limits,
+    CopyPlan, EcMember, EcPlain, EcPlan, EcRows, ParityCoder, PeerPieces, ec_limits,
 };
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_topology::layout::{
-    BodyClass, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
+    BodyClass, Coverage, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
 };
 use nv_stx_topology::placement::{
     NodeLifecycle, OpaquePoolRef, PoolState, ProtectionPolicyId, SlotTarget, TopologySnapshot,
 };
 use nv_stx_topology::protection::{
-    DataVerdict, Infeasibility, ProtectionPolicy, ProtectionScheme, check,
+    DataVerdict, DomainLevel, Infeasibility, ProtectionPolicy, ProtectionScheme, check,
 };
 use nv_stx_types::id::{AllocationId, NodeId};
 
@@ -133,13 +137,6 @@ pub(crate) fn plan<'a>(
 /// The members are `selected`'s pieces in index order, each with its node's allocation of the namespace on that pool
 /// (`allocation_of`, the catalog's); the spares are every other `Active` pool of an eligible, ready, bound member
 /// that is not this node, in (server, pool) order.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
-    )
-)]
 pub(crate) fn cluster_pieces(
     selected: &Selected,
     snapshot: &TopologySnapshot,
@@ -201,13 +198,6 @@ pub(crate) fn cluster_pieces(
 /// S4.32 S4e: the EC plan of a cross-server stripe ([`cluster_pieces`]): its members, this node's on their WRITE scopes
 /// in `scopes`, the others staged through `peers` (the C4 stager over a clone of `pieces`), written under
 /// `topology_generation`. `None` when a local member has no scope.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
-    )
-)]
 pub(crate) fn cluster_plan<'a>(
     pieces: &PiecePlan,
     coder: &Arc<dyn ParityCoder>,
@@ -252,7 +242,7 @@ impl GateReport {
         not(test),
         allow(
             dead_code,
-            reason = "S4.32 S5e: read by S5's W1 pin once it is on the stack"
+            reason = "S4.32 S5e: read by the report surfaces (`cross_server::gate_forced_count`) once a start reports it"
         )
     )]
     pub(crate) fn forced(&self) -> u64 {
@@ -279,13 +269,6 @@ impl GateReport {
 }
 
 /// The process's [`GateReport`].
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S5e: read by S5's W1 pin once it is on the stack"
-    )
-)]
 pub(crate) static GATE_REPORT: GateReport = GateReport::new();
 
 /// S4.32 S5e: one PUT's cluster layout (`select_layout`, the single switch point: `default_layout` and `gate_open` are
@@ -294,13 +277,6 @@ pub(crate) static GATE_REPORT: GateReport = GateReport::new();
 ///
 /// # Errors
 /// The evaluator's [`Refusal`] (R1: the caller answers a retryable 503 with Retry-After, never places weaker).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
-    )
-)]
 pub(crate) fn select_cluster_layout(
     report: &GateReport,
     default_layout: DefaultLayout,
@@ -330,13 +306,6 @@ pub(crate) enum ClusterWrite {
 /// S4.32 S5e, must-fix 2 (nv-stx7 MED-3): the PUT's write keyed on the CLUSTER LAYOUT `selected` (case E3 or E6 only),
 /// never on whether a parity coder is loaded: a `replica3` cluster whose node holds a coder (S4e-3 loads one for any
 /// node with `[ec_provider]`) writes copies, and an EC layout with no coder is refused, never written as copies.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
-    )
-)]
 pub(crate) fn cluster_write(
     selected: &Selected,
     coder: Option<&Arc<dyn ParityCoder>>,
@@ -371,13 +340,6 @@ pub(crate) fn cluster_write(
 ///
 /// # Errors
 /// The check's reasons, in step order (empty for an unknown policy or no fresh view).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "S4.32 S5e: a callable API until S5's W1 pin is on the stack; its EC branch calls it"
-    )
-)]
 pub(crate) fn recheck_pieces(
     policy: ProtectionPolicyId,
     members: &[(NodeId, DriveId)],
@@ -412,6 +374,153 @@ pub(crate) fn recheck_pieces(
         DataVerdict::Pass => Ok(()),
         DataVerdict::Fail(why) => Err(why),
     }
+}
+
+/// S4.32 S5e part 3: the data width `k` of `selected`'s EC layout (its catalogue policy's scheme); `None` for any other
+/// layout. `route_put` sizes an EC body's records by it (`ec_limits(len, k)`) and refuses a W1 resolution whose `k`
+/// differs from the pre-selection's.
+pub(crate) fn layout_k(selected: &Selected) -> Option<u8> {
+    let Layout::Ec(ec) = &selected.layout else {
+        return None;
+    };
+    match ProtectionPolicy::catalogue(ec.policy.id)?.scheme {
+        ProtectionScheme::Ec { k, .. } => Some(k),
+        _ => None,
+    }
+}
+
+/// S4.32 S5e part 3: what one erasure-coded PUT's W1 pin fixed for its W6 re-check: the layout's policy and coverage,
+/// and the W1 snapshot the layout was SELECTED from (`W1View::snapshot`; [`recheck_pieces`] takes each member's
+/// placement epoch from it).
+#[derive(Clone, Debug)]
+pub(crate) struct EcW1 {
+    policy: ProtectionPolicyId,
+    coverage: Coverage,
+    selected_at: TopologySnapshot,
+}
+
+impl EcW1 {
+    /// The W1 facts of `selected` (an EC layout) chosen from `selected_at`; `None` for any other layout.
+    pub(crate) fn of(selected: &Selected, selected_at: &TopologySnapshot) -> Option<Self> {
+        let Layout::Ec(ec) = &selected.layout else {
+            return None;
+        };
+        Some(Self {
+            policy: ec.policy.id,
+            coverage: selected.coverage,
+            selected_at: selected_at.clone(),
+        })
+    }
+}
+
+/// S4.32 S5e part 3 (nv-stx7 condition (i)): field 16 of an erasure-coded PUT's rows, built ONLY here, by
+/// [`w6_pieces`] after the W6 re-check of the stripe's durably staged pieces. Opaque: its one field is private, so no
+/// other module can make one; `exec::put` hands it to the publication ([`Self::into_row`]) without naming the row type.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StripeCoverage(ProtectionCoverage);
+
+impl StripeCoverage {
+    /// The row's field 16 (`PublishRequest::coverage`, passed through unchanged).
+    pub(crate) fn into_row(self) -> ProtectionCoverage {
+        self.0
+    }
+}
+
+/// S4.32 S5e part 3 (the SEAM-03 owner's ruling and nv-stx7's conditions, 24 November 2026): the field 16 every row of
+/// a stripe of `members` (`k + m`) members carries, from the layout's `coverage`, only where the record floor `floor`
+/// lets a writer set it on a STRIPE row (`stripe_coverage_writable`, protocol >= 5; a copy row would need
+/// `coverage_writable`, >= 4); below it no field 16 at all, the row byte-identical to before. `None` too for a level
+/// the row cannot name, or a coverage the stripe's own bound (`distinct_servers <= k + m`, the row's `member_count`)
+/// refuses.
+fn stripe_coverage(coverage: &Coverage, members: usize, floor: u32) -> Option<StripeCoverage> {
+    // SEAM-03 INV-MD-38: field 16 only where every member that may hold an ack decodes it, under the stripe bound
+    if !coverage_writable(floor) || !stripe_coverage_writable(floor) {
+        return None;
+    }
+    let level = match coverage.level {
+        DomainLevel::Pool => CoverageLevel::Pool,
+        DomainLevel::Node => CoverageLevel::Node,
+        DomainLevel::Server => CoverageLevel::Server,
+        DomainLevel::Rack => CoverageLevel::Rack,
+        DomainLevel::Site => CoverageLevel::Site,
+        _ => return None,
+    };
+    if usize::from(coverage.distinct_servers) > members {
+        return None;
+    }
+    Some(StripeCoverage(ProtectionCoverage {
+        below_policy: coverage.below_policy,
+        distinct_servers: u32::from(coverage.distinct_servers),
+        tolerated_servers: u32::from(coverage.tolerated_servers),
+        level: level as i32,
+    }))
+}
+
+/// S4.32 S5e part 3: an erasure-coded PUT's W6 step (`exec::put` runs it after the last piece is durable and before the
+/// publication opens): given the PUT's data receipts and its stripes, whether to publish, and with which field 16.
+/// `Err` refuses the PUT retryable with nothing published (its staged pieces then abandoned).
+pub(crate) type PiecesCheck<'s> = Box<
+    dyn Fn(&[DurabilityReceipt], Option<&EcRows>) -> Result<Option<StripeCoverage>, ()>
+        + Send
+        + Sync
+        + 's,
+>;
+
+/// S4.32 S5e part 3 (DESIGN §3.5 rule 2, nv-stx7 condition (iii)): the W6 re-check of every stripe of an erasure-coded
+/// PUT and, once every stripe passes, its field 16. Each stripe's `k + m` durable members (its `k` data receipts in
+/// object order, then its parity receipts) are re-checked ([`recheck_pieces`]) under the W1 layout's policy, each
+/// member's epoch from the W1 snapshot, against `fresh`, the view read AGAIN at W6 (`W1Source::view()`); then the
+/// stage-pin confirm `confirm` runs ONCE (the stager's `StageStatus` probe of every staged peer member,
+/// `exec::peer_client::ec::PeerEcStager::confirm`), and only then is the coverage built, at the FRESH view's floor
+/// ([`stripe_coverage`]). No row carries field 16 unless its stripe's pieces were durably staged, re-checked and still
+/// pinned on their targets at commit time.
+///
+/// # Errors
+/// The re-check's reasons (empty for no stripes, a receipt count that is not whole stripes, no fresh view, or a
+/// refused confirm): nothing is published.
+pub(crate) fn w6_pieces(
+    w1: &EcW1,
+    receipts: &[DurabilityReceipt],
+    ec: Option<&EcRows>,
+    fresh: Option<&super::cross_server::W1View>,
+    confirm: &dyn Fn() -> Result<(), &'static str>,
+) -> Result<Option<StripeCoverage>, Vec<Infeasibility>> {
+    // SEAM-05 INV-IO-17: an EC layout publishes only its coded stripes, never a plain or copied body under it
+    let Some(ec) = ec else {
+        return Err(Vec::new());
+    };
+    let stripes = ec.stripes();
+    let k = receipts
+        .len()
+        .checked_div(stripes.len())
+        .filter(|k| *k > 0 && k.checked_mul(stripes.len()) == Some(receipts.len()))
+        .ok_or_else(Vec::new)?;
+    let mut width = 0;
+    for (data, s) in receipts.chunks_exact(k).zip(stripes) {
+        let members: Vec<(NodeId, DriveId)> = data
+            .iter()
+            .chain(s.parity())
+            .map(|r| (r.node, r.locator.pool_id))
+            .collect();
+        width = members.len();
+        // SEAM-11 INV-TOP-41: the members at their W1 epochs, against the view read again at W6
+        recheck_pieces(
+            w1.policy,
+            &members,
+            &w1.selected_at,
+            fresh.map(|v| &v.snapshot),
+        )?;
+    }
+    // SEAM-05 INV-IO-01: (S4.32 S5e part 3 stage 2, #4068) the stage-pin confirm at commit time: every staged peer
+    // member answered Durable (its pin held PROBE_HOLD from this one probe), or nothing is published
+    confirm().map_err(|why| {
+        tracing::warn!(
+            reason = why,
+            "S4.32 S5e: the stage-pin confirm refused an EC PUT's pieces"
+        );
+        Vec::new()
+    })?;
+    Ok(fresh.and_then(|v| stripe_coverage(&w1.coverage, width, v.protocol_floor)))
 }
 
 /// Rob q125: the `m + 1` copy pools of one PUT, the home pool `h` first and then the next pools of the same rotation

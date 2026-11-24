@@ -49,6 +49,10 @@ message Placement {
 message StripeRef {
   bytes stripe_id = 1;      // EcGroupId
   uint32 member_index = 2;  // u8
+  // S4.32 S5e part 3 (SEAM-03 owner ruling, 24 Nov 2026): the stripe's k + m (member_index < member_count <= 255), the
+  // bound of field 16 `distinct_servers` on this row. Written only beside `coverage`, so only at protocol_floor >= 5
+  // (STRIPE_COVERAGE_PROTOCOL); absent (0) otherwise, when the row's placements bound coverage as before.
+  uint32 member_count = 3;
 }
 
 message RecordDirectoryEntry {
@@ -70,7 +74,8 @@ message RecordDirectoryEntry {
   // S4.32 S5a: the record's real cross-server coverage. Absent: written before S4.32, or on a 1-member `local-dev`
   // cluster. Never changes `protection_state` (UNDER_PROTECTED keeps its "a member is lost" meaning). Written only when
   // the cluster's ClusterMembership `protocol_floor` is >= 4 (COVERAGE_PROTOCOL), read in the writing transaction: a
-  // decoder before it refuses the field (R4), so no binary below protocol 4 ever reads such a row.
+  // decoder before it refuses the field (R4), so no binary below protocol 4 ever reads such a row. S4.32 S5e part 3: on
+  // a row WITH a stripe only at protocol_floor >= 5 (STRIPE_COVERAGE_PROTOCOL), bounded by the stripe's member_count.
   ProtectionCoverage coverage = 16;
 }
 

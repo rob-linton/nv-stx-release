@@ -294,3 +294,230 @@ fn s432_s4e_the_e3_plan_follows_the_fill_order() {
     let none = |_: &NodeId, _: &[u8; 16]| None;
     assert!(cluster_pieces(&sel, &s, &eligible, n(1), &none).is_none());
 }
+
+mod s5e3_confirm {
+    //! S4.32 S5e part 3 stage 2: the stage-pin confirm's one `StageStatus` per target node (`confirm_held`) against a
+    //! scripted target: what it sends, how often, and which answers let a PUT publish.
+
+    use std::collections::BTreeMap;
+
+    use nv_stx_auth::capability::SessionCapKey;
+    use nv_stx_rpc::features::{Feature, FeatureSet};
+    use nv_stx_rpc::peer::{method, state};
+    use nv_stx_rpc::proto;
+    use nv_stx_rpc::proto::peer as pp;
+    use nv_stx_rpc::proto::response_envelope::Body as Resp;
+    use nv_stx_rpc::status::RpcStatus;
+    use nv_stx_types::id::NodeId;
+
+    use super::n;
+    use crate::exec::peer_client::breaker::{PeerHealth, Tuning};
+    use crate::exec::peer_client::ec::{PROBE_CALL_MS, SharedLane, confirm_held};
+    use crate::exec::peer_client::{CallError, PeerCall, PeerConnector, PeerScope};
+
+    /// What one scripted node answers a `StageStatus`.
+    #[derive(Clone)]
+    enum Answer {
+        States(Vec<([u8; 16], u32)>),
+        Refused,
+        Unanswered,
+    }
+
+    struct Node {
+        node: NodeId,
+        answer: Answer,
+        key: SessionCapKey,
+        /// Every call: (method, envelope commit_id, deadline_ms).
+        calls: Vec<(u32, Vec<u8>, u64)>,
+    }
+
+    impl PeerCall for Node {
+        fn peer_node(&self) -> NodeId {
+            self.node
+        }
+        fn cap_key(&self) -> &SessionCapKey {
+            &self.key
+        }
+        fn negotiated(&self) -> FeatureSet {
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::PEER_PROTECT_V1)
+        }
+        fn call(
+            &mut self,
+            env: &proto::Envelope,
+            deadline_ms: u64,
+        ) -> Result<proto::ResponseEnvelope, CallError> {
+            let commit = env
+                .ids
+                .as_ref()
+                .map(|i| i.commit_id.clone())
+                .unwrap_or_default();
+            self.calls.push((env.method, commit, deadline_ms));
+            let body = |b| proto::ResponseEnvelope {
+                status: RpcStatus::Ok.to_wire(),
+                body: Some(b),
+                ..Default::default()
+            };
+            match &self.answer {
+                Answer::States(s) => Ok(body(Resp::StageStatusAnswer(pp::StageStatusAnswer {
+                    stages: s
+                        .iter()
+                        .map(|(id, st)| pp::StageState {
+                            stage_id: id.to_vec(),
+                            state: *st,
+                        })
+                        .collect(),
+                }))),
+                Answer::Refused => Ok(proto::ResponseEnvelope {
+                    status: RpcStatus::Failed.to_wire(),
+                    ..Default::default()
+                }),
+                Answer::Unanswered => Err(CallError::Deadline),
+            }
+        }
+    }
+
+    struct Script(BTreeMap<[u8; 16], Node>);
+
+    impl Script {
+        fn new(nodes: &[(u8, Answer)]) -> Self {
+            Self(
+                nodes
+                    .iter()
+                    .map(|(b, a)| {
+                        (
+                            [*b; 16],
+                            Node {
+                                node: n(*b),
+                                answer: a.clone(),
+                                key: SessionCapKey::new(7, [0x11; 32]),
+                                calls: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        fn calls(&self, b: u8) -> &[(u32, Vec<u8>, u64)] {
+            &self.0[&[b; 16]].calls
+        }
+    }
+
+    impl PeerConnector for Script {
+        fn session(
+            &mut self,
+            node: NodeId,
+            _within_ms: u64,
+        ) -> Result<&mut dyn PeerCall, CallError> {
+            self.0
+                .get_mut(node.as_bytes())
+                .map(|x| x as &mut dyn PeerCall)
+                .ok_or(CallError::Unreachable)
+        }
+        fn drop_session(&mut self, _node: &NodeId) {}
+    }
+
+    fn scope() -> PeerScope {
+        PeerScope {
+            tenant: [1; 16],
+            namespace: [2; 16],
+            profile_id: [3; 16],
+            profile_version: 1,
+            policy_generation: 1,
+            namespace_epoch: 1,
+            storage_format_version: 1,
+            request_id: [4; 16],
+            commit_id: [0xC0; 16],
+            trace: Vec::new(),
+            config_generation: 1,
+        }
+    }
+
+    fn run(
+        script: &mut Script,
+        held: &[(NodeId, [u8; 16])],
+        within_ms: u64,
+    ) -> Result<(), &'static str> {
+        let mut health = PeerHealth::new(Tuning::default());
+        let mut lane = SharedLane {
+            connector: script,
+            health: &mut health,
+        };
+        confirm_held(held, &mut lane, &scope(), within_ms)
+    }
+
+    const S1: [u8; 16] = [0x51; 16];
+    const S2: [u8; 16] = [0x52; 16];
+    const S3: [u8; 16] = [0x53; 16];
+
+    /// ALLOW: two stages on node 2 and one on node 3, all Durable: ONE `StageStatus` per node (method 4, the PUT's
+    /// commit_id), each within min(5 s, the time left), and the PUT may publish.
+    #[test]
+    fn s432_s5e3_confirm_allow_one_probe_per_node_all_durable() {
+        let mut s = Script::new(&[
+            (
+                2,
+                Answer::States(vec![(S1, state::DURABLE), (S2, state::DURABLE)]),
+            ),
+            (3, Answer::States(vec![(S3, state::DURABLE)])),
+        ]);
+        let held = [(n(2), S1), (n(3), S3), (n(2), S2)];
+        assert_eq!(run(&mut s, &held, 60_000), Ok(()));
+        for b in [2, 3] {
+            let c = s.calls(b);
+            assert_eq!(c.len(), 1, "one probe of node {b}, never one per stage");
+            assert_eq!(c[0].0, method::STAGE_STATUS);
+            assert_eq!(c[0].1, vec![0xC0; 16], "named by the PUT's commit_id");
+            assert!(c[0].2 > 0 && c[0].2 <= PROBE_CALL_MS, "{}", c[0].2);
+        }
+        // the time left bounds the call below the 5 s cap
+        let mut s = Script::new(&[(2, Answer::States(vec![(S1, state::DURABLE)]))]);
+        assert_eq!(run(&mut s, &[(n(2), S1)], 1_200), Ok(()));
+        assert!(s.calls(2)[0].2 <= 1_200);
+        // nothing staged: nothing probed
+        let mut s = Script::new(&[(2, Answer::Refused)]);
+        assert_eq!(run(&mut s, &[], 60_000), Ok(()));
+        assert!(s.calls(2).is_empty());
+    }
+
+    /// DENY: a held stage answered Abandoned or Reserved, or not named at all; a refused or unanswered probe; no
+    /// session; no time left: each refuses, the failing node probed exactly once, and no node after it probed.
+    #[test]
+    fn s432_s5e3_confirm_deny_not_durable_refused_unanswered_or_late() {
+        let durable3 = || Answer::States(vec![(S3, state::DURABLE)]);
+        let cases: Vec<(Answer, &str)> = vec![
+            (
+                Answer::States(vec![(S1, state::DURABLE), (S2, state::ABANDONED)]),
+                "stage-not-durable",
+            ),
+            (
+                Answer::States(vec![(S1, state::DURABLE), (S2, state::RESERVED)]),
+                "stage-not-durable",
+            ),
+            (
+                Answer::States(vec![(S1, state::DURABLE)]),
+                "stage-not-durable",
+            ),
+            (Answer::Refused, "probe-refused"),
+            (Answer::Unanswered, "probe-unanswered"),
+        ];
+        for (a, why) in cases {
+            let mut s = Script::new(&[(2, a), (3, durable3())]);
+            let held = [(n(2), S1), (n(2), S2), (n(3), S3)];
+            assert_eq!(run(&mut s, &held, 60_000), Err(why));
+            assert_eq!(s.calls(2).len(), 1, "{why}: probed once, never retried");
+            assert!(
+                s.calls(3).is_empty(),
+                "{why}: the confirm ends at the first refusal"
+            );
+        }
+        // no session to a held node
+        let mut s = Script::new(&[(3, durable3())]);
+        assert_eq!(run(&mut s, &[(n(2), S1)], 60_000), Err("probe-no-session"));
+        // no time left: nothing sent
+        let mut s = Script::new(&[(2, durable3())]);
+        assert_eq!(run(&mut s, &[(n(2), S3)], 0), Err("probe-deadline"));
+        assert!(s.calls(2).is_empty());
+    }
+}

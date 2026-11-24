@@ -76,6 +76,13 @@ pub const PENDING_LIST_PROTOCOL: u32 = 3;
 /// such a row (R4), failing closed; its M7 check refuses to join a record above its protocol, so once the floor is
 /// raised (never lowered) no such binary joins or acks in the cluster. A one-way upgrade.
 pub const COVERAGE_PROTOCOL: u32 = 4;
+/// S4.32 S5e part 3 (the SEAM-03 owner's ruling of 24 November 2026; protocol 5: XO NUMBER REGISTER, 24 Nov 2026): the
+/// least `protocol_floor` under which a RecordDirectory `0x22` row WITH a stripe may carry `coverage` (field 16,
+/// [`super::record_directory::stripe_coverage_writable`]): protocol 5 decodes stripe-row coverage under the
+/// stripe-member bound, where a protocol-4 decoder holds every row's `distinct_servers` to its placements and refuses
+/// a stripe member naming the stripe's servers (R4, failing closed). Its M7 check refuses to join a record above its
+/// protocol, so once the floor is raised (never lowered) no protocol-4 binary joins or acks in the cluster.
+pub const STRIPE_COVERAGE_PROTOCOL: u32 = 5;
 /// q162 C: the most buckets one entry lists; past it the entry sets [`Member::pending_all`] instead.
 pub const PENDING_BUCKETS_MAX: usize = 256;
 /// q162 C2 (C1 review M2): whether an administrator's remove of a Fenced entry that still lists pending buckets (or

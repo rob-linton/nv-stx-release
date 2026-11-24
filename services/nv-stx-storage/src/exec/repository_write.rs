@@ -791,6 +791,7 @@ where
         release: None,
         // a repository body is no restart replay's publication: no HeldKeyMarker row to delete
         held_marker: false,
+        coverage: None,
         dedup: None,
     };
     match publisher.publish(&req).await {

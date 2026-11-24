@@ -156,6 +156,8 @@ impl W1Source for BedServers {
                 ProtectionPolicyId::Replica3Server1
             },
             default_layout: DefaultLayout::default(),
+            // S4.32 S5e part 3: the bed reads no ClusterMembership floor here, so field 16 is never built
+            protocol_floor: 0,
         })
     }
 

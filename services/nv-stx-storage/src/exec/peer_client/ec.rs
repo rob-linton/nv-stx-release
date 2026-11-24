@@ -16,13 +16,14 @@
 //!
 //! Each member's durable time (send to receipt) is logged at debug (S4.32 S5k).
 //!
-//! A callable API only, as S4's is: no product write path builds a cross-server plan in this slice (the EC write path
-//! is S5e's, behind the closed EC gate), so every product PUT is unchanged.
+//! (S4.32 S5e part 3) `route_put`'s EC write path stages its peer members here over the cross-server copier's
+//! per-peer lanes ([`PieceLanes`], `exec::copier::ec_stager`), behind the closed EC gate, so every product PUT is
+//! unchanged; the shared-connector form ([`PeerEcStager::new`]) is the S4e harness's.
 #![cfg_attr(
     not(test),
     allow(
         dead_code,
-        reason = "S4.32 S4e: a callable API; S5e's EC write path is the first product caller"
+        reason = "S4.32 S4e: the shared-connector stager is the tests'; S5e part 3's EC write path uses the lanes form"
     )
 )]
 
@@ -35,10 +36,14 @@ use nv_stx_encoded_store::store::StoreScope;
 use nv_stx_errors::{NvStxError, err, io};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::decode_locator;
+use nv_stx_kernel::authority::replica_write::ReplicaTarget;
 use nv_stx_object_io::pipeline::drive_io::{DriveId, OwnedRecord};
 use nv_stx_object_io::pipeline::ec::{EcMember, PeerDurable, PeerPiece, PeerPieces};
 use nv_stx_rpc::peer;
+use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::peer as pp;
+use nv_stx_rpc::proto::response_envelope::Body as Resp;
+use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::{
     AllocationId, NamespaceId, NodeId, RecordId, ScopedCapabilityId, SecurityDomainId, ServerId,
@@ -260,17 +265,54 @@ pub(crate) struct PieceMint<'a> {
     pub(crate) allocation: AllocationId,
     pub(crate) record_id: RecordId,
     pub(crate) cap_key: &'a SessionCapKey,
+    /// (S4.32 S5e part 3) The session's VERIFIED holder facts ([`super::PeerCall::replica_target`]): the token's target.
+    pub(crate) replica_target: Option<ReplicaTarget>,
 }
 
 /// The caller's issuer (`nv_stx_kernel::authority::replica_write`); `None` when it refuses.
 pub(crate) type PieceMinter<'a> = dyn FnMut(&PieceMint<'_>) -> Option<Minted> + Send + 'a;
 
+/// (S4.32 S5e part 3) Where one PUT's member stages run: each peer's C4 connector and breaker. The product's is the
+/// cross-server copier's per-peer lanes (`exec::copier::CopierLanes`: one lane held only while its stage runs); a test
+/// may share one connector and breaker across its peers ([`SharedLane`]).
+pub(crate) trait PieceLanes: Send {
+    /// Runs `f` with `node`'s connector and breaker.
+    fn with_lane(
+        &mut self,
+        node: NodeId,
+        f: &mut dyn FnMut(&mut dyn PeerConnector, &mut PeerHealth),
+    );
+    /// Whether `node`'s breaker admits it at `now` (a spare's test before a re-place).
+    fn eligible(&self, node: &NodeId, now: u64) -> bool;
+}
+
+/// One connector and one breaker for every peer (the S4e harness's).
+pub(crate) struct SharedLane<'a> {
+    pub(crate) connector: &'a mut (dyn PeerConnector + Send),
+    pub(crate) health: &'a mut PeerHealth,
+}
+
+impl PieceLanes for SharedLane<'_> {
+    fn with_lane(
+        &mut self,
+        _node: NodeId,
+        f: &mut dyn FnMut(&mut dyn PeerConnector, &mut PeerHealth),
+    ) {
+        f(&mut *self.connector, &mut *self.health);
+    }
+    fn eligible(&self, node: &NodeId, now: u64) -> bool {
+        self.health.eligible(node, now)
+    }
+}
+
 struct Inner<'a> {
     plan: PiecePlan,
-    connector: &'a mut (dyn PeerConnector + Send),
-    health: &'a mut PeerHealth,
-    now_ms: &'a mut (dyn FnMut() -> u64 + Send),
-    mint: &'a mut PieceMinter<'a>,
+    lanes: Box<dyn PieceLanes + 'a>,
+    now_ms: Box<dyn FnMut() -> u64 + Send + 'a>,
+    mint: Box<PieceMinter<'a>>,
+    /// (S4.32 S5e part 3) `(node, stage)` of every member a target answered with a receipt: what a PUT that does not
+    /// commit abandons, and what the stage-pin confirm ([`PeerEcStager::confirm`]) probes.
+    held: Vec<(NodeId, [u8; 16])>,
 }
 
 /// The fixed part of every member's stage of one PUT.
@@ -297,13 +339,31 @@ impl<'a> PeerEcStager<'a> {
         now_ms: &'a mut (dyn FnMut() -> u64 + Send),
         mint: &'a mut PieceMinter<'a>,
     ) -> Self {
+        Self::with_lanes(
+            plan,
+            fixed,
+            Box::new(SharedLane { connector, health }),
+            Box::new(now_ms),
+            Box::new(mint),
+        )
+    }
+
+    /// (S4.32 S5e part 3) A stager of `plan`'s peer members over `lanes` (each peer's connector and breaker), on the
+    /// clock `now_ms`, each member's token minted by `mint`.
+    pub(crate) fn with_lanes(
+        plan: PiecePlan,
+        fixed: PieceScope,
+        lanes: Box<dyn PieceLanes + 'a>,
+        now_ms: Box<dyn FnMut() -> u64 + Send + 'a>,
+        mint: Box<PieceMinter<'a>>,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 plan,
-                connector,
-                health,
+                lanes,
                 now_ms,
                 mint,
+                held: Vec::new(),
             }),
             fixed,
         }
@@ -313,10 +373,195 @@ impl<'a> PeerEcStager<'a> {
     pub(crate) fn plan(&self) -> Option<PiecePlan> {
         self.inner.lock().ok().map(|g| g.plan.clone())
     }
+
+    /// (S4.32 S5e part 3) Abandons every member stage this PUT holds (a PUT that did not commit), each within
+    /// min(its peer's slot deadline, `within_ms`); a stage that cannot be reached stays an orphan under its expired
+    /// staging lease for the reclaimer (SEAM-05 §3.25).
+    pub(crate) fn abandon_all(&self, within_ms: u64) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        let held = core::mem::take(&mut g.held);
+        let lanes = &mut g.lanes;
+        for (node, stage) in held {
+            lanes.with_lane(node, &mut |connector, health| {
+                let within = health
+                    .slot_deadline_ms(0, within_ms)
+                    .min(within_ms)
+                    .max(1);
+                match connector.session(node, within) {
+                    Ok(call) => super::abandon(call, &self.fixed.scope, stage, within),
+                    Err(e) => tracing::warn!(
+                        peer = ?node,
+                        error = ?e,
+                        "S4.32 S5e: an EC member stage cannot be abandoned (no session); its record stays an orphan \
+                         for the reclaimer"
+                    ),
+                }
+            });
+        }
+    }
+
+    /// (S4.32 S5e part 3, stage 2: the stage-pin confirm, nv-stx7's #4068 contract) Probes `StageStatus` ONCE for every
+    /// member stage this PUT holds ([`confirm_held`]) on its own thread (C4 I/O blocks, as [`PeerPieces::stage`]'s),
+    /// all within `within_ms` (what is left of the PUT's context deadline), each call within [`PROBE_CALL_MS`].
+    ///
+    /// # Errors
+    /// Why the PUT may not publish: a stage not answered `Durable`, a refused or unanswered probe, no session, no
+    /// time left, or no thread. The caller then publishes nothing and abandons every stage held.
+    pub(crate) fn confirm(&self, within_ms: u64) -> Result<(), &'static str> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("nvstx-c4-probe".into())
+                .spawn_scoped(s, || {
+                    let mut g = self.inner.lock().map_err(|_| "stager-poisoned")?;
+                    let Inner { lanes, held, .. } = &mut *g;
+                    confirm_held(held, &mut **lanes, &self.fixed.scope, within_ms)
+                })
+                .ok()
+                .and_then(|h| h.join().ok())
+        })
+        .unwrap_or(Err("no-probe-thread"))
+    }
+}
+
+/// (S4.32 S5e part 3, stage 2) The most one `StageStatus` probe may take (it never runs past the PUT's time left).
+pub(crate) const PROBE_CALL_MS: u64 = 5_000;
+
+/// (S4.32 S5e part 3, stage 2) The stage-pin confirm over `held` (`(node, stage)` of every member a target answered
+/// with a receipt, the receipt's `stage_id`, which `validate_stage_receipt` checked is the stage sent): ONE
+/// `StageStatus` per target node (a target answers every stage of the commit that this coordinator opened, so one
+/// probe covers all of that node's members and none is probed twice), on that node's lane, each call within
+/// min([`PROBE_CALL_MS`], what is left of `within_ms`). `Ok` only when every held stage is answered `Durable`.
+///
+/// A `Durable` answer holds the stage's pin [`crate::exec::peer_stage::PROBE_HOLD`] (120 s) from this probe, past the
+/// commit that follows within the context deadline (at most 60 s); a REPEAT probe does not extend it (#4068 review
+/// M1), so nothing here is ever retried, and the first refusal ends the confirm (no later node is probed).
+///
+/// # Errors
+/// The first reason the PUT may not publish (see [`PeerEcStager::confirm`]).
+pub(crate) fn confirm_held(
+    held: &[(NodeId, [u8; 16])],
+    lanes: &mut dyn PieceLanes,
+    scope: &PeerScope,
+    within_ms: u64,
+) -> Result<(), &'static str> {
+    let started = std::time::Instant::now();
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for (node, _) in held {
+        if !nodes.contains(node) {
+            nodes.push(*node);
+        }
+    }
+    for node in nodes {
+        let stages: Vec<[u8; 16]> = held
+            .iter()
+            .filter(|(n, _)| *n == node)
+            .map(|(_, s)| *s)
+            .collect();
+        let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let call_ms = within_ms.saturating_sub(spent).min(PROBE_CALL_MS);
+        // SEAM-05 INV-IO-01: the probe never runs past the PUT's deadline; with no time left nothing is published
+        if call_ms == 0 {
+            tracing::warn!(
+                peer = ?node,
+                "S4.32 S5e: the stage-pin confirm has no time left before the PUT deadline; refused"
+            );
+            return Err("probe-deadline");
+        }
+        let mut out = Err("probe-no-session");
+        lanes.with_lane(node, &mut |connector, _health| {
+            out = match connector.session(node, call_ms) {
+                Ok(call) => match super::stage_status(call, scope, call_ms) {
+                    Ok(r) => answered_durable(&r, &stages),
+                    Err(e) => {
+                        tracing::warn!(
+                            peer = ?node,
+                            error = ?e,
+                            call_ms,
+                            "S4.32 S5e: an EC member's StageStatus probe went unanswered; never retried, refused"
+                        );
+                        Err("probe-unanswered")
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        peer = ?node,
+                        error = ?e,
+                        "S4.32 S5e: no session for an EC member's StageStatus probe; refused"
+                    );
+                    Err("probe-no-session")
+                }
+            };
+        });
+        out?;
+    }
+    Ok(())
+}
+
+/// Whether `r` is an Ok `StageStatusAnswer` naming every stage of `stages` `Durable`.
+fn answered_durable(r: &proto::ResponseEnvelope, stages: &[[u8; 16]]) -> Result<(), &'static str> {
+    if r.status != RpcStatus::Ok.to_wire() {
+        tracing::warn!(
+            status = r.status,
+            code = r.error.as_ref().map_or(0, |e| e.code),
+            "S4.32 S5e: an EC member's StageStatus probe was refused by its target; refused"
+        );
+        return Err("probe-refused");
+    }
+    let Some(Resp::StageStatusAnswer(a)) = r.body.as_ref() else {
+        tracing::warn!(
+            "S4.32 S5e: an EC member's StageStatus answer has no StageStatusAnswer body; refused"
+        );
+        return Err("probe-malformed");
+    };
+    for want in stages {
+        let state = a
+            .stages
+            .iter()
+            .find(|s| s.stage_id.as_slice() == want.as_slice())
+            .map(|s| s.state);
+        // SEAM-05 INV-IO-01: (#4068) a staged piece counts only while its target answers it Durable (its pin held)
+        if state != Some(peer::state::DURABLE) {
+            tracing::warn!(
+                state = ?state,
+                "S4.32 S5e: an EC member's stage is not Durable at commit time (its pin lapsed, it was reclaimed or \
+                 abandoned); nothing is published"
+            );
+            return Err("stage-not-durable");
+        }
+    }
+    Ok(())
 }
 
 impl PeerPieces for PeerEcStager<'_> {
     fn stage(
+        &self,
+        pieces: Vec<PeerPiece>,
+        budget_ms: u64,
+    ) -> Vec<Result<PeerDurable, NvStxError>> {
+        // (S4.32 S5e part 3) C4 I/O blocks: the members are staged on their own thread, never on the caller's (the PUT's
+        // ingest runs on an async runtime), as the copier's jobs are (`exec::copier::PeerDrives`)
+        let n = pieces.len();
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("nvstx-c4-ec".into())
+                .spawn_scoped(s, || self.stage_here(pieces, budget_ms))
+                .ok()
+                .and_then(|h| h.join().ok())
+        })
+        .unwrap_or_else(|| {
+            tracing::error!(
+                "S4.32 S5e: no thread for an EC stripe's peer members; the PUT is refused"
+            );
+            (0..n).map(|_| Err(refuse(err::ERR_INTERNAL))).collect()
+        })
+    }
+}
+
+impl PeerEcStager<'_> {
+    /// [`PeerPieces::stage`] on the calling thread.
+    fn stage_here(
         &self,
         pieces: Vec<PeerPiece>,
         budget_ms: u64,
@@ -329,10 +574,10 @@ impl PeerPieces for PeerEcStager<'_> {
         };
         let Inner {
             plan,
-            connector,
-            health,
+            lanes,
             now_ms,
             mint,
+            held,
         } = &mut *g;
         // (MED-3) every member, re-place and abandon of the stripe runs inside the PUT's one budget
         let mut budget = PutBudget::new(&mut **now_ms, budget_ms);
@@ -341,12 +586,12 @@ impl PeerPieces for PeerEcStager<'_> {
             .map(|p| {
                 stage_piece(
                     plan,
-                    &mut **connector,
-                    health,
+                    &mut **lanes,
                     &mut budget,
                     &mut **mint,
                     &self.fixed,
                     p,
+                    held,
                 )
             })
             .collect()
@@ -360,12 +605,12 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 /// One peer member: staged on its planned slot, re-placed once on a failure, its receipt in SEAM-04 form.
 fn stage_piece(
     plan: &mut PiecePlan,
-    connector: &mut dyn PeerConnector,
-    health: &mut PeerHealth,
+    lanes: &mut dyn PieceLanes,
     budget: &mut PutBudget<'_>,
     mint: &mut PieceMinter<'_>,
     fixed: &PieceScope,
     piece: PeerPiece,
+    held: &mut Vec<(NodeId, [u8; 16])>,
 ) -> Result<PeerDurable, NvStxError> {
     let member = usize::from(piece.member);
     let record_id = piece.record.record_id;
@@ -397,38 +642,43 @@ fn stage_piece(
             return Err(refuse(err::ERR_DEADLINE_EXCEEDED));
         }
         let now = budget.now();
-        let (admitted, transition) = health.admit(&slot.node, now);
-        if let Some(t) = transition {
-            tracing::warn!(peer = ?slot.node, transition = ?t, "C4 peer breaker transition");
-        }
         let sent = std::time::Instant::now();
-        let result = if admitted {
-            let allocation = slot.allocation;
-            let mut minter = |f: &MintFor<'_>| -> Option<Minted> {
-                let minted = mint(&PieceMint {
-                    node: f.node,
-                    member: piece.member,
-                    allocation,
-                    record_id,
-                    cap_key: f.cap_key,
-                })?;
-                // the token binds the allocation the plan chose for this member, never another
-                (minted.allocation == *allocation.as_bytes()).then_some(minted)
+        let (node, allocation) = (slot.node, slot.allocation);
+        // (S4.32 S5e part 3) only this member's peer's lane is held while its stage runs
+        let mut result = Err(StageError::Call(CallError::Unreachable));
+        lanes.with_lane(node, &mut |connector, health| {
+            let (admitted, transition) = health.admit(&node, now);
+            if let Some(t) = transition {
+                tracing::warn!(peer = ?node, transition = ?t, "C4 peer breaker transition");
+            }
+            result = if admitted {
+                let mut minter = |f: &MintFor<'_>| -> Option<Minted> {
+                    let minted = mint(&PieceMint {
+                        node: f.node,
+                        member: piece.member,
+                        allocation,
+                        record_id,
+                        cap_key: f.cap_key,
+                        replica_target: f.replica_target,
+                    })?;
+                    // the token binds the allocation the plan chose for this member, never another
+                    (minted.allocation == *allocation.as_bytes()).then_some(minted)
+                };
+                attempt(
+                    health,
+                    budget,
+                    connector,
+                    &mut minter,
+                    &req,
+                    (member, peer::role::FRAGMENT),
+                    node,
+                    bytes,
+                )
+            } else {
+                // an open breaker: not a target (no failure counted), re-placed like a failed member
+                Err(StageError::Call(CallError::Unreachable))
             };
-            attempt(
-                health,
-                budget,
-                connector,
-                &mut minter,
-                &req,
-                (member, peer::role::FRAGMENT),
-                slot.node,
-                bytes,
-            )
-        } else {
-            // an open breaker: not a target (no failure counted), re-placed like a failed member
-            Err(StageError::Call(CallError::Unreachable))
-        };
+        });
         let durable_us = u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX);
         match result {
             Ok(receipt) => {
@@ -446,6 +696,11 @@ fn stage_piece(
                     );
                     return Err(refuse(err::ERR_INTERNAL));
                 };
+                // (S4.32 S5e part 3) the member's stage, for an abandon and the stage-pin confirm
+                held.push((
+                    slot.node,
+                    <[u8; 16]>::try_from(receipt.stage_id.as_slice()).unwrap_or([0; 16]),
+                ));
                 // S4.32 S5k: each member's durable time, at debug
                 tracing::debug!(
                     ec.member = member,
@@ -466,7 +721,7 @@ fn stage_piece(
             Err(StageError::NeedsS2b) => return Err(refuse(err::ERR_UNSUPPORTED)),
             Err(e) => {
                 let now = budget.now();
-                let live = |n: &NodeId| health.eligible(n, now);
+                let live = |n: &NodeId| lanes.eligible(n, now);
                 match plan.replace(member, &live) {
                     PieceReplace::Replaced(s) => {
                         tracing::warn!(

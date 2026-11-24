@@ -11,7 +11,8 @@
 //!   and 2 distinct servers (never C3's max-1, nv-stx3 #3895 LOW-4).
 //!
 //! The EC gate (§3.2 M3) is the compiled constant [`EC_GATE_OPEN`], false until S7g: every EC value of
-//! `protection.default_layout` runs as `replica3`, with one ERROR per process and a count ([`gate_forced_count`]).
+//! `protection.default_layout` runs as `replica3`, with one ERROR per EC value and one count ([`gate_forced_count`],
+//! `exec::ec::GATE_REPORT`: S5e part 3 routes the W1 selection through `exec::ec::select_cluster_layout`).
 //! Everything here but that ERROR and count is pure over its inputs (SEAM-11 INV-TOP-46).
 #![cfg_attr(
     not(test),
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aws_lc_rs::digest;
 use nv_stx_topology::layout::{
-    BodyClass, Case, Coverage, DefaultLayout, Layout, PutView, Refusal, Selected, select_layout,
+    BodyClass, Case, Coverage, DefaultLayout, Layout, PutView, Refusal, Selected,
 };
 use nv_stx_topology::placement::{NodeLifecycle, ProtectionPolicyId, TopologySnapshot};
 use nv_stx_types::id::{CommitId, NodeId, ServerId};
@@ -50,14 +51,9 @@ pub(crate) const COPIER_ACKS: bool = cfg!(any(test, feature = "bed-config-source
 // SEAM-11 INV-TOP-11: one switch for the EC layout; a second constant could open one half without the other
 pub(crate) use crate::ec::EC_GATE_OPEN;
 
-/// The closed EC gate ran an EC value of `protection.default_layout` as `replica3`: the one ERROR is logged.
-static GATE_FORCED_LOGGED: AtomicBool = AtomicBool::new(false);
-/// How many PUTs the closed EC gate ran as `replica3`.
-static GATE_FORCED: AtomicU64 = AtomicU64::new(0);
-
-/// How many PUTs the closed EC gate ran as `replica3` since the start.
+/// How many PUTs the closed EC gate ran as `replica3` since the start (the one counter, `exec::ec::GATE_REPORT`).
 pub(crate) fn gate_forced_count() -> u64 {
-    GATE_FORCED.load(Ordering::Relaxed)
+    super::ec::GATE_REPORT.forced()
 }
 
 /// One slot of a resolved layout: a copy (or, with EC, a piece) on a node.
@@ -145,20 +141,31 @@ pub(crate) fn resolve(
     target: ProtectionPolicyId,
     put: &PutView<'_>,
 ) -> Result<ResolvedPlacement, RefusedPlacement> {
-    // SEAM-11 INV-TOP-11: S5 writes copies; the body class matters only once the EC gate opens (S5e, S7g)
-    let selected = select_layout(default_layout, EC_GATE_OPEN, target, BodyClass::Coded, put)
-        .map_err(|refusal| RefusedPlacement { refusal })?;
-    if selected.gate_forced_copies {
-        GATE_FORCED.fetch_add(1, Ordering::Relaxed);
-        if !GATE_FORCED_LOGGED.swap(true, Ordering::AcqRel) {
-            tracing::error!(
-                key = "protection.default_layout",
-                value = default_layout.as_str(),
-                "S4.32: the EC gate is closed (protection.ec_gate_open false until S7g); PUTs run as replica3 and are \
-                 counted"
-            );
-        }
-    }
+    resolve_with(default_layout, EC_GATE_OPEN, target, BodyClass::Coded, put)
+}
+
+/// (S4.32 S5e part 3) [`resolve`] of a `body` (coded or not) under the EC gate `gate_open`: the selection goes through
+/// `exec::ec::select_cluster_layout` (the one switch point and the one closed-gate report, `exec::ec::GATE_REPORT`).
+///
+/// # Errors
+/// As [`resolve`].
+pub(crate) fn resolve_with(
+    default_layout: DefaultLayout,
+    gate_open: bool,
+    target: ProtectionPolicyId,
+    body: BodyClass,
+    put: &PutView<'_>,
+) -> Result<ResolvedPlacement, RefusedPlacement> {
+    // SEAM-11 INV-TOP-11: the body class matters only once the EC gate opens (S5e, S7g)
+    let selected = super::ec::select_cluster_layout(
+        &super::ec::GATE_REPORT,
+        default_layout,
+        gate_open,
+        target,
+        body,
+        put,
+    )
+    .map_err(|refusal| RefusedPlacement { refusal })?;
     let slots = slots_of(&selected.layout);
     Ok(ResolvedPlacement { selected, slots })
 }
@@ -175,6 +182,10 @@ pub(crate) struct W1View {
     pub(crate) voters: Vec<NodeId>,
     pub(crate) target: ProtectionPolicyId,
     pub(crate) default_layout: DefaultLayout,
+    /// (S4.32 S5e part 3) The ClusterMembership record's `protocol_floor`, read with the snapshot: field 16 is built at
+    /// W6 against the FRESH view's floor (`exec::ec`). Floors only rise, so a stale read can only under-write (a row
+    /// left without field 16), never write one a member cannot decode.
+    pub(crate) protocol_floor: u32,
 }
 
 impl W1View {
@@ -183,14 +194,29 @@ impl W1View {
     /// # Errors
     /// As [`resolve`].
     pub(crate) fn resolve(&self, commit: CommitId) -> Result<ResolvedPlacement, RefusedPlacement> {
+        self.resolve_at(rotation(commit), EC_GATE_OPEN, BodyClass::Coded)
+    }
+
+    /// (S4.32 S5e part 3) [`resolve_with`] over this view at `rotation`, for a `body` under the EC gate `gate_open`.
+    /// `route_put` pre-selects at rotation 0 before the session begins (the case and its policy depend on the eligible
+    /// servers only, never on the rotation, which orders the fill) and resolves again at the commit's own rotation.
+    ///
+    /// # Errors
+    /// As [`resolve`].
+    pub(crate) fn resolve_at(
+        &self,
+        rotation: u64,
+        gate_open: bool,
+        body: BodyClass,
+    ) -> Result<ResolvedPlacement, RefusedPlacement> {
         let put = PutView {
             snapshot: &self.snapshot,
             eligible: &self.eligible,
             coordinator: self.coordinator,
-            rotation: rotation(commit),
+            rotation,
             voters: &self.voters,
         };
-        resolve(self.default_layout, self.target, &put)
+        resolve_with(self.default_layout, gate_open, self.target, body, &put)
     }
 }
 
@@ -204,6 +230,35 @@ pub(crate) trait W1Source: Send + Sync {
     /// default, and every live start until S5b) keeps the fail-closed refusal ([`copier_missing`]).
     fn copier(&self) -> Option<std::sync::Arc<super::copier::Copier>> {
         None
+    }
+
+    /// (S4.32 S5e part 3) The parity coder an EC layout's stripe is coded with; `None` (the default, every live start
+    /// until the EC gate PR) refuses an EC layout (503), never writes it as copies (`exec::ec::cluster_write`).
+    fn parity_coder(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>> {
+        None
+    }
+
+    /// (S4.32 S5e part 3, tests only) The EC gate this source's PUTs run under: the product constant, which a test may
+    /// pass open as an input. A non-test build reads [`EC_GATE_OPEN`] alone.
+    #[cfg(test)]
+    fn ec_gate_open(&self) -> bool {
+        EC_GATE_OPEN
+    }
+}
+
+/// (S4.32 S5e part 3) The EC gate a PUT whose W1 pin reads `source` runs under: [`EC_GATE_OPEN`], the one gate; a test
+/// source may pass it open.
+pub(crate) fn gate_open(source: &dyn W1Source) -> bool {
+    #[cfg(test)]
+    {
+        source.ec_gate_open()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = source;
+        EC_GATE_OPEN
     }
 }
 
