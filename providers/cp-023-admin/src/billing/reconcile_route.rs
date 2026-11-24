@@ -12,9 +12,10 @@
 //!   `storage.logical_retained` and `storage.staged` (the carries' levels summed over principals, (S4.20 P5a, XO G2)
 //!   plus Σ `level_delta` of the namespace's UsageCorrections for that bucket and meter not yet folded into its
 //!   anonymous carry: the correction sequence `S` (BillingSystem `tenant ‖ "INV-UC" ‖ namespace`) is read first, then
-//!   the index rows `(F, S]` by key, `F` the lowest `corrections_seq` of the carries, at most
+//!   the index rows of seqs `(F, S]` are scanned, `F` the lowest `corrections_seq` of the carries, at most
 //!   [`MAX_UNFOLDED_CORRECTIONS`] (more is `ERR_LIMIT_EXCEEDED`, nothing written); so drift already corrected is not
-//!   proposed again, and the bound counts only corrections the closer has not folded yet) is compared with the
+//!   proposed again, and the bound counts only level corrections the closer has not folded yet: (c4, review MED-1) a
+//!   counter-only correction has no index row) is compared with the
 //!   mapped ADM committed levels (`0x0001`+`0x0002` and `0x0003`, summed over every escrow shard), which storage
 //!   answers through `records.metering_levels` under the `MeteringReconcile` purpose (CP-023 never reads an ADM row).
 //!   Each nonzero difference is one proposed correction `(meter, bucket, the last interval's start, δ = adm − ledger)`,
@@ -58,6 +59,7 @@ use nv_stx_billing::records::{
     ReconciliationBody, UsageCorrection, correction_index_key, correction_sequence_key,
 };
 use nv_stx_errors::err;
+use nv_stx_metadata::authority::correction_index_prefix;
 use nv_stx_metadata::key::{AdminScope, read_header};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse};
 use nv_stx_mgmt_api::provider_records::{
@@ -94,9 +96,10 @@ pub const PARAM_RECONCILIATION_ID: &str = "reconciliation_id";
 pub const MAX_ACCEPT_CORRECTIONS: usize = 16;
 /// The most LevelCarry rows one create reads (16 pages of 256).
 const MAX_CARRY_READS: usize = 16;
-/// (S4.20 P5a, XO G2) The most UsageCorrections a create, or a close, reads past the carries' fold (64 key reads of
-/// 256: 16,384 index rows): only corrections the closer has not folded into a carry count; more is
-/// `ERR_LIMIT_EXCEEDED` (the closer: the interval stays Closing), never a fold of part of them.
+/// (S4.20 P5a, XO G2) The most UsageCorrections a create, or a close, reads past the carries' fold (64 pages of 256:
+/// 16,384 index rows): only level corrections the closer has not folded into a carry count ((c4, review MED-1) only a
+/// level correction has an index row); more is `ERR_LIMIT_EXCEEDED` (the closer: the interval stays Closing), never a
+/// fold of part of them.
 pub const MAX_UNFOLDED_CORRECTIONS: u64 = 64 * 256;
 const FAMILY_DOCUMENT: u8 = 0x1E;
 const FAMILY_CARRY: u8 = 0x18;
@@ -215,45 +218,66 @@ fn sequence(run: &Run<'_>) -> Result<SequenceRead, Stop> {
     })
 }
 
-/// (S4.20 P5a, XO G2) The index entries of seqs `(after, through]`, read by key in reads of at most
-/// [`MAX_RECORDS_READ`]; a missing one (a hole in the index) fails the call. The caller bounds `through − after`.
+/// (S4.20 P5a, XO G2; c4, review MED-1) The index entries of seqs `(after, through]` in seq order, scanned under the
+/// namespace's index prefix past `after`'s key in pages of [`MAX_RECORDS_READ`] (the index is sparse: a row per level
+/// correction only). `None` when more than `cap` lie there, never a part of them; a row past `through` was written
+/// after the caller's sequence read, and the scan stops at it.
 fn index(
     run: &Run<'_>,
     after: u64,
     through: u64,
-) -> Result<Vec<(u64, CorrectionIndexEntry)>, Stop> {
+    cap: u64,
+) -> Result<Option<Vec<(u64, CorrectionIndexEntry)>>, Stop> {
     let kind = u8::try_from(BILLING_SYSTEM_KIND_CORRECTION_INDEX)
         .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
-    let seqs: Vec<u64> = (after.saturating_add(1)..=through).collect();
-    let mut out = Vec::with_capacity(seqs.len());
-    let chunk = usize::try_from(MAX_RECORDS_READ).map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
-    for part in seqs.chunks(chunk) {
-        let mut suffixes = Vec::with_capacity(part.len());
-        for s in part {
-            let (header, whole) = run.key(AdminScope::System, FAMILY_SYSTEM, |k| {
-                k.u8(kind)
-                    .esc(&correction_index_key(&run.tenant, &run.namespace, *s));
-                Ok(())
-            })?;
-            suffixes.push(hex(whole.get(header..).unwrap_or_default()));
+    let suffix = |s: u64| -> Result<Vec<u8>, Stop> {
+        let (header, whole) = run.key(AdminScope::System, FAMILY_SYSTEM, |k| {
+            k.u8(kind)
+                .esc(&correction_index_key(&run.tenant, &run.namespace, s));
+            Ok(())
+        })?;
+        Ok(whole.get(header..).unwrap_or_default().to_vec())
+    };
+    let prefix = correction_index_prefix(&run.tenant, &run.namespace);
+    let mut cursor = if after == 0 {
+        None
+    } else {
+        Some(suffix(after)?)
+    };
+    let mut out: Vec<(u64, CorrectionIndexEntry)> = Vec::new();
+    // each full page brings MAX_RECORDS_READ rows, so cap / MAX_RECORDS_READ + 2 pages pass the cap or the end
+    let pages = cap
+        .checked_div(u64::from(MAX_RECORDS_READ))
+        .unwrap_or(0)
+        .saturating_add(2);
+    for _ in 0..pages {
+        let a = run.read_prefix(FAMILY_SYSTEM, &prefix, cursor.take().as_deref())?;
+        for row in &a.rows {
+            let body = unhex(&row.value).ok_or_else(|| broken("a value that is not hex"))?;
+            let s = records::decode_billing_system(&body)
+                .map_err(|_| broken("a BillingSystem body"))?
+                .last_number;
+            // SEAM-03 INV-MD-05: the value names its key, and the scan answers in key (= seq) order past `after`
+            if unhex(&row.key) != Some(suffix(s)?) || out.last().map_or(after, |l| l.0) >= s {
+                return Err(broken("a correction index row out of its place"));
+            }
+            if s > through {
+                return Ok(Some(out));
+            }
+            if u64::try_from(out.len()).unwrap_or(u64::MAX) >= cap {
+                return Ok(None);
+            }
+            let e = index_entry(&body, &run.tenant, &run.namespace, s).map_err(broken)?;
+            out.push((s, e));
         }
-        let a = run.read_keys(FAMILY_SYSTEM, suffixes.clone())?;
-        let mut rows: BTreeMap<String, String> = a
-            .rows
-            .into_iter()
-            .filter(|r| !r.absent)
-            .map(|r| (r.key, r.value))
-            .collect();
-        for (s, suffix) in part.iter().zip(&suffixes) {
-            let value = rows
-                .remove(suffix)
-                .ok_or_else(|| broken("a hole in the correction index"))?;
-            let body = unhex(&value).ok_or_else(|| broken("a value that is not hex"))?;
-            let e = index_entry(&body, &run.tenant, &run.namespace, *s).map_err(broken)?;
-            out.push((*s, e));
+        match a.next {
+            Some(n) => {
+                cursor = Some(unhex(&n).ok_or_else(|| broken("a resume key that is not hex"))?);
+            }
+            None => return Ok(Some(out)),
         }
     }
-    Ok(out)
+    Ok(None)
 }
 
 /// Levels per `(bucket, meter ordinal)`.
@@ -336,15 +360,18 @@ fn ledger_levels(
     // SEAM-25 INV-BIL-12: (XO G2) every correction at or below the lowest carry's fold is in its own carry already;
     // only those past it are read, through the index, and only those past their own carry's fold are added
     let from = lowest.unwrap_or(0);
-    if seq.value - from > MAX_UNFOLDED_CORRECTIONS {
+    // SEAM-25 INV-BIL-12: (S4.20 P5a c4, review MED-1) the bound counts the index rows past `from`, level corrections
+    // only: counter-only corrections move the sequence but have no index row
+    let Some(unfolded) = index(run, from, seq.value, MAX_UNFOLDED_CORRECTIONS)? else {
         tracing::warn!(
             provider = "cp-023",
-            unfolded = seq.value - from,
-            "reconciliation route: more unfolded usage corrections than one reconciliation reads; refused, nothing written"
+            folded_through = from,
+            corrections_seq = seq.value,
+            "reconciliation route: more unfolded level corrections than one reconciliation reads; refused, nothing written"
         );
         return Err(Stop::Code(err::ERR_LIMIT_EXCEEDED));
-    }
-    for (at, e) in index(run, from, seq.value)? {
+    };
+    for (at, e) in unfolded {
         let m = u16::try_from(e.meter_ordinal).ok();
         let bucket = <[u8; 16]>::try_from(e.bucket_id.as_slice()).ok();
         let (Some(m), Some(bucket)) = (m, bucket) else {

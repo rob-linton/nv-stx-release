@@ -265,11 +265,17 @@ impl Stand {
                 read_time,
             };
         }
+        let prefix_suffix = unhex(b.prefix.as_deref().unwrap()).unwrap();
+        // (S4.20 P5a c4) storage: BillingSystem's one range is exactly the namespace's correction index
+        let index_range = b.family == FAMILY_SYSTEM
+            && prefix_suffix == nv_stx_metadata::authority::correction_index_prefix(&t, &n);
         assert!(
-            b.family != FAMILY_SYSTEM && b.family != FAMILY_STATUS && b.family != FAMILY_PAGE,
+            index_range
+                || (b.family != FAMILY_SYSTEM
+                    && b.family != FAMILY_STATUS
+                    && b.family != FAMILY_PAGE),
             "a keys-only family read by prefix"
         );
-        let prefix_suffix = unhex(b.prefix.as_deref().unwrap()).unwrap();
         if b.family == FAMILY_INVOICE {
             // storage: a tenant-scope family is listed under exactly the tenant's header ‖ family
             assert!(
@@ -478,15 +484,19 @@ impl Stand {
             // with its index row, and the namespace's sequence moved once
             reconcile_route::RECONCILIATION_ACCEPT => {
                 assert!(docs.is_empty() && invoices.is_empty());
-                let corrections = writes
+                let all: Vec<records::UsageCorrection> = writes
                     .iter()
                     .filter(|w| w.family == FAMILY_CORRECTION)
-                    .count();
+                    .map(|w| records::decode_usage_correction(&w.body).unwrap())
+                    .collect();
+                let corrections = all.len();
+                // (S4.20 P5a c4) an index row per level correction only
+                let levels = all.iter().filter(|c| c.level_delta != 0).count();
                 let (seq, index, markers) = split_system(t, n, &counters);
                 assert_eq!(markers.len(), 1, "the accept marker");
                 assert_eq!(seq.len(), 1, "the sequence moved once");
-                assert_eq!(index.len(), corrections, "one index row per correction");
-                assert_eq!(2 * corrections + 2, writes.len());
+                assert_eq!(index.len(), levels, "one index row per level correction");
+                assert_eq!(corrections + levels + 2, writes.len());
                 assert!(corrections <= 16);
                 let s = records::decode_billing_system(&markers[0].body).unwrap();
                 assert_eq!(&s.key[..22], [&t[..], b"INV-RA"].concat().as_slice());
@@ -523,21 +533,22 @@ impl Stand {
                     // a stale or absent expectation: the store's MD_CONFLICT below
                     _ => to - n_corr,
                 };
-                if from + n_corr != to || u64::try_from(index.len()).unwrap() != n_corr {
+                // (S4.20 P5a c4, review MED-1) the i-th correction is seq from + i; a level correction has its one
+                // index row there, naming it, and a counter-only one none
+                let mut want: BTreeMap<u64, records::CorrectionIndexEntry> = ((from + 1)..=to)
+                    .zip(&corrections)
+                    .filter(|(_, c)| c.level_delta != 0)
+                    .map(|(s, c)| (s, records::CorrectionIndexEntry::of(c)))
+                    .collect();
+                if from + n_corr != to || index.len() != want.len() {
                     return false;
                 }
-                let mut want: Vec<records::CorrectionIndexEntry> = corrections
-                    .iter()
-                    .map(records::CorrectionIndexEntry::of)
-                    .collect();
                 for i in &index {
                     let b = records::decode_billing_system(&i.body).unwrap();
-                    let Some(at) = want.iter().position(|e| Some(e) == b.correction.as_ref())
-                    else {
-                        return false;
-                    };
-                    want.swap_remove(at);
-                    if i.expected.is_some() || b.last_number <= from || b.last_number > to {
+                    if i.expected.is_some()
+                        || want.remove(&b.last_number).as_ref() != b.correction.as_ref()
+                        || b.correction.is_none()
+                    {
                         return false;
                     }
                 }

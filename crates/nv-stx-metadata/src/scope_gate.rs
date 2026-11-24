@@ -3936,6 +3936,24 @@ impl ScopeGate {
                     && range.start < range.end;
                 return if ok { Ok(()) } else { Err(violation()) };
             }
+            // SEAM-03 INV-MD-07: (S4.20 P5a c4, review MED-1) a system-scope family is never range-read, but for exactly
+            // one range: the scope's own namespace's BillingSystem 0x1F correction index rows under the system header
+            Some(crate::authority::OwnedKeyScope::System) if family == FAMILY_BILLING_SYSTEM => {
+                let mut p = o.system_header.clone();
+                p.push(family);
+                p.extend_from_slice(&crate::authority::correction_index_prefix(
+                    &o.tenant,
+                    &o.namespace,
+                ));
+                let Ok(limit) = crate::key::strinc(&p) else {
+                    return Err(violation());
+                };
+                let ok = o.families.contains(&family)
+                    && range.start.starts_with(&p)
+                    && range.end.as_slice() <= limit.as_slice()
+                    && range.start < range.end;
+                return if ok { Ok(()) } else { Err(violation()) };
+            }
             _ => return Err(violation()),
         };
         let fam_len = o.header.len().saturating_add(1);

@@ -361,9 +361,15 @@ fn read(m: &Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorC
                     .as_ref()
                     .is_none_or(|p| unhex(p).unwrap().len() == 26))
     );
-    // (S4.20 P5a) BillingSystem 0x1F is SYSTEM-scoped (the correction sequence and index rows), read by key only
+    // (S4.20 P5a) BillingSystem 0x1F is SYSTEM-scoped (the correction sequence and index rows), read by key, (c4) or
+    // as exactly the namespace's index range `2 ‖ esc(tenant ‖ namespace)`
     let scope = if b.family == 0x1F {
-        assert!(b.keys.is_some(), "BillingSystem by key only");
+        assert!(
+            b.keys.is_some()
+                || b.prefix.as_deref().and_then(unhex)
+                    == Some(nv_stx_metadata::authority::correction_index_prefix(&t, &n)),
+            "BillingSystem by key, or as its namespace's index range"
+        );
         AdminScope::System
     } else {
         AdminScope::Tenant(t)
@@ -547,27 +553,27 @@ fn sequence_rule(m: &Model, r: &DispatchRequest, c: &RecordsCommit) {
         from + k,
         "the sequence moves by the corrections"
     );
-    let mut want: Vec<_> = corrections
-        .iter()
-        .map(nv_stx_billing::records::CorrectionIndexEntry::of)
+    // (S4.20 P5a c4, review MED-1) the i-th correction is seq from + i; a level correction has its one index row there,
+    // a counter-only one none
+    let mut want: BTreeMap<u64, nv_stx_billing::records::CorrectionIndexEntry> = ((from + 1)
+        ..=(from + k))
+        .zip(&corrections)
+        .filter(|(_, c)| c.level_delta != 0)
+        .map(|(s, c)| (s, nv_stx_billing::records::CorrectionIndexEntry::of(c)))
         .collect();
-    let mut at: Vec<u64> = Vec::new();
+    assert_eq!(
+        index.len(),
+        want.len(),
+        "one index row per level correction"
+    );
     for (iw, ib) in &index {
         assert_eq!(iw.kind, WriteKind::Insert, "an index row is inserted");
-        let e = ib.correction.as_ref().unwrap();
-        let p = want
-            .iter()
-            .position(|x| x == e)
-            .expect("an index row naming a correction");
-        want.swap_remove(p);
-        at.push(ib.last_number);
+        assert_eq!(
+            want.remove(&ib.last_number).as_ref(),
+            ib.correction.as_ref(),
+            "an index row at its level correction's seq, naming it"
+        );
     }
-    at.sort_unstable();
-    assert_eq!(
-        at,
-        ((from + 1)..=(from + k)).collect::<Vec<_>>(),
-        "seqs (old, new]"
-    );
 }
 
 fn commit(m: &mut Model, r: &DispatchRequest) -> Result<Vec<u8>, nv_stx_errors::ErrorCode> {

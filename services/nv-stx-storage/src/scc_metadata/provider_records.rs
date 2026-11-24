@@ -82,7 +82,10 @@
 //!   finalization's Invoice CAS and counter CAS are one `records.commit`, one
 //!   transaction: both or neither. A tenant-homed route principal acts only in its own tenant (the read's C5 check);
 //!   every scope refusal of a route commit is the concealed not-found, as a route read's. The route reads Invoice by key
-//!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only.
+//!   or as the whole of its tenant's family (an empty prefix, paged by an own-key cursor) and BillingSystem by key only,
+//!   (S4.20 P5a c4) but for one range, the tick's and the route's alike: exactly the dispatch namespace's correction
+//!   index rows (`2 ‖ esc(tenant ‖ namespace)`, [`nv_stx_metadata::authority::correction_index_prefix`]), paged by an
+//!   own index-row cursor.
 //!   The chain stays `[Tenant, Namespace]` (the grant is minted for one Active namespace of the tenant).
 //! - (S4.20 P3) A ROUTE `records.commit` is audited by storage, not by the provider ([`route_audit`]): it carries the
 //!   route's principal and idempotency binding (fields 4 and 9, the agent's inner hop copies them), names exactly one
@@ -718,7 +721,8 @@ pub(crate) const READS: &[ReadRow] = &[
     // nv-stx5's Q3) The closer reads IntervalStatus, LevelCarry and GapRecord in any shape, and an interval's
     // IntervalUsage level series by exactly `interval_start_ms ‖ meter_ordinal ‖ namespace_id`
     // (S4.20 P2-5, nv-stx5's Q4 (4)) and one interval's UsageCorrections by exactly `namespace_id ‖ interval_start_ms`;
-    // (S4.20 P5a) and its own namespace's correction sequence counter and index rows by key only (the closer's fold)
+    // (S4.20 P5a) and its own namespace's correction sequence counter by key, (c4) and its index rows by key or as
+    // exactly their range (the closer's fold; `check_records_read`)
     ReadRow {
         provider: super::CP_023,
         caller: Caller::Tick,
@@ -2092,7 +2096,17 @@ pub(crate) fn check_records_read(
     // SEAM-03 INV-MD-02: (nv-stx5's C1 amendment) a keys-only family of the row takes point reads by key, never a
     // prefix or a cursor, refused before any read
     let keys_only = read_row(provider, caller).is_some_and(|row| row.keys_only.contains(&r.family));
-    if keys_only && (r.prefix.is_some() || r.after.is_some()) {
+    // SEAM-03 INV-MD-07: (S4.20 P5a c4, review MED-1) the one range of the keys-only BillingSystem 0x1F: exactly the
+    // dispatch namespace's correction index rows (`2 ‖ esc(tenant ‖ namespace)`), the sparse index the closer's fold
+    // and the reconciliation's ledger levels scan past a seq; its cursor is checked as one own row below
+    let index_prefix = nv_stx_metadata::authority::correction_index_prefix(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+    );
+    let index_range = r.family == 0x1F
+        && r.keys.is_none()
+        && r.prefix.as_deref().and_then(unhex).as_deref() == Some(index_prefix.as_slice());
+    if keys_only && !index_range && (r.prefix.is_some() || r.after.is_some()) {
         return Err(Refusal::KeysOnly);
     }
     // SEAM-03 INV-MD-02: (S4.20 P2-2, nv-stx5's Q3) an exact-prefix family of the row takes point reads, or a range
@@ -2182,6 +2196,26 @@ pub(crate) fn check_records_read(
                 }
             };
             ReadMode::Range { prefix, after }
+        }
+        // SEAM-03 INV-MD-07: (S4.20 P5a c4) a system-scope family's one range, the namespace's correction index (above),
+        // its cursor one index row of that namespace under that prefix, never another
+        (None, Some(_), after) if index_range => {
+            let after = match after {
+                None => None,
+                Some(a) => {
+                    let a = unhex(&a).ok_or(Refusal::Shape)?;
+                    check_owned_key(&whole(&a), ns, r.family)?;
+                    // SEAM-03 INV-MD-07: a cursor leaving the prefix is refused, never clamped
+                    if !a.starts_with(&index_prefix) {
+                        return Err(Refusal::KeyNotOwned);
+                    }
+                    Some(a)
+                }
+            };
+            ReadMode::Range {
+                prefix: index_prefix,
+                after,
+            }
         }
         (None, Some(prefix), after) => {
             let prefix = unhex(&prefix).ok_or(Refusal::Shape)?;

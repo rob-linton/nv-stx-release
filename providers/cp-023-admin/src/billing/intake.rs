@@ -66,9 +66,11 @@
 //!   production closures are monotonic, so the check-then-write has no race; Open, Closing, a development-clock closure
 //!   and an absent row are refused). Too few lent correction IDs cut the page before the event, as a hold (below).
 //! - (S4.20 P5a, XO G1/G2 of 24 November 2026) [`NamespaceRun::correction_inserts`] is the ONE correction writer, for
-//!   the tick and for the reconciliation accept alike: a commit inserting n corrections also inserts one BillingSystem
-//!   `0x1F` kind-2 index row `tenant ‖ namespace ‖ seq` per correction (its interval, ID, meter, bucket and level δ, for
-//!   the closer's fold and the reconciliation's ledger level) at the seqs (s, s + n], and moves the namespace's kind-1
+//!   the tick and for the reconciliation accept alike: a commit inserting n corrections numbers them s + 1 ..= s + n
+//!   and, (c4, review MED-1) for each LEVEL correction (nonzero `level_delta`; the tick's are all counter-only), also
+//!   inserts one BillingSystem `0x1F` kind-2 index row `tenant ‖ namespace ‖ seq` at its number (its interval, ID,
+//!   meter, bucket and level δ, for the closer's fold and the reconciliation's ledger level; the index is sparse and
+//!   its readers scan it, so their bound counts level corrections only), and moves the namespace's kind-1
 //!   sequence `tenant ‖ "INV-UC" ‖ namespace` from s to s + n by compare-and-set from the value it read in the same
 //!   commit (an insert when absent). Storage refuses any other move, a move without its rows and rows without the move
 //!   (`provider_records::correction_seq`); two writers in one namespace CAS the same row, so one commits. Corrections
@@ -106,13 +108,14 @@ use nv_stx_billing::records::{
     USAGE_BATCH_SCHEMA_ID, USAGE_CORRECTION_SCHEMA_ID, UsageBatch, UsageCorrection, UsageKey,
     correction_index_key, correction_sequence_key, gap_reason, interval_state,
 };
+use nv_stx_metadata::authority::correction_index_prefix;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{AdminScope, KeyBuf, read_header};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
 use nv_stx_mgmt_api::dispatch::{DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
 use nv_stx_mgmt_api::provider_records::{
     CommitAnswer, ConsumerAck, ConsumerNamespaces, ConsumerRead, ConsumerReadAnswer,
-    MAX_COMMIT_WRITES, MAX_READ_EVENTS, NamespacePair, NamespacesAnswer,
+    MAX_COMMIT_WRITES, MAX_READ_EVENTS, MAX_RECORDS_READ, NamespacePair, NamespacesAnswer,
     OPERATION_CONSUMER_NAMESPACES, OPERATION_CONSUMER_READ, OPERATION_RECORDS_COMMIT,
     OPERATION_RECORDS_READ, PartitionPage, RecordRow, RecordWrite, RecordsCommit, RecordsRead,
     RecordsReadAnswer, TickBody, WriteKind, hex, unhex,
@@ -699,11 +702,19 @@ impl Group {
         self.corrections.push(c);
     }
 
-    /// (S4.20 P5a) The writes its corrections add at commit: two per correction, and the sequence move.
+    /// (S4.20 P5a) The writes its corrections add at commit, exactly ([`NamespaceRun::commit`] checks it against the
+    /// writer's rows): one per correction, (c4) an index row per level correction only, and the sequence move.
     fn correction_writes(&self) -> usize {
         match self.corrections.len() {
             0 => 0,
-            n => n.saturating_mul(2).saturating_add(1),
+            n => {
+                let levels = self
+                    .corrections
+                    .iter()
+                    .filter(|c| c.level_delta != 0)
+                    .count();
+                n.saturating_add(levels).saturating_add(1)
+            }
         }
     }
 
@@ -941,10 +952,12 @@ impl NamespaceRun<'_> {
 
     /// (S4.20 P4b2) THE 0x1B write path of CP-023, shared by the intake's late evidence and the reconciliation accept
     /// route: one insert per correction of `corrections`, each of this namespace, under its own lent ID and key.
-    /// (S4.20 P5a, XO G1/G2) With them, in the same commit: one insert-only index row per correction at the next seqs
-    /// after `seq` (the namespace's correction sequence as the caller read it), and the sequence's move to `seq.value +
-    /// n` (an insert at n when absent, else a compare-and-set at the revision read). A commit of corrections never
-    /// travels without the move, so two writers racing on one namespace's corrections serialize on its counter.
+    /// (S4.20 P5a, XO G1/G2) With them, in the same commit: the i-th correction is the sequence's `seq.value + i` (`seq`
+    /// the namespace's correction sequence as the caller read it), (c4, review MED-1) and a level correction (nonzero
+    /// `level_delta`) has one insert-only index row at that seq, a counter-only one none; and the sequence's move to
+    /// `seq.value + n` (an insert at n when absent, else a compare-and-set at the revision read). A commit of
+    /// corrections never travels without the move, so two writers racing on one namespace's corrections serialize on
+    /// its counter.
     pub(super) fn correction_inserts(
         &self,
         corrections: &[UsageCorrection],
@@ -957,7 +970,11 @@ impl NamespaceRun<'_> {
             at = at
                 .checked_add(1)
                 .ok_or(Halt::Failed("a correction sequence past u64"))?;
-            out.push(self.index_write(at, c)?);
+            // SEAM-25 INV-BIL-32: (S4.20 P5a c4, review MED-1) the index holds level corrections only, so a closer's or
+            // a reconciliation's unfolded bound never counts the tick's counter-only corrections
+            if c.level_delta != 0 {
+                out.push(self.index_write(at, c)?);
+            }
         }
         if !corrections.is_empty() {
             out.push(self.sequence_write(at, seq.revision)?);
@@ -1051,32 +1068,68 @@ impl NamespaceRun<'_> {
             .map_err(Halt::Failed)
     }
 
-    /// (S4.20 P5a) The index entries of seqs `(after, through]`, read by key in order; a missing one (a hole in the
-    /// index) halts. The caller bounds `through − after`.
+    /// (S4.20 P5a; c4, review MED-1) The index entries of seqs `(after, through]` in seq order, scanned under the
+    /// namespace's index prefix past `after`'s key in pages of [`MAX_RECORDS_READ`]: the index is sparse (a row per
+    /// level correction only), so this reads only the rows that exist. `None` when more than `cap` lie there, never a
+    /// part of them. A row past `through` was written after the caller's sequence read: the scan stops at it.
     pub(super) fn read_index(
         &self,
         after: u64,
         through: u64,
-    ) -> Result<Vec<(u64, CorrectionIndexEntry)>, Halt> {
-        let seqs: Vec<u64> = (after.saturating_add(1)..=through).collect();
-        let keys: Vec<Vec<u8>> = seqs
-            .iter()
-            .map(|s| self.index_key(*s))
-            .collect::<Result<_, Halt>>()?;
-        let rows = self.point_read(FAMILY_SYSTEM, &keys)?;
-        seqs.into_iter()
-            .zip(rows)
-            .map(|(s, row)| {
-                if row.absent {
-                    return Err(Halt::Failed("a hole in the correction index"));
-                }
+        cap: u64,
+    ) -> Result<Option<Vec<(u64, CorrectionIndexEntry)>>, Halt> {
+        let hl = self.header(FAMILY_SYSTEM)?.len();
+        let suffix = |seq: u64| -> Result<Vec<u8>, Halt> {
+            Ok(self.index_key(seq)?.get(hl..).unwrap_or_default().to_vec())
+        };
+        let prefix = correction_index_prefix(&self.tenant, &self.namespace);
+        let mut cursor = if after == 0 {
+            None
+        } else {
+            Some(hex(&suffix(after)?))
+        };
+        let mut out: Vec<(u64, CorrectionIndexEntry)> = Vec::new();
+        // each full page brings MAX_RECORDS_READ rows, so cap / MAX_RECORDS_READ + 2 pages pass the cap or the end
+        let pages = cap
+            .checked_div(u64::from(MAX_RECORDS_READ))
+            .unwrap_or(0)
+            .saturating_add(2);
+        for _ in 0..pages {
+            let body = RecordsRead {
+                family: FAMILY_SYSTEM,
+                namespace_id: hex(&self.namespace),
+                keys: None,
+                prefix: Some(hex(&prefix)),
+                after: cursor.take(),
+                limit: MAX_RECORDS_READ,
+            };
+            let a: RecordsReadAnswer = self.call(OPERATION_RECORDS_READ, to_json(&body)?)?;
+            for row in &a.rows {
                 let body =
                     unhex(&row.value).ok_or(Halt::Failed("an index value that is not hex"))?;
-                index_entry(&body, &self.tenant, &self.namespace, s)
-                    .map(|e| (s, e))
-                    .map_err(Halt::Failed)
-            })
-            .collect()
+                let s = records::decode_billing_system(&body)
+                    .map_err(|_| Halt::Failed("a correction index body"))?
+                    .last_number;
+                // SEAM-03 INV-MD-05: the value names its key, and the scan answers in key (= seq) order past `after`
+                if unhex(&row.key) != Some(suffix(s)?) || out.last().map_or(after, |l| l.0) >= s {
+                    return Err(Halt::Failed("a correction index row out of its place"));
+                }
+                if s > through {
+                    return Ok(Some(out));
+                }
+                if u64::try_from(out.len()).unwrap_or(u64::MAX) >= cap {
+                    return Ok(None);
+                }
+                let e =
+                    index_entry(&body, &self.tenant, &self.namespace, s).map_err(Halt::Failed)?;
+                out.push((s, e));
+            }
+            match a.next {
+                Some(n) => cursor = Some(n),
+                None => return Ok(Some(out)),
+            }
+        }
+        Ok(None)
     }
 
     /// (S4.20 P2-5) The one write of a UsageCorrection (the only 0x1B write path of CP-023): an insert of `c` under its

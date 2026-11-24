@@ -188,14 +188,14 @@ fn s420_p2_5_late_evidence_after_a_production_close_becomes_one_linked_correctio
 }
 
 /// (S4.20 P5a, XO G1/G2) The tick path is the correction writer too: the commit carrying the late correction also
-/// inserts its index row at seq 1 (naming the correction field for field: interval, ID, meter, bucket, δ) and the
-/// namespace's sequence `TA ‖ "INV-UC" ‖ NA` at 1, both SYSTEM-scoped; the stored sequence then counts it. (Every
-/// commit of every intake test also passes the fake's `sequence_rule`, storage's rule.)
+/// moves the namespace's sequence `TA ‖ "INV-UC" ‖ NA` to 1 (SYSTEM-scoped); the stored sequence then counts it. (c4,
+/// review MED-1) The tick's correction is counter-only (δ 0, `requests.read`), so it has NO index row: seq 1's index
+/// key holds nothing, and the closer's and the reconciliation's bound never counts it. (Every commit of every intake
+/// test also passes the fake's `sequence_rule`, storage's rule.)
 #[test]
-fn s420p5a_the_tick_writes_each_correction_with_its_index_row_and_moves_the_sequence() {
+fn s420p5a_the_tick_moves_the_sequence_for_each_correction_and_indexes_none_counter_only() {
     use nv_stx_billing::records::{
-        BILLING_SYSTEM_KIND_CORRECTION_INDEX, CorrectionIndexEntry, correction_index_key,
-        correction_sequence_key, decode_billing_system,
+        correction_index_key, correction_sequence_key, decode_billing_system,
     };
     let (f, mut i, _) = hold_setup();
     let r = tick(&mut i, &lending(&lent(2, 16), &corr(2, 16)), &f);
@@ -203,14 +203,17 @@ fn s420p5a_the_tick_writes_each_correction_with_its_index_row_and_moves_the_sequ
     let m = f.m.borrow();
     let all = corrections(&m);
     assert_eq!(all.len(), 1);
-    let c = &all[0].1;
+    assert_eq!(
+        all[0].1.level_delta, 0,
+        "the tick's correction is counter-only"
+    );
     let with = m
         .commits
         .iter()
         .find(|c| c.writes.iter().any(|w| w.family == 0x1B))
         .unwrap();
     let systems: Vec<_> = with.writes.iter().filter(|w| w.family == 0x1F).collect();
-    assert_eq!(systems.len(), 2, "the index row and the sequence");
+    assert_eq!(systems.len(), 1, "the sequence, and no index row");
     let system = |body_key: &[u8], kind: u8| {
         let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
         k.u8(kind).esc(body_key);
@@ -221,18 +224,12 @@ fn s420p5a_the_tick_writes_each_correction_with_its_index_row_and_moves_the_sequ
     let (seq, _) = m.rows.get(&seq_key).expect("the sequence row");
     let seq = decode_billing_system(seq).unwrap();
     assert_eq!((seq.kind, seq.last_number, seq.correction), (1, 1, None));
-    let (ix, _) = m.rows.get(&ix_key).expect("the index row at seq 1");
-    let ix = decode_billing_system(ix).unwrap();
-    assert_eq!(
-        (ix.kind, ix.last_number),
-        (BILLING_SYSTEM_KIND_CORRECTION_INDEX, 1)
-    );
-    assert_eq!(ix.correction, Some(CorrectionIndexEntry::of(c)));
+    assert!(!m.rows.contains_key(&ix_key), "no index row at seq 1");
     assert!(
         systems
             .iter()
             .all(|w| w.kind == WriteKind::Insert && w.expected_revision.is_none()),
-        "the first sequence move and the index row are inserts"
+        "the first sequence move is an insert"
     );
 }
 

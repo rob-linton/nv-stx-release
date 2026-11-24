@@ -20,9 +20,10 @@
 //!   IntervalUsage row and sets its carry to `L_close = L_open + Σδ` with `through = t0`, both in one commit. A
 //!   prefix read cut at its cap, or a negative `L_close`, defers the interval (it stays Closing, one WARN);
 //! - (S4.20 P5a, XO G2; SEAM-25 §3.12.3) the carry fold: the namespace's correction sequence `S` (BillingSystem
-//!   `tenant ‖ "INV-UC" ‖ namespace`) is read, and the index rows past the lowest `corrections_seq` of its carries (at
-//!   most [`MAX_UNFOLDED_CORRECTIONS`], else the interval is deferred). Each level correction (a reconciliation's,
-//!   anonymous, of a bucket and a level meter) not yet in its bucket's anonymous carry enters that carry's `L_close` (δ
+//!   `tenant ‖ "INV-UC" ‖ namespace`) is read, and the index rows past the lowest `corrections_seq` of its carries are
+//!   scanned (at most [`MAX_UNFOLDED_CORRECTIONS`], else the interval is deferred; (c4, review MED-1) the index holds
+//!   level corrections only, so the tick's counter-only corrections never count against it). Each level correction
+//!   (a reconciliation's, anonymous, of a bucket and a level meter) not yet in its bucket's anonymous carry enters that carry's `L_close` (δ
 //!   takes effect from the next interval's opening level; this interval integrates `L_open` as before), that series is
 //!   written even at level 0, and every carry the close writes records `corrections_seq = S`. A carry is therefore
 //!   rewritten when `S` moved even if its level did not. Only the closer writes carries; no route does;
@@ -339,8 +340,8 @@ struct Fold {
 
 /// (S4.20 P5a, XO G2; module docs) The fold of a production close of the interval at `start`: the correction sequence
 /// read, and the index rows past the lowest `corrections_seq` of the namespace's carries (every correction at or below
-/// it is already in its own series' carry), at most [`MAX_UNFOLDED_CORRECTIONS`]; more defers the interval (`None`,
-/// one WARN), never a fold of part of them.
+/// it is already in its own series' carry), at most [`MAX_UNFOLDED_CORRECTIONS`] level corrections (the index has no
+/// row for a counter-only one); more defers the interval (`None`, one WARN), never a fold of part of them.
 fn fold_of(
     ns: &NamespaceRun<'_>,
     carries: &BTreeMap<Series, Carry>,
@@ -358,18 +359,21 @@ fn fold_of(
         .map(|c| c.body.corrections_seq)
         .min()
         .unwrap_or(0);
-    if seq - from > MAX_UNFOLDED_CORRECTIONS {
+    // SEAM-25 INV-BIL-39: (S4.20 P5a c4, review MED-1) the bound counts the index rows past `from`, level corrections
+    // only: the tick's counter-only corrections move the sequence but have no index row, so they never strand a close
+    let Some(index) = ns.read_index(from, seq, MAX_UNFOLDED_CORRECTIONS)? else {
         tracing::warn!(
             provider = "cp-023",
             namespace = %hex(&ns.namespace),
             interval_start_ms = start,
-            unfolded = seq - from,
-            "billing closer: more unfolded usage corrections than one close reads; the interval stays Closing"
+            folded_through = from,
+            corrections_seq = seq,
+            "billing closer: more unfolded level corrections than one close reads; the interval stays Closing"
         );
         return Ok(None);
-    }
+    };
     let mut pending: BTreeMap<Series, i64> = BTreeMap::new();
-    for (at, e) in ns.read_index(from, seq)? {
+    for (at, e) in index {
         let Some(meter) = u16::try_from(e.meter_ordinal)
             .ok()
             .filter(|m| meters.contains(m))

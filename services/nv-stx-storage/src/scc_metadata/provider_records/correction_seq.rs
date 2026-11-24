@@ -9,9 +9,12 @@
 //!   ([`check_shape`]); one whose move does not start at the stored value is refused in the transaction
 //!   ([`check_stored`]). Two writers inserting corrections in one namespace (two accepts, an accept and the intake)
 //!   CAS the same row: exactly one commits, the other is `MD_CONFLICT` with nothing applied.
-//! - **The index.** Each correction of the commit has exactly one kind-2 row `tenant ‖ namespace ‖ seq`, inserted (never
-//!   replaced), the n rows taking exactly the seqs (old, old + n], each naming one of the commit's corrections field for
-//!   field ([`CorrectionIndexEntry::of`]).
+//! - **The index.** (S4.20 P5a c4, review MED-1) The commit's i-th correction (in commit order) is the sequence's
+//!   old + i. Each level correction (nonzero `level_delta`) has exactly one kind-2 row `tenant ‖ namespace ‖ seq` at
+//!   that seq, inserted (never replaced) and naming it field for field ([`CorrectionIndexEntry::of`]); a counter-only
+//!   correction (the tick's late evidence) has none. The sequence still counts every correction (accept's stale check
+//!   rests on it), so index seqs are sparse, and the closer's fold and the reconciliation's ledger levels, which scan
+//!   the index, count only level corrections against their bound.
 //! - **The fold.** A LevelCarry `0x18` write's `corrections_seq` never goes backwards from the stored carry's and never
 //!   past the sequence after the commit.
 //!
@@ -124,21 +127,25 @@ fn shape(
     if n == 0 || to < n || (sw.expected.is_none() && to != n) {
         return Err(bad);
     }
-    // SEAM-25 INV-BIL-32: (XO G2) one index row per correction, at exactly the seqs (to − n, to], each inserted once and
-    // naming one of the commit's corrections field for field
-    if u64::try_from(index.len()).ok() != Some(n) {
+    // SEAM-25 INV-BIL-32: (XO G2; S4.20 P5a c4, review MED-1) the commit's i-th correction (in commit order) takes seq
+    // to − n + i; a level correction (nonzero `level_delta`) has exactly one index row, at its seq, inserted once and
+    // naming it field for field, and a counter-only one has none, so the index is sparse and its readers' bound counts
+    // only level corrections
+    let mut want: std::collections::BTreeMap<u64, CorrectionIndexEntry> =
+        std::collections::BTreeMap::new();
+    for (seq, c) in (to - n + 1..=to).zip(&corrections) {
+        if c.level_delta != 0 {
+            want.insert(seq, CorrectionIndexEntry::of(c));
+        }
+    }
+    if index.len() != want.len() {
         return Err(bad);
     }
-    let mut seqs: std::collections::BTreeSet<u64> = (to - n + 1..=to).collect();
-    let mut unmatched: Vec<CorrectionIndexEntry> =
-        corrections.iter().map(CorrectionIndexEntry::of).collect();
     for (iw, ib) in index {
-        if iw.expected.is_some() || !seqs.remove(&ib.last_number) {
+        let entry = ib.correction.as_ref().ok_or(bad)?;
+        if iw.expected.is_some() || want.remove(&ib.last_number).as_ref() != Some(entry) {
             return Err(bad);
         }
-        let entry = ib.correction.as_ref().ok_or(bad)?;
-        let at = unmatched.iter().position(|e| e == entry).ok_or(bad)?;
-        unmatched.swap_remove(at);
     }
     Ok(Some(Move {
         to,

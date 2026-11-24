@@ -178,8 +178,10 @@ pub(super) fn index_write(scope: NamespaceScope, seq: u64, correction: &[u8]) ->
     )
 }
 
-/// (S4.20 P5a, XO G1/G2) The writes of `scope`'s correction inserts `(key, body)`: each insert, its index row at the
-/// seqs (to − n, to], and the sequence's move to `to` (an insert at n when `rev` is none, else a CAS at `rev`).
+/// (S4.20 P5a, XO G1/G2) The writes of `scope`'s correction inserts `(key, body)`, as CP-023's one writer makes them:
+/// each insert, the i-th at seq to − n + i, (c4, review MED-1) with its index row there only when it is a level
+/// correction (nonzero `level_delta`), and the sequence's move to `to` (an insert at n when `rev` is none, else a CAS
+/// at `rev`).
 pub(super) fn sequenced(
     scope: NamespaceScope,
     corrections: &[(Vec<u8>, Vec<u8>)],
@@ -191,11 +193,13 @@ pub(super) fn sequenced(
     for (i, (k, body)) in corrections.iter().enumerate() {
         let v = value(k, USAGE_CORRECTION_SCHEMA_ID, body);
         w.push(write(0x1B, k, &v, "insert", None));
-        w.push(index_write(
-            scope,
-            to - n + 1 + u64::try_from(i).unwrap(),
-            body,
-        ));
+        if decode_usage_correction(body).unwrap().level_delta != 0 {
+            w.push(index_write(
+                scope,
+                to - n + 1 + u64::try_from(i).unwrap(),
+                body,
+            ));
+        }
     }
     w.push(seq_write(scope, to, rev));
     w

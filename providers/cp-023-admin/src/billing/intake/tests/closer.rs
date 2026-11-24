@@ -730,3 +730,147 @@ fn s420p5a_the_closer_folds_a_level_correction_into_the_carry_once() {
     assert_eq!(c[&(BUCKET, None, 1)].level, 40, "not folded twice");
     assert!(c.values().all(|x| x.corrections_seq == 1));
 }
+
+/// (S4.20 P5a c4) The whole BillingSystem key of `body_key` of `kind` (system header).
+fn system_key(body_key: &[u8], kind: u8) -> Vec<u8> {
+    let mut k = KeyBuf::administrative(AdminScope::System, 0x1F).unwrap();
+    k.u8(kind).esc(body_key);
+    k.finish().unwrap()
+}
+
+/// (S4.20 P5a c4) Stores `(TA, NA)`'s correction sequence at `n` (the counter alone: the corrections it counts are the
+/// tick's counter-only ones, which have no index row).
+fn put_sequence(f: &Fake, n: u64) {
+    use nv_stx_billing::records::{
+        BILLING_SYSTEM_KIND_INVOICE_NUMBER, BillingSystem, correction_sequence_key,
+        encode_billing_system,
+    };
+    let sq = encode_billing_system(&BillingSystem {
+        kind: BILLING_SYSTEM_KIND_INVOICE_NUMBER,
+        key: correction_sequence_key(&TA, &NA),
+        last_number: n,
+        tenant_id: TA.to_vec(),
+        correction: None,
+    })
+    .unwrap();
+    let mut m = f.m.borrow_mut();
+    m.revision += 1;
+    let rev = m.revision;
+    m.rows
+        .insert(system_key(&correction_sequence_key(&TA, &NA), 1), (sq, rev));
+}
+
+/// (S4.20 P5a c4) Stores a level correction's index row of `(TA, NA)` at `seq`: B's `storage.logical_retained`, δ +1,
+/// linked to the interval before T0.
+fn put_level_index(f: &Fake, seq: u64) {
+    use nv_stx_billing::records::{
+        BILLING_SYSTEM_KIND_CORRECTION_INDEX, BillingSystem, CorrectionIndexEntry,
+        correction_index_key, encode_billing_system,
+    };
+    let mut id = [0x0C; 16];
+    id[8..].copy_from_slice(&seq.to_be_bytes());
+    let ix = encode_billing_system(&BillingSystem {
+        kind: BILLING_SYSTEM_KIND_CORRECTION_INDEX,
+        key: correction_index_key(&TA, &NA, seq),
+        last_number: seq,
+        tenant_id: TA.to_vec(),
+        correction: Some(CorrectionIndexEntry {
+            interval_start_ms: u64::try_from(T0 - MS).unwrap(),
+            correction_id: id.to_vec(),
+            meter_ordinal: STORAGE,
+            bucket_id: BUCKET.to_vec(),
+            level_delta: 1,
+        }),
+    })
+    .unwrap();
+    let mut m = f.m.borrow_mut();
+    m.revision += 1;
+    let rev = m.revision;
+    m.rows.insert(
+        system_key(&correction_index_key(&TA, &NA, seq), 2),
+        (ix, rev),
+    );
+}
+
+/// (S4.20 P5a c4, review MED-1; SEAM-25 INV-BIL-33, INV-BIL-39) ALLOW: a namespace with no LevelCarry whose sequence
+/// stands at 20,000 counter-only tick corrections (the sequence alone, no index row: they have none) still closes: the
+/// first close (no carry, so the fold's bound is 0) folds nothing and records `corrections_seq` 20,000 on every carry
+/// it writes; with 20,000 more landing while it waits (the sequence at 40,000, past the carries' 20,000 by more than
+/// 16,384), the next interval closes too and records 40,000. Before c4 the bound counted the sequence, so both stayed
+/// Closing forever.
+#[test]
+fn s420p5a_c4_allow_counter_only_corrections_past_the_bound_never_strand_the_closer() {
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut()
+        .push(NA, 1, lifecycle_at(BUCKET, 100, T0 + 1_000));
+    put_sequence(&f, 20_000);
+    assert!(f.m.borrow().family(0x18).is_empty(), "no LevelCarry yet");
+    let mut i = intake();
+    qualified(&f, barrier(T0));
+    let r = run(&f, &mut i, &lent(1, 16));
+    assert_eq!((r.closed, r.close_deferred, r.stopped), (1, 0, 0), "{r:?}");
+    {
+        let m = f.m.borrow();
+        assert_eq!(m.state(T0), Some(interval_state::CLOSED_WITH_GAPS));
+        let c = carries_by_principal(&m);
+        assert!(!c.is_empty());
+        assert!(c.values().all(|x| x.corrections_seq == 20_000));
+        assert_eq!(c[&(BUCKET, Some(OWNER), 1)].level, 100, "nothing folded");
+    }
+    put_sequence(&f, 40_000);
+    qualified(&f, barrier(T0 + MS));
+    let r = run(&f, &mut i, &lent(2, 16));
+    assert_eq!((r.closed, r.close_deferred, r.stopped), (1, 0, 0), "{r:?}");
+    let m = f.m.borrow();
+    assert_eq!(m.state(T0 + MS), Some(interval_state::CLOSED_WITH_GAPS));
+    let c = carries_by_principal(&m);
+    assert!(c.values().all(|x| x.corrections_seq == 40_000));
+    assert_eq!(c[&(BUCKET, Some(OWNER), 1)].level, 100);
+}
+
+/// (S4.20 P5a c4; SEAM-25 INV-BIL-39) DENY: the fail-closed bound still holds for LEVEL corrections: 16,385 unfolded
+/// level index rows (seqs 1..=16,385, the sequence at 16,385) defer the close (it stays Closing, one WARN), never a fold
+/// of part of them. ALLOW: at exactly the bound (seq 16,385's row absent, the index sparse) the interval closes and
+/// folds all 16,384 (B's anonymous carry at 16,384).
+#[test]
+fn s420p5a_c4_deny_more_unfolded_level_corrections_than_the_bound_defers_the_close() {
+    assert_eq!(
+        crate::billing::reconcile_route::MAX_UNFOLDED_CORRECTIONS,
+        16_384
+    );
+    let f = fake_with(&[(TA, NA)]);
+    f.m.borrow_mut()
+        .push(NA, 1, lifecycle_at(BUCKET, 100, T0 + 1_000));
+    for seq in 1..=16_385 {
+        put_level_index(&f, seq);
+    }
+    put_sequence(&f, 16_385);
+    let mut i = intake();
+    qualified(&f, barrier(T0));
+    let (r, log) = crate::provider::tests::captured(|| run(&f, &mut i, &lent(1, 16)));
+    assert_eq!((r.closed, r.close_deferred), (0, 1), "{r:?}");
+    assert_ne!(
+        f.m.borrow().state(T0),
+        Some(interval_state::CLOSED_WITH_GAPS)
+    );
+    assert!(f.m.borrow().family(0x18).is_empty(), "no carry written");
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("more unfolded level corrections than one close reads"))
+            .count(),
+        1,
+        "{log}"
+    );
+    f.m.borrow_mut()
+        .rows
+        .remove(&system_key(
+            &nv_stx_billing::records::correction_index_key(&TA, &NA, 16_385),
+            2,
+        ))
+        .unwrap();
+    let r = run(&f, &mut i, &lent(2, 16));
+    assert_eq!((r.closed, r.close_deferred), (1, 0), "{r:?}");
+    let c = carries_by_principal(&f.m.borrow());
+    assert_eq!(c[&(BUCKET, None, 1)].level, 16_384, "all of them folded");
+    assert!(c.values().all(|x| x.corrections_seq == 16_385));
+}
