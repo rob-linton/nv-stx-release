@@ -1419,7 +1419,7 @@ this seam's [PROPOSED] content of SEAM-03's reserved range `0x10`-`0x1F`. Value 
 | `0x1B` | UsageCorrection | tenant | `namespace_id`, `interval_start_ms:u64`, `correction_id` | append-only (insert-only); ADMINISTRATIVE domain; namespace in key and value |
 | `0x1C` | Invoice | tenant | `invoice_id` | Draft mutable; Finalized immutable |
 | `0x1D` | InvoiceInputPage | tenant | `invoice_id`, `page:u32` | written once at finalization |
-| `0x1E` | BillingDocument | tenant | `doc_kind:u8` (1 adjustment, 2 credit note, 3 payment record, 4 reconciliation, 5 export), `doc_id` | append-only (export status fields are the only updates) |
+| `0x1E` | BillingDocument | tenant | `doc_kind:u8` (1 adjustment, 2 credit note, 3 payment record, 4 reconciliation, 5 export), `invoice_id` (the invoice the document is issued against; one invoice's documents of a kind are one contiguous range), `doc_id` | append-only (export status fields are the only updates) |
 | `0x1F` | BillingSystem | system | `kind:u8` (1 invoice-number counter, 2 settings, 3 reserve policy), `key:esc` | revisioned |
 
 Size and count guidance [PROPOSED]: values ≤ 64 KiB (SEAM-03 limit); `IntervalUsage` rows per tenant per

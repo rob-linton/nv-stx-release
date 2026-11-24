@@ -3703,6 +3703,49 @@ impl MetadataScope {
         )
     }
 
+    /// (S4.20 P4b2; SEAM-03 §3.3, CT-MD-61) The `MeteringReconcile` scope (purpose 9) of a kernel-minted
+    /// [`ProviderOwnedReadGrant`] (consumed: one grant, one dispatch), built exactly as
+    /// [`MetadataScope::for_provider_owned_read`] builds its scope (the grant's tenant, namespace, epoch, policy
+    /// generation and deadline, no principal): the reconciliation create's read of its one namespace's
+    /// UsageCounterShard `0x61` rows. The gate admits it a get or range read of `0x61` and `0x63` only, and no write.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    #[must_use]
+    pub fn for_metering_reconcile_read(grant: ProviderOwnedReadGrant) -> Self {
+        let s = grant.scope();
+        Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: grant.policy_generation(),
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::MeteringReconcile,
+            None,
+        )
+    }
+
+    /// (S4.20 P4b2) A test `MeteringReconcile` scope that no kernel minted, at the first epoch and policy generation.
+    /// `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    #[must_use]
+    pub fn for_test_metering_reconcile_read(ns: NamespaceScope, deadline: Deadline) -> Self {
+        Self::build(
+            ScopeParts {
+                tenant: ns.tenant,
+                namespace: ns.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::MeteringReconcile,
+            None,
+        )
+    }
+
     /// (S4.20 P1b-3a) A test `ProviderOwnedRead` scope that no kernel minted, as
     /// [`MetadataScope::for_provider_owned_read`] builds one, at the first epoch and policy generation. `test-doubles`
     /// only.

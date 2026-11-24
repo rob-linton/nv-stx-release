@@ -5080,6 +5080,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.billing.invoices.create", "BillingInvoiceView"),
     ("tenants.billing.invoices.get", "BillingInvoiceView"),
     ("tenants.billing.invoices.finalize", "BillingInvoiceView"),
+    ("tenants.billing.invoices.discard", "BillingInvoiceView"),
     (
         "tenants.billing.credit_notes.create",
         "BillingCreditNoteView",
@@ -5092,6 +5093,24 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     (
         "tenants.billing.payment_records.get",
         "BillingPaymentRecordView",
+    ),
+    // (S4.20 P4b2)
+    (
+        "tenants.billing.adjustments.create",
+        "BillingAdjustmentView",
+    ),
+    ("tenants.billing.adjustments.get", "BillingAdjustmentView"),
+    (
+        "tenants.billing.reconciliations.create",
+        "BillingReconciliationView",
+    ),
+    (
+        "tenants.billing.reconciliations.get",
+        "BillingReconciliationView",
+    ),
+    (
+        "tenants.billing.reconciliations.accept",
+        "BillingReconciliationView",
     ),
     ("tenants.get", "TenantView"),
     ("tenants.list", "TenantList"),

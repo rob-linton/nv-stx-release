@@ -274,8 +274,12 @@ fn finalized() -> Invoice {
             idempotency_key: "0011223344556677".into(),
             actor: vec![0x9A; 16],
             operation: vec![0x0B; 16],
+            // (S4.20 P4b1) the finalization's input pages
+            input_pages: 2,
         }),
         namespace_id: vec![0x5A; 16],
+        // (S4.20 P4b1) every line, inline and paged
+        line_count: 300,
         ..draft()
     }
 }

@@ -535,7 +535,12 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
             return Err(BilError::CurrencyMismatch.into());
         }
         lines.push(InvoiceLine {
-            kind: LineKind::Adjustment,
+            // (S4.20 P4b2) an Estimate is its own, separately identified line (§3.18)
+            kind: if a.estimate {
+                LineKind::Estimate
+            } else {
+                LineKind::Adjustment
+            },
             meter: None,
             segment: None,
             tier_index: None,
@@ -560,7 +565,8 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
     let mut subtotal = Money::zero(c);
     let mut adjustments_total = Money::zero(c);
     for l in &lines {
-        if l.kind == LineKind::Adjustment {
+        // (S4.20 P4b2) an Estimate line is an adjustment's, as its Adjustment lines are
+        if matches!(l.kind, LineKind::Adjustment | LineKind::Estimate) {
             adjustments_total = adjustments_total.checked_add(l.amount)?;
         } else {
             subtotal = subtotal.checked_add(l.amount)?;

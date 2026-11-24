@@ -28,8 +28,10 @@
 use std::sync::atomic::AtomicU64;
 
 use nv_stx_billing::records::{
-    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem, INVOICE_SCHEMA_ID,
-    Invoice, InvoiceFinalization, encode_billing_system, encode_invoice, invoice_state,
+    BILLING_SYSTEM_KIND_INVOICE_NUMBER, BILLING_SYSTEM_SCHEMA_ID, BillingSystem,
+    INVOICE_INPUT_PAGE_SCHEMA_ID, INVOICE_SCHEMA_ID, Invoice, InvoiceFinalization,
+    InvoiceInputPage, encode_billing_system, encode_invoice, encode_invoice_input_page,
+    invoice_state,
 };
 use nv_stx_mgmt_api::provider_records::{RecordsReadAnswer, hex};
 use nv_stx_types::id::TenantId;
@@ -132,6 +134,9 @@ pub(super) fn finalized_with(
     Invoice {
         state: invoice_state::FINALIZED,
         revision: 2,
+        // (S4.20 P4b2, #4091 L2) a line count of 1 (the line itself is not in the fixture), so a credit note may cite
+        // line 0 only
+        line_count: 1,
         finalization: Some(InvoiceFinalization {
             prefix: prefix.into(),
             seq,
@@ -142,6 +147,9 @@ pub(super) fn finalized_with(
             idempotency_key: b.key_hex(),
             actor: PRINCIPAL.to_vec(),
             operation: vec![0x0E; 16],
+            // (S4.20 P4b2, #4091 M1) a finalization writes at least one input page: this fixture's one, [`page0_write`]
+            // (the P3 shape's `input_pages = 0` is now refused, `s420p4b2_deny_a_finalize_without_its_pages`)
+            input_pages: 1,
         }),
         ..draft_of(tenant, id)
     }
@@ -159,6 +167,28 @@ pub(super) fn ix_body(tenant: [u8; 16], id: u8) -> Vec<u8> {
 /// The encoded [`finalized_of`].
 pub(super) fn fin_body(tenant: [u8; 16], id: u8, b: &Binding, seq: u64) -> Vec<u8> {
     enc(&finalized_of(tenant, id, b, seq))
+}
+
+/// (S4.20 P4b2, #4091 M1) The one input page a finalization of the own invoice `id` writes beside its compare-and-set
+/// ([`finalized_with`] names `input_pages = 1`; the draft fixture has no lines, so the page holds none): page 0's insert.
+pub(super) fn page0_write(id: u8) -> serde_json::Value {
+    let mut k = KeyBuf::administrative(AdminScope::Tenant(own()), 0x1D).unwrap();
+    k.id(&[id; 16]).unwrap().u32(0);
+    let key = k.finish().unwrap();
+    let body = encode_invoice_input_page(&InvoiceInputPage {
+        tenant_id: own().to_vec(),
+        invoice_id: vec![id; 16],
+        page: 0,
+        ..InvoiceInputPage::default()
+    })
+    .unwrap();
+    write(
+        0x1D,
+        &key,
+        &val(&key, INVOICE_INPUT_PAGE_SCHEMA_ID, &body),
+        "insert",
+        None,
+    )
 }
 
 pub(super) fn ctr_key_in(scope: AdminScope, prefix: &[u8]) -> Vec<u8> {
@@ -417,9 +447,11 @@ fn s420_p3_allow_route_invoice_and_counter_writes_and_one_finalize_batch() {
         vec![
             ix_write(&ix, &fin, "replace", Some(1)),
             ctr_write(&c, &ctr_body(&own_prefix(), 1), "insert", None),
+            page0_write(0x11),
         ],
     );
-    assert_eq!(committed(&r).written, 2);
+    // (S4.20 P4b2, #4091 M1) and its one input page
+    assert_eq!(committed(&r).written, 3);
     assert_eq!(d.counts().2, before + 1, "one transaction");
     assert_eq!(d.raw(&ix), Some((fin, 2)));
     assert_eq!(d.raw(&c), Some((ctr_body(&own_prefix(), 1), 1)));
@@ -439,9 +471,10 @@ fn s420_p3_allow_route_invoice_and_counter_writes_and_one_finalize_batch() {
         vec![
             ix_write(&ix2, &fin2, "replace", Some(1)),
             ctr_write(&c, &ctr_body(&own_prefix(), 2), "replace", Some(1)),
+            page0_write(0x22),
         ],
     );
-    assert_eq!(committed(&r).written, 2);
+    assert_eq!(committed(&r).written, 3);
     assert_eq!(d.counts().2, before + 1, "one transaction");
     assert_eq!(d.raw(&ix2), Some((fin2, 2)));
     assert_eq!(d.raw(&c), Some((ctr_body(&own_prefix(), 2), 2)));
@@ -477,6 +510,7 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
         vec![
             ix_write(&ix0, &fin_body(own(), 0x10, &b0, 1), "replace", Some(1)),
             ctr_write(&c, &ctr_body(&own_prefix(), 1), "insert", None),
+            page0_write(0x10),
         ],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -516,6 +550,7 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
             vec![
                 ix_write(&ix, &fin_body(own(), 0x11, &b, 2), "replace", inv),
                 ctr_write(&c, &ctr_body(&own_prefix(), 2), ctr_kind, ctr),
+                page0_write(0x11),
             ],
         )
     };
@@ -556,6 +591,7 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
         vec![
             ix_write(&ix, &fin1, "replace", Some(1)),
             ctr_write(&c, &ctr_body(&own_prefix(), 2), "replace", Some(1)),
+            page0_write(0x11),
         ],
     );
     let second = route_commit_b(
@@ -564,6 +600,7 @@ fn s420_p3_deny_a_stale_cas_and_only_one_of_two_counter_cases_wins() {
         vec![
             ix_write(&ix2, &fin_body(own(), 0x22, &b2, 2), "replace", Some(1)),
             ctr_write(&c, &ctr_body(&own_prefix(), 2), "replace", Some(1)),
+            page0_write(0x22),
         ],
     );
     let won = [&first, &second].iter().filter(|r| r.status == 200).count();
@@ -622,6 +659,7 @@ fn s420_p3_deny_a_route_write_of_another_tenant() {
         vec![
             ix_write(&ix, &fin_body(own(), 0x11, &b, 1), "replace", Some(1)),
             ctr_write(&tc, &ctr_body(&own_prefix(), 1), "insert", None),
+            page0_write(0x11),
         ],
     );
     assert_eq!(r, concealed(), "a counter under a tenant header");
@@ -650,6 +688,7 @@ fn s420_p3_deny_a_route_write_of_another_tenant() {
                 "insert",
                 None,
             ),
+            page0_write(0x11),
         ],
     );
     assert_eq!(
@@ -709,14 +748,22 @@ fn s420_p3_deny_a_counter_of_another_tenant_and_allow_the_own_one() {
         ] {
             let b = fresh();
             let insert = commit_body(
-                vec![own_fin(&b, seq), ctr_write(key, &body, "insert", None)],
+                vec![
+                    own_fin(&b, seq),
+                    ctr_write(key, &body, "insert", None),
+                    page0_write(0x51),
+                ],
                 None,
             );
             let r = route_commit_with(&d, &cp023(), ns(), home, &insert, Some(b));
             assert_eq!(r, concealed(), "insert, {what}, home {home:?}");
             let b = fresh();
             let cas = commit_body(
-                vec![own_fin(&b, seq), ctr_write(key, &body, "replace", Some(1))],
+                vec![
+                    own_fin(&b, seq),
+                    ctr_write(key, &body, "replace", Some(1)),
+                    page0_write(0x51),
+                ],
                 None,
             );
             let r = route_commit_with(&d, &cp023(), ns(), home, &cas, Some(b));
@@ -732,6 +779,7 @@ fn s420_p3_deny_a_counter_of_another_tenant_and_allow_the_own_one() {
                 own_fin(&b, 1),
                 ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
                 ctr_write(&fk, &ctr_body(&foreign_prefix, 6), "replace", Some(1)),
+                page0_write(0x51),
             ],
             None,
         );
@@ -788,6 +836,7 @@ fn s420_p3_deny_a_counter_of_another_tenant_and_allow_the_own_one() {
                     vec![
                         ix_write(&ix, &fin, "replace", Some(1)),
                         ctr_write(&k, &ctr_body(&p, seq), ctr_kind, ctr_rev),
+                        page0_write(id),
                     ],
                     None,
                 ),
@@ -884,14 +933,21 @@ fn s420_p3_deny_route_kinds_cross_caller_families_and_another_provider() {
         ],
     );
     assert_eq!(r, concealed(), "a route IntakeCursor");
-    for f in [0x14u8, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B] {
+    // (S4.20 P4b2) 0x1B is now also a route family (reconciliation accept only; its route-side rules are
+    // route_audit's accept rules, tested in tests_p4b2), so it leaves the not-route list
+    for f in [0x14u8, 0x15, 0x16, 0x17, 0x18, 0x1A] {
         assert!(
             FAMILIES
                 .iter()
-                .any(|r| r.family == f && r.writer == Caller::Tick)
+                .any(|r| r.family == f && r.writers.contains(&Caller::Tick))
         );
         assert!(!families_of("cp-023", Caller::Route).contains(&f));
     }
+    assert!(
+        FAMILIES
+            .iter()
+            .any(|r| r.family == 0x1B && r.writers.contains(&Caller::Tick))
+    );
     // the tick writes neither invoice family
     let r = call(
         &d,
@@ -996,6 +1052,7 @@ fn s420_p3_allow_route_reads_of_its_invoices_and_the_counter() {
             // stored counter and refuses any other first number)
             ix_write(&b, &fin_body(own(), 0x22, &fb, 1), "replace", Some(1)),
             ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
+            page0_write(0x22),
         ],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));

@@ -8,7 +8,8 @@
 //! lent, never one an earlier relayed commit of the dispatch carried (`EXT_CAPABILITY_DENIED`, nothing forwarded; an ID
 //! is consumed by the first commit relayed with it, whatever its outcome); and the relay names the outer route; and (b)
 //! storage's ROUTE rows (`provider_records.rs`, `route_audit.rs`): `records.read` by key (absent keys skipped) and by
-//! prefix (0x1E only with an empty prefix) in key order with `next`; `records.commit` checks the transition against
+//! prefix (0x1E only with one invoice's 17-byte prefix `doc_kind ‖ invoice_id`, S4.20 P4b1; 0x1C only with an empty
+//! one; never 0x17, 0x1D or 0x1F) in key order with `next`; `records.commit` checks the transition against
 //! the outer route (one credit note insert with its `INV-CN` counter at its seq, one payment insert, a draft, a
 //! finalization), reads the actor's idempotency record first (the same binding and route replays writing nothing,
 //! another is `ERR_IDEMPOTENCY_KEY_REUSED`), re-reads the stored rows (a document's invoice Finalized in this namespace
@@ -71,8 +72,12 @@ const IC: [u8; 16] = [0xC3; 16];
 const RID: [u8; 16] = [0x41; 16];
 const RID_B: [u8; 16] = [0x42; 16];
 const FAMILY_INVOICE: u8 = 0x1C;
+const FAMILY_PAGE: u8 = 0x1D;
 const FAMILY_STATUS: u8 = 0x17;
 const FAMILY_USAGE: u8 = 0x16;
+/// (S4.20 P4b2) The ADMINISTRATIVE UsageCorrection an accept inserts.
+const FAMILY_CORRECTION: u8 = 0x1B;
+use super::super::{adjustment_route, reconcile_route};
 
 /// A credit-note ID the agent lends (`n` distinct per call site).
 fn cn_id(n: u8) -> [u8; 16] {
@@ -118,6 +123,8 @@ struct Stand {
     /// Run once before the next commit with writes is applied (a concurrent dispatch).
     hook: Mutex<Option<Hook>>,
     audits: Mutex<u8>,
+    /// (S4.20 P4b2) Storage's mapped ADM levels `records.metering_levels` answers (the reconciliation create only).
+    levels: Mutex<Vec<nv_stx_mgmt_api::provider_records::BucketLevelsRow>>,
 }
 
 fn ok_json<T: Serialize>(v: &T) -> Forwarded {
@@ -175,6 +182,17 @@ impl MetadataForward for Stand {
         match r.operation.as_str() {
             OPERATION_RECORDS_READ => ok_json(&self.read(t, n, r)),
             OPERATION_RECORDS_COMMIT => self.commit(t, n, r, &outer),
+            // (S4.20 P4b2) storage answers it inside the reconciliation create only
+            nv_stx_mgmt_api::provider_records::OPERATION_METERING_LEVELS => {
+                assert_eq!(
+                    outer.operation,
+                    super::super::reconcile_route::RECONCILIATION_CREATE
+                );
+                assert_eq!(r.body, b"{}");
+                ok_json(&nv_stx_mgmt_api::provider_records::MeteringLevelsAnswer {
+                    buckets: self.levels.lock().unwrap().clone(),
+                })
+            }
             other => panic!("an operation outside the billing routes': {other}"),
         }
     }
@@ -226,15 +244,25 @@ impl Stand {
             };
         }
         assert!(
-            b.family != FAMILY_SYSTEM && b.family != FAMILY_STATUS,
+            b.family != FAMILY_SYSTEM && b.family != FAMILY_STATUS && b.family != FAMILY_PAGE,
             "a keys-only family read by prefix"
         );
         let prefix_suffix = unhex(b.prefix.as_deref().unwrap()).unwrap();
-        if b.family == FAMILY_DOCUMENT || b.family == FAMILY_INVOICE {
+        if b.family == FAMILY_INVOICE {
             // storage: a tenant-scope family is listed under exactly the tenant's header ‖ family
             assert!(
                 prefix_suffix.is_empty(),
-                "a 0x1E range read names an empty prefix"
+                "a 0x1C range read names an empty prefix"
+            );
+        }
+        if b.family == FAMILY_DOCUMENT {
+            // (S4.20 P4b1) storage: a 0x1E range read names one invoice's prefix `doc_kind ‖ invoice_id` (kind 2 or 3;
+            // (S4.20 P4b2) or 1, an invoice's adjustments)
+            assert!(
+                prefix_suffix.len() == 17
+                    && matches!(prefix_suffix[0], 1..=3)
+                    && prefix_suffix[1..] != [0; 16],
+                "a 0x1E range read names one invoice's prefix"
             );
         }
         let prefix = [h.clone(), prefix_suffix].concat();
@@ -277,6 +305,12 @@ impl Stand {
             let id = match w.family {
                 FAMILY_INVOICE => records::decode_invoice(&w.body).unwrap().invoice_id,
                 FAMILY_DOCUMENT => records::decode_billing_document(&w.body).unwrap().doc_id,
+                // (S4.20 P4b2) an accept's corrections, under its lent UsageCorrectionIds
+                FAMILY_CORRECTION => {
+                    records::decode_usage_correction(&w.body)
+                        .unwrap()
+                        .correction_id
+                }
                 _ => continue,
             };
             let id: [u8; 16] = id.try_into().unwrap();
@@ -375,11 +409,62 @@ impl Stand {
                 }
                 d.doc_id
             }
-            inv::CREATE_OPERATION | inv::FINALIZE_OPERATION => {
+            inv::CREATE_OPERATION | inv::FINALIZE_OPERATION | inv::DISCARD_OPERATION => {
+                // (S4.20 P4b1) a finalize also inserts its input pages (family 0x1D)
                 assert!(docs.is_empty() && invoices.len() == 1);
+                assert!(
+                    outer.operation == inv::FINALIZE_OPERATION
+                        || writes.iter().all(|w| w.family != FAMILY_PAGE),
+                    "pages only inside a finalize"
+                );
                 records::decode_invoice(&invoices[0].body)
                     .unwrap()
                     .invoice_id
+            }
+            // (S4.20 P4b2) an adjustment: its insert and its draft's compare-and-set Draft to Draft, of its invoice; a
+            // reversal its `INV-RJ` marker
+            adjustment_route::ADJUSTMENT_CREATE => {
+                assert!(docs.len() == 1 && invoices.len() == 1, "{}", writes.len());
+                let d = records::decode_billing_document(&docs[0].body).unwrap();
+                assert_eq!(d.doc_kind, records::DOC_KIND_ADJUSTMENT);
+                assert!(docs[0].kind == WriteKind::Insert && docs[0].expected.is_none());
+                assert_eq!(d.actor, actor);
+                assert_eq!(d.idempotency_key, idem_key_of(&fp));
+                let i = records::decode_invoice(&invoices[0].body).unwrap();
+                assert_eq!(i.invoice_id, d.invoice_id, "its own draft");
+                assert_eq!(i.state, invoice_state::DRAFT);
+                assert_eq!(invoices[0].kind, WriteKind::Replace);
+                let a = d.adjustment.as_ref().unwrap();
+                if a.kind == records::adjustment_kind::REVERSAL {
+                    assert_eq!(counters.len(), 1, "a reversal carries its marker");
+                    let s = records::decode_billing_system(&counters[0].body).unwrap();
+                    assert_eq!(s.key, [&t[..], b"INV-RJ", &a.reverses[..]].concat());
+                } else {
+                    assert!(counters.is_empty());
+                }
+                d.doc_id
+            }
+            // (S4.20 P4b2) a reconciliation: its insert only, keyed `4 ‖ namespace ‖ id`
+            reconcile_route::RECONCILIATION_CREATE => {
+                assert!(docs.len() == 1 && writes.len() == 1);
+                let d = records::decode_billing_document(&docs[0].body).unwrap();
+                assert_eq!(d.doc_kind, records::DOC_KIND_RECONCILIATION);
+                assert_eq!(d.namespace_id, n.to_vec());
+                d.doc_id
+            }
+            // (S4.20 P4b2) an accept: corrections and its marker only, at most 16
+            reconcile_route::RECONCILIATION_ACCEPT => {
+                assert!(docs.is_empty() && invoices.is_empty());
+                assert_eq!(counters.len(), 1, "the accept marker");
+                let corrections = writes
+                    .iter()
+                    .filter(|w| w.family == FAMILY_CORRECTION)
+                    .count();
+                assert_eq!(corrections + 1, writes.len());
+                assert!(corrections <= 16);
+                let s = records::decode_billing_system(&counters[0].body).unwrap();
+                assert_eq!(&s.key[..22], [&t[..], b"INV-RA"].concat().as_slice());
+                s.key[22..].to_vec()
             }
             other => panic!("a commit inside {other}"),
         }
@@ -403,6 +488,76 @@ impl Stand {
                         return false;
                     }
                 }
+                // (S4.20 P4b2) an accept's corrections are exactly its stored reconciliation's proposals
+                FAMILY_CORRECTION => {
+                    let c = records::decode_usage_correction(&w.body).unwrap();
+                    let rk = [
+                        header(t, FAMILY_DOCUMENT),
+                        vec![4],
+                        n.to_vec(),
+                        c.reconciliation_id.clone(),
+                    ]
+                    .concat();
+                    let Some((body, _)) = rows.get(&rk) else {
+                        return false;
+                    };
+                    let r = records::decode_billing_document(body).unwrap();
+                    let props = r.reconciliation.unwrap().proposals;
+                    let n_corr = writes
+                        .iter()
+                        .filter(|w| w.family == FAMILY_CORRECTION)
+                        .count();
+                    let one = props.iter().any(|p| {
+                        p.meter_ordinal == c.meter_ordinal
+                            && p.bucket_id == c.bucket_id
+                            && p.interval_start_ms == c.interval_start_ms
+                            && p.delta == c.level_delta
+                    });
+                    if n_corr != props.len() || !one || c.quantity != "0" {
+                        return false;
+                    }
+                }
+                FAMILY_DOCUMENT
+                    if records::decode_billing_document(&w.body).unwrap().doc_kind
+                        == records::DOC_KIND_RECONCILIATION => {}
+                // (S4.20 P4b2) an adjustment's invoice is a stored Draft of this namespace and currency; a reversal's
+                // target a stored non-reversal adjustment of it
+                FAMILY_DOCUMENT
+                    if records::decode_billing_document(&w.body).unwrap().doc_kind
+                        == records::DOC_KIND_ADJUSTMENT =>
+                {
+                    let d = records::decode_billing_document(&w.body).unwrap();
+                    let ik = [header(t, FAMILY_INVOICE), d.invoice_id.clone()].concat();
+                    let Some((body, _)) = rows.get(&ik) else {
+                        return false;
+                    };
+                    let i = records::decode_invoice(body).unwrap();
+                    if i.state != invoice_state::DRAFT
+                        || i.namespace().unwrap() != Some(n)
+                        || i.currency != d.currency
+                    {
+                        return false;
+                    }
+                    let a = d.adjustment.unwrap();
+                    if a.kind == records::adjustment_kind::REVERSAL {
+                        let tk = [
+                            header(t, FAMILY_DOCUMENT),
+                            vec![1],
+                            d.invoice_id.clone(),
+                            a.reverses.clone(),
+                        ]
+                        .concat();
+                        let ok = rows.get(&tk).is_some_and(|(b, _)| {
+                            records::decode_billing_document(b)
+                                .unwrap()
+                                .adjustment
+                                .is_some_and(|x| x.kind != records::adjustment_kind::REVERSAL)
+                        });
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
                 FAMILY_DOCUMENT => {
                     let d = records::decode_billing_document(&w.body).unwrap();
                     let ik = [header(t, FAMILY_INVOICE), d.invoice_id.clone()].concat();
@@ -416,12 +571,27 @@ impl Stand {
                     {
                         return false;
                     }
+                    // (S4.20 P4b2, #4091 L2) a credit note's lines are below the invoice's line count
+                    let count = i.line_count.max(u32::try_from(i.lines.len()).unwrap());
+                    if d.credit_note
+                        .as_ref()
+                        .is_some_and(|c| c.lines.iter().any(|l| l.invoice_line >= count))
+                    {
+                        return false;
+                    }
                     if let Some(p) = d
                         .payment
                         .as_ref()
                         .filter(|p| p.kind == payment_kind::REVERSAL)
                     {
-                        let tk = [header(t, FAMILY_DOCUMENT), vec![3], p.reverses.clone()].concat();
+                        // (S4.20 P4b1) the target is keyed under its (this) invoice
+                        let tk = [
+                            header(t, FAMILY_DOCUMENT),
+                            vec![3],
+                            d.invoice_id.clone(),
+                            p.reverses.clone(),
+                        ]
+                        .concat();
                         let Some((body, _)) = rows.get(&tk) else {
                             return false;
                         };
@@ -472,6 +642,8 @@ impl Stand {
                 FAMILY_INVOICE => INVOICE_SCHEMA_ID,
                 FAMILY_DOCUMENT => BILLING_DOCUMENT_SCHEMA_ID,
                 FAMILY_SYSTEM => BILLING_SYSTEM_SCHEMA_ID,
+                FAMILY_PAGE => records::INVOICE_INPUT_PAGE_SCHEMA_ID,
+                FAMILY_CORRECTION => records::USAGE_CORRECTION_SCHEMA_ID,
                 f => panic!("a route write of family {f:#x}"),
             };
             assert_eq!(v.header.schema_id, schema);
@@ -595,6 +767,11 @@ fn run(s: &Stand, req: &DispatchRequest) -> DispatchResponse {
     s.outer.lock().unwrap().push(req.clone());
     let r = if serves(&req.operation) {
         route(req, s)
+    } else if adjustment_route::serves(&req.operation) {
+        // (S4.20 P4b2)
+        adjustment_route::route(req, s)
+    } else if reconcile_route::serves(&req.operation) {
+        reconcile_route::route(req, s)
     } else {
         inv::route(req, s)
     };
@@ -894,11 +1071,31 @@ fn reversal(of: [u8; 16], amount: &str, fp: u8, lent: [u8; 16]) -> DispatchReque
     )
 }
 
+/// A GET of `op`; (S4.20 P4b1) a document get names its invoice IA as the query word `invoice_id` (field 7).
 fn get_doc(op: &str, param: &str, text: String, n: [u8; 16]) -> DispatchRequest {
+    let mut r = get_doc_of(op, param, text, n, IA);
+    if op == inv::GET_OPERATION {
+        r.query.clear();
+    }
+    r
+}
+
+/// A document GET of `op` naming invoice `invoice` (field 7).
+fn get_doc_of(
+    op: &str,
+    param: &str,
+    text: String,
+    n: [u8; 16],
+    invoice: [u8; 16],
+) -> DispatchRequest {
     DispatchRequest {
         path_params: vec![PathParam {
             name: param.to_owned(),
             value: text,
+        }],
+        query: vec![PathParam {
+            name: QUERY_INVOICE_ID.to_owned(),
+            value: ix_text(invoice),
         }],
         ..base(op, RID, TA, n)
     }
@@ -1033,8 +1230,9 @@ fn s420p4a_allow_issue_a_credit_note_and_record_payments_status_moves_to_paid() 
     );
     assert_eq!(counter(&s), Some((1, 1)));
     let stored = {
+        // (S4.20 P4b1) keyed `2 ‖ invoice ‖ id`
         let k = key(AdminScope::Tenant(TA), FAMILY_DOCUMENT, |b| {
-            b.u8(2).id(&cn_id(1)).unwrap();
+            b.u8(2).id(&IA).unwrap().id(&cn_id(1)).unwrap();
         });
         records::decode_billing_document(&s.rows.lock().unwrap()[&k].0).unwrap()
     };
@@ -1537,40 +1735,59 @@ fn foreign_payment(ns: [u8; 16], inv_id: [u8; 16], id: [u8; 16]) -> (Vec<u8>, Ve
             recorded_at_ms: NOW,
             reverses: Vec::new(),
         }),
+        adjustment: None,
+        reconciliation: None,
     };
     (
         key(AdminScope::Tenant(TA), FAMILY_DOCUMENT, |b| {
-            b.u8(3).id(&id).unwrap();
+            b.u8(3).id(&inv_id).unwrap().id(&id).unwrap();
         }),
         records::encode_billing_document(&d).unwrap(),
     )
 }
 
-/// DENY (and its allow twin): the scan reads at most MAX_DOC_PAGES × 256 = 4096 of the tenant's documents: at the
-/// cap the issue and the invoice GET work; one more document is ERR_LIMIT_EXCEEDED for both, nothing written.
+/// IA's own payment-record document `id` of `kind` and 1 minor unit, written straight to the store.
+fn own_payment(kind: u32, id: [u8; 16]) -> (Vec<u8>, Vec<u8>) {
+    let (k, _) = foreign_payment(NS, IA, id);
+    let (_, b) = foreign_payment(NS, IA, id);
+    let mut d = records::decode_billing_document(&b).unwrap();
+    d.payment.as_mut().unwrap().kind = kind;
+    (k, records::encode_billing_document(&d).unwrap())
+}
+
+/// DENY (and its allow twin): (S4.20 P4b1) the scan reads at most MAX_INVOICE_DOCUMENTS = 16 × 256 = 4096 of the
+/// invoice's own documents: at the cap the issue and the invoice GET work; one more document is ERR_LIMIT_EXCEEDED for
+/// both, nothing written. (Changed from P4a's tenant-wide cap: the documents filling it are IA's own now, since another
+/// invoice's are never scanned.)
 #[test]
 fn s420p4a_deny_a_scan_past_the_cap_is_limit_exceeded() {
     let s = setup();
-    let cap = MAX_DOC_PAGES * 256;
-    // NS2's documents fill the tenant's family (another namespace's: scanned, then filtered)
+    let cap = MAX_INVOICE_DOCUMENTS;
+    assert_eq!(cap, MAX_DOC_PAGES * 256);
+    // IA's own documents: payments and refunds of 1 minor in pairs, one payment over: due 0.59
     for i in 0..cap - 1 {
-        let i = u16::try_from(i).unwrap().to_be_bytes();
-        let id = [0xE0, i[0], i[1], 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-        let (k, b) = foreign_payment(NS2, IB, id);
+        let b = u16::try_from(i).unwrap().to_be_bytes();
+        let id = [0xE0, b[0], b[1], 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let kind = if i % 2 == 0 {
+            payment_kind::MANUAL_ENTRY
+        } else {
+            payment_kind::REFUND
+        };
+        let (k, b) = own_payment(kind, id);
         s.put(k, b);
     }
     assert_eq!(
         due(&s),
-        ("0.6".to_owned(), "unpaid".to_owned()),
+        ("0.59".to_owned(), "partially_paid".to_owned()),
         "4095 documents"
     );
     created(&s, &cn("-0.1", 1, cn_id(1)));
     assert_eq!(
         due(&s),
-        ("0.5".to_owned(), "unpaid".to_owned()),
+        ("0.49".to_owned(), "partially_paid".to_owned()),
         "exactly 4096 documents"
     );
-    let (k, b) = foreign_payment(NS2, IB, [0xEF; 16]);
+    let (k, b) = own_payment(payment_kind::MANUAL_ENTRY, [0xEF; 16]);
     s.put(k, b);
     let r = run(&s, &get_invoice(NS, IA));
     assert_refused(&r, err::ERR_LIMIT_EXCEEDED, "a GET past the scan");
@@ -1581,6 +1798,157 @@ fn s420p4a_deny_a_scan_past_the_cap_is_limit_exceeded() {
         "an issue past the scan",
     );
     assert_eq!(counter(&s), Some((1, 1)));
+}
+
+/// ALLOW (S4.20 P4b1, the per-invoice key): a tenant with more than 4,096 documents across many other invoices
+/// (written straight to the store, in both namespaces) still has IA's GET, a credit-note issue and a reversal on IA:
+/// the scan reads only IA's own prefixes.
+#[test]
+fn s420p4b1_allow_documents_of_other_invoices_never_count_against_one_invoice() {
+    let s = setup();
+    let many = MAX_INVOICE_DOCUMENTS + 200;
+    for i in 0..many {
+        let b = u16::try_from(i).unwrap().to_be_bytes();
+        let id = [0xE0, b[0], b[1], 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+        // 43 other invoices (IB among them): 100 documents each
+        let other = if i < 100 {
+            IB
+        } else {
+            [
+                0xF0,
+                u8::try_from(i / 100).unwrap(),
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+            ]
+        };
+        let ns = if i % 2 == 0 { NS } else { NS2 };
+        let (k, b) = foreign_payment(ns, other, id);
+        s.put(k, b);
+    }
+    assert_eq!(due(&s), ("0.6".to_owned(), "unpaid".to_owned()), "IA's GET");
+    created(&s, &cn("-0.1", 1, cn_id(1)));
+    created(&s, &pay("external_reference", "0.2", 2, py_id(1)));
+    created(&s, &reversal(py_id(1), "0.2", 3, py_id(2)));
+    assert_eq!(due(&s), ("0.5".to_owned(), "unpaid".to_owned()));
+    // the document gets name IA (field 7): the reversal reads back
+    let g = run(
+        &s,
+        &get_doc(PAYMENT_GET, PARAM_PAYMENT_RECORD_ID, py_text(py_id(2)), NS),
+    );
+    assert_eq!(g.status, 200, "{}", String::from_utf8_lossy(&g.body));
+    assert_eq!(json(&g)["reverses"], py_text(py_id(1)));
+    // DENY twin: the same document through another invoice's ID (another key) is the concealed not-found
+    assert_concealed(
+        &run(
+            &s,
+            &get_doc_of(
+                PAYMENT_GET,
+                PARAM_PAYMENT_RECORD_ID,
+                py_text(py_id(2)),
+                NS,
+                IC,
+            ),
+        ),
+        "IA's record named under IC",
+    );
+}
+
+/// DENY (S4.20 P4b1, §3.17): a discarded invoice is never credited or paid: after IC (a draft) is discarded, a credit
+/// note and a payment record against it are ERR_FAILED_PREREQUISITE, nothing written; the ALLOW twin is IA, finalized.
+#[test]
+fn s420p4b1_deny_a_discarded_invoice_is_never_credited_or_paid() {
+    let s = setup();
+    let discard = DispatchRequest {
+        body: b"{}".to_vec(),
+        path_params: vec![PathParam {
+            name: inv::PARAM_INVOICE_ID.to_owned(),
+            value: ix_text(IC),
+        }],
+        if_match: Some(1),
+        idempotency: Some(binding(0x31, 0x31)),
+        ..base(inv::DISCARD_OPERATION, RID_B, TA, NS)
+    };
+    let d = run(&s, &discard);
+    assert_eq!(d.status, 200, "{}", String::from_utf8_lossy(&d.body));
+    assert_eq!(json(&d)["state"], "discarded");
+    refused_unwritten(
+        &s,
+        &cn_req(
+            RID,
+            TA,
+            NS,
+            IC,
+            &[("0", "-0.1")],
+            "USD",
+            (1, 1),
+            &[cn_id(1)],
+        ),
+        err::ERR_FAILED_PREREQUISITE,
+        "a credit note on a discarded invoice",
+    );
+    refused_unwritten(
+        &s,
+        &pay_req(
+            RID,
+            NS,
+            IC,
+            "manual_entry",
+            "0.1",
+            &serde_json::json!({}),
+            2,
+            py_id(1),
+        ),
+        err::ERR_FAILED_PREREQUISITE,
+        "a payment on a discarded invoice",
+    );
+    // ALLOW twin
+    created(&s, &cn("-0.1", 3, cn_id(3)));
+}
+
+/// DENY (S4.20 P4b1): a document get without its `invoice_id` query word, with another word, or with it repeated is
+/// malformed (the agent always sends it once); one whose text is no InvoiceId is the concealed not-found. Nothing is
+/// written.
+#[test]
+fn s420p4b1_deny_a_document_get_without_its_invoice_word() {
+    let s = setup();
+    created(&s, &cn("-0.1", 1, cn_id(1)));
+    let cn_text = CreditNoteId::from_bytes(cn_id(1)).unwrap().to_text();
+    let ok = get_doc(CREDIT_NOTE_GET, PARAM_CREDIT_NOTE_ID, cn_text.clone(), NS);
+    assert_eq!(run(&s, &ok).status, 200, "the allow twin");
+    let before = s.snapshot();
+    let mut none = ok.clone();
+    none.query.clear();
+    assert_refused(
+        &run(&s, &none),
+        err::ERR_MALFORMED_MESSAGE,
+        "no invoice word",
+    );
+    let mut other = ok.clone();
+    other.query[0].name = "page".into();
+    assert_refused(&run(&s, &other), err::ERR_MALFORMED_MESSAGE, "another word");
+    let mut twice = ok.clone();
+    twice.query.push(twice.query[0].clone());
+    assert_refused(
+        &run(&s, &twice),
+        err::ERR_MALFORMED_MESSAGE,
+        "a repeated word",
+    );
+    let mut bad = ok;
+    bad.query[0].value = "ix_bad".into();
+    assert_concealed(&run(&s, &bad), "a word that is no InvoiceId");
+    assert_eq!(s.snapshot(), before, "nothing written");
 }
 
 /// DENY (INV-BIL-17): another namespace's invoice or document, another tenant's, an unparseable ID and an absent one
@@ -1912,3 +2280,6 @@ fn s420p4a_deny_a_create_without_a_key_or_a_lent_id() {
     assert_refused(&run(&s, &r), err::ERR_INTERNAL, "no lent ID");
     assert!(s.calls().is_empty());
 }
+
+// (S4.20 P4b2) the adjustment and reconciliation routes over this stand-in
+mod p4b2;

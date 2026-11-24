@@ -353,6 +353,17 @@ pub fn route_full(
             &crate::billing::document_route::route(&request, forward),
         ));
     }
+    // S4.20 P4b2: the adjustments of a draft invoice and the usage reconciliations (a super administrator's)
+    if crate::billing::adjustment_route::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::adjustment_route::route(&request, forward),
+        ));
+    }
+    if crate::billing::reconcile_route::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::billing::reconcile_route::route(&request, forward),
+        ));
+    }
     // S4.19 T3: the owner-only bucket ownership transfer
     if crate::bucket_ownership::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

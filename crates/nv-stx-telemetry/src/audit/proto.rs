@@ -822,6 +822,18 @@ pub mod audit_details {
         /// 0x00070029 `bil.payment.recorded` (SEAM-25; S4.20 P4a).
         #[prost(message, tag = "458793")]
         BilPaymentRecorded(super::BilPaymentRecorded),
+        /// 0x0007002A `bil.invoice.discarded` (SEAM-25; S4.20 P4b1).
+        #[prost(message, tag = "458794")]
+        BilInvoiceDiscarded(super::BilInvoiceDiscarded),
+        /// 0x0007002B `bil.adjustment.created` (SEAM-25; S4.20 P4b2).
+        #[prost(message, tag = "458795")]
+        BilAdjustmentCreated(super::BilAdjustmentCreated),
+        /// 0x0007002C `bil.reconciliation.created` (SEAM-25; S4.20 P4b2).
+        #[prost(message, tag = "458796")]
+        BilReconciliationCreated(super::BilReconciliationCreated),
+        /// 0x0007002D `bil.reconciliation.accepted` (SEAM-25; S4.20 P4b2).
+        #[prost(message, tag = "458797")]
+        BilReconciliationAccepted(super::BilReconciliationAccepted),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -2133,6 +2145,112 @@ pub struct BilPaymentRecorded {
     pub reverses: Vec<u8>,
     /// 8 B: the request key's SEAM-20 fingerprint, never the key.
     #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilInvoiceDiscarded` (S4.20 P4b1; SEAM-25 §3.17, INV-BIL-35): one draft invoice discarded, written by
+/// nv-stx-storage as the namespace's T1 `audit.required` event in the transaction of the Invoice 0x1C compare-and-set
+/// from Draft to Discarded; a same-key replay writes none. The invoice is the envelope's target (`resource_kind`
+/// "invoice", its InvoiceId). Ids and the revision only: never an amount or a key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilInvoiceDiscarded {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub invoice_id: Vec<u8>,
+    /// >= 2: the discarded revision.
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilAdjustmentCreated` (S4.20 P4b2; SEAM-25 §3.18, INV-BIL-10, INV-BIL-35): one adjustment of a draft invoice,
+/// written by nv-stx-storage as the namespace's T1 `audit.required` event in the transaction of the BillingDocument
+/// 0x1E doc_kind 1 insert and the draft's compare-and-set. Ids, the kind and a count only: never an amount, a reason
+/// text or an estimate basis.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilAdjustmentCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the AdjustmentId (0x0096), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub adjustment_id: Vec<u8>,
+    /// 16 B: the InvoiceId (0x0095), never all zero.
+    #[prost(bytes = "vec", tag = "4")]
+    pub invoice_id: Vec<u8>,
+    /// 1..=5: charge, credit, estimate, accept-gap, reversal.
+    #[prost(uint32, tag = "5")]
+    pub adjustment_kind: u32,
+    /// 1..=16 for an estimate or accept-gap, else 0.
+    #[prost(uint32, tag = "6")]
+    pub gap_count: u32,
+    /// Empty, or (iff kind 5) the reversed 16 B AdjustmentId.
+    #[prost(bytes = "vec", tag = "7")]
+    pub reverses: Vec<u8>,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilReconciliationCreated` (S4.20 P4b2; SEAM-25 §3.13, INV-BIL-12): one usage reconciliation of a namespace, in the
+/// transaction of its BillingDocument 0x1E doc_kind 4 insert. The range and counts only: never a level or a delta.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilReconciliationCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the ReconciliationId (0x009A), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub reconciliation_id: Vec<u8>,
+    /// The range's start, Unix ms.
+    #[prost(uint64, tag = "4")]
+    pub interval_start_ms: u64,
+    /// The range's end, Unix ms, past its start.
+    #[prost(uint64, tag = "5")]
+    pub interval_end_ms: u64,
+    /// The buckets whose levels were compared.
+    #[prost(uint32, tag = "6")]
+    pub buckets_compared: u32,
+    /// 0..=64 proposed corrections.
+    #[prost(uint32, tag = "7")]
+    pub proposals: u32,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "8")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BilReconciliationAccepted` (S4.20 P4b2; SEAM-25 §3.13, INV-BIL-12): a reconciliation's proposals accepted, in the
+/// transaction of its UsageCorrection 0x1B inserts and its accept marker. Ids only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BilReconciliationAccepted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the namespace, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: Vec<u8>,
+    /// 16 B: the ReconciliationId (0x009A), never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub reconciliation_id: Vec<u8>,
+    /// 0..=16 UsageCorrectionIds (0x009C) concatenated, 16 B each, distinct (SEAM-18 §3.5: no repeated field).
+    #[prost(bytes = "vec", tag = "4")]
+    pub correction_ids: Vec<u8>,
+    /// 8 B: the request key's SEAM-20 fingerprint, never the key.
+    #[prost(bytes = "vec", tag = "5")]
     pub key_fingerprint: Vec<u8>,
 }
 

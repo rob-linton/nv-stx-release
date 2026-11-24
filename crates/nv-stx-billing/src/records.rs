@@ -27,6 +27,9 @@ use crate::quantity::Quantity;
 // (S4.20 P4a) the 0x1E BillingDocument body: credit notes and payment records
 mod billing_document;
 pub use billing_document::*;
+// (S4.20 P4b1) the 0x1D InvoiceInputPage body: a finalized invoice's paged calculation inputs
+mod invoice_input_page;
+pub use invoice_input_page::*;
 
 // SEAM-25 OD-BIL-12: BIL record bodies take schema_id 0x1900-0x19FF (seam number as high byte), from 0x1901
 /// `schema_id` of the `IntakeCursor` body (SEAM-25 OD-BIL-12: `0x19xx`).
@@ -60,6 +63,10 @@ pub const CURSOR_KIND_PARTITION: u32 = 1;
 pub const CURSOR_KIND_PRODUCER: u32 = 2;
 /// `cursor_kind` of the namespace's closer cursor (§3.12.2): empty `cursor_key`, `last_interval_end_ms` = closed-through.
 pub const CURSOR_KIND_CLOSER: u32 = 3;
+/// (S4.20 P4b2) `UsageCorrection.source_cursor_kind` of a correction an accepted reconciliation appended (§3.13
+/// "Resolution"): no cursor, no producer; `reconciliation_id` names the source document and `seq` its proposal (1-based).
+/// Never an `IntakeCursor` kind.
+pub const CORRECTION_SOURCE_RECONCILIATION: u32 = 4;
 
 /// `IntervalStatus.state` codes (§3.12.2).
 pub mod interval_state {
@@ -296,6 +303,10 @@ pub struct UsageCorrection {
     /// The corrected interval is a development-run interval (SEAM-25 §9 label).
     #[prost(bool, tag = "15")]
     pub development_interval: bool,
+    /// (S4.20 P4b2) [`CORRECTION_SOURCE_RECONCILIATION`] only (and then required): the accepted `ReconciliationId`, 16
+    /// bytes; empty for an intake correction.
+    #[prost(bytes = "vec", tag = "16")]
+    pub reconciliation_id: Vec<u8>,
 }
 
 /// The key of a `0x1B` UsageCorrection after the family byte (SEAM-25 §3.24, owner ruling of 19 November 2026, nv-stx5's
@@ -398,8 +409,11 @@ pub fn billing_system_key_tenant(key: &[u8]) -> Result<[u8; 16], RecordError> {
     <[u8; 16]>::try_from(lead).map_err(|_| RecordError(why))
 }
 
-/// The most lines an Invoice body holds inline (S4.20 P3; §3.17 `LinesRef`: `InvoiceInputPage` pages come later).
+/// The most lines an Invoice body holds inline (S4.20 P3; §3.17 `LinesRef`: (S4.20 P4b1) the rest sit in its
+/// `InvoiceInputPage` pages once finalized).
 pub const MAX_INVOICE_LINES: usize = 256;
+/// (S4.20 P4b1) The most lines one invoice has, inline and paged.
+pub const MAX_TOTAL_INVOICE_LINES: u32 = 4096;
 /// The most rate versions an Invoice body pins (S4.20 P3).
 pub const MAX_INVOICE_RATE_VERSIONS: usize = 16;
 /// The most watermark namespaces an Invoice body carries (S4.20 P3: one, the route's; the bound leaves room).
@@ -487,6 +501,11 @@ pub struct Invoice {
     /// before the field.
     #[prost(bytes = "vec", tag = "21")]
     pub namespace_id: Vec<u8>,
+    /// (S4.20 P4b1) Every line of the invoice, inline and paged: 0 when `lines` holds them all (a v1 body from before
+    /// the field), else at least `lines.len()`. Lines past the inline [`MAX_INVOICE_LINES`] are not held by a draft
+    /// (finalization rates them again from the same inputs) and sit in a finalized invoice's `0x1D` pages.
+    #[prost(uint32, tag = "22")]
+    pub line_count: u32,
 }
 
 /// (S4.20 P3) One pinned rate version of an [`Invoice`].
@@ -645,6 +664,10 @@ pub struct InvoiceFinalization {
     /// The finalizing request's `OperationId`, 16 bytes.
     #[prost(bytes = "vec", tag = "9")]
     pub operation: Vec<u8>,
+    /// (S4.20 P4b1, §3.17 `FinalizationRecord.input_pages`) The `0x1D` InvoiceInputPage count the finalization wrote
+    /// (pages `0..input_pages`), at most [`MAX_INPUT_PAGES`]; 0 only in a v1 body from before the field.
+    #[prost(uint32, tag = "10")]
+    pub input_pages: u32,
 }
 
 /// The key tuple of a `0x1C` Invoice after the family byte: `invoice_id:id128` (its 16 bytes).
@@ -751,6 +774,17 @@ pub fn check_invoice(v: &Invoice) -> Result<(), RecordError> {
     }
     if !v.namespace_id.is_empty() {
         nonzero_id(&v.namespace_id, "namespace_id is not 16 non-zero bytes")?;
+    }
+    // (S4.20 P4b1) the line count covers the inline lines; more than the inline bound needs it
+    let inline = u32::try_from(v.lines.len()).unwrap_or(u32::MAX);
+    if (v.line_count != 0 && v.line_count < inline) || v.line_count > MAX_TOTAL_INVOICE_LINES {
+        return Err(RecordError("an Invoice line_count below its inline lines"));
+    }
+    if v.finalization
+        .as_ref()
+        .is_some_and(|f| f.input_pages > MAX_INPUT_PAGES)
+    {
+        return Err(RecordError("an Invoice over its input pages bound"));
     }
     // SEAM-25 INV-BIL-08: a FinalizationRecord exists only on a finalized invoice
     if v.finalization.is_some() && v.state != invoice_state::FINALIZED {
@@ -1208,7 +1242,23 @@ pub fn check_usage_correction(c: &UsageCorrection) -> Result<(), RecordError> {
     if quantity(&c.quantity)?.0 == 0 && c.level_delta == 0 {
         return Err(RecordError("a correction that changes nothing"));
     }
+    // (S4.20 P4b2) only a reconciliation's correction names a reconciliation
+    if (c.source_cursor_kind == CORRECTION_SOURCE_RECONCILIATION) == c.reconciliation_id.is_empty()
+    {
+        return Err(RecordError(
+            "reconciliation_id is set exactly for a reconciliation's correction",
+        ));
+    }
     match c.source_cursor_kind {
+        // SEAM-25 INV-BIL-12: (S4.20 P4b2) an accepted reconciliation's proposal: no cursor or producer, its document
+        CORRECTION_SOURCE_RECONCILIATION => {
+            nonzero_id(&c.reconciliation_id, "reconciliation_id")?;
+            if !c.producer_id.is_empty() || c.boot_epoch != 0 || c.partition != 0 {
+                return Err(RecordError(
+                    "evidence position fields on a reconciliation's correction",
+                ));
+            }
+        }
         CURSOR_KIND_PARTITION => {
             if !c.producer_id.is_empty() || c.boot_epoch != 0 {
                 return Err(RecordError(

@@ -341,6 +341,10 @@ message AuditDetails {
     BilInvoiceFinalized bil_invoice_finalized = 458791;  // 0x00070027, SEAM-25 (S4.20 P3)
     BilCreditNoteIssued bil_credit_note_issued = 458792;  // 0x00070028, SEAM-25 (S4.20 P4a)
     BilPaymentRecorded bil_payment_recorded = 458793;  // 0x00070029, SEAM-25 (S4.20 P4a)
+    BilInvoiceDiscarded bil_invoice_discarded = 458794;  // 0x0007002A, SEAM-25 (S4.20 P4b1)
+    BilAdjustmentCreated bil_adjustment_created = 458795;  // 0x0007002B, SEAM-25 (S4.20 P4b2)
+    BilReconciliationCreated bil_reconciliation_created = 458796;  // 0x0007002C, SEAM-25 (S4.20 P4b2)
+    BilReconciliationAccepted bil_reconciliation_accepted = 458797;  // 0x0007002D, SEAM-25 (S4.20 P4b2)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -1868,6 +1872,58 @@ message BilPaymentRecorded {
   uint32 payment_kind = 5;                      // 1 external_reference, 2 manual_entry, 3 refund, 4 reversal
   bytes reverses = 6;                           // empty, or the reversed record's 16 B PaymentRecordId (iff kind 4)
   bytes key_fingerprint = 7;                    // 8 B SEAM-20 key fingerprint
+}
+
+// bil.invoice.discarded (S4.20 P4b1; SEAM-25 §3.17, INV-BIL-35): one draft invoice discarded, written by nv-stx-storage
+// as the T1 audit.required event of the namespace in the transaction of the Invoice 0x1C compare-and-set from Draft to
+// Discarded; a same-key replay writes none. The invoice is the envelope's target (resource_kind "invoice", its
+// InvoiceId). Ids and the revision only: never an amount or a key.
+message BilInvoiceDiscarded {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes invoice_id = 3;                         // 16 B InvoiceId (0x0095), never all zero
+  uint64 revision = 4;                          // >= 2, the discarded revision
+  bytes key_fingerprint = 5;                    // 8 B SEAM-20 key fingerprint
+}
+
+// bil.adjustment.created (S4.20 P4b2; SEAM-25 §3.18, INV-BIL-10, INV-BIL-35): one adjustment of a draft invoice, written
+// by nv-stx-storage as the T1 audit.required event of the namespace in the transaction of the BillingDocument 0x1E
+// doc_kind 1 insert and the draft's compare-and-set; a same-key replay writes none. The adjustment is the envelope's
+// target (resource_kind "adjustment"). Ids, the kind and a count only: never an amount, a reason text or a basis.
+message BilAdjustmentCreated {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes adjustment_id = 3;                      // 16 B AdjustmentId (0x0096), never all zero
+  bytes invoice_id = 4;                         // 16 B InvoiceId (0x0095), never all zero
+  uint32 adjustment_kind = 5;                   // 1 charge, 2 credit, 3 estimate, 4 accept-gap, 5 reversal
+  uint32 gap_count = 6;                         // 1..=16 for kinds 3 and 4, else 0
+  bytes reverses = 7;                           // empty, or the reversed 16 B AdjustmentId (iff kind 5)
+  bytes key_fingerprint = 8;                    // 8 B SEAM-20 key fingerprint
+}
+
+// bil.reconciliation.created (S4.20 P4b2; SEAM-25 §3.13, INV-BIL-12): one usage reconciliation of a namespace, written
+// by nv-stx-storage as the T1 event of the namespace in the transaction of the BillingDocument 0x1E doc_kind 4 insert.
+// The reconciliation is the envelope's target (resource_kind "reconciliation"). The range and counts only.
+message BilReconciliationCreated {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes reconciliation_id = 3;                  // 16 B ReconciliationId (0x009A), never all zero
+  uint64 interval_start_ms = 4;                 // the range's start
+  uint64 interval_end_ms = 5;                   // > interval_start_ms
+  uint32 buckets_compared = 6;                  // the buckets whose levels were compared
+  uint32 proposals = 7;                         // 0..=64 proposed corrections
+  bytes key_fingerprint = 8;                    // 8 B SEAM-20 key fingerprint
+}
+
+// bil.reconciliation.accepted (S4.20 P4b2; SEAM-25 §3.13, INV-BIL-12): a reconciliation's proposals accepted, written by
+// nv-stx-storage as the T1 event of the namespace in the transaction of the UsageCorrection 0x1B inserts and the accept
+// marker. The reconciliation is the envelope's target. Ids only.
+message BilReconciliationAccepted {
+  MgtCommon common = 1;                         // required
+  bytes namespace_id = 2;                       // 16 B, never all zero
+  bytes reconciliation_id = 3;                  // 16 B ReconciliationId (0x009A), never all zero
+  bytes correction_ids = 4;                     // 0..=16 UsageCorrectionIds (0x009C) concatenated, 16 B each, distinct (§3.5: no repeated field)
+  bytes key_fingerprint = 5;                    // 8 B SEAM-20 key fingerprint
 }
 
 // --- AuditRef (0.15): the bytes of SEAM-08 AuditEvidence.persisted, at most 128 B. Not part of AuditEvent. ---

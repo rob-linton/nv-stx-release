@@ -2429,6 +2429,10 @@ mod provider_owned_p3;
 #[path = "tests_provider_owned_p4a.rs"]
 mod provider_owned_p4a;
 
+// (S4.20 P4b1) InvoiceInputPage 0x1D (ROUTE insert-only) and the per-invoice BillingDocument 0x1E key
+#[path = "tests_provider_owned_p4b1.rs"]
+mod provider_owned_p4b1;
+
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]
 mod consumer_register;

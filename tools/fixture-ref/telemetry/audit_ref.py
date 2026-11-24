@@ -1058,6 +1058,52 @@ def validate_member(name, m):
         else:
             need(m.get("reverses", b"") == b"", "details.reverses")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_invoice_discarded":
+        # S4.20 P4b1 (SEAM-25 INV-BIL-35): the namespace and the invoice by their 16-byte IDs, the discarded revision
+        # from 2 and the request key's 8-byte fingerprint; never an amount or the key
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        need(m.get("revision", 0) >= 2, "details.revision")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_adjustment_created":
+        # S4.20 P4b2 (SEAM-25 INV-BIL-35): the namespace, the adjustment and its invoice by their 16-byte IDs, the kind
+        # 1..=5, the covered gaps' count 1..=16 exactly for an estimate or accept-gap (3, 4), the reversed adjustment's
+        # ID exactly for a reversal (5) and the key's fingerprint; never an amount or a text
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("adjustment_id", b"")), "details.adjustment_id")
+        need(id16(m.get("invoice_id", b"")), "details.invoice_id")
+        ak = m.get("adjustment_kind", 0)
+        need(1 <= ak <= 5, "details.adjustment_kind")
+        if ak in (3, 4):
+            need(1 <= m.get("gap_count", 0) <= 16, "details.gap_count")
+        else:
+            need(m.get("gap_count", 0) == 0, "details.gap_count")
+        if ak == 5:
+            need(id16(m.get("reverses", b"")), "details.reverses")
+        else:
+            need(m.get("reverses", b"") == b"", "details.reverses")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_reconciliation_created":
+        # S4.20 P4b2: the namespace and the reconciliation by ID, the range (start before end), at most 64 proposals
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("reconciliation_id", b"")), "details.reconciliation_id")
+        need(m.get("interval_end_ms", 0) > m.get("interval_start_ms", 0), "details.interval_end_ms")
+        need(m.get("proposals", 0) <= 64, "details.proposals")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bil_reconciliation_accepted":
+        # S4.20 P4b2: the namespace and the reconciliation by ID, at most 16 distinct 16-byte correction IDs
+        # concatenated (§3.5: no repeated field) and the key's fingerprint
+        common_ok(m.get("common"))
+        need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+        need(id16(m.get("reconciliation_id", b"")), "details.reconciliation_id")
+        ids = m.get("correction_ids", b"")
+        chunks = [ids[i:i + 16] for i in range(0, len(ids), 16)]
+        need(len(ids) % 16 == 0 and len(chunks) <= 16 and all(id16(c) for c in chunks)
+             and len(set(chunks)) == len(chunks), "details.correction_ids")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -1732,6 +1778,18 @@ INVOICE = bytes.fromhex("69780000000000000000000000000031")
 # record (POST /v1/tenants/{tenant_id}/billing/payment-records, action 167 tenants.billing.payment_records.create)
 K_BIL_CREDIT_NOTE_ISSUED, TENANTS_BILLING_CREDIT_NOTES_CREATE = 0x00070028, 166
 K_BIL_PAYMENT_RECORDED, TENANTS_BILLING_PAYMENT_RECORDS_CREATE = 0x00070029, 167
+# S4.20 P4b1 (SEAM-25; nv-stx3's SEAM-18 allocation, 24 November 2026; XO number register 172): nv-stx-storage's T1
+# record of a draft invoice's discard (POST /v1/tenants/{tenant_id}/billing/invoices/{invoice_id}/discard)
+K_BIL_INVOICE_DISCARDED, TENANTS_BILLING_INVOICES_DISCARD = 0x0007002A, 172
+# S4.20 P4b2 (SEAM-25; XO ruling, 24 November 2026): nv-stx-storage's T1 records of an adjustment of a draft invoice
+# (action 168), a usage reconciliation (169) and its accept (170)
+K_BIL_ADJUSTMENT_CREATED, TENANTS_BILLING_ADJUSTMENTS_CREATE = 0x0007002B, 168
+K_BIL_RECONCILIATION_CREATED, TENANTS_BILLING_RECONCILIATIONS_CREATE = 0x0007002C, 169
+K_BIL_RECONCILIATION_ACCEPTED, TENANTS_BILLING_RECONCILIATIONS_ACCEPT = 0x0007002D, 170
+ADJUSTMENT = bytes.fromhex("616a0000000000000000000000000035")
+REVERSED_ADJUSTMENT = bytes.fromhex("616a0000000000000000000000000036")
+RECONCILIATION = bytes.fromhex("726e0000000000000000000000000037")
+CORRECTIONS = bytes.fromhex("75630000000000000000000000000038" "75630000000000000000000000000039")
 CREDIT_NOTE = bytes.fromhex("636e0000000000000000000000000032")
 PAYMENT_RECORD = bytes.fromhex("70790000000000000000000000000033")
 REVERSED_PAYMENT = bytes.fromhex("70790000000000000000000000000034")
@@ -3156,7 +3214,12 @@ def goldens():
                  "common": common("tenants.billing.invoices.finalize", origin=2), "namespace_id": NAMESPACE,
                  "invoice_id": INVOICE, "revision": 2, "number": "NVX-2026-000001", "seq": 1,
                  "inputs_digest": bytes(range(0x40, 0x60)), "key_fingerprint": bytes.fromhex("a1b2c3d401020312"),
-                 "development": True})):
+                 "development": True}),
+            # S4.20 P4b1: a draft's discard, the Invoice 0x1C compare-and-set from Draft to Discarded, action 172
+            (206, K_BIL_INVOICE_DISCARDED, "kind-bil-invoice-discarded", TENANTS_BILLING_INVOICES_DISCARD,
+             "bil_invoice_discarded", {
+                 "common": common("tenants.billing.invoices.discard", origin=2), "namespace_id": NAMESPACE,
+                 "invoice_id": INVOICE, "revision": 2, "key_fingerprint": bytes.fromhex("a1b2c3d401020316")})):
         ev = base(n, kind)
         ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
                   source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -3188,6 +3251,40 @@ def goldens():
                  "common": common("tenants.billing.payment_records.create", origin=2), "namespace_id": NAMESPACE,
                  "payment_record_id": PAYMENT_RECORD, "invoice_id": INVOICE, "payment_kind": 4,
                  "reverses": REVERSED_PAYMENT, "key_fingerprint": bytes.fromhex("a1b2c3d401020315")})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": rkind, "resource_id": rid},
+                  action=action, request_id=REQ, trace_id=REQ, idempotency_digest=IDEM)
+        ev["details"] = {member: details}
+        g[name] = ev
+    # S4.20 P4b2: nv-stx-storage commits a super administrator's adjustment of a draft invoice (an accept-gap covering
+    # one gap, then a reversal of it), a usage reconciliation and its accept (two corrections), each T1 record the
+    # namespace's audit.required event in its route-origin records.commit; actions 168, 169 and 170. Ids, kinds and
+    # counts only: never an amount, a text, a level or a delta
+    for n, kind, name, action, member, rkind, rid, details in (
+            (207, K_BIL_ADJUSTMENT_CREATED, "kind-bil-adjustment-created", TENANTS_BILLING_ADJUSTMENTS_CREATE,
+             "bil_adjustment_created", "adjustment", REVERSED_ADJUSTMENT, {
+                 "common": common("tenants.billing.adjustments.create", origin=2), "namespace_id": NAMESPACE,
+                 "adjustment_id": REVERSED_ADJUSTMENT, "invoice_id": INVOICE, "adjustment_kind": 4, "gap_count": 1,
+                 "key_fingerprint": bytes.fromhex("a1b2c3d401020317")}),
+            (208, K_BIL_ADJUSTMENT_CREATED, "kind-bil-adjustment-created-reversal", TENANTS_BILLING_ADJUSTMENTS_CREATE,
+             "bil_adjustment_created", "adjustment", ADJUSTMENT, {
+                 "common": common("tenants.billing.adjustments.create", origin=2), "namespace_id": NAMESPACE,
+                 "adjustment_id": ADJUSTMENT, "invoice_id": INVOICE, "adjustment_kind": 5,
+                 "reverses": REVERSED_ADJUSTMENT, "key_fingerprint": bytes.fromhex("a1b2c3d401020318")}),
+            (209, K_BIL_RECONCILIATION_CREATED, "kind-bil-reconciliation-created",
+             TENANTS_BILLING_RECONCILIATIONS_CREATE, "bil_reconciliation_created", "reconciliation", RECONCILIATION, {
+                 "common": common("tenants.billing.reconciliations.create", origin=2), "namespace_id": NAMESPACE,
+                 "reconciliation_id": RECONCILIATION, "interval_start_ms": 1_793_000_000_000 - 3_600_000,
+                 "interval_end_ms": 1_793_000_000_000, "buckets_compared": 3, "proposals": 2,
+                 "key_fingerprint": bytes.fromhex("a1b2c3d401020319")}),
+            (210, K_BIL_RECONCILIATION_ACCEPTED, "kind-bil-reconciliation-accepted",
+             TENANTS_BILLING_RECONCILIATIONS_ACCEPT, "bil_reconciliation_accepted", "reconciliation", RECONCILIATION, {
+                 "common": common("tenants.billing.reconciliations.accept", origin=2), "namespace_id": NAMESPACE,
+                 "reconciliation_id": RECONCILIATION, "correction_ids": CORRECTIONS,
+                 "key_fingerprint": bytes.fromhex("a1b2c3d40102031a")})):
         ev = base(n, kind)
         ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
                   source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -4040,8 +4137,56 @@ def refusals(g):
             ("finalized-short-digest", "kind-bil-invoice-finalized", bif, "Invalid(details.inputs_digest)",
              {"inputs_digest": bytes(range(0x40, 0x5F))}),
             ("finalized-no-fingerprint", "kind-bil-invoice-finalized", bif, "Invalid(details.key_fingerprint)",
-             {"key_fingerprint": b""})):
+             {"key_fingerprint": b""}),
+            # S4.20 P4b1: a discard record off one field rule
+            ("discarded-no-common", "kind-bil-invoice-discarded", "bil_invoice_discarded", "Missing(details.common)",
+             {"common": None}),
+            ("discarded-zero-namespace", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("discarded-short-invoice", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.invoice_id)", {"invoice_id": INVOICE[:15]}),
+            ("discarded-revision-1", "kind-bil-invoice-discarded", "bil_invoice_discarded", "Invalid(details.revision)",
+             {"revision": 1}),
+            ("discarded-fingerprint-32", "kind-bil-invoice-discarded", "bil_invoice_discarded",
+             "Invalid(details.key_fingerprint)", {"key_fingerprint": IDEM})):
         mutate("refuse-bil-invoice-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
+    # S4.20 P4b2: an adjustment, reconciliation or accept record off one field rule
+    adj, adr, rcc, rca = ("kind-bil-adjustment-created", "kind-bil-adjustment-created-reversal",
+                          "kind-bil-reconciliation-created", "kind-bil-reconciliation-accepted")
+    bac, brc, bra = "bil_adjustment_created", "bil_reconciliation_created", "bil_reconciliation_accepted"
+    for n, pair, member, reason, change in (
+            ("adjustment-no-common", adj, bac, "Missing(details.common)", {"common": None}),
+            ("adjustment-zero-namespace", adj, bac, "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("adjustment-short-id", adj, bac, "Invalid(details.adjustment_id)",
+             {"adjustment_id": REVERSED_ADJUSTMENT[:15]}),
+            ("adjustment-zero-invoice", adj, bac, "Invalid(details.invoice_id)", {"invoice_id": bytes(16)}),
+            ("adjustment-kind-6", adj, bac, "Invalid(details.adjustment_kind)", {"adjustment_kind": 6}),
+            ("adjustment-accept-gap-no-gap", adj, bac, "Invalid(details.gap_count)", {"gap_count": 0}),
+            ("adjustment-17-gaps", adj, bac, "Invalid(details.gap_count)", {"gap_count": 17}),
+            ("adjustment-accept-gap-reverses", adj, bac, "Invalid(details.reverses)",
+             {"reverses": REVERSED_ADJUSTMENT}),
+            ("adjustment-reversal-no-target", adr, bac, "Invalid(details.reverses)", {"reverses": b""}),
+            ("adjustment-reversal-gaps", adr, bac, "Invalid(details.gap_count)", {"gap_count": 1}),
+            ("adjustment-fingerprint-32", adj, bac, "Invalid(details.key_fingerprint)", {"key_fingerprint": IDEM}),
+            ("reconciliation-no-common", rcc, brc, "Missing(details.common)", {"common": None}),
+            ("reconciliation-zero-id", rcc, brc, "Invalid(details.reconciliation_id)",
+             {"reconciliation_id": bytes(16)}),
+            ("reconciliation-empty-range", rcc, brc, "Invalid(details.interval_end_ms)",
+             {"interval_end_ms": 1_793_000_000_000 - 3_600_000}),
+            ("reconciliation-65-proposals", rcc, brc, "Invalid(details.proposals)", {"proposals": 65}),
+            ("reconciliation-no-fingerprint", rcc, brc, "Invalid(details.key_fingerprint)", {"key_fingerprint": b""}),
+            ("accept-no-common", rca, bra, "Missing(details.common)", {"common": None}),
+            ("accept-zero-namespace", rca, bra, "Invalid(details.namespace_id)", {"namespace_id": bytes(16)}),
+            ("accept-short-correction", rca, bra, "Invalid(details.correction_ids)",
+             {"correction_ids": CORRECTIONS[:31]}),
+            ("accept-repeated-correction", rca, bra, "Invalid(details.correction_ids)",
+             {"correction_ids": CORRECTIONS[:16] * 2}),
+            ("accept-zero-correction", rca, bra, "Invalid(details.correction_ids)",
+             {"correction_ids": CORRECTIONS[:16] + bytes(16)}),
+            ("accept-17-corrections", rca, bra, "Invalid(details.correction_ids)",
+             {"correction_ids": b"".join((0x75630000 + i).to_bytes(16, "big") for i in range(1, 18))}),
+            ("accept-fingerprint-32", rca, bra, "Invalid(details.key_fingerprint)", {"key_fingerprint": IDEM})):
+        mutate("refuse-bil-" + n, pair, reason, lambda e, m=member, c=change: e["details"][m].update(c))
     # S4.20 P4a: a credit-note or payment record off one field rule (no common block, a zero namespace, a short or zero
     # document or invoice ID, an empty or over-long number, sequence 0, a key fingerprint that is not 8 bytes, a payment
     # kind outside 1-4, a reversal without its reversed record or with a zero one, a non-reversal naming one)
