@@ -97,3 +97,16 @@ fn s432_s5_a_peer_pool_is_synthetic_and_distinct() {
     assert_ne!(a, *node(2).as_bytes());
     assert_ne!(a, [0; 16]);
 }
+
+/// nv-stx7 MINOR: the start-up line names the W1 view's own target (an independent read through `view()`) when the
+/// node's server is bound, and `"none"` when it is not (case U).
+#[test]
+fn startup_line_names_the_w1_views_cross_server_target() {
+    let three = bed(&[(2, 2), (3, 3)]);
+    let v = three.view().unwrap();
+    assert_eq!(v.target.as_str(), "replica3-server1");
+    assert_eq!(super::cross_server_target(true, true), v.target.as_str());
+    assert_eq!(super::cross_server_target(true, false), "local-dev");
+    assert_eq!(super::cross_server_target(false, true), "none");
+    assert_eq!(super::cross_server_target(false, false), "none");
+}
