@@ -206,6 +206,81 @@ fn s432_s5_w6_recheck_uses_the_layouts_own_caps() {
     assert_eq!(c3.recheck(&snap3, &ok3[..2]), Err(W6Refusal::NotTheLayout));
 }
 
+/// The lone-bound-server refusal of [`s432_s5_one_sync_holders_per_case`] (case R).
+fn refused() -> super::RefusedPlacement {
+    let lone = snapshot(3, 1, |b| (b == 1).then_some(1));
+    let put = PutView {
+        snapshot: &lone,
+        eligible: &[],
+        coordinator: node_id(1),
+        rotation: 0,
+        voters: &[],
+    };
+    resolve(
+        DefaultLayout::default(),
+        ProtectionPolicyId::Replica3Server1,
+        &put,
+    )
+    .unwrap_err()
+}
+
+/// S4.32 S5m: `nvstx_io_put_layout_total{case}` counts each W1 outcome once under its case: C3, D2, U, local-dev
+/// from real placements, R from the pin's refusal. DENY: a case no PUT took (E6, E3: the EC gate is closed) stays 0.
+#[test]
+fn s432_s5m_layout_counts_each_case_once_per_put() {
+    use crate::exec::protection_metrics::LayoutCounts;
+    let counts = LayoutCounts::new();
+    let c3 = at(&snapshot(3, 1, Some), ProtectionPolicyId::Replica3Server1).unwrap();
+    let d2 = at(&snapshot(2, 1, Some), ProtectionPolicyId::Replica3Server1).unwrap();
+    let u = at(
+        &snapshot(3, 1, |_| None),
+        ProtectionPolicyId::Replica3Server1,
+    )
+    .unwrap();
+    let one = at(&snapshot(1, 1, Some), ProtectionPolicyId::LocalDev).unwrap();
+    for p in [c3, d2, u, one] {
+        counts.record(&Ok(p));
+    }
+    counts.record(&Err(refused()));
+    for (case, want) in [
+        ("E6", 0),
+        ("E3", 0),
+        ("C3", 1),
+        ("D2", 1),
+        ("U", 1),
+        ("local-dev", 1),
+        ("R", 1),
+    ] {
+        assert_eq!(counts.get(case), Some(want), "{case}");
+    }
+    // a second R PUT is a second count
+    counts.record(&Err(refused()));
+    assert_eq!(counts.get("R"), Some(2));
+    assert_eq!(counts.get("X"), None, "no such case");
+}
+
+/// S4.32 S5m: the W1 pin's `report_level` (once per PUT) records into the process's layout counter, the one the STATUS
+/// line reads. It ends on a served level, as the R test of `put_tests` expects to find it.
+#[test]
+fn s432_s5m_report_level_counts_into_the_process_counter() {
+    use crate::exec::protection_metrics::PUT_LAYOUT_COUNTS;
+    let _pin = super::W1_PIN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (r0, c0) = (
+        PUT_LAYOUT_COUNTS.get("R").unwrap(),
+        PUT_LAYOUT_COUNTS.get("C3").unwrap(),
+    );
+    super::report_level(&Err(refused()));
+    super::report_level(&Ok(at(
+        &snapshot(3, 1, Some),
+        ProtectionPolicyId::Replica3Server1,
+    )
+    .unwrap()));
+    assert_eq!(PUT_LAYOUT_COUNTS.get("R").unwrap(), r0 + 1);
+    assert_eq!(PUT_LAYOUT_COUNTS.get("C3").unwrap(), c0 + 1);
+}
+
 /// The rotation is the commit's and deterministic (DESIGN §3.3).
 #[test]
 fn s432_s5_rotation_is_deterministic() {

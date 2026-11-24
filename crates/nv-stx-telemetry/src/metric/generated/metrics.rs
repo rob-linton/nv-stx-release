@@ -92,6 +92,7 @@ const KEY_ANSWER_1: LabelDesc = LabelDesc { key: "answer", domain: LabelDomain::
 const KEY_KIND_1: LabelDesc = LabelDesc { key: "kind", domain: LabelDomain::Enum(&["rss", "pss", "cgroup", "anon", "file"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_STATE_1: LabelDesc = LabelDesc { key: "state", domain: LabelDomain::Interned { what: "admission_state", bound: 32 }, registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_RESULT_1: LabelDesc = LabelDesc { key: "result", domain: LabelDomain::Enum(&["failed", "stale", "unknown"]), registry_wide: false, scopes: &[], todo_domain: false };
+const KEY_CASE_1: LabelDesc = LabelDesc { key: "case", domain: LabelDomain::Enum(&["E6", "E3", "C3", "D2", "U", "local-dev", "R"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_REASON_2: LabelDesc = LabelDesc { key: "reason", domain: LabelDomain::Interned { what: "put_selection_reason", bound: 32 }, registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_STAGE_1: LabelDesc = LabelDesc { key: "stage", domain: LabelDomain::Enum(&["dedup", "compression"]), registry_wide: false, scopes: &[], todo_domain: false };
 const KEY_DIR_1: LabelDesc = LabelDesc { key: "dir", domain: LabelDomain::Enum(&["write", "read"]), registry_wide: false, scopes: &[], todo_domain: false };
@@ -235,6 +236,14 @@ handle!(IoEcBytesTotal, IO_EC_BYTES_TOTAL);
 pub const IO_EC_DURATION_SECONDS: MetricDesc = MetricDesc { name: "nvstx_io_ec_duration_seconds", help: "EC cost (MVP §16 L1093)", ty: Histogram, unit: Seconds, histogram_set: Some("latency_v1"), buckets: BUCKETS_LATENCY_V1, labels: &[LABEL_OP], scopes: &[Namespace], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
 handle!(IoEcDurationSeconds, IO_EC_DURATION_SECONDS);
 
+/// `nvstx_io_peer_breaker_opens_total` (owner SEAM-18).
+pub const IO_PEER_BREAKER_OPENS_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_peer_breaker_opens_total", help: "C4 peer circuit breaker transitions into open (closed to open, half-open to open), per peer node (S4.32 DESIGN §3.7 step 1)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[LABEL_NODE], scopes: &[System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
+handle!(IoPeerBreakerOpensTotal, IO_PEER_BREAKER_OPENS_TOTAL);
+
+/// `nvstx_io_put_layout_total` (owner SEAM-18).
+pub const IO_PUT_LAYOUT_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_put_layout_total", help: "Cross-server PUT placements resolved at the W1 pin, one per PUT, by DESIGN §3.6 case; R is a PUT the pin refused (S4.32 DESIGN §3.6)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[KEY_CASE_1], scopes: &[System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
+handle!(IoPutLayoutTotal, IO_PUT_LAYOUT_TOTAL);
+
 /// `nvstx_io_put_protection_bytes_total` (owner SEAM-18).
 pub const IO_PUT_PROTECTION_BYTES_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_put_protection_bytes_total", help: "PUT split (MVP §16 L1103; MVP §18 L1312)", ty: Counter, unit: Bytes, histogram_set: None, buckets: &[], labels: &[LABEL_TRANSPORT], scopes: &[Namespace], owner_seam: "SEAM-18", source_service: "lb, storage", todo_domain: false };
 handle!(IoPutProtectionBytesTotal, IO_PUT_PROTECTION_BYTES_TOTAL);
@@ -246,6 +255,10 @@ handle!(IoPutRelayBytesTotal, IO_PUT_RELAY_BYTES_TOTAL);
 /// `nvstx_io_put_selection_total` (owner SEAM-18).
 pub const IO_PUT_SELECTION_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_put_selection_total", help: "PUT split (MVP §16 L1103; MVP §18 L1312)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[KEY_REASON_2, LABEL_TRANSPORT], scopes: &[Namespace], owner_seam: "SEAM-18", source_service: "lb, storage", todo_domain: true };
 handle!(IoPutSelectionTotal, IO_PUT_SELECTION_TOTAL);
+
+/// `nvstx_io_put_slots_replaced_total` (owner SEAM-18).
+pub const IO_PUT_SLOTS_REPLACED_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_put_slots_replaced_total", help: "Cross-server peer copy slots re-placed once on another peer at the W1 pin, before any byte (S4.32 DESIGN §3.7)", ty: Counter, unit: Count, histogram_set: None, buckets: &[], labels: &[], scopes: &[System], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
+handle!(IoPutSlotsReplacedTotal, IO_PUT_SLOTS_REPLACED_TOTAL);
 
 /// `nvstx_io_reduction_input_bytes_total` (owner SEAM-18).
 pub const IO_REDUCTION_INPUT_BYTES_TOTAL: MetricDesc = MetricDesc { name: "nvstx_io_reduction_input_bytes_total", help: "Compression/dedup ratios when applicable (MVP §16 L1093)", ty: Counter, unit: Bytes, histogram_set: None, buckets: &[], labels: &[KEY_STAGE_1], scopes: &[Namespace], owner_seam: "SEAM-18", source_service: "storage", todo_domain: false };
@@ -670,9 +683,12 @@ pub const ALL: &[&MetricDesc] = &[
     &IO_DURABLE_ACK_DURATION_SECONDS,
     &IO_EC_BYTES_TOTAL,
     &IO_EC_DURATION_SECONDS,
+    &IO_PEER_BREAKER_OPENS_TOTAL,
+    &IO_PUT_LAYOUT_TOTAL,
     &IO_PUT_PROTECTION_BYTES_TOTAL,
     &IO_PUT_RELAY_BYTES_TOTAL,
     &IO_PUT_SELECTION_TOTAL,
+    &IO_PUT_SLOTS_REPLACED_TOTAL,
     &IO_REDUCTION_INPUT_BYTES_TOTAL,
     &IO_REDUCTION_OUTPUT_BYTES_TOTAL,
     &IO_STAGE_BLOCKED_OUT_SECONDS_TOTAL,

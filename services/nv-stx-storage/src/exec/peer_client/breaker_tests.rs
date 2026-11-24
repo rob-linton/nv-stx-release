@@ -252,3 +252,71 @@ fn s432_s4_half_open_probe_success_reseeds_and_closes_after_three() {
         Some(Transition::Opened)
     );
 }
+
+/// S4.32 S5m: `nvstx_io_peer_breaker_opens_total{node}` counts each transition into open once, under the PEER's
+/// NodeId: closed → open, then (after half-open) a failed probe's half-open → open. DENY: a success, a failure below the
+/// threshold, a failure while open and a half-open → closed count nothing; another peer's count is untouched.
+#[test]
+fn s432_s5m_breaker_opens_count_each_transition_into_open_per_peer() {
+    use crate::exec::protection_metrics::NodeCounts;
+    static OPENS: NodeCounts = NodeCounts::new();
+    let mut h = PeerHealth::new(Tuning::default()).counting_in(&OPENS);
+    for p in [1, 2] {
+        h.add_peer(n(p));
+    }
+    let (p, q) = (n(1), n(2));
+    // a success and two failures (below the threshold of 3) count nothing
+    assert_eq!(complete(&mut h, 1, 100, 0), None);
+    assert_eq!(h.on_failure(&p, 1_000), None);
+    assert_eq!(h.on_failure(&p, 1_001), None);
+    assert_eq!(OPENS.get(&p), 0);
+    // closed → open: one
+    assert_eq!(h.on_failure(&p, 1_002), Some(Transition::Opened));
+    assert_eq!(OPENS.get(&p), 1);
+    // a failure while open is no transition and counts nothing
+    assert_eq!(h.on_failure(&p, 1_003), None);
+    assert_eq!(OPENS.get(&p), 1);
+    // open → half-open counts nothing; the failed probe (half-open → open) counts one more
+    assert_eq!(h.admit(&p, 6_002), (true, Some(Transition::HalfOpened)));
+    assert_eq!(OPENS.get(&p), 1);
+    assert_eq!(h.on_failure(&p, 6_003), Some(Transition::Opened));
+    assert_eq!(OPENS.get(&p), 2);
+    // a half-open breaker that closes (3 probe successes in time) counts nothing
+    assert_eq!(h.admit(&p, 16_004), (true, Some(Transition::HalfOpened)));
+    let bytes = 8 * MIB;
+    let deadline = h.slot_deadline_ms(bytes, 30_000);
+    for (i, at) in [16_100u64, 16_200, 16_300].into_iter().enumerate() {
+        if i > 0 {
+            assert_eq!(h.admit(&p, at), (true, None));
+        }
+        h.on_complete(&p, bytes, deadline - 1, deadline, at);
+    }
+    assert_eq!(h.breaker(&p), Some(Breaker::Closed));
+    assert_eq!(OPENS.get(&p), 2);
+    // the other peer was never opened, and nothing went to the overflow series
+    assert_eq!(OPENS.get(&q), 0);
+    assert_eq!(OPENS.overflow(), 0);
+}
+
+/// S4.32 S5m: a breaker built by `PeerHealth::new` counts in the process's counter, the one the STATUS line reads.
+#[test]
+fn s432_s5m_breaker_opens_reach_the_process_counter() {
+    use crate::exec::protection_metrics::PEER_BREAKER_OPEN_COUNTS;
+    // a node no other test uses, so its count is this test's alone
+    let p = NodeId::from_bytes([0x5A, 0x4D, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+    let mut h = PeerHealth::new(Tuning::default());
+    h.add_peer(p);
+    let (before, before_over) = (
+        PEER_BREAKER_OPEN_COUNTS.get(&p),
+        PEER_BREAKER_OPEN_COUNTS.overflow(),
+    );
+    for t in [0, 1, 2] {
+        h.on_failure(&p, t);
+    }
+    let own = PEER_BREAKER_OPEN_COUNTS.get(&p) - before;
+    // under the node's own series, or (only if other tests filled the 32 node series) under the overflow one
+    assert!(
+        own == 1 || (own == 0 && PEER_BREAKER_OPEN_COUNTS.overflow() > before_over),
+        "own {own}"
+    );
+}
