@@ -359,12 +359,18 @@ pub(crate) fn cluster_write(
 }
 
 /// S4.32 S5e (DESIGN §3.5 rule 2): the W6 re-check of an erasure-coded stripe's durable members against its layout's
-/// policy `policy` over the current `snapshot`: every member on a ready member node at its current placement epoch, on
-/// distinct pools, at most `max_slots_per_domain` per server, losing no more than the policy tolerates
-/// (`nv_stx_topology::protection::check`). A refusal is a retryable 503 and nothing is acknowledged.
+/// policy `policy`: every member on a ready member node, on distinct pools, at most `max_slots_per_domain` per server,
+/// losing no more than the policy tolerates (`nv_stx_topology::protection::check`). A refusal is a retryable 503 and
+/// nothing is acknowledged.
+///
+/// (S4.32 S5e part 2, #4028 review M3) Two snapshots, never one: each member's placement epoch is the one its node had
+/// in `selected_at`, the W1 snapshot the layout was chosen from (`W1View::snapshot`), and the check runs over `fresh`,
+/// the view read AGAIN at W6 (`W1Source::view()` at commit, as `Copier::w6` reads it). A node whose epoch moved between
+/// the two is refused (`StaleNodeEpoch`); a member whose node is in neither, or no fresh view at all (`None`: nothing to
+/// re-check against), is refused outright.
 ///
 /// # Errors
-/// The check's reasons, in step order.
+/// The check's reasons, in step order (empty for an unknown policy or no fresh view).
 #[cfg_attr(
     not(test),
     allow(
@@ -375,16 +381,22 @@ pub(crate) fn cluster_write(
 pub(crate) fn recheck_pieces(
     policy: ProtectionPolicyId,
     members: &[(NodeId, DriveId)],
-    snapshot: &TopologySnapshot,
+    selected_at: &TopologySnapshot,
+    fresh: Option<&TopologySnapshot>,
 ) -> Result<(), Vec<Infeasibility>> {
     let Some(policy) = ProtectionPolicy::catalogue(policy) else {
+        return Err(Vec::new());
+    };
+    // SEAM-05 INV-IO-17: no fresh view, nothing acked on the selection's word alone
+    let Some(fresh) = fresh else {
         return Err(Vec::new());
     };
     let mut slots = Vec::with_capacity(members.len());
     for (i, (node, pool)) in members.iter().enumerate() {
         let index = u8::try_from(i).unwrap_or(u8::MAX);
-        // the member's node at its CURRENT placement epoch: a node gone from the snapshot is refused outright
-        let Some(n) = snapshot.node(node) else {
+        // SEAM-11 INV-TOP-41: the member's node at the epoch the layout was SELECTED under (W1), checked against the
+        // fresh W6 view below; a node the selection never saw is refused outright
+        let Some(n) = selected_at.node(node) else {
             return Err(vec![Infeasibility::UnknownNode { index }]);
         };
         slots.push(SlotTarget {
@@ -394,8 +406,9 @@ pub(crate) fn recheck_pieces(
             node_epoch: n.placement_epoch,
         });
     }
-    // SEAM-11 INV-TOP-08: one server's loss removes at most the policy's per-server cap
-    match check(&policy, &slots, snapshot).data {
+    // SEAM-11 INV-TOP-08: one server's loss removes at most the policy's per-server cap; INV-TOP-41: over the FRESH view
+    // (a member gone, fenced, or at another placement epoch since the selection is refused)
+    match check(&policy, &slots, fresh).data {
         DataVerdict::Pass => Ok(()),
         DataVerdict::Fail(why) => Err(why),
     }

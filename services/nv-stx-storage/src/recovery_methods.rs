@@ -70,6 +70,8 @@ pub(crate) mod port;
 pub(crate) mod seal;
 // S4.18 T5-1: the export host methods (BeginExport, ExportRead, SignExportManifest, PutExportObject)
 pub(crate) mod export;
+// S4.18 T4-3d: the restore stage host methods (BeginStage, StageMetadata, CompleteStage), admitted sessions only
+pub(crate) mod stage;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

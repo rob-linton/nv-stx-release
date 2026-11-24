@@ -5351,6 +5351,63 @@ details.bak_restore_verified.buckets=2
 details.bak_restore_verified.versions=41
 details.bak_restore_verified.logical_total_bytes=1048576
 
+== kind-bak-restore-stage-failed
+hex: 08011210a0c700000000000000000000000000c718918024222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
+hex: 000310011a02000028dc9b89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f726167651802421222100a0e6e762d
+hex: 7374782d73746f726167654a430a2608041a10746e000000000000000000000000000222106e7300000000000000000000000000031207726573746f72651a10
+hex: 7264000000000000000000000000008150a1015a1c1a1a0a1842414b5f5245504f5349544f52595f494e54454752495459621072710000000000000000000000
+hex: 0000056a1072710000000000000000000000000005aa01020a00ba01588a81a002530a1f080212196e616d657370616365732e726573746f7265732e73746167
+hex: 651801121072640000000000000000000000000081180220022a1842414b5f5245504f5349544f52595f494e544547524954593001
+kind=bak.restore.stage_failed
+reencode=identical
+schema_version=1
+event_id=a0c700000000000000000000000000c7
+kind_code=589841
+stream={}
+stream.scope={}
+stream.scope.kind=4
+stream.scope.tenant_id=746e0000000000000000000000000002
+stream.scope.namespace_id=6e730000000000000000000000000003
+stream.stream_kind=1
+stream.partition=0000
+occurred_unix_ns=1793000000123456988
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=storage
+source.live.boot_epoch=2
+actor={}
+actor.system={}
+actor.system.service=nv-stx-storage
+target={}
+target.scope={}
+target.scope.kind=4
+target.scope.tenant_id=746e0000000000000000000000000002
+target.scope.namespace_id=6e730000000000000000000000000003
+target.resource_kind=restore
+target.resource_id=72640000000000000000000000000081
+action=161
+outcome={}
+outcome.failed={}
+outcome.failed.error_code=BAK_REPOSITORY_INTEGRITY
+request_id=72710000000000000000000000000005
+trace_id=72710000000000000000000000000005
+mode={}
+mode.production={}
+details={}
+details.bak_restore_stage_failed={}
+details.bak_restore_stage_failed.common={}
+details.bak_restore_stage_failed.common.origin=2
+details.bak_restore_stage_failed.common.operation_name=namespaces.restores.stage
+details.bak_restore_stage_failed.common.route_registry_version=1
+details.bak_restore_stage_failed.restore_id=72640000000000000000000000000081
+details.bak_restore_stage_failed.stage_generation=2
+details.bak_restore_stage_failed.batches_staged=2
+details.bak_restore_stage_failed.code=BAK_REPOSITORY_INTEGRITY
+details.bak_restore_stage_failed.step=1
+
 == kind-bak-export-started
 hex: 08011210a0630000000000000000000000000063188a8024222e0a2608041a10746e000000000000000000000000000222106e73000000000000000000000000
 hex: 000310011a02000028f89a89cd818081f118320208013a1f0a1d0a106e640000000000000000000000000001120773746f72616765180242140a120a10707200

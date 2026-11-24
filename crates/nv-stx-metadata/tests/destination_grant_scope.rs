@@ -55,6 +55,8 @@ fn grant() -> DestinationGrant {
         generation: 1,
         state: u32::from(GrantState::Active.code()),
         revoked_ms: 0,
+        source_bucket: Vec::new(),
+        grantee: Vec::new(),
     }
 }
 
