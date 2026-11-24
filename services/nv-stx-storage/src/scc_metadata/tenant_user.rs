@@ -25,7 +25,8 @@
 //!   `create_tenant_user` first re-reads, locked, the actor's `0x04` and that binding's `0x06` as the ingress-group
 //!   write does (moved, revoked or gone since the decision: `AUZ_POLICY_CHANGED`, nothing written), checks the
 //!   namespace is that tenant's and `Active` (another tenant's, an absent one and an inactive one are the concealed
-//!   404, nothing written), then writes the mirror, the coupled `0x08` + `0x45`, the
+//!   404, nothing written), then writes the mirror, (S3.6 MAJOR) the user's Principal `0x04` (homed in the tenant, so a
+//!   namespace role binding can name it; the grant names the drawn principal), the coupled `0x08` + `0x45`, the
 //!   `auz.principal.created` T1 outbox row and the actor's `0x0B` record, in one transaction.
 //! - **Answer.** 201 `{user_id, credential_id, access_key_id, secret}` with the T1 `AuditRef`; the secret is in this
 //!   answer only (never logged, audited, traced or stored for replay). A replay under the same key and digest answers
@@ -370,6 +371,8 @@ pub(crate) fn answer<D: SessionResolveDeps>(
             namespace: input.scope.namespace,
             commit,
         },
+        // SEAM-03 INV-MD-02: (S3.6 MAJOR) the grant names the drawn principal, the one whose 0x04 its scope inserts
+        material.principal,
         deadline,
     ) {
         Ok(g) => g,

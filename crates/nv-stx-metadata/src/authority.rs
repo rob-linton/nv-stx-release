@@ -924,6 +924,10 @@ pub struct MetadataScope {
 enum PurposeFacts {
     None,
     IngressWrite(IngressWriteFacts),
+    /// (S3.6 MAJOR, tenancy) A grant-built create-user `PrincipalAdmin` scope: its System allow (as
+    /// [`PurposeFacts::IngressWrite`]'s, for the M2 re-check) and the new principal its grant names
+    /// ([`MetadataScope::tenant_user_created_principal`]): the only Principal `0x04` it may insert.
+    TenantUserCreate(IngressWriteFacts, PrincipalId),
     /// (S3.6 slice 3; SEAM-03 owner nv-stx's rulings Q1 and Q2' of 20 November 2026) A grant-built add-credential
     /// `PrincipalAdmin` scope: its System allow (as [`PurposeFacts::IngressWrite`]'s, for the M2 re-check) and its one
     /// existing principal ([`MetadataScope::tenant_user_credential_principal`]): the only principal whose mirror it
@@ -1180,10 +1184,10 @@ impl MetadataScope {
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_tenant_user_create(grant: TenantUserCreateGrant) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: (nv-stx's Q1) the op variant is checked at consumption: never an add-credential grant
-        if grant.op() != TenantUserGrantOp::CreateUser {
+        let TenantUserGrantOp::CreateUser { user } = grant.op() else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
-        Ok(Self::tenant_user_create(
+        };
+        let mut s = Self::tenant_user_create(
             NamespaceScope {
                 tenant: grant.tenant(),
                 namespace: grant.namespace(),
@@ -1191,7 +1195,10 @@ impl MetadataScope {
             allow_of(&grant),
             grant.commit(),
             grant.deadline(),
-        ))
+        );
+        // SEAM-03 INV-MD-02: (S3.6 MAJOR) the one principal whose Principal 0x04 this scope may insert, from the grant
+        s.facts = PurposeFacts::TenantUserCreate(allow_of(&grant), user);
+        Ok(s)
     }
 
     /// (S3.6 slice 3, `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`; SEAM-03 owner nv-stx's rulings Q1
@@ -1330,16 +1337,35 @@ impl MetadataScope {
     }
 
     /// (S3.6 slice 2) A test `PrincipalAdmin` scope that no kernel minted, as [`MetadataScope::for_tenant_user_create`]
-    /// builds one: `allow.principal` is its actor. `test-doubles` only.
+    /// builds one: `allow.principal` is its actor, (S3.6 MAJOR) `user` the one principal it creates. `test-doubles`
+    /// only.
     // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
     #[cfg(any(test, feature = "test-doubles"))]
     pub fn for_test_tenant_user_create(
         scope: NamespaceScope,
         allow: IngressWriteFacts,
+        user: PrincipalId,
         commit: CommitId,
         deadline: Deadline,
     ) -> Self {
-        Self::tenant_user_create(scope, allow, commit, deadline)
+        let mut s = Self::tenant_user_create(scope, allow, commit, deadline);
+        s.facts = PurposeFacts::TenantUserCreate(allow, user);
+        s
+    }
+
+    /// (S3.6 MAJOR, tenancy) A grant-built create-user `PrincipalAdmin` scope's new principal
+    /// ([`TenantUserGrantOp::CreateUser`]): the one principal whose Principal `0x04`, homed in the scope's tenant, it
+    /// may insert (insert-if-absent, once; [`crate::scope_gate`]), and the one its request may create. `None` for every
+    /// other scope (the add-credential's, the revoke's and the S3 CreatePrincipal's included).
+    pub fn tenant_user_created_principal(&self) -> Option<PrincipalId> {
+        match &self.facts {
+            PurposeFacts::TenantUserCreate(_, user)
+                if self.purpose == ScopePurpose::PrincipalAdmin =>
+            {
+                Some(*user)
+            }
+            _ => None,
+        }
     }
 
     fn tenant_user_create(
@@ -1372,6 +1398,7 @@ impl MetadataScope {
     pub fn tenant_user_allow(&self) -> Option<&IngressWriteFacts> {
         match &self.facts {
             PurposeFacts::IngressWrite(f)
+            | PurposeFacts::TenantUserCreate(f, _)
             | PurposeFacts::TenantUserCredential(f, _)
             | PurposeFacts::TenantUserCredentialRevoke(f, _, _)
                 if self.purpose == ScopePurpose::PrincipalAdmin =>
@@ -6810,6 +6837,13 @@ impl RecordKey for PrincipalKey {
             && scope
                 .tenant_user_allow()
                 .is_some_and(|f| f.principal == self.principal);
+        // SEAM-03 INV-MD-02: (S3.6 MAJOR, tenancy) a grant-built create-user PrincipalAdmin scope also names its grant's
+        // new principal's row, homed in its own tenant (the one 0x04 it inserts): never another principal or home, and
+        // no other scope of the purpose names one
+        let tenant_user_created = self.home.is_some()
+            && self.home == scope.tenant
+            && scope.purpose == ScopePurpose::PrincipalAdmin
+            && scope.tenant_user_created_principal() == Some(self.principal);
         // SEAM-03 INV-MD-02: (SEAM-06 §3.15.5, XO ruling M1) a TimePolicyWrite scope names exactly its grant principal's
         // row at the system home, the one 0x04 CP-019's change transaction locks: never another principal or home
         let time_policy_principal = self.home.is_none()
@@ -6845,6 +6879,7 @@ impl RecordKey for PrincipalKey {
             && !inventory_user
             && !ingress_write_principal
             && !tenant_user_actor
+            && !tenant_user_created
             && !time_policy_principal
             && !system_grant
             && !tenant_create

@@ -89,11 +89,17 @@ fn allow() -> IngressWriteFacts {
     }
 }
 
-/// The grant-built scope of tenant `t`'s namespace `n`, self-marked with `commit(c)`.
+/// The grant-built scope of tenant `t`'s namespace `n`, self-marked with `commit(c)`, creating [`principal`].
 fn user_scope(t: u8, n: u8, c: u8) -> MetadataScope {
+    user_scope_for(t, n, c, principal())
+}
+
+/// (S3.6 MAJOR) [`user_scope`] whose grant names `created` as the principal it creates.
+fn user_scope_for(t: u8, n: u8, c: u8, created: PrincipalId) -> MetadataScope {
     MetadataScope::for_test_tenant_user_create(
         ns_of(t, n),
         allow(),
+        created,
         commit(c),
         Deadline::after(Instant::now(), Duration::from_secs(5)),
     )
@@ -620,8 +626,25 @@ fn s36u_same_key_other_namespace_is_key_reused() {
         )
     );
     assert_eq!(mem.snapshot(), before);
-    // PRESERVE: a fresh key creates in NS2
-    assert!(!create(&mem, &s2, 0x92, &idem(11, 0xDB)).unwrap().replayed);
+    // PRESERVE: a fresh key creates in NS2, for a fresh principal as storage draws one per create (S3.6 MAJOR: the
+    // first create's principal now holds the tenant's 0x04, so its ID is never created twice in the tenant)
+    let fresh = PrincipalId::from_bytes([0x69; 16]).unwrap();
+    let s2 = user_scope_for(T_A, NS2, 0x92, fresh);
+    let fresh_req = CreatePrincipalRequest {
+        principal: fresh,
+        ..req(&s2, 0x92)
+    };
+    assert!(
+        !block_on(create_tenant_user(
+            &mem,
+            &sealer(),
+            &fresh_req,
+            &idem(11, 0xDB),
+            audit
+        ))
+        .unwrap()
+        .replayed
+    );
 }
 
 /// (nv-stx's M1 ruling (ii)) CP-019's `header_of` stamps the tenant user create's AdminIdempotency `0x0B` `(tenant, 0)`,
@@ -886,3 +909,9 @@ mod credential;
 #[cfg(test)]
 #[path = "principal_admin_tenant_user_credential_revoke_tests.rs"]
 mod credential_revoke;
+
+// (S3.6 MAJOR, tenancy) The user's Principal 0x04 and the role binding it enables, a child of this one so it shares the
+// fixture. `#[cfg(test)]` on the declaration itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
+#[cfg(test)]
+#[path = "principal_admin_tenant_user_principal_tests.rs"]
+mod principal_row;

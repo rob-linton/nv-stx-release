@@ -18,7 +18,14 @@
 //! **Out of scope (PR-A):** the administrative-domain records (TenantRecord `0x01`, Principal `0x04`, the login index
 //! `0x05`) and a new tenant or namespace; the principal is created inside an existing, seeded tenant and namespace.
 //! Its namespace membership is the mirror's `membership` state (OD-MD-24: the mirror carries it); the SEAM-14 `0x42`
-//! NamespaceMembership record arrives with the administrative domain.
+//! NamespaceMembership record arrives with the administrative domain. (S3.6 MAJOR, tenancy) That holds for the S3
+//! CreatePrincipal ([`create_principal`]) only: the management create ([`create_tenant_user`]) also writes the new
+//! user's Principal `0x04` (homed `Tenant(scope tenant)`, `LocalUser`, `Active`, `state_generation` 1, the one builder
+//! `nv_stx_metadata::records::tenant_create::local_user_principal` the tenant root's row uses), insert-if-absent in
+//! the same transaction, so `namespaces.role_bindings.create` and the S4.19 T3 user limits, which read that exact row,
+//! find the user. It writes no PrincipalByLoginName `0x05`: the route's request carries no login name or realm (its
+//! body is the namespace and `initial_s3_credential` only), and none is invented; a user with no login name is an
+//! S3-only user.
 //!
 //! (S3.6 slice 3) [`add_tenant_user_credential`] writes one more credential of an EXISTING user through the same
 //! [`stage_credential_rows`], after one locked read of that user's mirror; it never writes the mirror, but for one case
@@ -38,8 +45,8 @@ use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     AdminIdempotencyKey, AdminIdempotencyRecord, CommitOutcome, GuardedTxn, MarkerPut, MdError,
     MetadataAuthority, MetadataScope, NamespaceFenceKey, OP_CREATE_PRINCIPAL, OutboxEventDraft,
-    OutboxPosition, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
-    TenantRecordKey, TxnOptions, commit_placed,
+    OutboxPosition, PrincipalKey, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey,
+    ScopePurpose, TenantRecordKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
@@ -47,6 +54,7 @@ use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::policy_state::S3CredentialById;
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+use nv_stx_metadata::records::tenant_create::local_user_principal;
 use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::generation::CredentialGeneration;
@@ -312,11 +320,14 @@ fn replay_malformed(why: &'static str) -> MdError {
 ///    not `Active` is `ERR_CONCEALED_NOT_FOUND` with nothing written.
 /// 4. The rows, then the caller's `audit.required` event (`audit`, told the IDs and never the secret; outbox partition
 ///    0), then the `0x0B` record of the outcome (status 201, `resource_id` the credential), insert-if-absent; committed
-///    with the CreatePrincipal marker. All of it commits together or not at all.
+///    with the CreatePrincipal marker. All of it commits together or not at all. (S3.6 MAJOR, tenancy) The rows include
+///    the new user's Principal `0x04` (module docs), insert-if-absent: a reused principal ID is `MD_CONFLICT` at
+///    commit with nothing written. The scope must name `req.principal` as its created principal
+///    ([`MetadataScope::tenant_user_created_principal`], from the kernel's grant).
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`, `ERR_MALFORMED_MESSAGE`, `AUZ_DEPENDENCY_UNAVAILABLE`: as [`create_principal`], before any
-///   transaction.
+///   transaction; (S3.6 MAJOR) `MD_SCOPE_VIOLATION` too for a scope whose created principal is not `req.principal`.
 /// - `AUZ_POLICY_CHANGED` (step 1, the allow's re-check); `ERR_IDEMPOTENCY_KEY_REUSED`; `ERR_CONCEALED_NOT_FOUND`
 ///   (step 3); nothing written.
 /// - The audit closure's refusal; `MD_CONFLICT` (a reused principal, credential, access key ID or key record),
@@ -346,6 +357,8 @@ where
         || req.scope.tenant_user_credential_principal().is_some()
         // (S3.6 slice 4) nor does a revoke scope
         || req.scope.tenant_user_credential_revoke().is_some()
+        // (S3.6 MAJOR) the principal created is the one the kernel's grant names, never another
+        || req.scope.tenant_user_created_principal() != Some(req.principal)
     {
         return Err(refuse(md::MD_SCOPE_VIOLATION));
     }
@@ -426,6 +439,18 @@ where
         }
     }
     let marker = stage_create(txn, req, rec, ns)?;
+    // SEAM-14 INV-AUZ-62: (S3.6 MAJOR, tenancy) the user's administrative Principal 0x04, homed in the grant's tenant:
+    // namespaces.role_bindings.create and the S4.19 T3 user limits read exactly this row, so without it the user can
+    // never be bound. The one builder the tenant root's row uses; insert-if-absent (SEAM-03 INV-MD-16), so a reused
+    // principal ID conflicts at commit and nothing is written
+    txn.put_if_revision(
+        &PrincipalKey {
+            home: Some(ns.tenant),
+            principal: req.principal,
+        },
+        &local_user_principal(ns.tenant, req.principal),
+        None,
+    )?;
     // SEAM-18 INV-TEL-02: the create's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
     let (draft, audit_event_id) = audit(&CreatedIds {
         principal: req.principal,

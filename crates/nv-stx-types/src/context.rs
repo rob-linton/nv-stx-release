@@ -4016,7 +4016,11 @@ pub struct TenantUserCreateGrant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TenantUserGrantOp {
     /// `POST /v1/tenants/{tenant_id}/users`: a new principal and its first S3 credential.
-    CreateUser,
+    CreateUser {
+        /// (S3.6 MAJOR, tenancy) The new principal (storage-minted, bound here by the kernel at mint): the one
+        /// principal whose Principal `0x04` the write may insert, homed in [`TenantUserCreateGrant::tenant`].
+        user: crate::id::PrincipalId,
+    },
     /// `POST /v1/tenants/{tenant_id}/users/{user_id}/s3-credentials`: one more S3 credential of the EXISTING principal
     /// `user` (the route's path), nothing else of it.
     AddS3Credential {
@@ -4048,12 +4052,15 @@ pub struct TenantUserTarget {
 
 impl TenantUserCreateGrant {
     /// The kernel's constructor; it consumes the evaluator's `allow`, and `deadline` is the kernel's, already capped.
+    /// (S3.6 MAJOR, tenancy) `user` is the new principal the dispatch drew: the op names it
+    /// ([`TenantUserGrantOp::CreateUser`]), so one grant creates exactly that principal.
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
         _seal: &crate::MintToken,
         allow: SystemWriteAllow,
         target: TenantUserTarget,
+        user: crate::id::PrincipalId,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
     ) -> Self {
@@ -4067,7 +4074,7 @@ impl TenantUserCreateGrant {
             binding: allow.binding,
             binding_revision: allow.binding_revision,
             commit: target.commit,
-            op: TenantUserGrantOp::CreateUser,
+            op: TenantUserGrantOp::CreateUser { user },
             minted_by,
             deadline,
         }

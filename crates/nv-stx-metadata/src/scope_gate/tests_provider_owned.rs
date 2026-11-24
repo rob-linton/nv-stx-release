@@ -257,6 +257,7 @@ fn s420_purpose_facts_other_purposes_answer_no_families() {
             namespace: ns(1),
         },
         allow,
+        nv_stx_types::id::PrincipalId::from_bytes([0x62; 16]).unwrap(),
         CommitId::from_bytes([0xC3; 16]).unwrap(),
         deadline(),
     );

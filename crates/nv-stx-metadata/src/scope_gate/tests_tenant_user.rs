@@ -33,6 +33,9 @@ fn allow() -> IngressWriteFacts {
     }
 }
 
+/// (S3.6 MAJOR) The principal a create-user grant names: the one whose tenant-home `0x04` its scope may insert.
+const NEW_USER: [u8; 16] = [0x62; 16];
+
 fn user_scope(n: u8) -> MetadataScope {
     MetadataScope::for_test_tenant_user_create(
         NamespaceScope {
@@ -40,6 +43,7 @@ fn user_scope(n: u8) -> MetadataScope {
             namespace: ns(n),
         },
         allow(),
+        PrincipalId::from_bytes(NEW_USER).unwrap(),
         CommitId::from_bytes([0xC3; 16]).unwrap(),
         deadline(),
     )
@@ -442,4 +446,198 @@ fn s36u_the_idempotency_arm_admits_only_the_grants_own_tenant_and_actor() {
         .unwrap();
     // the namespace's own fence read is unchanged
     g.get::<NamespaceFence>(&fence_key(2)).unwrap();
+}
+
+/// (S3.6 MAJOR, tenancy; SEAM-03 INV-MD-02 / INV-MD-16) The create-user scope's one Principal `0x04` write, keys written
+/// out from their layout ([`principal_at`]) and the body checked field by field (never derived from the gate).
+/// - ALLOW: ONE insert-if-absent of its grant's new principal's `0x04`, homed in its own tenant, with exactly the new
+///   local user's row (`LocalUser`, `Active`, `state_generation` 1); the codec builds exactly that key.
+/// - DENY (each on a fresh gate, so the one insert is never spent first): another tenant's home (with either body), the
+///   system home, another principal ID (by gate and by codec), a plain put, a compare-and-set (a replace of an existing
+///   row), any other body (Suspended, generation 2, another kind, another home, another principal), a delete, a range
+///   read, and a second insert on the gate that made the first.
+/// - DENY: no other scope gains the write: the add-credential, revoke and S3 CreatePrincipal scopes of the same purpose
+///   (none names a created principal) and other restricted purposes.
+#[test]
+fn s36p_the_create_user_scope_inserts_only_its_new_users_tenant_home_principal_once() {
+    use crate::records::tenant_create::local_user_principal;
+    let s = user_scope(2);
+    let t = *tenant().as_bytes();
+    let user = PrincipalId::from_bytes(NEW_USER).unwrap();
+    assert_eq!(s.tenant_user_created_principal(), Some(user));
+    let own = principal_at(Some(t), NEW_USER);
+    let row = local_user_principal(tenant(), user);
+    // independent oracle on the body: the field values SEAM-14 §3.3 gives a new local user
+    assert_eq!(
+        (
+            row.principal_id.as_slice(),
+            row.kind,
+            row.home_tenant_id.as_slice(),
+            row.state,
+            row.state_generation
+        ),
+        (NEW_USER.as_slice(), 1, t.as_slice(), 1, 1)
+    );
+    // the codec builds exactly the written-out key under the scope
+    assert_eq!(
+        PrincipalKey {
+            home: Some(tenant()),
+            principal: user,
+        }
+        .encode(&s)
+        .unwrap(),
+        own
+    );
+    let deny = |key: &[u8], v: &PrincipalRecord, expected: Option<Option<u64>>, what: &str| {
+        let mut g = ScopeGate::new(&s).unwrap();
+        scope_violation(g.put(key, v, expected), what);
+    };
+    // DENY: another tenant's home, the system home
+    let other_t = [0x7E; 16];
+    let foreign = local_user_principal(TenantId::from_bytes(other_t).unwrap(), user);
+    deny(
+        &principal_at(Some(other_t), NEW_USER),
+        &foreign,
+        Some(None),
+        "another tenant's home",
+    );
+    deny(
+        &principal_at(Some(other_t), NEW_USER),
+        &row,
+        Some(None),
+        "another tenant's home, own body",
+    );
+    deny(
+        &principal_at(None, NEW_USER),
+        &row,
+        Some(None),
+        "the system home",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: Some(TenantId::from_bytes(other_t).unwrap()),
+            principal: user,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another tenant's home, by the codec",
+    );
+    // DENY: another principal ID, by gate and by codec
+    let other_p = [0x63; 16];
+    let other_row = local_user_principal(tenant(), PrincipalId::from_bytes(other_p).unwrap());
+    deny(
+        &principal_at(Some(t), other_p),
+        &other_row,
+        Some(None),
+        "another principal",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: Some(tenant()),
+            principal: PrincipalId::from_bytes(other_p).unwrap(),
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another principal, by the codec",
+    );
+    // DENY: a plain put, a replace or compare-and-set of an existing row
+    deny(&own, &row, None, "a plain put");
+    deny(&own, &row, Some(Some(1)), "a compare-and-set");
+    deny(&own, &row, Some(Some(7)), "a replace at another revision");
+    // DENY: any other body at the right key
+    let with = |f: &dyn Fn(&mut PrincipalRecord)| {
+        let mut r = row.clone();
+        f(&mut r);
+        r
+    };
+    for (what, bad) in [
+        ("Suspended", with(&|r| r.state = 2)),
+        ("generation 2", with(&|r| r.state_generation = 2)),
+        ("another kind", with(&|r| r.kind = 2)),
+        (
+            "the system home in the body",
+            with(&|r| r.home_tenant_id = Vec::new()),
+        ),
+        (
+            "another tenant in the body",
+            with(&|r| r.home_tenant_id = other_t.to_vec()),
+        ),
+        (
+            "another principal in the body",
+            with(&|r| r.principal_id = other_p.to_vec()),
+        ),
+    ] {
+        deny(&own, &bad, Some(None), what);
+    }
+    // DENY: a delete, a range read
+    let mut g = ScopeGate::new(&s).unwrap();
+    scope_violation(g.delete::<PrincipalRecord>(&own), "a 0x04 delete");
+    scope_violation(g.scan_of::<PrincipalRecord>(), "a 0x04 range read");
+    // ALLOW: the one insert; then DENY a second on the same gate
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.put(&own, &row, Some(None)).unwrap();
+    scope_violation(g.put(&own, &row, Some(None)), "a second insert");
+    // the insert gained no read: the new user's row is never point-read under this scope
+    scope_violation(
+        g.get::<PrincipalRecord>(&own),
+        "a read of the new user's 0x04",
+    );
+    // PRESERVE on the same gate: the actor's allow read and the CreatePrincipal rows
+    g.get::<PrincipalRecord>(&principal_at(None, ACTOR))
+        .unwrap();
+    let mirror = PrincipalMirrorKey { principal: user }.encode(&s).unwrap();
+    g.put(&mirror, &PrincipalMirror::default(), Some(None))
+        .unwrap();
+
+    // DENY: no other scope of the purpose names a created principal, and none may insert the row
+    let ns2 = NamespaceScope {
+        tenant: tenant(),
+        namespace: ns(2),
+    };
+    let add = MetadataScope::for_test_tenant_user_s3_credential_create(
+        ns2,
+        allow(),
+        user,
+        CommitId::from_bytes([0xC3; 16]).unwrap(),
+        deadline(),
+    );
+    let revoke = MetadataScope::for_test_tenant_user_s3_credential_revoke(
+        ns2,
+        allow(),
+        user,
+        nv_stx_types::id::CredentialId::from_bytes([0x72; 16]).unwrap(),
+        CommitId::from_bytes([0xC3; 16]).unwrap(),
+        deadline(),
+    );
+    for (what, other) in [
+        ("add-credential", add),
+        ("revoke", revoke),
+        ("op 55", op55_scope(2)),
+    ] {
+        assert!(other.tenant_user_created_principal().is_none(), "{what}");
+        let mut g = ScopeGate::new(&other).unwrap();
+        scope_violation(g.put(&own, &row, Some(None)), what);
+        scope_violation(
+            PrincipalKey {
+                home: Some(tenant()),
+                principal: user,
+            }
+            .encode(&other)
+            .map(|_| ()),
+            what,
+        );
+    }
+    // DENY: other restricted purposes are unchanged (no gate admits the insert)
+    for p in [
+        ScopePurpose::RoleBindingAdmin,
+        ScopePurpose::TenantInventoryRead,
+        ScopePurpose::NamespaceProfileAdmin,
+        ScopePurpose::IngressGroupsWrite,
+    ] {
+        let sc = scope(p, 2);
+        assert!(sc.tenant_user_created_principal().is_none(), "{p:?}");
+        if let Ok(mut g) = ScopeGate::new(&sc) {
+            scope_violation(g.put(&own, &row, Some(None)), &format!("{p:?}"));
+        }
+    }
 }
