@@ -44,8 +44,11 @@ pub(crate) const REFUSE_RETRY_AFTER_S: u32 = 5;
 // SEAM-05 INV-IO-17: never acked on fewer copies; a product build refuses a bound copies PUT retryable
 pub(crate) const COPIER_ACKS: bool = cfg!(any(test, feature = "bed-config-source"));
 
-/// `protection.ec_gate_open` (DESIGN §3.2 M3): a compiled constant, false until the gate PR (S7g).
-pub(crate) const EC_GATE_OPEN: bool = false;
+/// `protection.ec_gate_open` (DESIGN §3.2 M3): THE one gate, `crate::ec`'s constant (false until the gate PR, S7g), so
+/// flipping it opens the node's EC write layout and this W1 placement together (S5e part 2 item 1; the source scan
+/// `crate::ec::tests::s432_s5e_one_ec_gate` holds that no other module defines one).
+// SEAM-11 INV-TOP-11: one switch for the EC layout; a second constant could open one half without the other
+pub(crate) use crate::ec::EC_GATE_OPEN;
 
 /// The closed EC gate ran an EC value of `protection.default_layout` as `replica3`: the one ERROR is logged.
 static GATE_FORCED_LOGGED: AtomicBool = AtomicBool::new(false);

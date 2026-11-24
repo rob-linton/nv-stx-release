@@ -52,6 +52,8 @@ pub enum IdentityMismatch {
     LockNotRegular,
     /// Another owner holds the pool's `LOCK` (INV-PF-36).
     LockHeld,
+    /// (q192 G5) The registration names a `pool_generation` (SEAM-03's Pool `0x08` record) other than `POOL.desc`'s.
+    PoolGeneration,
 }
 
 impl std::fmt::Display for IdentityMismatch {
@@ -97,6 +99,11 @@ pub fn verify_pool_identity(
         if !ok {
             return Err(refuse(m));
         }
+    }
+    // SEAM-04 INV-PF-10: (q192 G5) a registration that names the descriptor's generation (a Pool 0x08 record) binds the
+    // pool to that descriptor; an adopted or rewritten POOL.desc at another generation is not the registered pool
+    if reg.pool_generation.is_some_and(|g| g != d.pool_generation) {
+        return Err(refuse(M::PoolGeneration));
     }
     // SEAM-04 INV-PF-42: a host-exported pool is never admitted as production, whatever its descriptor says
     if reg.attachment.class() == AttachmentClass::HostExported

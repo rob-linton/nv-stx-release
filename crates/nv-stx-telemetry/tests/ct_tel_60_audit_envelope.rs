@@ -1005,6 +1005,17 @@ impl Flat {
                     f.u(&format!("{p}versions"), x.versions);
                     f.u(&format!("{p}logical_total_bytes"), x.logical_total_bytes);
                 }
+                Some(Details::BakRestoreStageFailed(x)) => {
+                    let p = f.m("details.bak_restore_stage_failed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}restore_id"), &x.restore_id);
+                    f.u(&format!("{p}stage_generation"), x.stage_generation);
+                    f.u(&format!("{p}batches_staged"), x.batches_staged);
+                    f.s(&format!("{p}code"), &x.code);
+                    f.u(&format!("{p}step"), u64::from(x.step));
+                }
                 Some(Details::MgtNamespaceLimitsUpdated(x)) => {
                     let p = f.m("details.mgt_namespace_limits_updated");
                     if let Some(c) = &x.common {
@@ -1119,6 +1130,40 @@ impl Flat {
                     f.b(&format!("{p}inputs_digest"), &x.inputs_digest);
                     f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                     f.t(&format!("{p}development"), x.development);
+                }
+                Some(Details::BilCreditNoteIssued(x)) => {
+                    let p = f.m("details.bil_credit_note_issued");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}credit_note_id"), &x.credit_note_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.s(&format!("{p}number"), &x.number);
+                    f.u(&format!("{p}seq"), x.seq);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BilPaymentRecorded(x)) => {
+                    let p = f.m("details.bil_payment_recorded");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}payment_record_id"), &x.payment_record_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}payment_kind"), u64::from(x.payment_kind));
+                    f.b(&format!("{p}reverses"), &x.reverses);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
+                Some(Details::BilInvoiceDiscarded(x)) => {
+                    let p = f.m("details.bil_invoice_discarded");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}namespace_id"), &x.namespace_id);
+                    f.b(&format!("{p}invoice_id"), &x.invoice_id);
+                    f.u(&format!("{p}revision"), x.revision);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
                 }
                 Some(Details::MgtDevFault(x)) => {
                     let p = f.m("details.mgt_dev_fault");

@@ -341,6 +341,16 @@
 //! Its commit is self-marked (no `0x16`); locking ahead, guards, fenced reads, `resolve` and read snapshots are
 //! refused.
 //!
+//! (S4.20 P4a) A ROUTE scope (one naming the dispatch's actor) also point-reads exactly the administrative rows it may
+//! write (never a tick's scope, never a range), so storage judges each billing transition from the stored row in the
+//! same transaction; it writes BillingDocument `0x1E` rows only by insert-if-absent and only of `doc_kind` 2 (a credit
+//! note) or 3 (a payment record), under its own tenant header ((S4.20 P4b1) the key `doc_kind ‖ invoice_id ‖ doc_id`,
+//! validated whole by the registry), and InvoiceInputPage `0x1D` rows by insert-if-absent only; and (nv-stx5's L1 on
+//! #4059) its T1 emit is held as the
+//! ProtectionAudit arm's: one `audit.required` event on partition 0 at the order the head this transaction read gives
+//! next, the head moved once by compare-and-set at the revision read by exactly one order, and
+//! [`ScopeGate::at_commit`] refuses a commit that wrote one without the other.
+//!
 //! (S4.20 P1b-3a; SEAM-03 owner nv-stx5's YES of 19 November 2026, C1-C6) [`ScopePurpose::ProviderOwnedRead`] (50),
 //! one forwarded provider dispatch's read, reaches the administrative rows of the families its scope's (provider,
 //! origin) row lists, under the scope's own tenant header, and nothing else: a point get of exactly one row whose
@@ -565,6 +575,17 @@ const STREAM_T1: u8 = 1;
 /// under `ec-provisional`): the one family a `ProtectionCensus` scope point-gets besides `0x22`. The gate names the
 /// family in every build; only an `ec-provisional` build has a record type to read it with.
 const STRIPE_DESCRIPTOR_FAMILY: u8 = 0x25;
+
+/// (S4.20 P4a) SEAM-25 §3.24 BillingDocument `0x1E` (administrative, tenant scope, (S4.20 P4b1) `doc_kind:u8 ‖
+/// invoice_id ‖ doc_id`): a ROUTE commit inserts its credit notes and payment records, nothing else of the family.
+const FAMILY_BILLING_DOCUMENT: u8 = 0x1E;
+/// (S4.20 P4b1) SEAM-25 §3.24 InvoiceInputPage `0x1D` (administrative, tenant scope, `invoice_id ‖ page:u32`): a ROUTE
+/// commit inserts it, never replaces it.
+const FAMILY_INVOICE_INPUT_PAGE: u8 = 0x1D;
+/// (S4.20 P4a) BillingDocument `doc_kind` 2, a credit note.
+const BILLING_DOC_CREDIT_NOTE: u8 = 2;
+/// (S4.20 P4a) BillingDocument `doc_kind` 3, a payment record.
+const BILLING_DOC_PAYMENT_RECORD: u8 = 3;
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
 /// `RoleBindingAdmin`, (S4.18 B4) `BackupPolicyAdmin`, (S4.3) `KeyRewrapAdmin` and (q143 PR 3) `BucketIntegrityAdmin`):
@@ -1156,8 +1177,9 @@ pub fn family_admitted(
     if purpose == ScopePurpose::ProviderOwnedRecords {
         return match domain {
             // SEAM-03 INV-MD-02: (S4.20 P1b-1, nv-stx5's B2, B5) its table's administrative families, written only;
-            // `ScopeGate::put` narrows the family, the key and the write kind
-            DomainClass::Administrative => op == Put,
+            // `ScopeGate::put` narrows the family, the key and the write kind; (S4.20 P4a) a ROUTE scope also point-reads
+            // them (`ScopeGate::get` refuses a tick's), never a range
+            DomainClass::Administrative => matches!(op, Put | Get),
             // SEAM-03 INV-MD-30: (nv-stx5's A2) its own consumer's cursor rows (get, compare-and-set forward) and the
             // partition heads it reads the last committed order from; (S4.20 P3) a ROUTE scope's (one with an actor)
             // own actor's Idempotency 0x0B rows (get, insert-if-absent), and its T1 audit row on partition 0 (the event
@@ -3628,6 +3650,17 @@ impl ScopeGate {
         {
             self.route_audit_key(R::FAMILY, key, false)?;
         }
+        // SEAM-03 INV-MD-02: (S4.20 P4a, P3's storage MED) a ROUTE commit point-reads exactly the rows it may write (one
+        // row of its own families under its own tenant or the system header), so storage judges each transition from
+        // the stored row in the same transaction; a tick's commit reads none
+        if self.purpose == ScopePurpose::ProviderOwnedRecords
+            && R::DOMAIN == DomainClass::Administrative
+        {
+            if !self.route_scope() {
+                return Err(violation());
+            }
+            return self.owned_admin_key(R::FAMILY, key);
+        }
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
         self.meter_key(R::FAMILY, key)?;
@@ -3712,6 +3745,67 @@ impl ScopeGate {
                     || !at_head
                     || !outbox_of(v)
                         .is_some_and(|e| Some(e.commit_order) == next && rows_lost_event(&e))
+                {
+                    return Err(violation());
+                }
+                self.rows_lost_mut().event = true;
+                Ok(())
+            }
+            _ => Err(violation()),
+        }
+    }
+
+    /// (S4.20 P3) Whether this is a ROUTE commit's scope: `ProviderOwnedRecords` naming the dispatch's actor (its own
+    /// 0x0B prefix is set only then).
+    fn route_scope(&self) -> bool {
+        self.purpose == ScopePurpose::ProviderOwnedRecords && self.profile_idem.is_some()
+    }
+
+    /// (S4.20 P4a) The `doc_kind` byte of a BillingDocument `0x1E` `key` already checked to be this scope's own row
+    /// (`owned_admin_key`): the byte after its tenant header and family.
+    fn billing_doc_kind(&self, key: &[u8]) -> Option<u8> {
+        let o = self.owned.as_deref()?;
+        key.get(o.header.len().checked_add(1)?).copied()
+    }
+
+    /// (S4.20 P4a, nv-stx5's L1 on #4059) Under a ROUTE scope: a write of `v` (`R`) at `key` (already checked by
+    /// `route_audit_key`) that is the transaction's one T1 emit, held as [`Self::rows_lost_write`] holds the protection
+    /// audit's: partition 0's head moved once by compare-and-set at the revision read, by exactly one order; one
+    /// `audit.required` event inserted into partition 0 at the order that head read gives next, in key and body alike.
+    fn route_emit_write<R: Record>(
+        &mut self,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> Result<(), MdError> {
+        let done = self.rows_lost.as_deref().copied().unwrap_or_default();
+        match R::FAMILY {
+            FAMILY_OUTBOX_PARTITION_HEAD => {
+                let advanced = match (done.head_read, head_of(v)) {
+                    (Some(Some((was, revision))), Some(new)) => {
+                        expected == Some(revision) && was.checked_add(1) == Some(new.next_order)
+                    }
+                    _ => false,
+                };
+                if !advanced || !self.partition_zero(R::FAMILY, key) || done.head {
+                    return Err(violation());
+                }
+                self.rows_lost_mut().head = true;
+                Ok(())
+            }
+            FAMILY_OUTBOX_EVENT => {
+                let next = match done.head_read {
+                    Some(Some((next, _))) => Some(next),
+                    _ => None,
+                };
+                let at_head = next.is_some_and(|n| self.event_order(key) == Some(n));
+                let audit = event_type(EventClass::AuditRequired);
+                if expected != Some(None)
+                    || !self.partition_zero(R::FAMILY, key)
+                    || done.event
+                    || !at_head
+                    || !outbox_of(v)
+                        .is_some_and(|e| Some(e.commit_order) == next && e.r#type == audit)
                 {
                     return Err(violation());
                 }
@@ -3815,8 +3909,6 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
-    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
-    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
     /// (S4.20 P3) Under `ProviderOwnedRecords`, a namespace key of the families a ROUTE commit audits with: an
     /// Idempotency `0x0B` key is one of the scope's own actor's (`profile_idem`, set for a ROUTE scope only); a write
     /// (`put`) of partition 0's head and any of its events needs a ROUTE scope; every key sits under the scope's own
@@ -3843,6 +3935,8 @@ impl ScopeGate {
         if ok { Ok(()) } else { Err(violation()) }
     }
 
+    /// Whether `key` (of `family`, already checked to be this scope's) is outbox partition 0's head or an event in
+    /// partition 0 (`OutboxEventDraft::partition` 0, the namespace-level partition).
     fn partition_zero(&self, family: u8, key: &[u8]) -> bool {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
@@ -4029,8 +4123,8 @@ impl ScopeGate {
             return;
         }
         // (S4.32 S6r PR C, nv-stx-6e's L1) a ProtectionAudit gate remembers partition 0's head as read: the base its one
-        // compare-and-set must advance by one
-        if self.purpose == ScopePurpose::ProtectionAudit
+        // compare-and-set must advance by one; (S4.20 P4a, nv-stx5's L1 on #4059) and so does a ROUTE commit's gate
+        if (self.purpose == ScopePurpose::ProtectionAudit || self.route_scope())
             && R::DOMAIN == DomainClass::Namespace
             && R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD
             && self.partition_zero(R::FAMILY, key)
@@ -4542,6 +4636,24 @@ impl ScopeGate {
             if expected.is_none() {
                 return Err(violation());
             }
+            // SEAM-03 INV-MD-16: (S4.20 P4a) a BillingDocument 0x1E row is a ROUTE's only, inserted only (append-only
+            // per INV-BIL-10 of SEAM-25), and only a credit note (doc_kind 2) or a payment record (doc_kind 3)
+            if R::FAMILY == FAMILY_BILLING_DOCUMENT
+                && !(self.route_scope()
+                    && expected == Some(None)
+                    && self.billing_doc_kind(key).is_some_and(|k| {
+                        k == BILLING_DOC_CREDIT_NOTE || k == BILLING_DOC_PAYMENT_RECORD
+                    }))
+            {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-16: (S4.20 P4b1) an InvoiceInputPage 0x1D row is a ROUTE's only and inserted only (written
+            // once at finalization, SEAM-25 §3.24); the key is a whole own-tenant row (owned_admin_key above)
+            if R::FAMILY == FAMILY_INVOICE_INPUT_PAGE
+                && !(self.route_scope() && expected == Some(None))
+            {
+                return Err(violation());
+            }
             self.wrote = true;
             return Ok(());
         }
@@ -4553,18 +4665,15 @@ impl ScopeGate {
             && R::FAMILY != FAMILY_OUTBOX_CONSUMER
         {
             self.route_audit_key(R::FAMILY, key, true)?;
-            let ok = match R::FAMILY {
-                FAMILY_IDEMPOTENCY => expected == Some(None),
-                FAMILY_OUTBOX_EVENT => {
-                    expected == Some(None)
-                        && outbox_type_of(v).as_deref()
-                            == Some(event_type(EventClass::AuditRequired).as_str())
+            match R::FAMILY {
+                FAMILY_IDEMPOTENCY if expected == Some(None) => {}
+                // SEAM-03 INV-MD-31: (S4.20 P4a, nv-stx5's L1 on #4059) the T1 event and the head move as the
+                // ProtectionAudit arm holds them: one event per transaction at the order the head read gives next, and
+                // the head moved once, by exactly one, from the value this transaction read
+                FAMILY_OUTBOX_EVENT | FAMILY_OUTBOX_PARTITION_HEAD => {
+                    self.route_emit_write(key, v, expected)?;
                 }
-                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
-                _ => false,
-            };
-            if !ok {
-                return Err(violation());
+                _ => return Err(violation()),
             }
             self.wrote = true;
             return Ok(());
@@ -5318,6 +5427,11 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::ProtectionAudit
             && !self.rows_lost.as_deref().is_some_and(|w| w.event && w.head)
         {
+            return Err(violation());
+        }
+        // SEAM-03 INV-MD-31: (S4.20 P4a, nv-stx5's L1 on #4059) a ROUTE commit's T1 event and its head move land
+        // together or not at all
+        if self.route_scope() && self.rows_lost.as_deref().is_some_and(|w| w.event != w.head) {
             return Err(violation());
         }
         Ok(())

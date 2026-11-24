@@ -198,6 +198,8 @@ fn seeded() -> Mem {
             generation: 1,
             state: u32::from(GrantState::Active.code()),
             revoked_ms: 0,
+            source_bucket: Vec::new(),
+            grantee: Vec::new(),
         },
     );
     session_row(&mem, STATE_ACTIVE, GEN);

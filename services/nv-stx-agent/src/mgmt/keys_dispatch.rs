@@ -668,6 +668,7 @@ fn register_relay(
                 provider_code: HOST_METHOD_METADATA_DISPATCH,
                 provider: "cp-023".to_owned(),
                 release_digest: digest.to_vec(),
+                route_operation: String::new(),
             };
             let answer = storage.forward(HandlerRole::Metadata, &id, n.body, origin);
             // (nv-stx3's SEAM-17 ruling Q5 (b)) the record is admitted only after the check found nothing recorded

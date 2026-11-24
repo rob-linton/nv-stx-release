@@ -126,6 +126,9 @@ pub(crate) struct Holder {
     pub(crate) node: NodeId,
     pub(crate) pool: DriveId,
     pub(crate) alloc: [u8; 16],
+    /// (S4.32 S6r M1) This node's reclaimer's leases and pin set (the target pins each stage's records in it, as a
+    /// product start does): a test drives this node's sweep with it.
+    pub(crate) live: Arc<nv_stx_object_io::pipeline::reclaim::LiveLeases>,
     _root: Root,
 }
 
@@ -154,6 +157,7 @@ pub(crate) fn holder(
         reader: Some(Arc::clone(&set) as Arc<dyn StoredReader>),
         owners: None,
     };
+    let live = Arc::new(nv_stx_object_io::pipeline::reclaim::LiveLeases::default());
     let inner = Arc::new(BlockingTarget {
         target: PeerTarget::new(
             node(me),
@@ -161,7 +165,8 @@ pub(crate) fn holder(
             facts.device_context_digest,
             facts.admission,
             host,
-        ),
+        )
+        .with_pins(live.stage_pins()),
         rt: rt.handle().clone(),
     });
     Holder {
@@ -171,6 +176,7 @@ pub(crate) fn holder(
         node: node(me),
         pool,
         alloc,
+        live,
         _root: root,
     }
 }
@@ -212,6 +218,11 @@ impl Holder {
                 .collect(),
             _ => panic!("StageStatus: {r:?}"),
         }
+    }
+
+    /// (S4.32 S6r M1) Ends the time of every pin this target holds (its stages' pins as if their TTL had passed).
+    pub(crate) fn expire_pins(&self) {
+        self.inner.target.expire_pins();
     }
 
     /// The stored bytes of the record at `locator` (`record`, `domain`) read back from this node's own pool.

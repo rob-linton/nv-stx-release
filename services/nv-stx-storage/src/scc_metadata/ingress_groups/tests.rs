@@ -393,6 +393,7 @@ fn wire_provider(code: u32, name: &str) -> DispatchOrigin {
             provider_code: code,
             provider: name.into(),
             release_digest: vec![0xc2; 32],
+            route_operation: String::new(),
         })),
     }
 }

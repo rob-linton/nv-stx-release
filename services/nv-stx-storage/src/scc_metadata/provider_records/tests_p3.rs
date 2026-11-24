@@ -142,6 +142,8 @@ pub(super) fn finalized_with(
             idempotency_key: b.key_hex(),
             actor: PRINCIPAL.to_vec(),
             operation: vec![0x0E; 16],
+            // (S4.20 P4b1) a finalization without input pages (the P3 shape; route_audit's page bound: none written)
+            input_pages: 0,
         }),
         ..draft_of(tenant, id)
     }
@@ -183,7 +185,7 @@ pub(super) fn ctr_body(prefix: &[u8], n: u64) -> Vec<u8> {
 }
 
 /// The whole SEAM-03 value of `body` under `key`, owned as the key's (a tenant key: the tenant; a system key: nobody).
-fn val(key: &[u8], schema_id: u16, body: &[u8]) -> Vec<u8> {
+pub(super) fn val(key: &[u8], schema_id: u16, body: &[u8]) -> Vec<u8> {
     let (h, _) = nv_stx_metadata::families::validate_key(key).unwrap();
     encode_value(
         &h,
@@ -251,9 +253,37 @@ pub(super) fn route_request(
     audited(as_route(request(OP_RECORDS_COMMIT, scope, body), home), b)
 }
 
-/// `req` answered from `origin`.
+/// `req` answered from `origin`, relayed inside the invoice route its writes belong to, as the agent's relay names it
+/// (S4.20 P4a): an Invoice insert inside `invoices.create`, anything else inside `invoices.finalize` (the P3 tests'
+/// shapes; a transition outside its route is `tests_p4a.rs`'s, through [`send_as`]).
 pub(super) fn send(d: &Deps, origin: &Origin, req: &DispatchRequest) -> DispatchResponse {
-    answer_commit(d, origin, &RID, req, clock(T0, 0))
+    let create =
+        serde_json::from_slice::<nv_stx_mgmt_api::provider_records::RecordsCommit>(&req.body)
+            .is_ok_and(|c| {
+                c.writes
+                    .iter()
+                    .any(|w| w.family == 0x1C && w.kind == WriteKind::Insert)
+            });
+    send_as(
+        d,
+        origin,
+        Some(if create {
+            route_audit::CREATE_OPERATION
+        } else {
+            route_audit::FINALIZE_OPERATION
+        }),
+        req,
+    )
+}
+
+/// `req` answered from `origin`, relayed inside the outer route operation `route` (S4.20 P4a; `None`: no route named).
+pub(super) fn send_as(
+    d: &Deps,
+    origin: &Origin,
+    route: Option<&str>,
+    req: &DispatchRequest,
+) -> DispatchResponse {
+    answer_commit(d, origin, route, &RID, req, clock(T0, 0))
 }
 
 /// A route `records.commit` of a caller homed in `home`, through the chain `scope`, from `origin`, under `b`.
@@ -336,7 +366,7 @@ fn suffix(key: &[u8]) -> String {
 }
 
 /// A committed row, written straight into the store (a provider's write the checks would refuse).
-fn seed_raw(d: &Deps, key: &[u8], body: Vec<u8>, revision: u64) {
+pub(super) fn seed_raw(d: &Deps, key: &[u8], body: Vec<u8>, revision: u64) {
     d.store
         .rows
         .lock()
@@ -727,7 +757,9 @@ fn s420_p3_deny_a_counter_of_another_tenant_and_allow_the_own_one() {
     // ALLOW: the own tenant's counters, by a caller homed there and by one with no tenant home
     for (home, number_prefix, ids) in [
         (Some(own()), NUMBER_PREFIX, (0x41, 0x43)),
-        (None, "", (0x42, 0x44)),
+        // (S4.20 P4a) a second invoice prefix, of CP-023's `A-Z0-9` form (an empty prefix is no invoice prefix: storage
+        // refuses it, so a finalization never moves another counter, the credit notes' `INV-CN` included)
+        (None, "B2", (0x42, 0x44)),
     ] {
         let p = prefix_of(own(), number_prefix.as_bytes());
         let k = ctr_key_in(AdminScope::System, &p);
@@ -962,8 +994,10 @@ fn s420_p3_allow_route_reads_of_its_invoices_and_the_counter() {
         &d,
         fb,
         vec![
-            ix_write(&b, &fin_body(own(), 0x22, &fb, 4), "replace", Some(1)),
-            ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 4), "insert", None),
+            // (S4.20 P4a, P3's storage MED (b)) a first counter is inserted at 1 (it was 4: storage now reads the
+            // stored counter and refuses any other first number)
+            ix_write(&b, &fin_body(own(), 0x22, &fb, 1), "replace", Some(1)),
+            ctr_write(&ctr_key(), &ctr_body(&own_prefix(), 1), "insert", None),
         ],
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -988,7 +1022,7 @@ fn s420_p3_allow_route_reads_of_its_invoices_and_the_counter() {
             &keys_body(0x1F, &[suffix(&ctr_key())]),
         ));
         assert_eq!(ctr.rows.len(), 1);
-        assert_eq!(ctr.rows[0].value, hex(&ctr_body(&own_prefix(), 4)));
+        assert_eq!(ctr.rows[0].value, hex(&ctr_body(&own_prefix(), 1)));
         assert_eq!(ctr.rows[0].revision, 1);
     }
 }

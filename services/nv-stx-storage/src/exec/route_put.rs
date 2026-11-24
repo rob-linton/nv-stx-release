@@ -1429,9 +1429,11 @@ where
     {
         // q79 slice 3: a body of 2..=16 records holds its last record only with `object_meta_one_sync_multi_record`
         // q79 C4: a body of more than 16 records holds as a chain only with `object_meta_one_sync_chained`
+        // S6.21 gap 3d': an UploadPart of 2..=16 records also needs `object_meta_one_sync_multipart_parts` (off by default)
         put.defer_for_bench(
             a.bench.as_ref().is_some_and(|b| b.ack.multi_record()),
             a.bench.as_ref().is_some_and(|b| b.ack.chained()),
+            a.bench.as_ref().is_some_and(|b| b.ack.multipart_parts()),
         );
     }
     // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is answered before any byte
