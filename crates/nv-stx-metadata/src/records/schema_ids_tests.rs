@@ -45,6 +45,7 @@ const BODIES: &[(&str, u16)] = bodies![
     cluster_session::CredentialHashIndexRecord,
     cluster_session::PrincipalRecord,
     credential::S3CredentialBody,
+    credential_reset::CredentialReset,
     delete_mark::DeleteMarkFloor,
     delete_mark::UnstampedDeleteMark,
     meta_roll_lease::MetaRollLease,

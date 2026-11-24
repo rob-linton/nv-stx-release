@@ -338,6 +338,76 @@
         "required": ["policy_id", "dest_id", "repository_id", "destination"],
         "type": "object"
       },
+      "BillingAdjustmentCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/adjustments (S4.20 P4b2; SEAM-25 §3.18): an adjustment of a draft invoice. amount is a canonical exact decimal string in the invoice's currency (charge > 0, credit < 0, estimate >= 0), absent for accept_gap (zero) and reversal (the reversed adjustment's negated). gap_ids exactly for estimate and accept_gap (1..16 distinct GapRecordIds overlapping the invoice's period); estimate_basis exactly for estimate; reverses exactly for reversal. reason_text is 1 byte to 1 KiB and never logged. Any other field is 400",
+        "properties": {
+          "amount": { "maxLength": 64, "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "estimate_basis": { "maxLength": 1024, "minLength": 1, "type": "string" },
+          "gap_ids": {
+            "items": { "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "kind": {
+            "enum": ["charge", "credit", "estimate", "accept_gap", "reversal"],
+            "type": "string"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "reason_code": {
+            "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"],
+            "type": "string"
+          },
+          "reason_text": { "maxLength": 1024, "minLength": 1, "type": "string" },
+          "reverses": { "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "invoice_id", "kind", "currency", "reason_code", "reason_text"],
+        "type": "object"
+      },
+      "BillingAdjustmentView": {
+        "additionalProperties": false,
+        "description": "One adjustment of a draft invoice (S4.20 P4b2; SEAM-25 §3.18), the same bytes from the create and the get; insert-only. amount is a canonical exact decimal string in currency, never a number; created_at_ms is epoch milliseconds as a decimal string. gap_ids, estimate_basis and reverses are present only for the kinds that carry them",
+        "properties": {
+          "adjustment_id": { "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "amount": { "maxLength": 64, "type": "string" },
+          "created_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "currency": { "pattern": "^[A-Z]{3}$", "type": "string" },
+          "estimate_basis": { "maxLength": 1024, "type": "string" },
+          "gap_ids": {
+            "items": { "pattern": "^bg_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+            "type": "array"
+          },
+          "invoice_id": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "kind": {
+            "enum": ["charge", "credit", "estimate", "accept_gap", "reversal"],
+            "type": "string"
+          },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "reason_code": {
+            "enum": ["billing_error", "service_credit", "goodwill", "duplicate_charge", "other"],
+            "type": "string"
+          },
+          "reason_text": { "maxLength": 1024, "type": "string" },
+          "reverses": { "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "adjustment_id",
+          "tenant_id",
+          "namespace_id",
+          "invoice_id",
+          "kind",
+          "currency",
+          "amount",
+          "reason_code",
+          "reason_text",
+          "created_at_ms"
+        ],
+        "type": "object"
+      },
       "BillingCreditNoteIssue": {
         "additionalProperties": false,
         "description": "POST /v1/tenants/{tenant_id}/billing/credit-notes (S4.20 P4a; SEAM-25 §3.17 and §3.25): a credit note against one finalized invoice of the namespace of the path's tenant. currency is the invoice's; reason_code is closed; each line names an invoice line by its index (invoice_line, a decimal string) and a negative canonical exact decimal amount. No other field (400 otherwise)",
@@ -349,7 +419,7 @@
               "additionalProperties": false,
               "properties": {
                 "amount": { "maxLength": 64, "type": "string" },
-                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,2})$", "type": "string" }
+                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,3})$", "type": "string" }
               },
               "required": ["invoice_line", "amount"],
               "type": "object"
@@ -380,7 +450,7 @@
               "additionalProperties": false,
               "properties": {
                 "amount": { "maxLength": 64, "type": "string" },
-                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,2})$", "type": "string" }
+                "invoice_line": { "pattern": "^(0|[1-9][0-9]{0,3})$", "type": "string" }
               },
               "required": ["invoice_line", "amount"],
               "type": "object"
@@ -610,6 +680,75 @@
           "amount",
           "received_at_ms",
           "recorded_at_ms"
+        ],
+        "type": "object"
+      },
+      "BillingReconciliationAccept": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}/accept (S4.20 P4b2): the empty object {}; the reconciliation and its revision come from the path and If-Match. Any field is 400",
+        "properties": {},
+        "type": "object"
+      },
+      "BillingReconciliationCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/tenants/{tenant_id}/billing/reconciliations (S4.20 P4b2; SEAM-25 §3.13): the namespace and the range [interval_start_ms, interval_end_ms) as decimal epoch milliseconds aligned to the ledger interval. Any other field is 400",
+        "properties": {
+          "interval_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "interval_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["namespace_id", "interval_start_ms", "interval_end_ms"],
+        "type": "object"
+      },
+      "BillingReconciliationView": {
+        "additionalProperties": false,
+        "description": "One usage reconciliation of a namespace (S4.20 P4b2; SEAM-25 §3.13): the range, how many buckets were compared, and each proposed correction (meter storage.logical_retained or storage.staged, bucket, the range's last interval start, delta = adm_level - ledger_level, all integers as decimal strings). discrepancy is false when there is no proposal; accepted is true once its corrections were appended (ETag \"r2\", else \"r1\")",
+        "properties": {
+          "accepted": { "type": "boolean" },
+          "buckets_compared": { "pattern": "^(0|[1-9][0-9]{0,9})$", "type": "string" },
+          "created_at_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "discrepancy": { "type": "boolean" },
+          "interval_end_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "interval_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+          "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "proposals": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "adm_level": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": "string" },
+                "bucket_id": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "delta": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": "string" },
+                "interval_start_ms": { "pattern": "^(0|[1-9][0-9]{0,15})$", "type": "string" },
+                "ledger_level": { "pattern": "^-?(0|[1-9][0-9]{0,18})$", "type": "string" },
+                "meter": { "enum": ["storage.logical_retained", "storage.staged"], "type": "string" }
+              },
+              "required": [
+                "meter",
+                "bucket_id",
+                "interval_start_ms",
+                "delta",
+                "ledger_level",
+                "adm_level"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "reconciliation_id": { "pattern": "^rn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "reconciliation_id",
+          "tenant_id",
+          "namespace_id",
+          "interval_start_ms",
+          "interval_end_ms",
+          "buckets_compared",
+          "discrepancy",
+          "proposals",
+          "accepted",
+          "created_at_ms"
         ],
         "type": "object"
       },
@@ -11720,6 +11859,123 @@
         }
       ]
     },
+    "/v1/tenants/{tenant_id}/billing/adjustments": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.adjustments.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingAdjustmentCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingAdjustmentView" } }
+            },
+            "description": "The new adjustment"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Adjust one draft invoice of a namespace (S4.20 P4b2; SEAM-25 §3.18 and §3.25; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 reading and writing its own Invoice 0x1C, BillingDocument 0x1E and BillingSystem 0x1F rows through storage's records.read and records.commit, ROUTE origin). Cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt). A system-home super administrator only (mgmt:tenants.billing.adjustments.create): a system principal without it is 403 AUZ_DENIED; a tenant-home principal on its own tenant is 403 AUZ_DENIED and on another tenant's path the concealed 404, nothing sent. The agent's target is [path tenant, the body's namespace_id]; an invoice of another tenant or namespace is the concealed 404. The body is {namespace_id, invoice_id, kind, currency, reason_code, reason_text} with amount (charge > 0, credit < 0, estimate >= 0; none for accept_gap and reversal), gap_ids (estimate and accept_gap: 1..16 GapRecordIds overlapping the invoice's period), estimate_basis (estimate) and reverses (reversal: a not yet reversed adjustment of the same invoice); any other field is 400. reason_text is at most 1 KiB and never logged. The agent lends exactly one kernel-minted AdjustmentId. Draft invoices only: a finalized invoice is 409 BIL_INVOICE_FINALIZED, a discarded one 409 ERR_FAILED_PREREQUISITE, another currency 422 BIL_CURRENCY_MISMATCH. One transaction inserts the adjustment (BillingDocument 0x1E doc_kind 1), compare-and-sets the draft re-rated with it (each adjustment its own line; an estimate or accept_gap covers its gaps for finalize) and writes its T1 audit event (bil.adjustment.created) and the actor's idempotency record; a same-key replay answers the original adjustment. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.billing.adjustments.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 8192,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/billing/adjustments/{adjustment_id}": {
+      "get": {
+        "operationId": "tenants.billing.adjustments.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "invoice_id",
+            "required": true,
+            "schema": { "pattern": "^ix_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingAdjustmentView" } }
+            },
+            "description": "The adjustment"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One adjustment of a draft invoice (S4.20 P4b2; SEAM-25 §3.18 and §3.25; ProductDispatch(ProductAdmin), CP-023 reading its own BillingDocument 0x1E rows). Cluster authority only. A system-home super administrator only (mgmt:tenants.billing.adjustments.get); a tenant-home principal is 403 AUZ_DENIED on its own tenant and the concealed 404 on another's. The agent's target is [path tenant, the namespace_id query word]; the invoice_id query word names the adjusted invoice (the document is keyed per invoice); another tenant's, namespace's or invoice's adjustment is the concealed 404. The answer is byte-identical to the create's answer and carries no ETag (insert-only)",
+        "x-nv-stx-action": "mgmt:tenants.billing.adjustments.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "adjustment_id",
+          "required": true,
+          "schema": { "pattern": "^aj_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/tenants/{tenant_id}/billing/credit-notes": {
       "parameters": [
         {
@@ -12230,6 +12486,194 @@
           "schema": { "pattern": "^py_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/tenants/{tenant_id}/billing/reconciliations": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.reconciliations.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingReconciliationCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingReconciliationView" } }
+            },
+            "description": "The reconciliation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Reconcile a namespace's closing ledger levels with the mapped ADM counters (S4.20 P4b2; SEAM-25 §3.13 and §3.25; ProductDispatch(ProductAdmin), CP-023 reading its own IntervalStatus 0x17 and LevelCarry 0x18 rows and storage's per-bucket sums of the UsageCounterShard 0x61 rows under the MeteringReconcile purpose, writing a BillingDocument 0x1E). Cluster authority only. A system-home super administrator only (mgmt:tenants.billing.reconciliations.create). The agent's target is [path tenant, the body's namespace_id]. The body is {namespace_id, interval_start_ms, interval_end_ms}: [start, end) aligned to the ledger interval, every interval production-closed (otherwise 409 BIL_INTERVAL_NOT_CLOSED), ending at the newest closed interval (otherwise 409 ERR_FAILED_PREREQUISITE). Per bucket it compares storage.logical_retained with ADM 0x0001+0x0002 and storage.staged with ADM 0x0003 and records each nonzero difference as a proposed correction (at most 64, otherwise 413 ERR_LIMIT_EXCEEDED); no difference still writes the reconciliation. Nothing writes a usage total and no correction is applied until accepted. The agent lends exactly one ReconciliationId. Synchronous 200 (the reconciliation, ETag \"r1\"); a same-key replay answers the original. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:tenants.billing.reconciliations.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}": {
+      "get": {
+        "operationId": "tenants.billing.reconciliations.get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingReconciliationView" } }
+            },
+            "description": "The reconciliation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One usage reconciliation of a namespace (S4.20 P4b2; SEAM-25 §3.13 and §3.25). Cluster authority only. A system-home super administrator only (mgmt:tenants.billing.reconciliations.get). The agent's target is [path tenant, the namespace_id query word]; another tenant's or namespace's reconciliation is the concealed 404. ETag \"r1\", \"r2\" once accepted",
+        "x-nv-stx-action": "mgmt:tenants.billing.reconciliations.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "reconciliation_id",
+          "required": true,
+          "schema": { "pattern": "^rn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/tenants/{tenant_id}/billing/reconciliations/{reconciliation_id}/accept": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "reconciliation_id",
+          "required": true,
+          "schema": { "pattern": "^rn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "tenants.billing.reconciliations.accept",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BillingReconciliationAccept" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BillingReconciliationView" } }
+            },
+            "description": "The accepted reconciliation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Accept a usage reconciliation's proposed corrections (S4.20 P4b2; SEAM-25 §3.13 and §3.25, INV-BIL-12). Cluster authority only. A system-home super administrator only (mgmt:tenants.billing.reconciliations.accept). The agent's target is [path tenant, the namespace_id query word]. If-Match is \"r1\" (missing 428, stale 412); the body is {}. The agent lends sixteen kernel-minted UsageCorrectionIds: a reconciliation of more than 16 proposals is 413 ERR_LIMIT_EXCEEDED with nothing written. One transaction appends each proposal as a UsageCorrection 0x1B linked to its production-closed interval (through the intake's one correction writer), inserts the accept marker and writes the T1 audit event (bil.reconciliation.accepted); storage admits only corrections matching the stored proposals one for one. A second accept is 409 ERR_FAILED_PREREQUISITE; a same-key replay answers the accepted reconciliation. If-Match and Idempotency-Key are required",
+        "x-nv-stx-action": "mgmt:tenants.billing.reconciliations.accept",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B25",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/tenants/{tenant_id}/billing/usage": {
       "get": {

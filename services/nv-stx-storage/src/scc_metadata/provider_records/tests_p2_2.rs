@@ -526,7 +526,8 @@ fn s420_p2_2_allow_the_route_owners_interval_status_by_key() {
 ///   absent own key, and never read.
 /// - Another tenant's namespace through the chain, by a caller homed elsewhere or through a chain whose namespace is
 ///   not its tenant's: the concealed not-found an unknown namespace answers, byte for byte.
-/// - A route prefix read of 0x17 (keys only) and a route read of 0x18 (not in its row): concealed.
+/// - A route prefix read of 0x17 (keys only): concealed. (S4.20 P4b2) A route read of another namespace's 0x18 carry
+///   (0x18 is now in its row): concealed; the own namespace's key reads.
 #[test]
 fn s420_p2_2_deny_a_foreign_interval_status_on_the_route_as_absent() {
     let d = Deps::new();
@@ -586,15 +587,33 @@ fn s420_p2_2_deny_a_foreign_interval_status_on_the_route_as_absent() {
         concealed(),
         "a route 0x17 prefix"
     );
-    let carry = as_route(
-        request(
-            OP_RECORDS_READ,
-            ns(),
-            &keys_body(0x18, ns(), &[suffix(0x18, &carry_key(ns()))]),
-        ),
-        home,
+    // (S4.20 P4b2) the route now reads 0x18 (a reconciliation create's closing ledger levels), so the deny is a foreign
+    // carry: another namespace's stored LevelCarry inside the own call is the concealed not-found, never read; the own
+    // namespace's key reads (an absent row: no rows)
+    let foreign_carry = carry_key(other_ns());
+    d.store.rows.lock().unwrap().insert(
+        foreign_carry.clone(),
+        (carry_body(&other_ns().namespace), 3),
     );
-    assert_eq!(records_read(&d, &carry), concealed(), "a route 0x18 read");
-    // the foreign row is still there, unread and unchanged
+    let carry = |key: &[u8]| {
+        records_read(
+            &d,
+            &as_route(
+                request(
+                    OP_RECORDS_READ,
+                    ns(),
+                    &keys_body(0x18, ns(), &[suffix(0x18, key)]),
+                ),
+                home,
+            ),
+        )
+    };
+    let foreign_read = carry(&foreign_carry);
+    assert_eq!(foreign_read, concealed(), "a foreign route 0x18 read");
+    let own_read = carry(&carry_key(ns()));
+    assert_eq!(own_read.status, 200, "an own route 0x18 read");
+    assert!(read_answer(&own_read).rows.is_empty());
+    // the foreign rows are still there, unread and unchanged
     assert_eq!(d.raw(&foreign).unwrap().1, 4);
+    assert_eq!(d.raw(&foreign_carry).unwrap().1, 3);
 }

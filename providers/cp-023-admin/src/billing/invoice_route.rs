@@ -14,7 +14,9 @@
 //!   namespace; canonical decimals, aligned to the ledger interval, at most [`MAX_INTERVALS`] intervals). The invoice
 //!   ID is the one the agent lent this dispatch (field 16, kind 0x0095). The inputs are the namespace's IntervalStatus
 //!   0x17 rows of the period (by key; an absent row is an open interval), its GapRecords 0x1A overlapping the period
-//!   (none is covered yet: an overlapping gap is `BIL_UNRESOLVED_GAP`), and the IntervalUsage 0x16 rows of each closed
+//!   ((S4.20 P4b2) a draft may hold an uncovered gap; its finalize refuses `BIL_UNRESOLVED_GAP` until an `estimate` or
+//!   `accept_gap` adjustment covers every overlapping one), its adjustments (BillingDocument kind 1, one prefix read,
+//!   at most [`super::adjustment_route::MAX_INVOICE_ADJUSTMENTS`]), and the IntervalUsage 0x16 rows of each closed
 //!   interval for each meter the built-in rate version prices ([`builtin_rate_version`], pinned to `rating-v1`). The
 //!   model rates them ([`model::invoice::draft`]); the draft is inserted if absent. A same-key replay (storage found
 //!   the actor's record) answers the invoice that commit wrote, read back.
@@ -222,7 +224,7 @@ pub(super) fn broken(reason: &'static str) -> Stop {
 }
 
 /// The model's refusal as its registry code (and, for a finalized invoice, the credit-note hint).
-fn model_stop(e: InvoiceError) -> Stop {
+pub(super) fn model_stop(e: InvoiceError) -> Stop {
     let code = nv_stx_errors::registry::lookup_name(e.code())
         .map_or(err::ERR_INTERNAL, nv_stx_errors::registry::CodeEntry::code);
     tracing::info!(code = e.code(), "cp-023: invoice route: the model refused");
@@ -401,27 +403,41 @@ fn view(inv: &Invoice, namespace: &[u8; 16]) -> Result<View, Stop> {
 }
 
 /// The answer of `stored` (the record's own bytes, so every route answers the same view) with `status` and the
-/// commit's `audit_ref` (empty for a read).
+/// commit's `audit_ref` (empty for a read); (S4.20 P4b2, #4091 L3) its ETag is the one the invoice's GET answers
+/// ([`get_etag`]): a finalize's and a discard's answer carry the GET's ETag, folded.
 fn answered(
+    run: &Run<'_>,
     stored: &Stored,
-    namespace: &[u8; 16],
     status: u32,
     audit_ref: Vec<u8>,
 ) -> Result<DispatchResponse, Stop> {
-    let body = serde_json::to_vec(&view(&stored.invoice, namespace)?)
+    let body = serde_json::to_vec(&view(&stored.invoice, &run.namespace)?)
         .map_err(|_| Stop::Code(err::ERR_INTERNAL))?;
     Ok(DispatchResponse {
         status,
         body,
-        etag_revision: Some(stored.invoice.revision),
+        etag_revision: Some(get_etag(run, stored)?),
         audit_ref,
     })
+}
+
+/// (S4.20 P4b2, #4091 L3) The ETag the GET of `stored` answers: a finalized invoice's revision folded with its
+/// documents' count ([`folded_etag`], the GET's same bounded scan), any other invoice's revision.
+///
+/// # Errors
+/// The scan's refusals.
+fn get_etag(run: &Run<'_>, stored: &Stored) -> Result<u64, Stop> {
+    if stored.invoice.state != InvoiceState::Finalized {
+        return Ok(stored.invoice.revision);
+    }
+    let (_, _, documents) = super::document_route::settlement_of(run, &stored.invoice)?;
+    folded_etag(stored.invoice.revision, documents)
 }
 
 // ---- one dispatch's nested calls ----------------------------------------------------------------------------------
 
 /// An IntervalStatus row as read and the SHA-256 of its stored body.
-type StatusRow = (IntervalStatus, [u8; 32]);
+pub(super) type StatusRow = (IntervalStatus, [u8; 32]);
 
 /// A stored invoice: its model and its row revision.
 pub(super) struct Stored {
@@ -432,7 +448,7 @@ pub(super) struct Stored {
 /// One route dispatch (module docs; shared with the [`super::document_route`]s).
 pub(super) struct Run<'a> {
     pub(super) request: &'a DispatchRequest,
-    forward: &'a dyn MetadataForward,
+    pub(super) forward: &'a dyn MetadataForward,
     pub(super) tenant: [u8; 16],
     pub(super) namespace: [u8; 16],
 }
@@ -455,7 +471,7 @@ impl Run<'_> {
     }
 
     /// One nested call's 200, or the stop it gives.
-    fn call(&self, op: &str, body: Vec<u8>) -> Result<DispatchResponse, Stop> {
+    pub(super) fn call(&self, op: &str, body: Vec<u8>) -> Result<DispatchResponse, Stop> {
         match self.forward.forward(&self.nested(op, body)) {
             Forwarded::Answered(r) if r.status == 200 => Ok(r),
             Forwarded::Answered(r) => Err(Stop::Answer(r)),
@@ -614,7 +630,7 @@ impl Run<'_> {
     }
 
     /// The period's IntervalStatus rows with each stored body's SHA-256, by interval start (`None`: no row).
-    fn statuses(&self, starts: &[i64]) -> Result<Vec<(i64, Option<StatusRow>)>, Stop> {
+    pub(super) fn statuses(&self, starts: &[i64]) -> Result<Vec<(i64, Option<StatusRow>)>, Stop> {
         let ns = self.namespace;
         let mut suffixes = Vec::with_capacity(starts.len());
         for s in starts {
@@ -655,7 +671,7 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The namespace's GapRecords overlapping `period` (none is covered by an adjustment yet).
+    /// The namespace's GapRecords overlapping `period` ((S4.20 P4b2) the caller marks those an adjustment covers).
     fn gaps(&self, period: BillingPeriod) -> Result<Vec<GapRef>, Stop> {
         let namespace = NamespaceId::from_bytes(self.namespace)
             .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
@@ -751,8 +767,22 @@ impl Run<'_> {
         }
     }
 
-    /// Everything a draft of `invoice` over `period` reads (module docs, "Draft"); the finalize reads it again.
+    /// Everything a draft of the STORED invoice `invoice` over `period` reads (module docs, "Draft"), (S4.20 P4b2) its
+    /// adjustments included; the finalize reads it again.
     fn draft_inputs(&self, invoice: InvoiceId, period: BillingPeriod) -> Result<DraftInputs, Stop> {
+        let adjustments = super::adjustment_route::adjustments_of(self, invoice.as_bytes())?;
+        self.draft_inputs_with(invoice, period, &adjustments)
+    }
+
+    /// The draft inputs of `invoice` over `period` with `adjustments` (its stored ones, and an adjustment route's new
+    /// one): (S4.20 P4b2) each a line of the rating, and every gap one of them covers (an Estimate or AcceptGap not
+    /// reversed) marked covered (precondition 4).
+    pub(super) fn draft_inputs_with(
+        &self,
+        invoice: InvoiceId,
+        period: BillingPeriod,
+        adjustments: &[records::BillingDocument],
+    ) -> Result<DraftInputs, Stop> {
         let tenant = TenantId::from_bytes(self.tenant)
             .map_err(|_| Stop::Code(err::ERR_MALFORMED_MESSAGE))?;
         let namespace = NamespaceId::from_bytes(self.namespace)
@@ -812,7 +842,17 @@ impl Run<'_> {
             }
             intervals.push(iv);
         }
-        let gaps = self.gaps(period)?;
+        // SEAM-25 INV-BIL-09: (S4.20 P4b2) an Estimate or AcceptGap adjustment covers the gaps it names (§3.18)
+        let (adjustment_inputs, covers) =
+            super::adjustment_route::inputs_of(adjustments, version.currency)?;
+        let gaps = self
+            .gaps(period)?
+            .into_iter()
+            .map(|mut g| {
+                g.covered_by = covers.get(g.id.as_bytes()).copied();
+                g
+            })
+            .collect();
         Ok(DraftInputs {
             invoice,
             tenant,
@@ -832,7 +872,7 @@ impl Run<'_> {
                 usage,
                 corrections: Vec::new(),
                 entitlements: Vec::new(),
-                adjustments: Vec::new(),
+                adjustments: adjustment_inputs,
             },
             intervals,
             gaps,
@@ -840,7 +880,7 @@ impl Run<'_> {
     }
 
     /// The `0x1C` write of `invoice` as `kind` at `expected`: (S4.20 P4b1) its [`stored_form`].
-    fn invoice_write(
+    pub(super) fn invoice_write(
         &self,
         invoice: &Invoice,
         kind: WriteKind,
@@ -897,7 +937,11 @@ impl Run<'_> {
 
     /// (S4.20 P4b1) Page `page` of the finalized invoice `invoice`, read by key; a page absent or naming another key
     /// fails the read (the finalization wrote `0..input_pages`).
-    fn page(&self, invoice: &[u8; 16], page: u32) -> Result<records::InvoiceInputPage, Stop> {
+    pub(super) fn page(
+        &self,
+        invoice: &[u8; 16],
+        page: u32,
+    ) -> Result<records::InvoiceInputPage, Stop> {
         let (header, whole) = self.page_key(invoice, page)?;
         let a = self.read_keys(
             FAMILY_PAGE,
@@ -1157,7 +1201,8 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         start_ms: p0,
         end_ms: p1,
     };
-    let inputs = run.draft_inputs(lent, period)?;
+    // (S4.20 P4b2) a fresh draft has no adjustment yet: an adjustment targets a stored draft (its lent ID is new)
+    let inputs = run.draft_inputs_with(lent, period, &[])?;
     let invoice = model::invoice::draft(&tenant, &inputs).map_err(model_stop)?;
     // (S4.20 P4b1) a draft whose finalization would need more pages than one commit holds is refused now, nothing
     // written: the finalize writes exactly these pages from the same inputs
@@ -1194,7 +1239,7 @@ fn create(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         revision = stored.invoice.revision,
         "invoice route: drafted"
     );
-    answered(&stored, &run.namespace, 201, audit_ref)
+    answered(run, &stored, 201, audit_ref)
 }
 
 /// (S4.20 P4b1) The get's `page` query word (field 7): absent is 0; any other word, a repeat, or a value that is not a
@@ -1374,7 +1419,7 @@ fn finalize(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
                     number = out.invoice.number().unwrap_or(""),
                     "invoice route: finalized"
                 );
-                return answered(&out, &run.namespace, 200, audit_ref);
+                return answered(run, &out, 200, audit_ref);
             }
             // SEAM-25 OD-BIL-10: a lost race wrote nothing and consumed no number: read again and retry
             Err(Stop::Answer(r)) if conflict(&r) => {
@@ -1487,7 +1532,7 @@ fn discard(run: &Run<'_>) -> Result<DispatchResponse, Stop> {
         revision = answer.invoice.revision,
         "invoice route: discarded"
     );
-    answered(&answer, &run.namespace, 200, audit_ref)
+    answered(run, &answer, 200, audit_ref)
 }
 
 /// A discard of an invoice already discarded: storage's stored outcome under this actor's key (the replay probe, a
@@ -1496,7 +1541,7 @@ fn discarded_again(run: &Run<'_>, stored: &Stored) -> Result<DispatchResponse, S
     let a = run.commit(Vec::new())?;
     match replayed_id(&a)? {
         Some(first) if first == *stored.invoice.id.as_bytes() => {
-            answered(stored, &run.namespace, 200, audit_bytes(&a)?)
+            answered(run, stored, 200, audit_bytes(&a)?)
         }
         _ => Err(model_stop(InvoiceError::NotDraft(InvoiceState::Discarded))),
     }
@@ -1523,7 +1568,7 @@ fn finalized_again(run: &Run<'_>, stored: &Stored, key: &str) -> Result<Dispatch
     let a = run.commit(Vec::new())?;
     match replayed_id(&a)? {
         Some(first) if first == *stored.invoice.id.as_bytes() => {
-            answered(stored, &run.namespace, 200, audit_bytes(&a)?)
+            answered(run, stored, 200, audit_bytes(&a)?)
         }
         _ => Err(refused()),
     }

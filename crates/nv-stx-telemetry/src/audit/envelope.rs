@@ -394,6 +394,9 @@ const DETAILS: Shape = Shape {
         (kinds::BIL_CREDIT_NOTE_ISSUED, &MGT_MEMBER),
         (kinds::BIL_PAYMENT_RECORDED, &MGT_MEMBER),
         (kinds::BIL_INVOICE_DISCARDED, &MGT_MEMBER),
+        (kinds::BIL_ADJUSTMENT_CREATED, &MGT_MEMBER),
+        (kinds::BIL_RECONCILIATION_CREATED, &MGT_MEMBER),
+        (kinds::BIL_RECONCILIATION_ACCEPTED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -569,6 +572,9 @@ fn member_number(d: &Details) -> u32 {
         Details::BilCreditNoteIssued(_) => kinds::BIL_CREDIT_NOTE_ISSUED,
         Details::BilPaymentRecorded(_) => kinds::BIL_PAYMENT_RECORDED,
         Details::BilInvoiceDiscarded(_) => kinds::BIL_INVOICE_DISCARDED,
+        Details::BilAdjustmentCreated(_) => kinds::BIL_ADJUSTMENT_CREATED,
+        Details::BilReconciliationCreated(_) => kinds::BIL_RECONCILIATION_CREATED,
+        Details::BilReconciliationAccepted(_) => kinds::BIL_RECONCILIATION_ACCEPTED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -2166,6 +2172,59 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&m.namespace_id), "details.namespace_id")?;
             ensure(id16(&m.invoice_id), "details.invoice_id")?;
             ensure(m.revision >= 2, "details.revision")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilAdjustmentCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4b2) the namespace, the adjustment and its invoice by their 16-byte IDs, the
+            // kind (1..=5), the covered gaps' count exactly for an estimate or accept-gap (1..=16), the reversed
+            // adjustment's ID exactly for a reversal (5), and the key's fingerprint; never an amount or a text
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.adjustment_id), "details.adjustment_id")?;
+            ensure(id16(&m.invoice_id), "details.invoice_id")?;
+            ensure(
+                (1..=5).contains(&m.adjustment_kind),
+                "details.adjustment_kind",
+            )?;
+            if matches!(m.adjustment_kind, 3 | 4) {
+                ensure((1..=16).contains(&m.gap_count), "details.gap_count")?;
+            } else {
+                ensure(m.gap_count == 0, "details.gap_count")?;
+            }
+            if m.adjustment_kind == 5 {
+                ensure(id16(&m.reverses), "details.reverses")?;
+            } else {
+                ensure(m.reverses.is_empty(), "details.reverses")?;
+            }
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilReconciliationCreated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4b2) the namespace and the reconciliation by their 16-byte IDs, the range
+            // (start before end), the proposals' count (at most 64) and the key's fingerprint; never a level
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.reconciliation_id), "details.reconciliation_id")?;
+            ensure(
+                m.interval_end_ms > m.interval_start_ms,
+                "details.interval_end_ms",
+            )?;
+            ensure(m.proposals <= 64, "details.proposals")?;
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::BilReconciliationAccepted(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-25 INV-BIL-35: (S4.20 P4b2) the namespace, the reconciliation and at most 16 distinct correction
+            // IDs, 16 bytes each, and the key's fingerprint; never a level or a delta
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.reconciliation_id), "details.reconciliation_id")?;
+            ensure(
+                m.correction_ids.len() % 16 == 0 && m.correction_ids.len() <= 16 * 16,
+                "details.correction_ids",
+            )?;
+            let mut seen = std::collections::BTreeSet::new();
+            for c in m.correction_ids.chunks(16) {
+                ensure(id16(c) && seen.insert(c), "details.correction_ids")?;
+            }
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {

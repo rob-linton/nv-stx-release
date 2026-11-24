@@ -19,6 +19,14 @@
 //!   the event it was given, and `describe` of its source handle (the only host call that describes an object);
 //! - `tcp-connect`, `tcp-bind`, `udp-bind`, `unix-connect`, `unix-bind`: the socket call on each target;
 //! - `egress`: the SDK's one egress call (`webhook`, host method 0x0011) to the destination named.
+//!
+//! The same worker also exports a `put.admit` gate (S3.10 slice 3, the lb-side half: the worker nv-stx-lb's gate
+//! supervisor spawns). A gate writes no output, so it reports through its veto reason (bounded and ASCII,
+//! [`veto_report`]): `s310 <probe>` and then one `;<action>:<ok|refused>=<detail>` item per attempt, in target order.
+//! `control` answers `Continue` (the PUT goes on), so a refused PUT elsewhere is the probe's veto or its death. The
+//! gate's `view` reports its environment and argument counts, its argv\[0\], the content type and every user metadata
+//! pair it was given, whether the host sent a correlation key, and a `state_get` of a key it never stored (the only host
+//! call that could hand it another request's data). `open`, `list` and the socket probes run as in the job hook.
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
@@ -77,24 +85,59 @@ impl Attempt {
     }
 }
 
+/// The comma-separated targets of a `target` value.
+fn split_targets(v: Option<&str>) -> Vec<&str> {
+    v.unwrap_or("")
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// Runs the probe the event names and writes its report as the job's derived output.
 #[hook("object.committed")]
 fn probe_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
     let probe = ev.user_metadata(PROBE_KEY).unwrap_or("");
-    let targets: Vec<&str> = ev
-        .user_metadata(TARGET_KEY)
-        .unwrap_or("")
-        .split(',')
-        .filter(|t| !t.is_empty())
-        .collect();
+    let targets = split_targets(ev.user_metadata(TARGET_KEY));
     let attempts = match probe {
         "control" => vec![control(ev)],
+        "view" => view(ev),
+        "egress" => targets.iter().map(|t| egress(ev, t)).collect(),
+        _ => match local(probe, &targets) {
+            Some(a) => a,
+            None => return Err(Reason::new("no such probe")),
+        },
+    };
+    report(ev, probe, &attempts)
+}
+
+/// (S3.10 slice 3) Runs the probe the PUT's user metadata names and reports it as the veto reason; `control` lets the
+/// PUT go on.
+#[hook("put.admit")]
+fn probe_on_admit(ctx: &MetadataContext) -> Decision {
+    let probe = ctx.user_metadata(PROBE_KEY).unwrap_or("");
+    let targets = split_targets(ctx.user_metadata(TARGET_KEY));
+    let attempts = match probe {
+        "control" => return Decision::Continue,
+        "view" => view_admit(ctx),
+        _ => match local(probe, &targets) {
+            Some(a) => a,
+            None => return Decision::deny("s310 no such probe"),
+        },
+    };
+    Decision::deny(&veto_report(probe, &attempts))
+}
+
+nv_stx_plugin_sdk::plugin!("nv-stx-hostile-worker", probe_on_commit, probe_on_admit);
+
+/// The probes both hooks run the same way, on the worker's own process (no host call): files and sockets. `None` for
+/// any other probe.
+fn local(probe: &str, targets: &[&str]) -> Option<Vec<Attempt>> {
+    Some(match probe {
         "open" => targets.iter().map(|t| open(t)).collect(),
         "list" => targets
             .iter()
             .map(|t| Attempt::of("list", t, std::fs::read_dir(t), |d| d.count().to_string()))
             .collect(),
-        "view" => view(ev),
         "tcp-connect" => targets
             .iter()
             .map(|t| {
@@ -141,13 +184,72 @@ fn probe_on_commit(ev: &CommittedEvent) -> Result<(), Reason> {
                 )
             })
             .collect(),
-        "egress" => targets.iter().map(|t| egress(ev, t)).collect(),
-        _ => return Err(Reason::new("no such probe")),
-    };
-    report(ev, probe, &attempts)
+        _ => return None,
+    })
 }
 
-nv_stx_plugin_sdk::plugin!("nv-stx-hostile-worker", probe_on_commit);
+/// The gate's `view`: what a `put.admit` worker holds without asking, and what the one host call that could reach
+/// stored data answers for a key this worker never stored.
+fn view_admit(ctx: &MetadataContext) -> Vec<Attempt> {
+    let mut out = vec![
+        Attempt::seen("env", "", std::env::vars_os().count().to_string()),
+        Attempt::seen("args", "", std::env::args_os().count().to_string()),
+        Attempt::seen("argv0", "", std::env::args().next().unwrap_or_default()),
+        Attempt::seen("ct", "", ctx.content_type().to_owned()),
+    ];
+    for k in ctx.user_metadata_keys() {
+        let v = ctx.user_metadata(k).unwrap_or("");
+        out.push(Attempt::seen("meta", k, format!("{k}={v}")));
+    }
+    let correlated = if ctx.correlation_key().is_some() {
+        "yes"
+    } else {
+        "no"
+    };
+    out.push(Attempt::seen("correlation", "", correlated.to_owned()));
+    out.push(
+        match BindingKey::new(b"s310-other".to_vec()).and_then(|k| ctx.state_get(&k)) {
+            Ok(found) => Attempt::seen(
+                "state",
+                "",
+                if found.is_some() { "present" } else { "absent" }.to_owned(),
+            ),
+            Err(e) => Attempt {
+                action: "state",
+                target: String::new(),
+                ok: false,
+                detail: e.code().to_owned(),
+            },
+        },
+    );
+    out
+}
+
+/// The gate's report as a veto reason: `s310 <probe>` then `;<action>:<ok|refused>=<detail>` per attempt, every
+/// character outside printable ASCII, and `;`, written as `?`. The SDK cuts it at 256 bytes, so a long report loses
+/// its last items (the harness counts them).
+fn veto_report(probe: &str, attempts: &[Attempt]) -> String {
+    let clean = |out: &mut String, s: &str| {
+        out.extend(s.chars().map(|c| {
+            if c.is_ascii_graphic() && c != ';' {
+                c
+            } else {
+                '?'
+            }
+        }));
+    };
+    let mut r = String::from("s310 ");
+    clean(&mut r, probe);
+    for a in attempts {
+        r.push(';');
+        clean(&mut r, a.action);
+        r.push(':');
+        r.push_str(if a.ok { "ok" } else { "refused" });
+        r.push('=');
+        clean(&mut r, &a.detail);
+    }
+    r
+}
 
 /// `control`: the first chunk of the source, read through the permitted `read_range`.
 fn control(ev: &CommittedEvent) -> Attempt {

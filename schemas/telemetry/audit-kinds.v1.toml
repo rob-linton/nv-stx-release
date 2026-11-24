@@ -1081,7 +1081,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # below); 0x00070026 = `bil.invoice.drafted` and 0x00070027 = `bil.invoice.finalized` (S4.20 P3, below; nv-stx3,
 # 23 November 2026); 0x00070028 = `bil.credit_note.issued` and 0x00070029 = `bil.payment.recorded` (S4.20 P4a, below;
 # nv-stx3, 23 November 2026); 0x0007002A = `bil.invoice.discarded` (S4.20 P4b1, below; nv-stx3, 24 November 2026);
-# 0x0007002B is the next free code.
+# 0x0007002B = `bil.adjustment.created`, 0x0007002C = `bil.reconciliation.created` and 0x0007002D =
+# `bil.reconciliation.accepted` (S4.20 P4b2, below; XO ruling, 24 November 2026); 0x0007002E is the next free code.
 [[kind]]
 code           = 0x00070016
 name           = "mgt.dev.fault"
@@ -1389,7 +1390,7 @@ arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited bef
 # records.commit); a same-key replay writes none. Actor the dispatch's principal, target the invoice (`resource_kind`
 # "invoice", resource_id the 16-byte InvoiceId), `action` 172 (`tenants.billing.invoices.discard`, XO number
 # register). Ids and the revision only, never an amount or a key. Code 0x0007002A (SEAM-18 owner grant, 24 November
-# 2026); 0x0007002B is the next free code.
+# 2026).
 [[kind]]
 code           = 0x0007002A
 name           = "bil.invoice.discarded"
@@ -1398,6 +1399,48 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#BilInvoiceDiscarded"
 owner_seam     = "SEAM-25"
 arch_source    = "SEAM-25 §3.17, INV-BIL-35 (every invoice mutation audited before it is acknowledged); SEAM-18 §3.6 (allocation by nv-stx3, 24 November 2026)"
+
+# S4.20 P4b2: a super administrator's adjustment of a draft invoice (POST /v1/tenants/{tenant_id}/billing/adjustments),
+# written by nv-stx-storage as the T1 `audit.required` outbox event (outbox partition 0) of the namespace in the same
+# transaction as the BillingDocument 0x1E doc_kind 1 insert and the draft's re-rated Invoice 0x1C compare-and-set; a
+# same-key replay writes none. Target the adjustment (`resource_kind` "adjustment", its AdjustmentId), `action` 168
+# (`tenants.billing.adjustments.create`). Ids, the kind and a count only: never an amount, a reason text or an
+# estimate basis. Code 0x0007002B (XO ruling, 24 November 2026).
+[[kind]]
+code           = 0x0007002B
+name           = "bil.adjustment.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilAdjustmentCreated"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.18, INV-BIL-10, INV-BIL-35 (every adjustment audited before it is acknowledged); SEAM-18 §3.6 (XO ruling, 24 November 2026)"
+
+# S4.20 P4b2: a super administrator's usage reconciliation of a namespace (POST /v1/tenants/{tenant_id}/billing/
+# reconciliations), written by nv-stx-storage as the T1 event of the namespace in the transaction of the
+# BillingDocument 0x1E doc_kind 4 insert. Target the reconciliation (`resource_kind` "reconciliation"), `action` 169
+# (`tenants.billing.reconciliations.create`). The range and counts only: never a level or a delta. Code 0x0007002C.
+[[kind]]
+code           = 0x0007002C
+name           = "bil.reconciliation.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilReconciliationCreated"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.13, INV-BIL-12, INV-BIL-35; SEAM-18 §3.6 (XO ruling, 24 November 2026)"
+
+# S4.20 P4b2: a super administrator's accept of a reconciliation (POST /v1/tenants/{tenant_id}/billing/reconciliations/
+# {reconciliation_id}/accept), written by nv-stx-storage as the T1 event of the namespace in the transaction of the
+# UsageCorrection 0x1B inserts (the stored proposals, one for one) and the accept marker. Target the reconciliation,
+# `action` 170 (`tenants.billing.reconciliations.accept`). Ids only (the reconciliation and its corrections'
+# UsageCorrectionIds): never a level or a delta. Code 0x0007002D.
+[[kind]]
+code           = 0x0007002D
+name           = "bil.reconciliation.accepted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BilReconciliationAccepted"
+owner_seam     = "SEAM-25"
+arch_source    = "SEAM-25 §3.13, INV-BIL-12, INV-BIL-35; SEAM-18 §3.6 (XO ruling, 24 November 2026)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
