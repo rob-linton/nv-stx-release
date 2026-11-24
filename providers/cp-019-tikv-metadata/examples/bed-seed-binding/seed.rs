@@ -1,12 +1,17 @@
 //! The bed binding seed's logic (WP-D1-07 task 3 (2b); SEAM-03 §3.6.11 R22/R23, OD-MD-29). Bed tooling only: an
 //! example built with the `bed-config-source` feature, never packaged (SEAM-01 INV-WS-50).
 //!
-//! Three verbs, the first argument (`create` when absent):
+//! Four verbs, the first argument (`create` when absent):
 //! - `create` writes a bucket's first binding (generation 1, `Enabled`, `Active`) and the bucket's head row.
 //! - `enable` and `disable` change one binding's desired state (`--binding`; `disable` takes `--disable-mode drain`
 //!   (default) or `cancel`). The binding's next generation replaces its current row and the bucket's head row
 //!   advances (`bed_source::change_binding`); a binding already in that state is reported unchanged and nothing is
 //!   written. On a bed the effective state follows at once (`Active`, `Disabled`).
+//! - `grant` (s39cp8 step 8) writes one DestinationGrant `0x44` for `--bucket` and `--release-digest`, with the
+//!   product create's own constructor (`nvstx:derived.create` only, no binding, `Active`, granted by the bucket's
+//!   owner), under `--grant-id` (32 lower-case hex digits, not all zero), so `create --output-grant` can name it. It
+//!   needs an `Active` bucket of the namespace and a grant ID the namespace does not hold. It writes no publication
+//!   marker (bed tooling has no reconcile identity, like the other seeds).
 //!
 //! In order, and stopping at the first refusal (the order of `bed-seed-bucket`):
 //! 1. **Arguments.** Every flag takes a value. `--tenant`, `--namespace` and `--bucket` are the text IDs of
@@ -16,8 +21,10 @@
 //!    (sync, `--deadline-ms`, required unless `--gate optional`) and `object.committed` (async), default both;
 //!    `--schema-digest` (64 hex) defaults to all zero (a bed release has no settings schema); `--settings <file>`
 //!    (C2) holds the binding's settings values, one canonical JSON object under a `--schema-digest` that has settings,
-//!    checked before any connection and written as PluginBinding field 32 with capability `md.binding-settings`. A
-//!    flag of another verb is a usage error.
+//!    checked before any connection and written as PluginBinding field 32 with capability `md.binding-settings`;
+//!    `--output-grant` (s39cp8 step 8) names the DestinationGrant the binding's derived output publishes under, 32
+//!    lower-case hex digits, not all zero (the storage `[dev_gate] output_grant` form), written as PluginBinding field
+//!    17 with capability `md.binding-output`. A flag of another verb is a usage error.
 //! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
 //!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
 //!    the verified domain; it is a second check, never the gate.
@@ -25,11 +32,15 @@
 //!    (the same known limit as `bed-seed-bucket`: the TiKV client reopens the key by path).
 //! 4. **Records.** `create` draws the binding and installation IDs from the OS random source.
 //! 5. **TiKV.** One transaction. The bucket must be a bucket of the namespace. `create` needs a never-bound bucket (no
-//!    head row); `enable`/`disable` need the binding. Otherwise nothing is written. Every write set passes CP-019's
+//!    head row) and, with `--output-grant`, a grant of the same namespace that covers an output of the release into
+//!    the bucket and names no binding (the product create's rule); `enable`/`disable` need the binding. Otherwise
+//!    nothing is written. Every write set passes CP-019's
 //!    R22/R23 write-set rule first.
 //! 6. **Report.** It prints one JSON line of IDs and generations.
 //!
-//! Exit codes: 0 written (or unchanged), 1 refused, 2 usage.
+//! `--help` (or `-h`) prints the usage of every verb to stdout and exits 0, writing nothing.
+//!
+//! Exit codes: 0 written (or unchanged, or `--help`), 1 refused, 2 usage.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -39,7 +50,8 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BindingChange, BindingChangeOutcome, BindingEvent, BindingSeed, BindingSeedOutcome,
-    DevTrustDomain, change_binding, read_private_file, seed_binding,
+    DevTrustDomain, GrantSeed, GrantSeedOutcome, change_binding, read_private_file, seed_binding,
+    seed_grant,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
@@ -50,7 +62,9 @@ use nv_stx_metadata::records::plugin_binding::{
     DisableMode, HookMode, MAX_DEADLINE_MS, Subscription,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, OutboxEventId, TenantId};
+use nv_stx_types::id::{
+    BindingId, BucketId, DestinationGrantId, InstallationId, NamespaceId, OutboxEventId, TenantId,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
@@ -73,6 +87,8 @@ pub(crate) const FLAGS: &[&str] = &[
     "--trust-domain",
     "--meta-link",
     "--settings",
+    "--output-grant",
+    "--grant-id",
 ];
 
 /// The flags only `create` takes.
@@ -83,13 +99,15 @@ const CREATE_FLAGS: &[&str] = &[
     "--gate",
     "--deadline-ms",
     "--settings",
+    "--output-grant",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-binding [create] <common> --release-digest <64 hex> \
-[--schema-digest <64 hex>] [--settings <file: one canonical JSON object>] \
+[--schema-digest <64 hex>] [--settings <file: one canonical JSON object>] [--output-grant <32 hex>] \
 [--hooks put.admit,object.committed] [--gate required|optional] \
 [--deadline-ms <1..=30000, default 5000>]\n       bed-seed-binding enable <common> --binding <bd_…>\n       \
-bed-seed-binding disable <common> --binding <bd_…> [--disable-mode drain|cancel]\n  <common>: --pd <host:port> \
+bed-seed-binding disable <common> --binding <bd_…> [--disable-mode drain|cancel]\n       \
+bed-seed-binding grant <common> --release-digest <64 hex> --grant-id <32 hex>\n  <common>: --pd <host:port> \
 --ca <pem> --cert <pem> --key <0600 pem> --tenant <tn_…> --namespace <ns_…> --bucket <bk_…> \
 [--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext]";
 
@@ -121,11 +139,18 @@ pub(crate) enum Op {
         subscriptions: Vec<Subscription>,
         /// `--settings`: the file holding the binding's settings values (C2), read and checked before any write.
         settings: Option<PathBuf>,
+        /// `--output-grant`: the DestinationGrant the binding's derived output publishes under (PluginBinding field 17).
+        output: Option<DestinationGrantId>,
     },
     /// One binding's desired state.
     Change {
         binding: BindingId,
         change: BindingChange,
+    },
+    /// (s39cp8 step 8) One DestinationGrant for the bucket and release, as the product create writes it.
+    Grant {
+        release_digest: [u8; 32],
+        grant: DestinationGrantId,
     },
 }
 
@@ -145,8 +170,18 @@ pub(crate) struct Args {
 
 /// 64 lower-case hex digits, the storage `[dev_gate]` form.
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
+    lower_hex(s)
+}
+
+/// 32 lower-case hex digits naming a DestinationGrant (not all zero), the storage `[dev_gate] output_grant` form.
+pub(crate) fn grant_id(s: &str) -> Option<DestinationGrantId> {
+    DestinationGrantId::from_bytes(lower_hex(s)?).ok()
+}
+
+/// Exactly `2 * N` lower-case hex digits.
+fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let b = s.as_bytes();
-    if b.len() != 64 {
+    if b.len() != 2 * N {
         return None;
     }
     let nib = |c: u8| match c {
@@ -154,7 +189,7 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     let (pairs, _) = b.as_chunks::<2>();
     for (o, &[hi, lo]) in out.iter_mut().zip(pairs) {
         *o = (nib(hi)? << 4) | nib(lo)?;
@@ -200,14 +235,29 @@ fn subscriptions(
     Ok(v)
 }
 
-fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
-    let release_digest = opt("--release-digest")
+fn release_digest(opt: &dyn Fn(&str) -> Option<String>) -> Result<[u8; 32], &'static str> {
+    opt("--release-digest")
         .ok_or("--release-digest is required")
         .and_then(|s| {
             digest(&s)
                 .filter(|d| *d != [0u8; 32])
                 .ok_or("--release-digest is not 64 lower-case hex digits naming a release")
-        })?;
+        })
+}
+
+fn grant_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
+    Ok(Op::Grant {
+        release_digest: release_digest(opt)?,
+        grant: opt("--grant-id")
+            .ok_or("--grant-id is required")
+            .and_then(|s| {
+                grant_id(&s).ok_or("--grant-id is not 32 lower-case hex digits naming a grant")
+            })?,
+    })
+}
+
+fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
+    let release_digest = release_digest(opt)?;
     let schema_digest = match opt("--schema-digest") {
         None => [0u8; 32],
         Some(s) => digest(&s).ok_or("--schema-digest is not 64 lower-case hex digits")?,
@@ -231,6 +281,11 @@ fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
         schema_digest,
         subscriptions: subscriptions(&hooks, required, deadline_ms)?,
         settings: opt("--settings").map(PathBuf::from),
+        output: opt("--output-grant")
+            .map(|s| {
+                grant_id(&s).ok_or("--output-grant is not 32 lower-case hex digits naming a grant")
+            })
+            .transpose()?,
     })
 }
 
@@ -241,7 +296,7 @@ fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut it = args.into_iter().peekable();
     let verb = match it.peek().and_then(|v| v.to_str()) {
-        Some(v @ ("create" | "enable" | "disable")) => {
+        Some(v @ ("create" | "enable" | "disable" | "grant")) => {
             let v = v.to_string();
             it.next();
             v
@@ -269,9 +324,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
     // a flag of another verb is refused, never ignored
     for (f, _) in &seen {
         let ok = match verb.as_str() {
-            "create" => *f != "--binding" && *f != "--disable-mode",
-            "enable" => !CREATE_FLAGS.contains(f) && *f != "--disable-mode",
-            _ => !CREATE_FLAGS.contains(f),
+            "create" => !["--binding", "--disable-mode", "--grant-id"].contains(f),
+            "enable" => !CREATE_FLAGS.contains(f) && *f != "--disable-mode" && *f != "--grant-id",
+            "grant" => {
+                *f == "--release-digest"
+                    || !(CREATE_FLAGS.contains(f) || *f == "--binding" || *f == "--disable-mode")
+            }
+            _ => !CREATE_FLAGS.contains(f) && *f != "--grant-id",
         };
         if !ok {
             return Err(format!("{f} is not a flag of {verb}"));
@@ -287,6 +346,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
     };
     let op = match verb.as_str() {
         "create" => create_op(&opt)?,
+        "grant" => grant_op(&opt)?,
         "enable" => Op::Change {
             binding: binding()?,
             change: BindingChange::Enable,
@@ -392,6 +452,11 @@ pub(crate) trait BindingWriter {
         change: BindingChange,
         event: BindingEvent,
     ) -> Result<BindingChangeOutcome, String>;
+    /// Runs `bed_source::seed_grant`'s transaction for `seed`; only a `Written` outcome writes anything.
+    ///
+    /// # Errors
+    /// As [`BindingWriter::create`].
+    fn grant(&self, a: &Args, seed: &GrantSeed) -> Result<GrantSeedOutcome, String>;
 }
 
 /// The real write: the `bed_source` transactions over the meta-plane mTLS client of `--pd`, `--ca`, `--cert`, `--key`.
@@ -464,6 +529,9 @@ impl BindingWriter for TikvWriter {
             change_binding(c, &a.scope, a.bucket, binding, change, event).await
         })
     }
+    fn grant(&self, a: &Args, seed: &GrantSeed) -> Result<GrantSeedOutcome, String> {
+        Self::with_client(a, async |c| seed_grant(c, seed).await)
+    }
 }
 
 /// Runs the tool; returns its exit code. Messages go to `err`, the one result line to `out`.
@@ -482,6 +550,12 @@ pub(crate) fn run_with(
     err: &mut dyn Write,
     writer: &dyn BindingWriter,
 ) -> i32 {
+    let args: Vec<OsString> = args.into_iter().collect();
+    // `--help` (or `-h`) anywhere prints the usage of every verb and does nothing else
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let _ = writeln!(out, "{USAGE}");
+        return EXIT_WRITTEN;
+    }
     let a = match parse(args) {
         Ok(a) => a,
         Err(m) => {
@@ -523,6 +597,7 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
             schema_digest,
             subscriptions,
             settings,
+            output,
         } => {
             let settings = settings
                 .as_deref()
@@ -535,9 +610,16 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
                 *release_digest,
                 *schema_digest,
                 subscriptions,
-                settings,
+                Optional {
+                    settings,
+                    output: *output,
+                },
             )
         }
+        Op::Grant {
+            release_digest,
+            grant,
+        } => seed_one_grant(a, writer, domain.as_str(), *release_digest, *grant),
         Op::Change { binding, change } => {
             let event = draw_event(&SystemRandom::new())?;
             let out = writer.change(a, *binding, *change, event)?;
@@ -592,6 +674,63 @@ fn read_settings(path: &Path, schema_digest: &[u8; 32]) -> Result<Vec<u8>, Strin
     Ok(bytes)
 }
 
+/// The `grant` verb: one DestinationGrant for `--bucket` of the namespace and `--release-digest`.
+fn seed_one_grant(
+    a: &Args,
+    writer: &dyn BindingWriter,
+    domain: &str,
+    release_digest: [u8; 32],
+    grant: DestinationGrantId,
+) -> Result<String, String> {
+    // the grant's creation time: the host clock, bed-only, as the binding event's stamp
+    #[allow(clippy::disallowed_methods)]
+    let created_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .filter(|ms| *ms != 0)
+        .ok_or("the host clock is before 1970")?;
+    let s = GrantSeed {
+        scope: a.scope,
+        bucket: a.bucket,
+        grant,
+        release_digest,
+        created_ms,
+    };
+    match writer.grant(a, &s)? {
+        GrantSeedOutcome::Written => {}
+        GrantSeedOutcome::BucketAbsent => {
+            return Err(
+                "the namespace has no such active bucket: seed it with bed-seed-bucket first; nothing written"
+                    .into(),
+            );
+        }
+        GrantSeedOutcome::GrantExists => {
+            return Err(
+                "the namespace already has a grant of this --grant-id; nothing written".into(),
+            );
+        }
+    }
+    Ok(serde_json::json!({
+        "tenant": a.scope.tenant.to_text(),
+        "namespace": a.scope.namespace.to_text(),
+        "bucket": a.bucket.to_text(),
+        "grant": hex(grant.as_bytes()),
+        "release_digest": hex(&release_digest),
+        "created_ms": created_ms,
+        "trust_domain": domain,
+    })
+    .to_string())
+}
+
+/// `create`'s optional binding fields, read and checked before any connection.
+struct Optional {
+    /// The settings values (C2, field 32).
+    settings: Option<Vec<u8>>,
+    /// The output grant (field 17), checked against the store in the write's transaction.
+    output: Option<DestinationGrantId>,
+}
+
 fn create(
     a: &Args,
     writer: &dyn BindingWriter,
@@ -599,8 +738,9 @@ fn create(
     release_digest: [u8; 32],
     schema_digest: [u8; 32],
     subscriptions: &[Subscription],
-    settings: Option<Vec<u8>>,
+    optional: Optional,
 ) -> Result<String, String> {
+    let Optional { settings, output } = optional;
     // 4. the records
     let rng = SystemRandom::new();
     let s = BindingSeed {
@@ -612,6 +752,7 @@ fn create(
         schema_digest,
         subscriptions: subscriptions.to_vec(),
         settings,
+        output,
     };
     let event = draw_event(&rng)?;
     // 5. TiKV
@@ -627,6 +768,19 @@ fn create(
         BindingSeedOutcome::BucketAbsent => {
             return Err(
                 "the namespace has no such bucket: seed it with bed-seed-bucket first; nothing written"
+                    .into(),
+            );
+        }
+        BindingSeedOutcome::GrantAbsent => {
+            return Err(
+                "--output-grant names no DestinationGrant of this namespace; nothing written"
+                    .into(),
+            );
+        }
+        BindingSeedOutcome::GrantNotCovering => {
+            return Err(
+                "--output-grant does not cover this binding (revoked, expired, another bucket or release, no \
+                 nvstx:derived.create, or tied to a binding); nothing written"
                     .into(),
             );
         }
@@ -653,6 +807,7 @@ fn create(
         "event": event.id.to_text(),
         "release_digest": hex(&release_digest),
         "hooks": hooks,
+        "output_grant": output.map(|g| hex(g.as_bytes())),
         "trust_domain": domain,
     })
     .to_string())
