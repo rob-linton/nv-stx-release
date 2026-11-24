@@ -76,6 +76,8 @@ pub(crate) enum PiecePlanError {
     Duplicate,
     /// More members on one server than the layout's `max_slots_per_domain` (SEAM-11 INV-TOP-08).
     OverCap,
+    /// (S4.32 S6e (c)) A replica plan's one slot is on the coordinator's own node (a C4 stage goes to a peer only).
+    OwnNode,
 }
 
 /// What [`PiecePlan::replace`] did.
@@ -109,6 +111,9 @@ pub(crate) struct PiecePlan {
     /// Peers that failed a member of this PUT: never a target of it again.
     excluded: Vec<NodeId>,
     replaced: Vec<bool>,
+    /// (S4.32 S6e (c)) `Some(index)`: a REPLICA plan ([`Self::replica`]), its one slot a whole copy staged with
+    /// `StageProtected.role` Replica and `index` as its replica index; `None`: a stripe's members (role Fragment).
+    replica: Option<u32>,
 }
 
 impl PiecePlan {
@@ -154,7 +159,47 @@ impl PiecePlan {
             members,
             spares,
             excluded: Vec::new(),
+            replica: None,
         })
+    }
+
+    /// (S4.32 S6e (c), DESIGN §3.7 step 4 (c)) The plan of ONE whole copy of a converted stripe's data member on
+    /// `slot`, staged as `StageProtected{Replica}` with replica index `index` (the copy's place among the member's
+    /// placements), by the coordinator `me`. Any member index names its one slot ([`Self::current`]); no spare, so a
+    /// failed copy is never re-placed (the step re-plans on its next pass). The EC caps do not apply: the record is a
+    /// copy of a member, its pool may hold another member's record, and its server is checked by the caller.
+    ///
+    /// # Errors
+    /// [`PiecePlanError::OwnNode`] when `slot` is on `me`.
+    pub(crate) fn replica(me: NodeId, slot: PieceSlot, index: u32) -> Result<Self, PiecePlanError> {
+        // SEAM-11 INV-TOP-12: a C4 stage goes to a peer, never to this node
+        if slot.node == me {
+            return Err(PiecePlanError::OwnNode);
+        }
+        Ok(Self {
+            me,
+            k: 1,
+            m: 0,
+            cap: 1,
+            members: vec![slot],
+            planned: vec![slot],
+            spares: Vec::new(),
+            excluded: Vec::new(),
+            replaced: vec![false],
+            replica: Some(index),
+        })
+    }
+
+    /// (S4.32 S6e (c)) `StageProtected`'s `(index, role)` for member `member`: the replica index and role Replica on a
+    /// replica plan, else the member index and role Fragment.
+    fn wire(&self, member: usize) -> (usize, u32) {
+        match self.replica {
+            Some(index) => (
+                usize::try_from(index).unwrap_or(usize::MAX),
+                peer::role::REPLICA,
+            ),
+            None => (member, peer::role::FRAGMENT),
+        }
     }
 
     /// `(k, m)`.
@@ -177,6 +222,8 @@ impl PiecePlan {
         allocation: AllocationId,
     ) -> Option<PieceSlot> {
         let named = |s: &PieceSlot| s.node == node && s.allocation == allocation;
+        // (S4.32 S6e (c)) a replica plan's one slot, whichever member's copy it is
+        let member = if self.replica.is_some() { 0 } else { member };
         let now = self.members.get(member).copied()?;
         (named(&now) || self.planned.get(member).is_some_and(named)).then_some(now)
     }
@@ -624,6 +671,8 @@ fn stage_piece(
         return Err(refuse(err::ERR_INTERNAL));
     };
     let bytes = u64::try_from(record.payload.len()).unwrap_or(u64::MAX);
+    // (S4.32 S6e (c)) a replica plan's copy is a whole copy (role Replica), else an EC member (role Fragment)
+    let wire = plan.wire(member);
     let records = [record];
     let req = SlotRequest {
         scope: &fixed.scope,
@@ -670,7 +719,7 @@ fn stage_piece(
                     connector,
                     &mut minter,
                     &req,
-                    (member, peer::role::FRAGMENT),
+                    wire,
                     node,
                     bytes,
                 )

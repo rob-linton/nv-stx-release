@@ -102,6 +102,7 @@ impl World {
             eligible: &self.eligible,
             multi_member: self.multi,
             deadline: Deadline::after(Instant::now(), Duration::from_secs(10)),
+            protocol_floor: 5,
         }
     }
 }
