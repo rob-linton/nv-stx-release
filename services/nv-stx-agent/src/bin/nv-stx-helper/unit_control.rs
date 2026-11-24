@@ -2412,10 +2412,32 @@ fn act(
                 // TPR first install (XO ruling, 24 November 2026): the member unit is enabled only here, after its
                 // generation is active (a re-run of an active generation enables it again, so a crash between the
                 // generation write and this call is finished by the re-run); a refused activation returned above
-                // and enabled nothing
+                // and enabled nothing. The generation is committed by now, so a failed enable never refuses the request
+                // (review M1, XO 24 November 2026): a refusal here would make the roll journal `failed` while the
+                // helper sits one generation ahead, and every retry would meet DEP_GENERATION_CONFLICT for good. The
+                // activation stands, the failure is logged, and the next activation of the role enables it again
                 let call = Call::EnableRole(row);
-                ran(sys.run(call), call)?;
-                Ok(format!("{detail}; {} enabled", row.unit))
+                match ran(sys.run(call), call) {
+                    Ok(()) => Ok(format!("{detail}; {} enabled", row.unit)),
+                    Err(r) => {
+                        tracing::error!(
+                            svc = "agent",
+                            instance = "nv-stx-helper",
+                            origin = "core",
+                            role = row.role,
+                            f.unit = row.unit,
+                            f.code = r.code,
+                            f.detail = %r.detail,
+                            "activate-generation: the generation is active but its unit was not enabled; it will not \
+                             return after a reboot until the role's next activation enables it"
+                        );
+                        Ok(format!(
+                            "{detail}; {} NOT enabled ({}): the generation is active, the role's next activation \
+                             enables it",
+                            row.unit, r.detail
+                        ))
+                    }
+                }
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),

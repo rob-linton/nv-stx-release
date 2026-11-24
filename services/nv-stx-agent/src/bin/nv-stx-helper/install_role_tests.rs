@@ -1846,6 +1846,78 @@ fn tpr_deny_a_role_fragment_claimed_across_kinds() {
     }
 }
 
+/// A systemctl whose `enable` fails (exit 1, as for a masked unit or a read-only `/etc`); every other call succeeds.
+#[derive(Default)]
+struct EnableFails(Vec<Call>);
+
+impl Systemctl for EnableFails {
+    fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
+        self.0.push(call);
+        Ok(ChildStatus::Exited(i32::from(matches!(
+            call,
+            Call::EnableRole(_)
+        ))))
+    }
+}
+
+/// Review M1 (XO, 24 November 2026): an enable that fails AFTER the generation is committed never refuses the
+/// activation. ALLOW: the request is `executed`, the generation is active (link and generation 1) and the detail says
+/// the unit was NOT enabled, so the roll journals `active` and never strands at DEP_GENERATION_CONFLICT. PRESERVE: a
+/// refused activation (non-empty data at generation 0) still issues no enable.
+#[test]
+fn tpr_an_enable_failure_after_a_committed_generation_keeps_it_active() {
+    use ActivationState::Activating;
+    for (n, (unit, role, ep, service_role)) in TPR.into_iter().enumerate() {
+        let b = bed();
+        let id = |k: u32| op(u32::try_from(n).unwrap() * 10 + k);
+        let row = crate::unit_control::role_unit(unit).unwrap();
+        let d1 = tpr_stage(&b, ep, unit, false, "first");
+        let mut sys = Rec::default();
+        assert_eq!(install(&b, &id(1), &d1, &mut sys), Ok(Done::Executed));
+        tikv_passwd(&b);
+        let data = data_dir(&b, unit);
+        std::fs::create_dir(&data).unwrap();
+        let j1 = vec![role_at(service_role, 5, &d1, 1, Activating)];
+        // PRESERVE: refused before the generation, so no enable is tried
+        std::fs::write(data.join("foreign.sst"), b"not this member's").unwrap();
+        put(&b, &id(2), 5, json!({ "role": role }), &d1, 0);
+        let mut act = EnableFails::default();
+        let e = drain_queue_with(
+            &b.host,
+            &mut act,
+            &mut Journal(j1.clone()),
+            &mut NoFailpoints,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+        assert!(act.0.is_empty(), "{unit}: {:?}", act.0);
+        // ALLOW: the enable fails after the commit; the activation stands
+        std::fs::remove_file(data.join("foreign.sst")).unwrap();
+        put(&b, &id(3), 5, json!({ "role": role }), &d1, 0);
+        let mut act = EnableFails::default();
+        assert_eq!(
+            drain_queue_with(
+                &b.host,
+                &mut act,
+                &mut Journal(j1.clone()),
+                &mut NoFailpoints
+            ),
+            Ok(Done::Executed),
+            "{unit}"
+        );
+        assert_eq!(act.0, [Call::EnableRole(row)], "{unit}");
+        assert_eq!(result(&b, &id(3))["outcome"], "executed", "{unit}");
+        let detail = result(&b, &id(3))["detail"].to_string();
+        assert!(detail.contains("NOT enabled"), "{unit}: {detail}");
+        let link1 = format!("../../releases/{}", hex(&d1.0));
+        assert_eq!(
+            tpr_state(&b, role),
+            (Some(link1), Some("1\n".to_owned())),
+            "{unit}"
+        );
+    }
+}
+
 /// The member's role state: its `active` link text and `generation` file, `None` where absent.
 fn tpr_state(b: &Bed, role: &str) -> (Option<String>, Option<String>) {
     let dir = b.state.join("roles").join(role);
