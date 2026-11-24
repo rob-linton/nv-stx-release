@@ -1211,8 +1211,14 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             o.cleanup.len() - left
         )
     };
+    // S5.11: the deny cells by grade, not-available apart from the passes (only a pass shows isolation)
+    let cells = if o.cells.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", run::CellCounts::of(&o.cells))
+    };
     println!(
-        "scenario {}/{}: {:?}{decided}{cleaned}; record {}",
+        "scenario {}/{}: {:?}{decided}{cleaned}{cells}; record {}",
         sc.code,
         sc.name,
         o.record.outcome,

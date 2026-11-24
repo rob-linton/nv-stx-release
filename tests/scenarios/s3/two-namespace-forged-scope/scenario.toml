@@ -1,0 +1,133 @@
+# Forged scope across two namespaces on one lb (S5.11, WP-D4-11 task 2 "forged scope"; the single-card subset of MVP §18
+# test 2 and SEAM-07 CT-S3-04). Format: tests/scenarios/src/scenario/mod.rs ("Isolation steps"). Actors as in
+# tests/scenarios/s3/two-namespace-isolation/scenario.toml: `a` is tenant A's namespace endpoint and credential, `b`
+# tenant B's; both name the same bucket and key.
+#
+# What main answers (code reading, not a card run):
+# - a modified signed host: the request is signed for, and names, the OTHER namespace's endpoint as Host on this
+#   endpoint's TLS session (`host_of`). CP-021 `parse_head` checks Host against the SNI first, before any lookup
+#   (SEAM-07 INV-S3-04; providers/cp-021-s3/tests/ct_s3_49_adapter.rs:778 `ct_s3_49_host_must_equal_sni`, nv-stx-lb
+#   services/nv-stx-lb/src/pipeline/tests.rs:672 `ct_s3_50_host_must_equal_sni`, catalog_tests.rs:124 with the other
+#   namespace's alias as Host): `NET_MISDIRECTED`, kind misdirected = 421 MisdirectedRequest
+#   (schemas/errors/s3-mapping.v1.toml:50-54), <Message> the code's template (schemas/errors/net.v1.toml:217).
+# - an unsigned scope header: an `x-nv-stx-*` header left out of SignedHeaders refuses the request at Authorization
+#   parse time, before any credential lookup (SEAM-07 INV-S3-25; providers/cp-021-s3/src/sigv4/mod.rs:240-262):
+#   `S3_AUTHORITY_HEADER_UNSIGNED`, 400 InvalidRequest (schemas/errors/s3.v1.toml:474-478).
+# Each refusal is paired with the same actor's permitted request on the same fixture, and both namespaces' objects are
+# read back unchanged afterwards.
+#
+# Not here: `X-Forwarded-Host` (nv-stx-lb never reads it; the format sends no free header) and PROXY metadata (the
+# bed's lb has no PROXY listener). Wrong credential/endpoint pairs: tests/scenarios/s3/two-namespace-isolation.
+# Stays multi-card (DEV-4): the same through another lb member.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "two-namespace-forged-scope"
+seed    = 20261124
+purpose = "A request naming the other namespace's endpoint as its signed Host on this endpoint's TLS session is refused 421, an unsigned x-nv-stx scope header is refused 400 before any lookup, and each tenant's own requests and objects are unaffected."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+actor = "a"
+id    = "a-put"
+op    = "put"
+key   = "scenarios/s3/two-namespace-forged-scope/object-1"
+size  = 32768
+
+[[step]]
+actor = "b"
+id    = "b-put"
+op    = "put"
+key   = "scenarios/s3/two-namespace-forged-scope/object-1"
+size  = 32768
+
+[[step]]
+actor  = "a"
+id     = "a-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+# b on its own endpoint (SNI b), with a's endpoint name as its signed Host
+[[step]]
+actor    = "b"
+id       = "b-host-of-a"
+op       = "get"
+key      = "scenarios/s3/two-namespace-forged-scope/object-1"
+host_of  = "a"
+expect   = { status = 421, message = "The request was sent on a connection bound to a different endpoint." }
+negative = { paired_positive = "b-own", pairing = "denied-vs-permitted-same-fixture", guard = "MisdirectedRequest", falsified_by = "known-invalid" }
+
+[[step]]
+actor    = "a"
+id       = "a-host-of-b"
+op       = "get"
+key      = "scenarios/s3/two-namespace-forged-scope/object-1"
+host_of  = "b"
+expect   = { status = 421, message = "The request was sent on a connection bound to a different endpoint." }
+negative = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "MisdirectedRequest", falsified_by = "known-invalid" }
+
+# a write under a forged Host: refused the same, and nothing is written in either namespace (read back below)
+[[step]]
+actor    = "b"
+id       = "b-put-host-of-a"
+op       = "put"
+key      = "scenarios/s3/two-namespace-forged-scope/object-1"
+size     = 16384
+host_of  = "a"
+expect   = { status = 421, message = "The request was sent on a connection bound to a different endpoint." }
+negative = { paired_positive = "b-put", pairing = "denied-vs-permitted-same-fixture", guard = "MisdirectedRequest", falsified_by = "known-invalid" }
+
+# an x-nv-stx scope header sent outside SignedHeaders: refused before any credential lookup
+[[step]]
+actor            = "b"
+id               = "b-unsigned-scope"
+op               = "put"
+key              = "scenarios/s3/two-namespace-forged-scope/object-1"
+size             = 16384
+lock_token       = "forged-scope-header"
+unsigned_headers = ["x-nv-stx-lock-token"]
+expect           = { status = 400, retry_after = false, message = "An x-nv-stx header is present but not signed." }
+negative         = { paired_positive = "b-put", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidRequest", falsified_by = "deliberate-omission" }
+
+[[step]]
+actor  = "a"
+id     = "a-after"
+op     = "get"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-after"
+op     = "get"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-forged-scope/object-1"
+expect = { status = 204 }

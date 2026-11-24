@@ -1,0 +1,178 @@
+# A writer-lock token (writer capability) replayed across namespaces (S5.11, WP-D4-11 task 2 "replayed writer
+# capabilities"; the single-card subset of MVP §18 tests 2 and 7: identical keys in different namespaces proceed
+# independently). Format: tests/scenarios/src/scenario/mod.rs ("Writer-lock and wait steps", "Isolation steps").
+# Actors as in tests/scenarios/s3/two-namespace-isolation/scenario.toml: both name the same bucket and key.
+#
+# What main answers (code reading, not a card run):
+# - the lock token is sealed by storage under a per-namespace key (services/nv-stx-storage/src/exec/writer_lock.rs:886
+#   `the_lock_token_key_is_per_namespace_and_follows_the_member_state`). nv-stx-lb checks a PutObject's signed token
+#   against the endpoint's namespace before dispatch (services/nv-stx-lb/src/pipeline/relay.rs:498-509 `put_lock`;
+#   tests.rs:7299, :7341: another namespace's token is never dispatched), and storage opens a lock operation's token
+#   against the request's scope (services/nv-stx-storage/src/exec/serve.rs:6787-6800). Every failure, a foreign
+#   namespace's token included, is the one `LK_TOKEN_INVALID` (SEAM-06 INV-LK-17), kind invalid_argument = 400
+#   InvalidArgument, <Message> its template (schemas/errors/lk.v1.toml:88-96), the same answer as text that is no token.
+# - the same token sent outside SignedHeaders is refused before any lookup: 400 InvalidRequest (SEAM-07 INV-S3-25).
+#
+# Owner condition (b) of row s511b: every cross-tenant refusal is paired with B's OWN use of the same feature. The
+# acquire switch (`namespace_profiles.writer_lock_acquire`, bed-meta `--writer-lock-acquire`) is one storage-wide
+# boolean, not a per-namespace list (services/nv-stx-storage/src/config.rs:2569; read at
+# services/nv-stx-storage/src/exec/serve.rs:6734 as `self.host.writer_lock_acquire`, with no namespace input); B's own
+# acquire and token-bearing PUT below prove on the wire that it reaches tenant B. With acquire off, B's acquire would
+# answer 501 (`writer_lock_switch`, ERR_UNSUPPORTED) and the run would end Unsupported, never a false deny.
+#
+# NEEDS: storage with writer-lock acquire on (`bed-meta bring-up --writer-lock-acquire`); the key absent and unlocked in
+# both namespaces. Stays multi-card (DEV-4): acquisitions racing through different nodes.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "lk"
+name    = "two-namespace-lock-token-replay"
+seed    = 20261127
+purpose = "Each tenant holds its own writer lock on the same bucket name and key and writes under its own token, while the other tenant's token, replayed on its own endpoint for a PUT or a heartbeat, is refused 400 LK_TOKEN_INVALID exactly as text that is no token, and unsigned 400 InvalidRequest."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+actor = "a"
+id    = "a-acquire"
+op    = "lock"
+lock  = "acquire"
+key   = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+save  = { a_token = "LockToken" }
+
+[[step]]
+actor      = "a"
+id         = "a-put-own-token"
+op         = "put"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size       = 16384
+lock_token = "{a_token}"
+
+# B's own lock on the same key in its own namespace: the feature reaches tenant B, and the namespaces are independent
+[[step]]
+actor = "b"
+id    = "b-acquire"
+op    = "lock"
+lock  = "acquire"
+key   = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+save  = { b_token = "LockToken" }
+
+[[step]]
+actor      = "b"
+id         = "b-put-own-token"
+op         = "put"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size       = 16384
+lock_token = "{b_token}"
+
+[[step]]
+actor      = "b"
+id         = "b-heartbeat-own-token"
+op         = "lock"
+lock       = "heartbeat"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+lock_token = "{b_token}"
+
+# the replays: each tenant presents the other's token, signed, on its own endpoint
+[[step]]
+actor      = "b"
+id         = "b-put-a-token"
+op         = "put"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size       = 16384
+lock_token = "{a_token}"
+expect     = { status = 400, message = "The lock token is not valid." }
+negative   = { paired_positive = "b-put-own-token", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+[[step]]
+actor      = "b"
+id         = "b-heartbeat-a-token"
+op         = "lock"
+lock       = "heartbeat"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+lock_token = "{a_token}"
+expect     = { status = 400, message = "The lock token is not valid." }
+negative   = { paired_positive = "b-heartbeat-own-token", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+[[step]]
+actor      = "a"
+id         = "a-put-b-token"
+op         = "put"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size       = 16384
+lock_token = "{b_token}"
+expect     = { status = 400, message = "The lock token is not valid." }
+negative   = { paired_positive = "a-put-own-token", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+# text that is no token: the same answer, so a foreign token discloses nothing more
+[[step]]
+actor      = "b"
+id         = "b-put-no-token-text"
+op         = "put"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size       = 16384
+lock_token = "AAAA"
+expect     = { status = 400, message = "The lock token is not valid." }
+negative   = { paired_positive = "b-put-own-token", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+# a's token sent unsigned on b's endpoint: refused before any lookup
+[[step]]
+actor            = "b"
+id               = "b-put-a-token-unsigned"
+op               = "put"
+key              = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+size             = 16384
+lock_token       = "{a_token}"
+unsigned_headers = ["x-nv-stx-lock-token"]
+expect           = { status = 400, retry_after = false, message = "An x-nv-stx header is present but not signed." }
+negative         = { paired_positive = "b-put-own-token", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidRequest", falsified_by = "deliberate-omission" }
+
+# each namespace holds its own bytes: nothing the refused requests sent was written
+[[step]]
+actor  = "a"
+id     = "a-read"
+op     = "get"
+key    = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-read"
+op     = "get"
+key    = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor      = "a"
+id         = "a-release"
+op         = "lock"
+lock       = "release"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+lock_token = "{a_token}"
+
+[[step]]
+actor      = "b"
+id         = "b-release"
+op         = "lock"
+lock       = "release"
+key        = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+lock_token = "{b_token}"
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/lk/two-namespace-lock-token-replay/object-1"
+expect = { status = 204 }

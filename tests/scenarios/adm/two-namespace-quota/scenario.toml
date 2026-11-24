@@ -1,0 +1,157 @@
+# Quota reservations raced on one node, with the other namespace unaffected (S5.11, WP-D4-11 task 5; the single-card
+# subset of MVP §18 test 5 and SEAM-21 CT-ADM-05/-06's one-node half). Format: tests/scenarios/src/scenario/mod.rs
+# ("Isolation steps"). Actors as in tests/scenarios/s3/two-namespace-isolation/scenario.toml: both name the same bucket.
+#
+# The limit's writer is the S3 extension operation 64 PutBucketLimits (`PUT /{bucket}?x-nv-stx-limits`, bucket owner
+# only, conditional on If-Match: providers/cp-021-s3/src/bucket.rs:240-290; storage
+# services/nv-stx-storage/src/exec/bucket_limits.rs; CP-019 providers/cp-019-tikv-metadata/src/bucket_limits.rs), an
+# ordinary S3 request of tenant A's own credential, not a management route. The one enforced bucket dimension is
+# `logical_total_bytes` (crates/nv-stx-admission/src/dims.rs:283-310), reserved at W1 in storage before `Accepted`
+# (services/nv-stx-storage/src/exec/put.rs `reserve_quota`; crates/nv-stx-object-io/src/pipeline/quota.rs). Over the
+# ceiling a PUT is `ADM_QUOTA_EXCEEDED`, kind quota_exceeded = 403 QuotaExceeded (schemas/errors/s3-mapping.v1.toml:
+# 128-132), <Message> its template (schemas/errors/adm.v1.toml). Unit evidence of the race:
+# crates/nv-stx-admission/tests/ct_adm_04_escrow_interleavings.rs:187, crates/nv-stx-object-io/src/pipeline/
+# quota_tests.rs:198, :322, :590 (one bucket at its limit never affects another).
+#
+# The race: with 512 KiB left under a 1 MiB ceiling, four 300 KiB PUTs start together; exactly one fits, the other
+# three are refused (one node, one lb: the cross-node and cross-gateway race stays multi-card, CT-ADM-06). Tenant B's
+# bucket of the same name, in its own namespace, has no limit and takes the size A was refused.
+#
+# NOT_AVAILABLE (entries below, copied into the run's steps.json.raw), each with the refusal the card shows:
+# - overload of one namespace with the others keeping their share: no per-namespace fair queue or rate dimension is
+#   enforced; the card shows a request_rate limit refused 501 ADM_DIMENSION_UNSUPPORTED (SEAM-21 INV-ADM-17).
+# - BudgetExtend: no SEAM-14 `CapKind` 12; the card shows the bucket envelope's only writer refusing a stale
+#   generation, 412 ERR_REVISION_CONFLICT (providers/cp-019-tikv-metadata/src/bucket_limits.rs:404-407).
+#
+# NEEDS: tenant A's bucket EMPTY and with no limits document (If-Match "lim-0"): run first on a fresh bed. One object of
+# the race (whichever was admitted, `<key>-1`..`-4`) is left in A's bucket after a Pass; the limit is removed at the end.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "adm"
+name    = "two-namespace-quota"
+seed    = 20261128
+purpose = "Under tenant A's 1 MiB bucket ceiling a PUT over it is refused 403 QuotaExceeded and four concurrent PUTs that fit only once are admitted exactly once, while tenant B's bucket of the same name takes the refused size; overload sharing and BudgetExtend are NOT_AVAILABLE, shown by their refusals."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[not_available]]
+case    = "overload-one-namespace"
+missing = "no SEAM-21 3.14 fair queue: services/nv-stx-storage/src/exec/credits.rs:20-23; request_rate and request_concurrency are not enforced at any scope: crates/nv-stx-admission/src/dims.rs:283-310 (production and production_bucket enforce logical_total_bytes and plugin_jobs only)"
+deny    = "a-rate-limit-refused"
+
+[[not_available]]
+case    = "budget-extend"
+missing = "no SEAM-14 CapKind BudgetExtend (12): crates/nv-stx-auth/src/capability.rs:67-106 (13, 14, 15 only above 7); SEAM-21 OD-ADM-09 grant extension not built"
+deny    = "a-stale-generation"
+
+[[step]]
+actor    = "a"
+id       = "a-limit"
+op       = "limits"
+body     = { set = [{ dimension = "logical_total_bytes", ceiling = { mode = "max", value = "1048576" }, guaranteed = "0", burst = { mode = "none" } }] }
+if_match = '"lim-0"'
+save     = { a_lim = "ETag" }
+
+[[step]]
+actor = "a"
+id    = "a-under"
+op    = "put"
+key   = "scenarios/adm/two-namespace-quota/under"
+size  = 524288
+
+[[step]]
+actor    = "a"
+id       = "a-over"
+op       = "put"
+key      = "scenarios/adm/two-namespace-quota/over"
+size     = 786432
+expect   = { status = 403, message = "The request would exceed a configured quota." }
+negative = { paired_positive = "a-under", pairing = "denied-vs-permitted-same-fixture", guard = "QuotaExceeded", falsified_by = "known-invalid" }
+
+# B's bucket of the same name, in its own namespace: A's limit and usage are not B's
+[[step]]
+actor = "b"
+id    = "b-same-size"
+op    = "put"
+key   = "scenarios/adm/two-namespace-quota/over"
+size  = 786432
+
+# 512 KiB left: of four concurrent 300 KiB PUTs exactly one is admitted
+[[step]]
+actor      = "a"
+id         = "a-race"
+op         = "put"
+key        = "scenarios/adm/two-namespace-quota/race"
+size       = 307200
+concurrent = 4
+expect     = { status = 403, admitted = 1, message = "The request would exceed a configured quota." }
+negative   = { paired_positive = "a-under", pairing = "denied-vs-permitted-same-fixture", guard = "QuotaExceeded", falsified_by = "known-invalid" }
+
+# A's admitted usage is still A's own: B still writes
+[[step]]
+actor = "b"
+id    = "b-after-race"
+op    = "put"
+key   = "scenarios/adm/two-namespace-quota/b-after"
+size  = 307200
+
+[[step]]
+actor    = "a"
+id       = "a-rate-limit-refused"
+op       = "limits"
+body     = { set = [{ dimension = "request_rate", ceiling = { mode = "max", value = "100" }, guaranteed = "0", burst = { mode = "none" } }] }
+if_match = "{a_lim}"
+expect   = { status = 501, message = "This limit dimension is not enforced here." }
+negative = { paired_positive = "a-limit", pairing = "denied-vs-permitted-same-fixture", guard = "NotImplemented", falsified_by = "known-invalid" }
+
+[[step]]
+actor    = "a"
+id       = "a-stale-generation"
+op       = "limits"
+body     = { set = [{ dimension = "logical_total_bytes", ceiling = { mode = "max", value = "2097152" }, guaranteed = "0", burst = { mode = "none" } }] }
+if_match = '"lim-0"'
+expect   = { status = 412, message = "The expected revision does not match." }
+negative = { paired_positive = "a-limit", pairing = "expired-or-revoked-vs-valid", guard = "PreconditionFailed", falsified_by = "known-invalid" }
+
+# the limit is still the 1 MiB one: the stale write changed nothing
+[[step]]
+actor    = "a"
+id       = "a-still-limited"
+op       = "put"
+key      = "scenarios/adm/two-namespace-quota/over"
+size     = 786432
+expect   = { status = 403, message = "The request would exceed a configured quota." }
+negative = { paired_positive = "a-under", pairing = "denied-vs-permitted-same-fixture", guard = "QuotaExceeded", falsified_by = "known-invalid" }
+
+[[step]]
+actor    = "a"
+id       = "a-unlimit"
+op       = "limits"
+body     = { unset = ["logical_total_bytes"] }
+if_match = "{a_lim}"
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/adm/two-namespace-quota/under"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/adm/two-namespace-quota/over"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/adm/two-namespace-quota/b-after"
+expect = { status = 204 }
