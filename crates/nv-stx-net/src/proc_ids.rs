@@ -153,6 +153,33 @@ pub fn current() -> Result<ProcessIds, ProcIdsError> {
     parse(&status, &overflow)
 }
 
+/// The pure half of [`current_umask`]: the one `Umask:` line of `/proc/self/status` text, octal, at most `0o777`.
+pub(crate) fn parse_umask(status: &str) -> Result<u32, ProcIdsError> {
+    let mut lines = status.lines().filter_map(|l| l.strip_prefix("Umask:"));
+    let (Some(value), None) = (lines.next(), lines.next()) else {
+        return Err(ProcIdsError::StatusMalformed);
+    };
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err(ProcIdsError::StatusMalformed);
+    }
+    u32::from_str_radix(value, 8)
+        .ok()
+        .filter(|m| *m <= 0o777)
+        .ok_or(ProcIdsError::StatusMalformed)
+}
+
+/// This process's umask, from the `Umask:` line of `/proc/self/status` (q192 G5 PR1: CP-014's pool adoption refuses
+/// before any write a umask that masks the owner bits). Read here because this file is the one product reader of
+/// `/proc/self/status` (CT-WS-64); there is no umask getter that does not set it.
+///
+/// # Errors
+/// [`ProcIdsError::StatusUnreadable`] or [`ProcIdsError::StatusMalformed`]: the caller refuses, never assumes.
+pub fn current_umask() -> Result<u32, ProcIdsError> {
+    let status = std::fs::read_to_string(STATUS).map_err(|_| ProcIdsError::StatusUnreadable)?;
+    parse_umask(&status)
+}
+
 /// Whether `owner` (a file's owner, or a peer's uid from `SO_PEERCRED`) is this process, under `ids`.
 ///
 /// # Errors
@@ -325,6 +352,43 @@ mod ct_id_68 {
 
     const fn ids(euid: u32, overflow: u32) -> ProcessIds {
         ProcessIds { euid, overflow }
+    }
+
+    /// q192 G5 PR1: `parse_umask` reads the one octal `Umask:` line and refuses what it cannot read (the line moved
+    /// here from bed-pool-init's own `/proc/self/status` parse); `current_umask` agrees with an independent oracle,
+    /// the mode the kernel gives a file this test creates with 0666.
+    #[test]
+    fn umask_is_read_from_the_one_status_reader_and_fails_closed() {
+        let text = "Name:\tx\nUmask:\t0022\nState:\tR\nUid:\t1\t2\t3\t4\n";
+        assert_eq!(parse_umask(text), Ok(0o022));
+        assert_eq!(parse_umask("Umask:\t0077\n"), Ok(0o077));
+        for (status, what) in [
+            ("Uid:\t1\t2\t3\t4\n", "no Umask line"),
+            ("Umask:\t\n", "empty"),
+            ("Umask:\t0089\n", "not octal"),
+            ("Umask:\t+022\n", "signed"),
+            ("Umask:\t01000\n", "above 0777"),
+            ("Umask:\t0022\nUmask:\t0022\n", "repeated"),
+        ] {
+            assert_eq!(
+                parse_umask(status),
+                Err(ProcIdsError::StatusMalformed),
+                "{what}"
+            );
+        }
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let um = current_umask().unwrap();
+        let p = std::env::temp_dir().join(format!("nvstx-umask-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&p)
+            .unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(mode, 0o666 & !um, "umask {um:04o}");
     }
 
     /// `parse` takes the effective uid (the second `Uid:` field), and refuses what it cannot read.

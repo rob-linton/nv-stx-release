@@ -66,6 +66,7 @@ enum OpenIoError {
     Fstat,
     LockOpen,
     Flock,
+    Dup,
 }
 
 impl std::fmt::Display for OpenIoError {
@@ -302,6 +303,10 @@ impl XfsLifecycle {
         }
         // 8. the first write
         let lock = take_lock(pool_root.as_fd())?;
+        // kept beside the store's for `OpenPool::create_allocation`
+        let alloc_root = pool_root
+            .try_clone()
+            .map_err(|_| io_err(OpenIoError::Dup))?;
         // 9. the store, with the verified descriptor's values
         let store = XfsStore::new(
             pool_root,
@@ -335,6 +340,8 @@ impl XfsLifecycle {
             store,
             _sealer: sealer,
             _lock: lock,
+            pool_root: alloc_root,
+            descriptor: d,
         })
     }
 }
@@ -396,11 +403,55 @@ pub struct OpenPool {
     store: Arc<XfsStore>,
     _sealer: crate::store::Sealer,
     _lock: OwnedFd,
+    /// The verified pool root (`O_PATH`), a second descriptor of the store's, for `create_allocation`.
+    pool_root: OwnedFd,
+    /// The `POOL.desc` the open verified.
+    descriptor: nv_stx_format::desc::PoolDescriptorV1,
 }
 
 impl OpenPool {
     pub fn store(&self) -> &XfsStore {
         &self.store
+    }
+
+    /// The `POOL.desc` this pool was opened with, as verified by the §3.4 checks.
+    pub fn descriptor(&self) -> &nv_stx_format::desc::PoolDescriptorV1 {
+        &self.descriptor
+    }
+
+    /// The `create_allocation` of §3.21 (q192 G5 PR1): creates one allocation on this pool, whose `LOCK` this process
+    /// holds. `a/<aa>/<hex>/` is created 0700 (and `a/`, `a/<aa>/` and `t/` when absent; existing ones must be 0700
+    /// and the caller's), then `ALLOC.desc` (active, this pool's ID, [`crate::adopt::RESERVED_TO`]) is published by
+    /// the §3.5 protocol and read back. An existing allocation directory refuses before any write; an interrupted
+    /// call's leftovers are refused on the next and never cleaned. Blocking I/O.
+    ///
+    /// # Errors
+    /// A [`crate::adopt::Refusal`] (`Exists`, `RequestInvalid`, `EncodeFailed`, `WriteFailed`, `ReadBackFailed`, the
+    /// ownership kinds); `NvStxError::from` maps it to a registered `PF_*` code.
+    pub fn create_allocation(
+        &self,
+        req: &crate::adopt::AllocationRequest,
+    ) -> Result<nv_stx_format::desc::AllocationDescriptorV1, crate::adopt::Refusal> {
+        self.create_allocation_traced(req, crate::adopt::card_proc_ids, &mut |_, _| false)
+            .0
+    }
+
+    pub(crate) fn create_allocation_traced(
+        &self,
+        req: &crate::adopt::AllocationRequest,
+        proc_ids: crate::adopt::ProcView,
+        stop: &mut dyn FnMut(usize, &crate::adopt::Op) -> bool,
+    ) -> (
+        Result<nv_stx_format::desc::AllocationDescriptorV1, crate::adopt::Refusal>,
+        Vec<crate::adopt::Op>,
+    ) {
+        crate::adopt::create_allocation_at(
+            self.pool_root.as_fd(),
+            &self.descriptor,
+            req,
+            proc_ids,
+            stop,
+        )
     }
 
     #[cfg(test)]

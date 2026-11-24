@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-04"]
+seams-consumed = ["SEAM-04", "SEAM-12", "SEAM-13"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -28,6 +28,9 @@ nv-stx-errors        = { workspace = true }
 nv-stx-format        = { workspace = true }
 # D36 WP-D0-15 S4b-1 (SEAM-04 0.10 §3.21a): the store's config and receipts use SEAM-02 NodeId and ArtifactDigest
 nv-stx-types         = { workspace = true }
+# q192 G5 PR1: `adopt` takes the process's uids and umask from the one reader, `nv_stx_net::proc_ids` (SEAM-13
+# INV-ID-58, SEAM-01 CT-WS-64); L5 -> L2, as CP-006's; already in nv-stx-storage's graph
+nv-stx-net           = { workspace = true }
 # safe syscall wrappers for the read-only discovery probe (fstat, fstatvfs, openat2 beneath the mount root; §3.2, §3.4);
 # already classified [library] in dependency-policy.toml
 rustix               = { workspace = true }
