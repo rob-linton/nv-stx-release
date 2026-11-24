@@ -607,6 +607,26 @@ fn held(state: i32) -> bool {
     state == ProtectionState::Protected as i32 || state == ProtectionState::UnderProtected as i32
 }
 
+/// (S4.32 S6e (c)) Whether a RecordDirectory `0x22` row in `state` may be retired ([`held`]): `Protected` or
+/// `UnderProtected`.
+#[must_use]
+pub fn retirable(state: i32) -> bool {
+    held(state)
+}
+
+/// The `Live → Retiring` row transition (SEAM-05 §3.24) every retire writes: `entry` turned `Retiring` with
+/// `retiring_since_ts` `now_ms` (this node's wall clock, compared with the reclamation delay by the sweep on the same
+/// node's clock), nothing else changed. (S4.32 S6e (c)) Shared with storage's convert-to-copies step, which retires a
+/// converted stripe's parity rows; the sweep then reclaims them after the delay as any `Retiring` row.
+#[must_use]
+pub fn retiring_row(entry: RecordDirectoryEntry, now_ms: u64) -> RecordDirectoryEntry {
+    RecordDirectoryEntry {
+        protection_state: ProtectionState::Retiring as i32,
+        retiring_since_ts: Some(now_ms),
+        ..entry
+    }
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
@@ -1796,11 +1816,7 @@ async fn flip_one<T: GuardedTxn>(
     if !pins {
         // SEAM-05 INV-IO-33: nothing pins a record of a bucket created without deduplication (only a dedup PUT pins,
         // in its own bucket, and a bucket keeps its creation-time selection), so the entry lock is the whole recheck
-        let retiring = RecordDirectoryEntry {
-            protection_state: ProtectionState::Retiring as i32,
-            retiring_since_ts: Some(now_ms),
-            ..entry
-        };
+        let retiring = retiring_row(entry, now_ms);
         txn.put_if_revision(&key, &retiring, Some(row.revision))?;
         return Ok(FlipOne {
             writes: 1,
@@ -1838,11 +1854,7 @@ async fn flip_one<T: GuardedTxn>(
             retiring: false,
         });
     }
-    let retiring = RecordDirectoryEntry {
-        protection_state: ProtectionState::Retiring as i32,
-        retiring_since_ts: Some(now_ms),
-        ..entry
-    };
+    let retiring = retiring_row(entry, now_ms);
     txn.put_if_revision(&key, &retiring, Some(row.revision))?;
     Ok(FlipOne {
         writes: release + 1,

@@ -425,13 +425,15 @@ impl EcW1 {
 /// re-check passed, and counted under `w1`'s target by `nv_stx_topology::layout::ec_coverage`. One field 16 serves
 /// every row of the PUT, so it is the worst stripe's: fewest distinct and tolerated servers, below policy if any
 /// stripe is. `None` (no field 16) for no stripes, an unknown policy, or a member with no server in `fresh`.
+/// (S4.32 S6e (a)) `w1` is the layout's policy and the target, `(policy, target)`: a re-protect step counts its one
+/// stripe the same way ([`reprotect_coverage`]).
 fn written_coverage(
-    w1: &EcW1,
+    (policy, target): (ProtectionPolicyId, ProtectionPolicyId),
     stripes: &[Vec<(NodeId, DriveId)>],
     fresh: &TopologySnapshot,
 ) -> Option<Coverage> {
-    let target = ProtectionPolicy::catalogue(w1.target)?;
-    let policy = ProtectionPolicy::catalogue(w1.policy)?;
+    let target = ProtectionPolicy::catalogue(target)?;
+    let policy = ProtectionPolicy::catalogue(policy)?;
     let mut worst: Option<Coverage> = None;
     for members in stripes {
         // SEAM-11 INV-TOP-04: a member whose server the view does not name is never counted as a distinct one
@@ -495,6 +497,24 @@ fn stripe_coverage(coverage: &Coverage, members: usize, floor: u32) -> Option<St
         tolerated_servers: u32::from(coverage.tolerated_servers),
         level: level as i32,
     }))
+}
+
+/// S4.32 S6e (a) (the XO's M3 ruling, nv-stx7: never carry W1's): field 16 of every row of ONE stripe a re-protect
+/// step rewrites, counted from `members` (`(node, pool)`) AS THEY WILL BE WRITTEN, each mapped to its server in
+/// `fresh` (the view of the step's transaction) and counted under the layout's `policy` and the namespace's `target`
+/// exactly as a PUT's ([`written_coverage`]), then bounded by the stripe's `width` (`k + m`) and written only at a
+/// record floor `floor` that lets a stripe row carry it ([`stripe_coverage`]). `None` below that floor, and for an
+/// unknown policy or a member whose server `fresh` does not name (the caller then refuses at or above the floor).
+pub(crate) fn reprotect_coverage(
+    (policy, target): (ProtectionPolicyId, ProtectionPolicyId),
+    members: &[(NodeId, DriveId)],
+    width: usize,
+    fresh: &TopologySnapshot,
+    floor: u32,
+) -> Option<StripeCoverage> {
+    // SEAM-03 INV-MD-38: counted from the members as written, never carried from an earlier selection or row
+    let coverage = written_coverage((policy, target), &[members.to_vec()], fresh)?;
+    stripe_coverage(&coverage, width, floor)
 }
 
 /// S4.32 S5e part 3: an erasure-coded PUT's W6 step (`exec::put` runs it after the last piece is durable and before the
@@ -565,7 +585,7 @@ pub(crate) fn w6_pieces(
     })?;
     // SEAM-03 INV-MD-38: (the XO's M3 ruling) field 16 counts the members as written, never the W1 selection's
     Ok(fresh.and_then(|v| {
-        let coverage = written_coverage(w1, &written, &v.snapshot)?;
+        let coverage = written_coverage((w1.policy, w1.target), &written, &v.snapshot)?;
         stripe_coverage(&coverage, width, v.protocol_floor)
     }))
 }

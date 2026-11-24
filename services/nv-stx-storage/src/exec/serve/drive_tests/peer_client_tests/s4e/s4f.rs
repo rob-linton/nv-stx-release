@@ -41,6 +41,11 @@ use crate::exec::peer_client::fetch::{
 };
 use crate::exec::peer_stage::fetch::FetchStep;
 
+// S4.32 S6e (a): the EC rebuild step over this module's published stripe: its inputs fetched by `FetchSource{Repair}`,
+// the lost member staged on a real C4 target through the pin form
+#[cfg(test)]
+mod s6e;
+
 /// One FetchSource a holder was asked: the holder, the records named, whether it accepted, and the windows it posted.
 #[derive(Clone, Debug)]
 struct Asked {
