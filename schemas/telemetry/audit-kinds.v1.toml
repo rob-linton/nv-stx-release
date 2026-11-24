@@ -396,8 +396,8 @@ details_schema = "audit-event.v1.proto#AuzCredentialResetIssued"
 owner_seam     = "SEAM-14"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §3 L97 (single-use expiring scoped resets); SEAM-14 §3.4 (Administrative reset); SEAM-18 §3.7 T2"
 
-# S4.10 P2 (c) (nv-stx7's design adopted by the XO, 23 November 2026; code 0x0001000C the next free AUZ code, pending
-# the XO number register): the pre-auth `POST /v1/auth/credential-resets/redeem` (cluster authority, MGT audit_code 174)
+# S4.10 P2 (c) (nv-stx7's design adopted by the XO, 23 November 2026; code 0x0001000C and MGT audit_code 176 reserved
+# by the XO, 24 November 2026): the pre-auth `POST /v1/auth/credential-resets/redeem` (cluster authority, MGT audit_code 176)
 # consumed one credential reset and set its target's password (SEAM-14 `ChangeProof::Reset`). Written by CP-019 into the
 # SYSTEM's T2 administrative stream (partition 0), beside the issue's, in the redeem's own transaction with the
 # consumed 0x27 row and the new verifier; never sampled. Actor the target (the token holder proved to be it), target the

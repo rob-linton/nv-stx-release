@@ -32,7 +32,7 @@ use super::{ProductHandler, boot_epoch_of};
 /// The agent's host-internal operation (`crate::scc_session::SERVED`).
 pub(crate) const OP_CREDENTIAL_RESET_REDEEM: &str = "internal.auz.credential_reset_redeem";
 /// The route's registry `audit_code` (the T2 event's `action`; SEAM-17 operation `auth.credential_resets.redeem`).
-pub(super) const ACTION: u32 = 174;
+pub(super) const ACTION: u32 = 176;
 
 /// Everything of the redeem's `auz.credential_reset.redeemed` event but what only the transaction knows (kind
 /// `0x0001000C`, T2 in the System administrative stream, no details member).

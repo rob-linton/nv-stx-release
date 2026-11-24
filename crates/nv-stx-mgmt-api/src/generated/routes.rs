@@ -100,7 +100,7 @@ pub static ROUTES: &[crate::route::RouteSpec] = &[
         channel_group: None,
         page_bounds: None,
         dev_only: false,
-        audit_code: Some(174),
+        audit_code: Some(176),
     },
     crate::route::RouteSpec {
         operation: crate::route::OperationName("me.get"),

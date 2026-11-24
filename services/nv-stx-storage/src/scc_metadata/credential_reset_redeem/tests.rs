@@ -61,7 +61,7 @@ fn p2c_every_refusal_is_one_body_and_a_redeem_answers_its_generation() {
     assert!(String::from_utf8_lossy(&failed.body).contains("AUZ_DEPENDENCY_UNAVAILABLE"));
 }
 
-/// The event names the target, its tenant and the credential (action 174, the System T2 stream) and carries no
+/// The event names the target, its tenant and the credential (action 176, the System T2 stream) and carries no
 /// details: never the token's hash or the verifier.
 #[test]
 fn p2c_the_audit_event_names_the_ids_and_never_the_secret() {

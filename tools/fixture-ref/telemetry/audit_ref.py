@@ -1809,8 +1809,8 @@ K_AUZ_S3_CREDENTIAL_REVOKED, TENANTS_USERS_S3_CREDENTIALS_REVOKE = 0x00010009, 1
 # S4.10 P2 (b): POST /v1/tenants/{tenant_id}/users/{user_id}/credential-resets's T2 record, action 173 (SEAM-17 MGT
 # audit_code)
 K_AUZ_CREDENTIAL_RESET_ISSUED, TENANTS_USERS_CREDENTIAL_RESETS_CREATE = 0x0001000B, 173
-# S4.10 P2 (c): POST /v1/auth/credential-resets/redeem's T2 record, action 174 (SEAM-17 MGT audit_code)
-K_AUZ_CREDENTIAL_RESET_REDEEMED, AUTH_CREDENTIAL_RESETS_REDEEM = 0x0001000C, 174
+# S4.10 P2 (c): POST /v1/auth/credential-resets/redeem's T2 record, action 176 (SEAM-17 MGT audit_code)
+K_AUZ_CREDENTIAL_RESET_REDEEMED, AUTH_CREDENTIAL_RESETS_REDEEM = 0x0001000C, 176
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -3387,7 +3387,7 @@ def goldens():
     g["kind-auz-credential-reset-issued"] = ev
     # S4.10 P2 (c): CP-019 redeems a credential reset for the pre-auth POST /v1/auth/credential-resets/redeem, its T2
     # record appended in the redeem's transaction (the system's stream, partition 0); actor the target, target the
-    # credential (its tenant scope), action 174; no details, never the token, its hash or the verifier
+    # credential (its tenant scope), action 176; no details, never the token, its hash or the verifier
     ev = base(202, K_AUZ_CREDENTIAL_RESET_REDEEMED)
     ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
