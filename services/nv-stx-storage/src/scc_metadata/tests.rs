@@ -2401,6 +2401,44 @@ fn s27_both_create_events_pass_the_audit_codec() {
         d.event().kind_code,
         nv_stx_telemetry::audit::kinds::EXT_BINDING_CREATED
     );
+    // (CT-AUZ-34 1a) the claim record CP-019 appends when the bind transaction claims a second bucket's grant: its own
+    // event and outbox IDs, the create's action, the grant as the target, and the IDs the claim wrote
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let grant = nv_stx_types::id::DestinationGrantId::from_bytes([0x6A; 16]).unwrap();
+    let claimer = nv_stx_types::id::BindingId::from_bytes([0xBD; 16]).unwrap();
+    let outbox = nv_stx_types::id::OutboxEventId::from_bytes([0xC4; 16]).unwrap();
+    let draft = b.claim_draft(grant, claimer, [0xA9; 16], outbox).unwrap();
+    assert_eq!(draft.event_id, outbox);
+    assert_eq!(
+        draft.class,
+        nv_stx_metadata::outbox::EventClass::AuditRequired
+    );
+    let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+    let ev = d.event();
+    assert_eq!(
+        ev.kind_code,
+        nv_stx_telemetry::audit::kinds::AUZ_DESTINATION_GRANT_CLAIMED
+    );
+    assert_eq!(ev.event_id, vec![0xA9; 16], "its own event ID");
+    assert_eq!(
+        ev.action, 107,
+        "the plugin-binding create route's audit_code"
+    );
+    let target = ev.target.as_ref().unwrap();
+    assert_eq!(
+        (target.resource_kind.as_str(), target.resource_id.as_slice()),
+        ("destination_grant", &[0x6A; 16][..])
+    );
+    let Some(Details::AuzDestinationGrantClaimed(m)) =
+        ev.details.as_ref().and_then(|x| x.details.as_ref())
+    else {
+        panic!("the claim details");
+    };
+    assert_eq!(m.grant_id, vec![0x6A; 16]);
+    assert_eq!(m.binding_id, vec![0xBD; 16]);
+    assert_eq!(m.bucket_id, vec![0x91; 16]);
+    assert_eq!(m.binding_generation, 1);
+    assert_eq!(m.actor_principal_id, PRINCIPAL.to_vec());
 }
 
 /// The text of the installation the change requests name.

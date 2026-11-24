@@ -4163,8 +4163,12 @@ impl WorkerDeliver {
 struct OutputLease<'a> {
     inner: &'a dyn FeedLease,
     port: Option<OutputPort>,
-    /// The source version's bucket: the one bucket a derived output goes to, which the grant must cover.
+    /// The source version's bucket: where a derived output goes unless (CT-AUZ-34) the grant is a second bucket's bound
+    /// to [`Self::binding`] (`derived::output_bucket`).
     bucket: BucketId,
+    /// (CT-AUZ-34) The binding the job runs under, as its own record names it (`None`: no binding record), which a
+    /// second bucket's grant must name.
+    binding: Option<[u8; 16]>,
     /// The source's length, which bounds the output by `max_output_ratio`.
     source_len: u64,
     /// The worker's release, which the grant must name.
@@ -4209,9 +4213,13 @@ impl<'a> OutputLease<'a> {
         ev: &CommittedEvent,
         release: [u8; 32],
     ) -> Self {
-        let pinned = match output_grant(ev.binding.as_deref()) {
-            OutputGrant::Binding { release_digest, .. } => release_digest == release,
-            OutputGrant::Host => true,
+        let (pinned, binding) = match output_grant(ev.binding.as_deref()) {
+            OutputGrant::Binding {
+                release_digest,
+                binding,
+                ..
+            } => (release_digest == release, Some(binding)),
+            OutputGrant::Host => (true, None),
         };
         if !pinned {
             tracing::warn!(
@@ -4222,6 +4230,7 @@ impl<'a> OutputLease<'a> {
             inner,
             port,
             bucket: ev.bucket_id,
+            binding,
             source_len: ev.size,
             release,
             pinned,
@@ -4236,8 +4245,8 @@ impl<'a> OutputLease<'a> {
     }
 
     /// The grant's record, read now through the feed's lease, if it covers this job's output now (live, unexpired,
-    /// this bucket and release, `nvstx:derived.create`); otherwise `EXT_CAPABILITY_DENIED`. A failed read is the
-    /// read's own refusal, never a pass.
+    /// this bucket, or (CT-AUZ-34) the second bucket of a grant naming this job's binding, and release,
+    /// `nvstx:derived.create`); otherwise `EXT_CAPABILITY_DENIED`. A failed read is the read's own refusal, never a pass.
     fn covering_grant(
         &self,
         port: &OutputPort,
@@ -4250,7 +4259,16 @@ impl<'a> OutputLease<'a> {
             );
             return Err(ExtError::CapabilityDenied);
         };
-        if let Err(why) = row.covers(self.bucket.as_bytes(), &self.release, (port.now_ms)()) {
+        // SEAM-14 INV-AUZ-36: (CT-AUZ-34) the output's bucket: the source's own, or a second bucket of the namespace whose
+        // grant names this job's binding; any other bucket's grant covers nothing here
+        let Some(target) = super::derived::output_bucket(&row, self.bucket, self.binding) else {
+            tracing::warn!(
+                at,
+                "object.committed feed: a job worker's destination grant is another bucket's and not bound to its binding; refused"
+            );
+            return Err(ExtError::CapabilityDenied);
+        };
+        if let Err(why) = row.covers(target.as_bytes(), &self.release, (port.now_ms)()) {
             tracing::warn!(at, why = ?why, "object.committed feed: a job worker's destination grant does not cover its output; refused");
             return Err(ExtError::CapabilityDenied);
         }

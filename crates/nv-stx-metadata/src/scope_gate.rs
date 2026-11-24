@@ -1453,12 +1453,18 @@ pub fn family_admitted(
         // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 1-4) the bucket's binding rows and head row, its
         // BucketRecord read only, the mutation's own idempotency record and its outbox emit; `ScopeGate` narrows each
         // to the scope's bucket, actor and partition 0. (S3.5 (b)) A point get of one DestinationGrant 0x44 row of the
-        // scope's own namespace, the output grant a create names; never written, never range-read
+        // scope's own namespace, the output grant a create names; never range-read. (CT-AUZ-34, SEAM-16 owner's
+        // claim-at-bind ruling) written only as the claim `ScopeGate::put` narrows it to: the unclaimed row this
+        // transaction read, its binding field set, by compare-and-set
+        // (CT-AUZ-34 1a, nv-stx7's live-grantee rule) And a point get of exactly its own actor's principal mirror (the
+        // stripe-0 principal row of `0x05`), the claim's liveness read, pinned by `ScopeGate::binding_key`; never
+        // another stripe.
         ScopePurpose::BindingAdmin => matches!(
             (family, op),
             (FAMILY_PLUGIN_BINDING, Get | Scan | Put | Delete)
                 | (FAMILY_BUCKET_RECORD, Get)
-                | (FAMILY_DESTINATION_GRANT, Get)
+                | (FAMILY_DESTINATION_GRANT, Get | Put)
+                | (FAMILY_POLICY_STRIPE, Get)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -1579,6 +1585,9 @@ pub struct ScopeGate {
     /// `RoleBindingAdmin` (S4.7 slice 5): each `0x43` row this transaction point-read, with its value and revision
     /// (`None`: absent), the base a revoke's compare-and-set must move from.
     bindings: Vec<(Vec<u8>, BindingSeen)>,
+    /// `BindingAdmin` (CT-AUZ-34 claim at bind): each DestinationGrant `0x44` row this transaction point-read, with its
+    /// value and revision (`None`: absent), the base a claim's compare-and-set must move from.
+    grant_rows: Vec<(Vec<u8>, GrantSeen)>,
     /// `NamespaceAuthzRead` (S4.21): the exact point-get keys besides the `0x43` rows, each with its family: the
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
@@ -1860,6 +1869,9 @@ const PROFILE_PARTITION: [u8; 2] = 0u16.to_be_bytes();
 
 /// A `0x43` row as this transaction read it: its body and revision, `None` when absent.
 type BindingSeen = Option<(NamespaceRoleBinding, u64)>;
+
+/// (CT-AUZ-34) A DestinationGrant `0x44` row a `BindingAdmin` gate point-read, with its revision; `None`: absent.
+type GrantSeen = Option<(crate::records::destination_grant::DestinationGrant, u64)>;
 
 /// A cursor row as this transaction read it: its `acked_order` and revision, `None` when absent.
 type CursorSeen = Option<(u64, u64)>;
@@ -2201,6 +2213,16 @@ impl ScopeGate {
                 };
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
+        }
+        // SEAM-03 INV-MD-02: (CT-AUZ-34 1a, nv-stx7's live-grantee rule) a BindingAdmin claim reads exactly its own
+        // actor's principal mirror, built from the verified scope alone (`binding_key` admits that key only)
+        if let (ScopePurpose::BindingAdmin, Some(actor)) = (scope.purpose(), scope.profile_actor())
+            && !header.is_empty()
+        {
+            profile_admin.push((
+                FAMILY_POLICY_STRIPE,
+                PrincipalMirrorKey { principal: *actor }.encode(scope)?,
+            ));
         }
         let binding = match (scope.purpose(), scope.binding_bucket()) {
             (ScopePurpose::BindingAdmin, Some(bucket)) if !header.is_empty() => {
@@ -2569,6 +2591,7 @@ impl ScopeGate {
             deadline,
             boot_tenant_header,
             bindings: Vec::new(),
+            grant_rows: Vec::new(),
             authz_exact,
             ticket_rows: Vec::new(),
             usage_owner_prefix,
@@ -3034,6 +3057,12 @@ impl ScopeGate {
             // SEAM-03 INV-MD-02: (S3.5 (b)) exactly one grant key of this namespace: the family byte and one 16-byte
             // grant_id (another namespace's grant has another header and never gets here)
             FAMILY_DESTINATION_GRANT => tail.len() == 16,
+            // SEAM-03 INV-MD-02: (CT-AUZ-34 1a) exactly the scope's own actor's principal mirror, pinned at `new`: the
+            // claim's live-grantee read, never another principal's row or another stripe
+            FAMILY_POLICY_STRIPE => self
+                .profile_admin
+                .iter()
+                .any(|(f, k)| *f == FAMILY_POLICY_STRIPE && k.as_slice() == key),
             _ => false,
         };
         if ok { Ok(()) } else { Err(violation()) }
@@ -4214,6 +4243,16 @@ impl ScopeGate {
             self.sessions.push((key.to_vec(), seen));
             return;
         }
+        // (CT-AUZ-34) a BindingAdmin gate remembers each 0x44 row it point-read: a claim's base
+        if self.purpose == ScopePurpose::BindingAdmin
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_DESTINATION_GRANT
+        {
+            let seen = got.and_then(|v| grant_of(&v.record).map(|g| (g, v.revision)));
+            self.grant_rows.retain(|(k, _)| k.as_slice() != key);
+            self.grant_rows.push((key.to_vec(), seen));
+            return;
+        }
         // (S4.7 slice 5) a RoleBindingAdmin gate remembers each 0x43 row it point-read: a revoke's base
         if self.purpose == ScopePurpose::RoleBindingAdmin
             && R::FAMILY == FAMILY_NAMESPACE_ROLE_BINDING
@@ -5008,8 +5047,17 @@ impl ScopeGate {
         // record and the outbox; a binding row or head row is written as the binding protocol needs (R23)
         let binding_row =
             self.purpose == ScopePurpose::BindingAdmin && R::FAMILY == FAMILY_PLUGIN_BINDING;
+        // SEAM-03 INV-MD-02: (CT-AUZ-34, claim at bind) a BindingAdmin 0x44 write is exactly a claim of the unclaimed
+        // grant row this transaction read: nothing else of that row may change, and no other 0x44 write exists
+        let grant_row = self.purpose == ScopePurpose::BindingAdmin
+            && R::DOMAIN == DomainClass::Namespace
+            && R::FAMILY == FAMILY_DESTINATION_GRANT;
+        if grant_row && !self.claims(key, v, expected) {
+            return Err(violation());
+        }
         if (admin_mutator(self.purpose) || self.purpose == ScopePurpose::BindingAdmin)
             && !binding_row
+            && !grant_row
         {
             let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
                 expected.is_some()
@@ -5229,6 +5277,34 @@ impl ScopeGate {
         want.state = RoleBindingState::Revoked as i32;
         want.generation = next;
         old.state == RoleBindingState::Active as i32
+            && expected == Some(Some(*revision))
+            && new == want
+    }
+
+    /// Under `BindingAdmin` (CT-AUZ-34, the SEAM-16 owner's claim-at-bind ruling): whether writing `v` at `key` with
+    /// compare-and-set `expected` is exactly a claim of the DestinationGrant `0x44` row this transaction read there: that
+    /// row `Active` and naming no binding at revision `r`, `expected` `Some(Some(r))`, and `v` the same row naming one
+    /// non-zero 16-byte binding at binding generation 1, with `generation + 1`. First claim wins: a claimed row is never
+    /// claimed again, and an insert, a revoke or any other change is refused.
+    fn claims<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        use crate::records::destination_grant::GrantState;
+        let Some((_, Some((old, revision)))) =
+            self.grant_rows.iter().find(|(k, _)| k.as_slice() == key)
+        else {
+            return false;
+        };
+        let (Some(new), Some(next)) = (grant_of(v), old.generation.checked_add(1)) else {
+            return false;
+        };
+        let named = new.binding_id.len() == 16 && new.binding_id.iter().any(|b| *b != 0);
+        let mut want = old.clone();
+        want.binding_id.clone_from(&new.binding_id);
+        want.binding_generation = 1;
+        want.generation = next;
+        old.grant_state() == Some(GrantState::Active)
+            && old.binding_id.is_empty()
+            && old.binding_generation == 0
+            && named
             && expected == Some(Some(*revision))
             && new == want
     }
@@ -5996,6 +6072,19 @@ fn session_of<R: Record>(v: &R) -> Option<ClusterSessionRecord> {
 /// `body` decoded as `T` at its current schema version, `None` when it does not decode (refused by the caller).
 fn decoded<T: Record>(body: &[u8]) -> Option<T> {
     T::decode_body(body, T::SCHEMA_VERSION).ok()
+}
+
+/// The body of a namespace DestinationGrant `0x44` record, through its own codec (`None` for any other record or a body
+/// that fails it).
+fn grant_of<R: Record>(v: &R) -> Option<crate::records::destination_grant::DestinationGrant> {
+    use crate::records::destination_grant::DestinationGrant;
+    if R::DOMAIN != DomainClass::Namespace || R::FAMILY != FAMILY_DESTINATION_GRANT {
+        return None;
+    }
+    let mut body = Vec::new();
+    v.encode_body(&mut body).ok()?;
+    <DestinationGrant as Record>::decode_body(&body, <DestinationGrant as Record>::SCHEMA_VERSION)
+        .ok()
 }
 
 fn binding_of<R: Record>(v: &R) -> Option<NamespaceRoleBinding> {

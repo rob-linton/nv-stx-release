@@ -3548,7 +3548,8 @@ pub(crate) async fn run(
             "s19_lock_ahead_one_request",
             traced(
                 "s19_lock_ahead_one_request",
-                s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+                // boxed: with the gate's remembered grant rows (CT-AUZ-34) its future is past clippy's large_futures bound
+                Box::pin(s19_lock_ahead_one_request(auth, &a, bucket, p)).await,
             ),
         ));
         out.push((

@@ -20,8 +20,13 @@
 //!   is written.
 //! - **Output grant** (S3.5 (b)). A request naming `output.destination_grant` has its DestinationGrant `0x44` read
 //!   with a lock under the scope's own namespace: absent, unreadable or another namespace's is
-//!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another bucket or release, without `nvstx:derived.create` or tied
-//!   to a binding is `MGT_FIELD_INVALID`. The binding stores it as field 17 (`md.binding-output` in its header).
+//!   `ERR_CONCEALED_NOT_FOUND`; revoked, expired, for another release, without `nvstx:derived.create` or (for the
+//!   binding's own bucket) tied to a binding is `MGT_FIELD_INVALID`. (CT-AUZ-34, operator Q11; SEAM-16 owner nv-stx6's
+//!   claim-at-bind ruling) A grant for ANOTHER bucket of the same namespace, which that bucket's owner issued, live for
+//!   this release: when it names no binding, this transaction claims it on the locked row (this binding's ID written
+//!   into its binding field; first claim wins, never released); when it names this binding it is already held; any
+//!   other case (taken by another binding, not live, another release) is the concealed `ERR_CONCEALED_NOT_FOUND`. The
+//!   binding stores it as field 17 (`md.binding-output` in its header).
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
 //!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
@@ -68,7 +73,8 @@ use nv_stx_errors::{ErrorCode, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     BucketRecordKey, DestinationGrantKey, GuardedTxn, IdempotencyRecordKey, MdError,
     MetadataAuthority, MetadataScope, OutboxEventDraft, OutboxPosition, PluginBindingKey,
-    ScopePurpose, ScopedRange, TenantInstallationKey, TxnMode, TxnOptions, Versioned,
+    PrincipalMirrorKey, ScopePurpose, ScopedRange, TenantInstallationKey, TxnMode, TxnOptions,
+    Versioned,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
@@ -78,6 +84,7 @@ use nv_stx_metadata::records::plugin_binding::{
     PluginBinding, Subscription,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::tenant_installation::TenantInstallation;
 use nv_stx_types::id::{
     BindingId, BucketId, DestinationGrantId, InstallationId, OutboxEventId, PrincipalId,
@@ -124,7 +131,9 @@ pub struct BindingCreate {
     /// binding never stores values checked against another schema than the one it pins.
     pub schema_digest: [u8; 32],
     /// (S3.5 (b)) The binding's output grant (field 17 `output.destination_grant`), or `None`: no derived output. It
-    /// must name a live DestinationGrant `0x44` of the scope's namespace covering this bucket and release.
+    /// must name a live DestinationGrant `0x44` of the scope's namespace covering this release and either this bucket
+    /// (naming no binding) or (CT-AUZ-34) another bucket of the namespace, unclaimed (the create claims it for
+    /// [`Self::binding`]) or already this binding's.
     pub output: Option<DestinationGrantId>,
 }
 
@@ -166,6 +175,11 @@ pub struct CreateEvents<F> {
     /// The namespace's `policy_generation` the events carry (≥ 1).
     pub policy_generation: u64,
     pub audit: F,
+    /// (CT-AUZ-34 1a, create only) The caller's T1 `auz.destination_grant.claimed` event (`audit.required` draft,
+    /// partition 0) for the create's output grant, appended in the bind transaction only when that transaction claims a
+    /// second bucket's grant; never otherwise, and a refused claim appends nothing. A claim with no draft here is
+    /// refused (`ERR_INTERNAL`): nothing commits without its audit row. A change and a configuration write ignore it.
+    pub claim_audit: Option<OutboxEventDraft>,
 }
 
 fn concealed() -> MdError {
@@ -194,20 +208,42 @@ pub(crate) fn record_fault(e: &MdError) -> bool {
 }
 
 /// (S3.5 (b)) The output grant check: `grant`'s DestinationGrant `0x44` row, read with a lock under the scope's own
-/// namespace, must exist, decode and cover an output of `release` into `bucket` at `now_ms` (live, unexpired, this
-/// bucket and release, `nvstx:derived.create`; SEAM-14 §3.16), and name no binding (a grant tied to a binding is that
-/// binding's, and the created binding's ID is fresh). Absent, unreadable or another namespace's (whose key the scope
-/// cannot build, so the read finds nothing) is `ERR_CONCEALED_NOT_FOUND`; any other refusal is `MGT_FIELD_INVALID`.
+/// namespace, must exist and decode. Absent, unreadable or another namespace's (whose key the scope cannot build, so
+/// the read finds nothing: a cross-namespace grant is refused here) is `ERR_CONCEALED_NOT_FOUND`. Then:
+/// - **The binding's own bucket.** The grant must cover an output of `release` into `bucket` at `now_ms` (live,
+///   unexpired, this bucket and release, `nvstx:derived.create`; SEAM-14 §3.16) and name no binding (a grant tied to
+///   a binding is that binding's, and the created binding's ID is fresh).
+/// - **(CT-AUZ-34, operator Q11) another bucket of the namespace: claim at bind** (SEAM-16 owner nv-stx6's ruling,
+///   with the XO's conditions). A grant its own bucket's authority issued for another bucket than `bucket` must be
+///   [`claimable`] by this binding; then, when it names no binding yet, this transaction CLAIMS it on the locked row:
+///   this binding's ID is written into the grant's existing binding field (generation + 1, compare-and-set at the
+///   revision read, so a concurrent claim or revoke conflicts and the first claim wins). The claim is never released:
+///   no disable, delete or other binding operation writes the grant again. Every refusal of a second bucket's grant
+///   (not live, another release, already another binding's) answers exactly as an absent grant does,
+///   `ERR_CONCEALED_NOT_FOUND`: no oracle for "exists" or "taken".
+///
+/// The caller runs this after the owner check (the binding-create authorization on `bucket`), in the same transaction.
+/// Any other refusal of the binding's own bucket's grant is `MGT_FIELD_INVALID`. `Ok(true)`: this transaction wrote the
+/// claim (the caller appends its `auz.destination_grant.claimed` record in the same transaction).
+///
+/// (S3.9 1a on 1b, nv-stx7 (a)-(c) and NOD 1-2) A second bucket's grant is claimable only when it names the binding's
+/// bucket as its source (field 14, by ID: an empty source is never claimed across buckets, and a bucket re-created
+/// under the same name has another ID) and the bind caller `caller` as its grantee (field 15), and only while that
+/// grantee is an ACTIVE member of the namespace: its principal mirror, read locked in this transaction (a concurrent
+/// disable conflicts), absent or inactive refused. Every such refusal is the same concealed answer.
 async fn output_grant<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: nv_stx_types::id::BucketId,
+    binding: BindingId,
+    caller: PrincipalId,
     grant: DestinationGrantId,
     release: &[u8; 32],
     now_unix_ms: i64,
-) -> Result<(), MdError> {
+) -> Result<bool, MdError> {
     let fault = |e: MdError| if record_fault(&e) { concealed() } else { e };
+    let key = DestinationGrantKey { grant };
     let Some(row) = txn
-        .get_for_update::<DestinationGrant>(&DestinationGrantKey { grant })
+        .get_for_update::<DestinationGrant>(&key)
         .await
         .map_err(fault)?
     else {
@@ -215,13 +251,126 @@ async fn output_grant<T: GuardedTxn + Send>(
         return Err(concealed());
     };
     let now_ms = u64::try_from(now_unix_ms).unwrap_or(0);
-    if let Err(why) = row.record.covers(bucket.as_bytes(), release, now_ms) {
-        tracing::info!(why = ?why, "binding create refused: the output grant does not cover this binding");
-        return Err(prerequisite());
+    if row.record.bucket.as_slice() == bucket.as_bytes() {
+        // the binding's own bucket: S3.5 (b)'s rule, with (S3.9 1b) a named source that must be this bucket (its outputs
+        // are read from it); an empty source is main's grant
+        if let Err(why) =
+            row.record
+                .covers_from(bucket.as_bytes(), bucket.as_bytes(), release, now_ms)
+        {
+            tracing::info!(why = ?why, "binding create refused: the output grant does not cover this binding");
+            return Err(prerequisite());
+        }
+        if !row.record.binding_id.is_empty() {
+            tracing::info!("binding create refused: the output grant is tied to another binding");
+            return Err(prerequisite());
+        }
+        return Ok(false);
     }
-    if !row.record.binding_id.is_empty() {
-        tracing::info!("binding create refused: the output grant is tied to another binding");
-        return Err(prerequisite());
+    // SEAM-14 INV-AUZ-36: (CT-AUZ-34) a second bucket's grant: claimable by this binding, else the concealed refusal
+    if let Err(why) = claimable(&row.record, bucket, binding, caller, release, now_ms) {
+        tracing::info!(why = ?why, "binding create refused: a second bucket's output grant is not claimable");
+        return Err(concealed());
+    }
+    // SEAM-14 INV-AUZ-30: (S3.9 1a, nv-stx7's NOD 1) the grantee (the caller, checked above) is an ACTIVE member of the
+    // namespace now: its principal mirror, read locked in this transaction, so a disable since the decision refuses and
+    // one racing it conflicts; the one exact key the BindingAdmin gate admits
+    let member = txn
+        .get_for_update::<PrincipalMirror>(&PrincipalMirrorKey { principal: caller })
+        .await
+        .map_err(fault)?
+        .is_some_and(|m| {
+            m.record.principal_id.as_slice() == caller.as_bytes().as_slice()
+                && matches!(m.record.membership_active(), Ok(true))
+        });
+    if !member {
+        tracing::info!(
+            "binding create refused: a second bucket's grantee is not an active member of the namespace"
+        );
+        return Err(concealed());
+    }
+    if row.record.binding_id.is_empty() {
+        // SEAM-03 INV-MD-16: the claim, by compare-and-set on the locked row at the revision read (CP-019's gate admits
+        // exactly this transition under BindingAdmin, `ScopeGate::claims`)
+        let mut claimed = row.record.clone();
+        claimed.binding_id = binding.as_bytes().to_vec();
+        claimed.binding_generation = 1;
+        claimed.generation = claimed
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| malformed("the grant generation is exhausted"))?;
+        nv_stx_metadata::records::publication::Body::check(&claimed)?;
+        txn.put_if_revision(&key, &claimed, Some(row.revision))?;
+        tracing::info!("binding create: a second bucket's output grant is claimed by this binding");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// (CT-AUZ-34) Why a binding may not claim a second bucket's grant: logged only, never answered (every one is the
+/// concealed refusal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotClaimable {
+    /// The grant names the binding's own bucket (that is S3.5 (b)'s rule, never a claim).
+    OwnBucket,
+    /// Not live, another release, or no `nvstx:derived.create` ([`DestinationGrant::covers`] on its own bucket).
+    NotCovering(nv_stx_metadata::records::destination_grant::GrantDenied),
+    /// Already claimed by another binding: first claim wins.
+    Taken,
+    /// (S3.9 1a on 1b) The grant names no source bucket (field 14 empty): never claimed across buckets.
+    NoSource,
+    /// (S3.9 1a on 1b) The grant names another source bucket than the binding's (by ID: a re-created bucket of the
+    /// same name has another).
+    OtherSource,
+    /// (S3.9 1a on 1b, nv-stx7 (b)) The grant names no grantee, or another principal than the bind caller.
+    NotGrantee,
+}
+
+/// (CT-AUZ-34, the SEAM-16 owner's claim-at-bind ruling and the XO's conditions) Whether `binding`, being created in
+/// `binding_bucket` for `release`, may claim (or already holds) the second bucket's `grant` at `now_ms`. The grantee
+/// scope, in order:
+/// - **Same namespace:** the grant was read under the binding scope's own namespace; another namespace's is never read.
+/// - **Issued by the target bucket's authority:** SEAM-07 56 writes a grant only for its kernel-minted context's bucket,
+///   the bucket owner's alone (SEAM-14 §3.16 as built); the grant's bucket is that target.
+/// - **Not the binding's own bucket** (the source bucket).
+/// - **(S3.9 1b, the XO's MAJOR ruling) The named source is the binding's bucket:** `grant.source_bucket ==
+///   binding_bucket`, by ID; a grant naming no source is never claimed across buckets, and a bucket re-created under
+///   the same name (another ID) never matches.
+/// - **(S3.9 1b, nv-stx7 (b)) The grantee is the caller:** `grant.grantee == caller` (principal only; roles later). The
+///   grantee's liveness is the caller's locked mirror read ([`output_grant`]).
+/// - **Live and the binding's release**, with `nvstx:derived.create` (`covers` on the grant's own bucket).
+/// - **First claim wins:** a grant naming another binding is taken.
+fn claimable(
+    grant: &DestinationGrant,
+    binding_bucket: BucketId,
+    binding: BindingId,
+    caller: PrincipalId,
+    release: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), NotClaimable> {
+    let target: [u8; 16] = grant.bucket.as_slice().try_into().map_err(|_| {
+        NotClaimable::NotCovering(
+            nv_stx_metadata::records::destination_grant::GrantDenied::OtherBucket,
+        )
+    })?;
+    if &target == binding_bucket.as_bytes() {
+        return Err(NotClaimable::OwnBucket);
+    }
+    // SEAM-14 INV-AUZ-36: (S3.9 1b) a cross-bucket claim needs the grant to name this binding's bucket as its source
+    match grant.source_bucket_id() {
+        None => return Err(NotClaimable::NoSource),
+        Some(source) if source != binding_bucket => return Err(NotClaimable::OtherSource),
+        Some(_) => {}
+    }
+    // SEAM-14 INV-AUZ-36: (S3.9 1b, nv-stx7 (b)) and the bind caller as its grantee
+    if grant.grantee_id() != Some(caller) {
+        return Err(NotClaimable::NotGrantee);
+    }
+    grant
+        .covers(&target, release, now_ms)
+        .map_err(NotClaimable::NotCovering)?;
+    if !grant.binding_id.is_empty() && grant.binding_id.as_slice() != binding.as_bytes() {
+        return Err(NotClaimable::Taken);
     }
     Ok(())
 }
@@ -351,11 +500,14 @@ where
     .await?;
     // SEAM-14 INV-AUZ-36: (S3.5 (b)) the output grant, read with a lock under the scope's own namespace (so a
     // concurrent revoke conflicts with this commit)
+    let mut claimed = false;
     let output = match req.output {
         Some(grant) => {
-            output_grant(
+            claimed = output_grant(
                 txn,
                 bucket,
+                req.binding,
+                idem.actor,
                 grant,
                 &req.release_digest,
                 idem.committed_unix_ms,
@@ -364,6 +516,18 @@ where
             Some(BindingOutput::of(grant))
         }
         None => None,
+    };
+    // SEAM-18 INV-TEL-02: (CT-AUZ-34 1a) a claim commits with its A1 record or not at all
+    let claim_audit = if claimed {
+        let Some(draft) = events.claim_audit else {
+            tracing::error!(
+                "binding create refused: a grant claim carries no auz.destination_grant.claimed draft; nothing commits"
+            );
+            return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+        };
+        Some(draft)
+    } else {
+        None
     };
     let hk = PluginBindingKey::head(bucket);
     let head = txn.get_for_update::<BindingSetHead>(&hk).await?;
@@ -430,9 +594,13 @@ where
     };
     // SEAM-18 INV-TEL-02: the create's T1 audit row commits with it or not at all (SEAM-17 §3.6 "Storage")
     let (audit, audit_event_id) = (events.audit)(&binding)?;
-    let at = txn.emit_all(vec![changed, audit]).await?;
+    let mut drafts = vec![changed, audit];
+    // (CT-AUZ-34 1a) the claim's record, in the same transaction, after the create's own (whose position the outcome
+    // keeps)
+    drafts.extend(claim_audit);
+    let at = txn.emit_all(drafts).await?;
     let audit_at = *at
-        .last()
+        .get(1)
         .ok_or_else(|| malformed("outbox emit gave no position"))?;
     let commit = scope
         .self_marked_commit()

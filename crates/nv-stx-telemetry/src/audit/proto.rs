@@ -570,6 +570,9 @@ pub mod audit_details {
         /// 0x00010009 `auz.s3_credential.revoked` (SEAM-14; S3.6 slice 4).
         #[prost(message, tag = "65545")]
         AuzS3CredentialRevoked(super::AuzS3CredentialRevoked),
+        /// 0x0001000A `auz.destination_grant.claimed` (SEAM-14; S3.9 CT-AUZ-34 1a).
+        #[prost(message, tag = "65546")]
+        AuzDestinationGrantClaimed(super::AuzDestinationGrantClaimed),
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
@@ -1805,6 +1808,28 @@ pub struct AuzS3CredentialRevoked {
     /// proto3 default `false`) for the revoke that moved it.
     #[prost(bool, tag = "5")]
     pub already_revoked: bool,
+}
+
+/// `AuzDestinationGrantClaimed` (S3.9 CT-AUZ-34 1a; nv-stx7 SEAM-14, XO grant 23 Nov 2026): a plugin binding's create
+/// claimed a second bucket's DestinationGrant (first claim wins) in the CP-019 bind transaction that wrote the claim (T1,
+/// the namespace of both buckets). The grant is the envelope's target. IDs only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AuzDestinationGrantClaimed {
+    /// 16 B, the SEAM-02 `DestinationGrantId` claimed, never all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub grant_id: Vec<u8>,
+    /// 16 B, the claiming SEAM-02 `BindingId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_id: Vec<u8>,
+    /// 16 B, the claiming binding's bucket, never all zero.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket_id: Vec<u8>,
+    /// ≥ 1: the claiming binding's generation (1 at create).
+    #[prost(uint64, tag = "4")]
+    pub binding_generation: u64,
+    /// 16 B, the claiming principal (the envelope's actor), never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub actor_principal_id: Vec<u8>,
 }
 
 /// `MgtSystemIngressGroupUpdated` (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,

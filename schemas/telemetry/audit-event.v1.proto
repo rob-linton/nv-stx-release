@@ -290,6 +290,7 @@ message AuditDetails {
     AuzPrincipalCreated auz_principal_created = 65543;               // 0x00010007, SEAM-14 (S3.6 slice 2)
     AuzS3CredentialCreated auz_s3_credential_created = 65544;        // 0x00010008, SEAM-14 (S3.6 slice 3)
     AuzS3CredentialRevoked auz_s3_credential_revoked = 65545;        // 0x00010009, SEAM-14 (S3.6 slice 4)
+    AuzDestinationGrantClaimed auz_destination_grant_claimed = 65546; // 0x0001000A, SEAM-14 (S3.9 CT-AUZ-34 1a)
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
@@ -802,6 +803,17 @@ message AuzS3CredentialRevoked {
   bytes credential_id = 3;                      // 16 B: the revoked credential, never all zero
   string access_key_id = 4;                     // `NX` and 18 base32 characters (A-Z, 2-7)
   bool already_revoked = 5;                     // true: already Revoked, nothing of it written; absent otherwise
+}
+
+// auz.destination_grant.claimed (0x0001000A, S3.9 CT-AUZ-34 1a; nv-stx7 SEAM-14, XO grant 23 Nov 2026): a plugin
+// binding's create claimed a second bucket's DestinationGrant (first claim wins) in the CP-019 bind transaction that
+// wrote the claim (T1, the namespace of both buckets). The grant is the envelope's target. IDs only.
+message AuzDestinationGrantClaimed {
+  bytes grant_id = 1;                           // 16 B, the SEAM-02 DestinationGrantId claimed, never all zero
+  bytes binding_id = 2;                         // 16 B, the claiming SEAM-02 BindingId, never all zero
+  bytes bucket_id = 3;                          // 16 B, the claiming binding's bucket, never all zero
+  uint64 binding_generation = 4;                // >= 1: the claiming binding's generation (1 at create)
+  bytes actor_principal_id = 5;                 // 16 B, the claiming principal (the envelope's actor), never all zero
 }
 
 // mgt.system.ingress_group_updated (S5.8 slice 2; nv-stx3's SEAM-17/18 ruling): one ingress group created or replaced,

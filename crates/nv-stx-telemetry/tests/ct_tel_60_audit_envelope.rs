@@ -1065,6 +1065,14 @@ impl Flat {
                     f.s(&format!("{p}access_key_id"), &x.access_key_id);
                     f.t(&format!("{p}already_revoked"), x.already_revoked);
                 }
+                Some(Details::AuzDestinationGrantClaimed(x)) => {
+                    let p = f.m("details.auz_destination_grant_claimed");
+                    f.b(&format!("{p}grant_id"), &x.grant_id);
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}bucket_id"), &x.bucket_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.b(&format!("{p}actor_principal_id"), &x.actor_principal_id);
+                }
                 Some(Details::MgtSystemRoleBindingCreated(x)) => {
                     let p = f.m("details.mgt_system_role_binding_created");
                     if let Some(c) = &x.common {
