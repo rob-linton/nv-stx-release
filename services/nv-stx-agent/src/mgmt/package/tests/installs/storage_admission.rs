@@ -148,6 +148,18 @@ fn storage_with(
     release: Option<ArtifactDigest>,
     attach: bool,
 ) -> Storage {
+    storage_preset(h, d, disk, release, attach, None)
+}
+
+/// [`storage_with`] under an admitted preset whose drop-ins are `dropins` (`None`: no preset, as before S4.27).
+fn storage_preset(
+    h: &Arc<ClaimHost>,
+    d: &Path,
+    disk: (Option<ArtifactDigest>, u64),
+    release: Option<ArtifactDigest>,
+    attach: bool,
+    dropins: Option<crate::mgmt::unit_requests::PresetDropins>,
+) -> Storage {
     let p = h.packages.as_ref().unwrap();
     let state = d.join("agent-state");
     fs::create_dir_all(&state).unwrap();
@@ -173,7 +185,7 @@ fn storage_with(
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
         native: None,
-        dropins: None,
+        dropins,
         worker_units: &[],
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
@@ -627,6 +639,106 @@ fn a_failed_activation_is_never_reported_activated() {
     let (id, _) = plan_and_start(&h, &admin, 7);
     assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
     assert_eq!(role_records(&h).last().unwrap().1, srec(Active, ds(), 2));
+}
+
+/// An admitted preset budgeting exactly `services` (one drop-in each), as `storage_launch`'s P2 tests build theirs.
+fn preset_rows(services: &[&str]) -> crate::mgmt::unit_requests::PresetDropins {
+    let d = nv_stx_config::preset::PresetDropIn {
+        preset: "su-test@1".into(),
+        allowed_cpus: None,
+        cpu_weight: 100,
+        cpu_quota_milli: Some(1500),
+        memory_high_bytes: 1_879_048_192,
+        memory_max_bytes: 2_147_483_648,
+        memlock_bytes: 67_108_864,
+        tasks_max: 512,
+        nofile_max: 262_144,
+        io_weight: 100,
+    };
+    Arc::new(
+        services
+            .iter()
+            .map(|s| ((*s).to_owned(), d.clone()))
+            .collect(),
+    )
+}
+
+/// The XO's MAJOR of 23 Nov 2026 (q134; nv-stx4's r12 bench: the upgrade settled `Succeeded` while storage was never
+/// started). DENY: under an admitted preset with no `nv-stx-storage.service` row, the activation is journalled
+/// (`activating{1}`, `active{1}`) but the launch is not sent (SEAM-19 INV-DEP-27) and nothing will retry it: the upgrade
+/// is `failed` `DEP_PRESET_UNFIT`, never `activated`; no launch request, no token, no relaunch owed, and the operation's
+/// last rev (decoded from the journal) is `failed`. ALLOW: the same upgrade under a preset with the storage row
+/// installs its drop-in, launches, holds the token and is `activated`.
+#[test]
+fn an_activation_the_preset_cannot_launch_is_never_reported_activated() {
+    use ActivationState::{Activating, Active};
+    // DENY
+    let d = tmp("storage-unfit");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage_preset(
+        &h,
+        &d.0,
+        (None, 0),
+        None,
+        true,
+        Some(preset_rows(&["nv-stx-lb.service"])),
+    );
+    let (id, _) = plan_and_start(&h, &admin, 9);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_PRESET_UNFIT", "{v}");
+    assert!(!v.to_string().contains("activated"), "{v}");
+    assert_eq!(
+        role_records(&h)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>(),
+        vec![srec(Activating, ds(), 1), srec(Active, ds(), 1)]
+    );
+    assert!(
+        st.requests().iter().all(|r| !matches!(
+            r.action,
+            HelperAction::UnitControl {
+                instance_token: Some(_),
+                ..
+            } | HelperAction::InstallUnit { .. }
+        )),
+        "a launch or a drop-in was queued"
+    );
+    assert!(!st.scc.holds_launch());
+    assert!(!st.launcher.launch_is_owed());
+    let uid = OperationId::parse_text(&id).unwrap();
+    let last = su_ops(&h)
+        .into_iter()
+        .filter(|(_, r)| r.operation_id == uid)
+        .map(|(_, r)| r.state)
+        .next_back();
+    assert_eq!(last, Some(OperationState::Failed));
+    // ALLOW
+    let d = tmp("storage-fit");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage_preset(
+        &h,
+        &d.0,
+        (None, 0),
+        None,
+        true,
+        Some(preset_rows(&[STORAGE_UNIT, "nv-stx-lb.service"])),
+    );
+    let (id, _) = plan_and_start(&h, &admin, 10);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    assert!(st.requests().iter().any(|r| matches!(
+        &r.action,
+        HelperAction::InstallUnit { unit, .. } if unit.as_str() == STORAGE_UNIT
+    )));
+    assert!(st.scc.holds_launch());
+    assert!(!st.launcher.launch_is_owed());
 }
 
 /// Review L1, the boot race: the launcher is attached to the packages store only after its start has returned

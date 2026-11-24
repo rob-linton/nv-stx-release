@@ -72,7 +72,11 @@
 //!   only after `active` is journalled, and the view shows that as `activated` (SEAM-19 INV-DEP-21: an install is never
 //!   reported as an activation; a data-service upgrade is never `installed`). A refused admission is `failed`
 //!   `ERR_FAILED_PREREQUISITE`, a failed activation `failed` `DEP_HELPER_REFUSED` (the helper's detail is logged), and
-//!   an unknown one (`activating` left standing) `awaiting_reconciliation`.
+//!   an unknown one (`activating` left standing) `awaiting_reconciliation`. An activation whose launch holds no token
+//!   and owes no relaunch (a step before the restart was not sent, such as a preset with no row for the role's unit) is
+//!   `failed` with the launch's DEP code (`DEP_PRESET_UNFIT`), else `DEP_NOT_READY`, never `succeeded` (the XO's MAJOR
+//!   of 23 Nov 2026, q134: nothing would ever start the role); a launch the relaunch ticker owes (refused or no result)
+//!   stays `succeeded`, as that ticker retries it until a token is held.
 //! - **Restart** ([`resume_activations`], run by `lifecycle::serve` after the storage launcher's start has reconciled
 //!   an interrupted activation): an unsettled data-service upgrade settles from the storage role's `RoleActivation`
 //!   records journalled since its `running` rev, when there are any: `active` of its release is `succeeded`, `failed`
@@ -123,6 +127,7 @@ use tokio::io::AsyncRead;
 use super::{InstallTxn, PackageHost, eligible, idempotency_key, roll_safety};
 use crate::journal::store::PersistPhase;
 use crate::mgmt::idempotency::{self as idem, Prior};
+use crate::mgmt::kms_launch::Launched;
 use crate::mgmt::listener::OsEntropy;
 use crate::mgmt::local::{ClaimHost, MAX_BODY_BYTES, Refusal, request_reconcile};
 use crate::mgmt::operations as ops;
@@ -1184,6 +1189,13 @@ fn admit(p: &PackageHost, job: &Job) -> Step {
         return Step::Refused(name(err::ERR_FAILED_PREREQUISITE));
     };
     match outcome {
+        // the role is activated but not started and nothing will start it: the upgrade did not deliver (q134)
+        Activated::Active(Launched::NotHeld(why)) if !launch_owed(p, role) => {
+            let code = launch_code(&why);
+            tracing::warn!(f.upgrade_id = %id, f.artifact = %job.artifact, role = ?role, code = %code, reason = %why,
+                "service upgrade: the role is activated (active journalled) but not launched and no relaunch is owed; the upgrade fails");
+            Step::Refused(code)
+        }
         Activated::Active(launched) => {
             tracing::info!(f.upgrade_id = %id, f.artifact = %job.artifact, role = ?role, launched = ?launched,
                 "service upgrade: the role is activated (active journalled) and launched");
@@ -1205,6 +1217,24 @@ fn admit(p: &PackageHost, job: &Job) -> Step {
             Step::Unknown
         }
     }
+}
+
+/// Whether `role`'s launcher owes its relaunch ticker a launch (a refused restart or no helper result): the ticker
+/// retries it until a token is held, so the activation stands as delivered.
+fn launch_owed(p: &PackageHost, role: Option<ServiceRole>) -> bool {
+    match role {
+        Some(ServiceRole::Storage) => p.storage_launcher().is_some_and(|l| l.launch_is_owed()),
+        Some(ServiceRole::Lb) => p.lb_launcher().is_some_and(|l| l.launch_is_owed()),
+        _ => false,
+    }
+}
+
+/// The registered DEP code a not-launched role's reason starts with (`"DEP_PRESET_UNFIT: ..."`), else `DEP_NOT_READY`.
+fn launch_code(why: &str) -> String {
+    why.split_once(':')
+        .map(|(c, _)| c.trim())
+        .filter(|c| c.starts_with("DEP_") && registry::lookup_name(c).is_some())
+        .map_or_else(|| name(dep::DEP_NOT_READY), str::to_owned)
 }
 
 /// The outcome of a resumed data-service `job` from its role's `RoleActivation` records journalled after its
