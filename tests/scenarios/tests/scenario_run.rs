@@ -136,6 +136,8 @@ struct Faults {
     token_any_namespace: bool,
     /// S5.11, two-host double: admit this many bytes over a bucket's ceiling (a leaking double).
     quota_slack: u64,
+    /// S5.11, two-host double: refuse every writer-lock acquire on this host `403 AccessDenied` (a failing allow).
+    refuse_acquire_on: Option<&'static str>,
 }
 
 /// S5.11: the two-host double's writer locks, limits and token counter (`s511_decide`).
@@ -255,6 +257,12 @@ fn s511_decide(
         }
         ("POST", Some(k)) if query.starts_with("x-nv-stx-lock-") => {
             if query == "x-nv-stx-lock-acquire" {
+                if d.faults
+                    .refuse_acquire_on
+                    .is_some_and(|h| ns == format!("{h}/"))
+                {
+                    return refuse("403 Forbidden", "AccessDenied", "Access Denied");
+                }
                 st.next += 1;
                 let t = format!("lt.{ns}{}", st.next);
                 st.locks.insert(k.to_owned(), t.clone());
@@ -5630,4 +5638,65 @@ fn s511_presigned_and_host_of_requests_are_what_the_steps_say() {
                 && auth_of(h).contains(&format!("Credential={KEY_B}/"))
                 && auth_of(h).contains("SignedHeaders=host;"))
     );
+}
+
+/// S5.11 (XO condition of row s511b): a deny is graded only with its paired allow in the same run. DENY: a double
+/// that refuses tenant B's OWN lock acquire (the allow of every B-side lock-token deny) never gives a Pass: the run
+/// stops at the failed allow (a product failure of that positive, never relabelled: SEAM-01 INV-WS-26), no negative
+/// assertion is recorded passed, and every deny cell in `steps.json.raw` `cells` is `no-data`, naming its allow and
+/// why. PRESERVE: the same scenario against the intact double has every cell `pass`, each naming its allow.
+#[test]
+fn s511_a_failed_allow_leaves_its_deny_cells_no_data_never_pass() {
+    let cells = |o: &RunOutput| -> Vec<serde_json::Value> {
+        let raw: serde_json::Value = serde_json::from_slice(&o.steps_raw).unwrap();
+        raw["cells"].as_array().cloned().unwrap_or_default()
+    };
+    let name = "lk/two-namespace-lock-token-replay";
+    let ok = s511_run(name, Faults::default());
+    assert_eq!(ok.record.outcome, Outcome::Pass);
+    let ok_cells = cells(&ok);
+    assert_eq!(ok_cells.len(), 5, "{ok_cells:?}");
+    for c in &ok_cells {
+        assert_eq!(c["cell"], run::CELL_PASS, "{c}");
+        let allow = c["allow"].as_str().unwrap();
+        let a = ok.record.assertions.iter().find(|a| a.id == allow).unwrap();
+        assert!(
+            a.passed && a.polarity == evidence::Polarity::Positive,
+            "{c}"
+        );
+    }
+    let o = s511_run(
+        name,
+        Faults {
+            refuse_acquire_on: Some(HOST_B),
+            ..Faults::default()
+        },
+    );
+    assert_ne!(o.record.outcome, Outcome::Pass);
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    assert!(
+        !o.record
+            .assertions
+            .iter()
+            .any(|a| a.polarity == evidence::Polarity::Negative && a.passed),
+        "{:#?}",
+        o.record.assertions
+    );
+    let got = cells(&o);
+    assert_eq!(got.len(), 5);
+    for c in &got {
+        assert_eq!(c["cell"], run::CELL_NO_DATA, "{c}");
+        assert!(c["why"].as_str().is_some_and(|w| !w.is_empty()), "{c}");
+    }
+    let b_put = got.iter().find(|c| c["deny"] == "b-put-a-token").unwrap();
+    assert_eq!(b_put["allow"], "b-put-own-token");
+    assert!(
+        b_put["why"]
+            .as_str()
+            .unwrap()
+            .starts_with("its allow b-put-own-token ended"),
+        "{b_put}"
+    );
+    let (_, verdict) = validated(&o, "s511-unpaired");
+    assert!(verdict.is_valid());
 }
