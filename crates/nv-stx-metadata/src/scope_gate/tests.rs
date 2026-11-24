@@ -2408,6 +2408,10 @@ mod provider_owned_p4a;
 #[path = "tests_provider_owned_p4b1.rs"]
 mod provider_owned_p4b1;
 
+// (S4.20 P5a c6, nv-stx5's M1 + M2 on #4138) a tick's BillingSystem 0x1F writes, and the correction index range checks
+#[path = "tests_provider_owned_p5a_c6.rs"]
+mod provider_owned_p5a_c6;
+
 // (S4.20 P1b-2a) the OutboxConsumerRegister scope (purpose 49): insert-if-absent of its own consumer's fresh rows only
 #[path = "tests_consumer_register.rs"]
 mod consumer_register;

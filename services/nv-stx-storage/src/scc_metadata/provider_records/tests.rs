@@ -81,6 +81,8 @@ struct Store {
     /// transaction committed between this one's reads and its commit.
     #[allow(clippy::type_complexity)]
     before_commit: Mutex<Option<Box<dyn FnOnce(&mut BTreeMap<Vec<u8>, Row>) + Send>>>,
+    /// (S4.20 P5a c6, nv-stx5's L1 on #4138) The options of every `begin`, in order: what a read's transaction asked for.
+    begun_with: Mutex<Vec<TxnOptions>>,
 }
 
 struct StoreTxn<'a> {
@@ -286,6 +288,7 @@ impl MetadataAuthority for Store {
         opts: TxnOptions,
     ) -> Result<StoreTxn<'_>, MdError> {
         opts.check()?;
+        self.begun_with.lock().unwrap().push(opts);
         self.begins.fetch_add(1, Ordering::SeqCst);
         // (P1b-2a) a transient store failure, as a quorum loss answers
         if self

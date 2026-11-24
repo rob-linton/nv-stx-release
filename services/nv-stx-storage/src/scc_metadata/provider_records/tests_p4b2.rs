@@ -1013,6 +1013,25 @@ fn s420p5a_metering_levels_leave_a_second_namespace_of_the_tenant_out() {
     assert_eq!(sums(&levels_of(&d)), vec![(hex(&[0xB1; 16]), 100, 0)]);
 }
 
+/// PIN (nv-stx5's L1 on #4138; L3 on #4107): the levels read begins exactly one transaction, optimistic and read-only
+/// (no mutation, no write byte), at the dispatch's deadline; never `TxnOptions::publication` (pessimistic, the §3.23
+/// write bounds), so a revert of `levels` to it fails here.
+#[test]
+fn s420p5a_c6_metering_levels_begin_one_optimistic_read_only_transaction() {
+    let d = Deps::new();
+    put_shards(&d, ns(), &[shard_of([0xB1; 16], 1, 0, 100)]);
+    d.store.begun_with.lock().unwrap().clear();
+    assert_eq!(sums(&levels_of(&d)), vec![(hex(&[0xB1; 16]), 100, 0)]);
+    let begun = d.store.begun_with.lock().unwrap().clone();
+    assert_eq!(begun.len(), 1, "one transaction: {begun:?}");
+    let o = begun[0];
+    assert_eq!(o.mode, nv_stx_metadata::authority::TxnMode::Optimistic);
+    assert_eq!((o.max_mutations, o.max_write_bytes), (0, 0));
+    let publication = TxnOptions::publication(o.deadline);
+    assert_ne!(publication.mode, o.mode, "not the publication transaction");
+    assert_ne!(publication.max_mutations, o.max_mutations);
+}
+
 /// DENY (nv-stx5's L5 on #4107): `ERR_LIMIT_EXCEEDED`, never a partial answer, past the page cap (64 scans of 256: one
 /// bucket of 16,385 shards), past the bucket cap (1,025 buckets) and on a sum overflow (i64::MAX + 1 in one bucket).
 /// ALLOW: one shard below the page cap (16,383), exactly the bucket cap (1,024) and i64::MAX alone.

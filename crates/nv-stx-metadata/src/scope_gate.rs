@@ -3799,6 +3799,25 @@ impl ScopeGate {
         k.finish().ok()
     }
 
+    /// (S4.20 P5a c6, nv-stx5's M1 on #4138) Whether `key` (a BillingSystem `0x1F` key already checked by
+    /// `owned_admin_key`) is one a TICK scope may write: exactly [`Self::own_sequence_key`], or a row strictly under
+    /// `system header ‖ 0x1F ‖ correction_index_prefix(own tenant, own namespace)` (its own namespace's index rows).
+    fn own_correction_row(&self, key: &[u8]) -> bool {
+        let Some(o) = self.owned.as_deref() else {
+            return false;
+        };
+        if self.own_sequence_key().as_deref() == Some(key) {
+            return true;
+        }
+        let mut p = o.system_header.clone();
+        p.push(FAMILY_BILLING_SYSTEM);
+        p.extend_from_slice(&crate::authority::correction_index_prefix(
+            &o.tenant,
+            &o.namespace,
+        ));
+        key.len() > p.len() && key.starts_with(&p)
+    }
+
     /// (S4.20 P4a) The `doc_kind` byte of a BillingDocument `0x1E` `key` already checked to be this scope's own row
     /// (`owned_admin_key`): the byte after its tenant header and family.
     fn billing_doc_kind(&self, key: &[u8]) -> Option<u8> {
@@ -4737,6 +4756,16 @@ impl ScopeGate {
             // appended only (SEAM-25 INV-BIL-32): a ROUTE scope (a reconciliation accept's) and the tick alike insert it
             // if absent, and never compare-and-set or replace a stored one
             if R::FAMILY == FAMILY_USAGE_CORRECTION && expected != Some(None) {
+                return Err(violation());
+            }
+            // SEAM-03 INV-MD-02: (S4.20 P5a c6, nv-stx5's M1 on #4138) a TICK scope (no actor) writes exactly the
+            // BillingSystem 0x1F rows its commit moves, as its read is narrowed: its own namespace's correction sequence
+            // counter and that namespace's correction index rows; never another tenant's or namespace's row, nor an
+            // invoice or credit-note counter (those are ROUTE writes, whose rules are unchanged)
+            if R::FAMILY == FAMILY_BILLING_SYSTEM
+                && !self.route_scope()
+                && !self.own_correction_row(key)
+            {
                 return Err(violation());
             }
             self.wrote = true;
