@@ -1692,6 +1692,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
         put_local_preference: false,
         lbs_per_storage: 1,
         md5_workers: None,
+        md5_self_requeue: false,
         storage_targets: Vec::new(),
         compat_profile: false,
         #[cfg(feature = "provider-cp-018")]
