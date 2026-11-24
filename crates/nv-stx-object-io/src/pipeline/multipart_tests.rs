@@ -1401,6 +1401,85 @@ fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
     assert_eq!(handoffs(&md, &ctx).len(), before);
 }
 
+/// Finding 6 (SEAM-21 INV-ADM-02; S4.19 PR-A, XO ruling Q1: with metering on, an unlimited bucket's net change is
+/// counted). A Complete storage answers one-sync (q87 MP2b) is planned from the request the storage arm builds, which
+/// carries the node's metering switch (`metered`, services/nv-stx-storage/src/exec/serve.rs:8670), and is then
+/// published in the background by `complete_upload_ordered`, whose `OrderedComplete` carried no switch and wrote no
+/// usage row (before the S4.20 fix below). The arm's gate (serve.rs:9135-9155) admits one-sync on an unlimited bucket whatever the switch, so a
+/// metered node reaches this path (bed builds: `bed-config-source`; `plan_complete` refuses a versioned bucket). The
+/// test asserts the CORRECT count, as the two-sync metered Complete writes it
+/// (`quota::tests::s419a_a_metered_complete_counts_the_assembly`): the Complete's own UsageDelta row of its length.
+///
+/// S4.20 fix: the publisher (storage's `route_put::MdPublisher`) hands the ordered publication the node's switch and
+/// the `metering.evidence` ID it draws, as for a one-sync PUT; the harness does the same (`ordered_metered`). Second
+/// oracle (SEAM-25 §3.8, INV-BIL-02/-05): the committed evidence row, decoded with SEAM-25's decoder, bills `+L` and one
+/// version (transition 1) under the Complete's commit, equal to the counter's move. DENY (INV-BIL-02): a metered
+/// ordered Complete without its evidence ID is `ERR_INTERNAL` before any transaction, nothing written. PRESERVE
+/// (SEAM-21 INV-ADM-03): metering off, the same Complete writes no usage row and no evidence.
+#[test]
+fn finding6_a_metered_one_sync_complete_counts_the_assembly() {
+    use crate::pipeline::publication::tests::metering_tests::{evidence_rows, lifecycle};
+    use crate::pipeline::quota::tests::deltas_of;
+    let c5 = CommitId::from_bytes([0xC5; 16]).unwrap();
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap();
+    let len = i64::try_from(MIN_PART_SIZE + 7).unwrap();
+    for metered in [true, false] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        let k = key(KEY);
+        let listed = listed_of(&[(1, E1), (2, E2)]);
+        let mut req = complete_req(&ctx, &k, &listed, 0xC5);
+        req.metered = metered;
+        let plan = block_on(plan_complete(&md, &req)).unwrap();
+        if metered {
+            // DENY: the switch on with no evidence ID is refused before any transaction
+            let (rows, begins) = {
+                let m = md.0.lock().unwrap();
+                (m.rows.clone(), m.begins)
+            };
+            let e = ordered_metered(&md, &ctx, &plan, 0xC5, 1, true, None).unwrap_err();
+            assert_eq!(e.code(), err::ERR_INTERNAL);
+            assert_eq!(md.0.lock().unwrap().begins, begins, "no transaction");
+            assert_eq!(md.0.lock().unwrap().rows, rows, "nothing written");
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        }
+        let (fate, _) =
+            ordered_metered(&md, &ctx, &plan, 0xC5, 1, metered, metered.then_some(id)).unwrap();
+        assert_eq!(fate, CompleteFate::Published);
+        assert_eq!(state(&md, &ctx), UploadState::Completed);
+        let deltas = deltas_of(&md, &ctx, bucket_ctx().bucket);
+        let evidence: Vec<_> = evidence_rows(&md, &ctx)
+            .iter()
+            .map(|(_, _, e)| lifecycle(e))
+            .collect();
+        if !metered {
+            assert_eq!(deltas, vec![], "metering off: no usage row");
+            assert!(evidence.is_empty(), "metering off: no evidence");
+            continue;
+        }
+        assert_eq!(
+            deltas,
+            vec![(c5, len)],
+            "a metered node's one-sync Complete is counted as its two-sync Complete is"
+        );
+        assert_eq!(evidence.len(), 1, "one evidence row");
+        assert_eq!(evidence[0].commit_ref, c5.as_bytes().to_vec());
+        assert_eq!(evidence[0].transition, 1, "a new current version");
+        let billed: Vec<(u32, i64)> = evidence[0]
+            .deltas
+            .iter()
+            .map(|d| (d.meter_ordinal, d.delta))
+            .collect();
+        assert_eq!(billed, vec![(1, len), (3, 1)], "+L and one version");
+        assert_eq!(
+            billed[0].1,
+            deltas.iter().map(|d| d.1).sum::<i64>(),
+            "the billed bytes equal the counter's move"
+        );
+    }
+}
+
 /// S3 `If-None-Match: *` on CompleteMultipartUpload (`CompleteRequest.if_none_match_any`, SEAM-05 G3 after R3).
 /// ALLOW: a key with no head completes. DENY: over a current object version it is `IO_PRECONDITION_FAILED`: nothing is
 /// written and the upload stays `Initiated`. ALLOW: once a DELETE made a marker current, the same conditional Complete
@@ -2551,7 +2630,7 @@ fn deny_a_gated_complete_s_released_decision_over_a_non_clean_ref_publishes_noth
 
 pub(crate) const T0: i64 = 1_762_000_000_000_000_000;
 
-fn complete_req<'a>(
+pub(crate) fn complete_req<'a>(
     ctx: &'a RequestContext,
     k: &'a ObjectKey,
     listed: &'a [ListedPart<'a>],
@@ -2584,7 +2663,7 @@ fn complete_req<'a>(
     }
 }
 
-fn listed_of<'a>(parts: &[(u32, &'a [u8])]) -> Vec<ListedPart<'a>> {
+pub(crate) fn listed_of<'a>(parts: &[(u32, &'a [u8])]) -> Vec<ListedPart<'a>> {
     parts
         .iter()
         .map(|(n, e)| ListedPart {
@@ -2628,6 +2707,20 @@ pub(crate) fn ordered(
     commit: u8,
     at: i64,
 ) -> Result<(CompleteFate, bool), NvStxError> {
+    ordered_metered(md, ctx, plan, commit, at, false, None)
+}
+
+/// [`ordered`] with the node's metering switch `metered` and the `metering.evidence` event ID `metering_event_id` the
+/// publisher hands it (S4.20 finding 6: `route_put::MdPublisher` sets the switch and draws the ID).
+pub(crate) fn ordered_metered(
+    md: &Mem,
+    ctx: &RequestContext,
+    plan: &CompletePlan,
+    commit: u8,
+    at: i64,
+    metered: bool,
+    metering_event_id: Option<nv_stx_types::id::OutboxEventId>,
+) -> Result<(CompleteFate, bool), NvStxError> {
     let CompletePlan::Assembled {
         root_page,
         logical_length,
@@ -2664,6 +2757,8 @@ pub(crate) fn ordered(
                 .unwrap(),
             committed_event_id: None,
             audit: crate::pipeline::multipart::tests::complete_audit(),
+            metered,
+            metering_event_id,
         },
     ))
 }
@@ -2859,6 +2954,8 @@ fn mp2b_an_ordered_complete_refuses_a_pinned_page_that_is_not_its_own_root() {
                 handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
                 committed_event_id: None,
                 audit: crate::pipeline::multipart::tests::complete_audit(),
+                metered: false,
+                metering_event_id: None,
             },
         ))
     };

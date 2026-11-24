@@ -760,3 +760,61 @@ fn s420_metering_off_a_complete_writes_no_evidence() {
         }
     }
 }
+
+/// S4.20 finding 6 (SEAM-25 §3.8 INV-BIL-02/-05; SEAM-21 INV-ADM-02): a metered ONE-SYNC Complete (its ordered
+/// background publication, `complete_upload_ordered`) over a metered 60-byte null version writes the same evidence a
+/// two-sync Complete does, in the transaction that moves `0x0004`: transition 2, `+L_new − 60`, no version delta; the
+/// counter moves by the same amount and the billed level equals the counter (both `L_new`). A Superseded ordered
+/// Complete (a later write is current) retains no version: no evidence and no counter move. Then a DELETE of the
+/// assembled object nets both to exactly 0.
+#[test]
+fn s420_a_metered_one_sync_complete_over_a_null_version_bills_what_the_counter_moves() {
+    use crate::pipeline::multipart::CompleteFate;
+    use crate::pipeline::multipart::plan_complete;
+    use crate::pipeline::multipart::tests::{complete_req, listed_of, ordered_metered};
+    let (md, ctx, b) = upload_over(Versioning::Unversioned, Some(60));
+    let counted0 = counted(&md, &ctx, b);
+    assert_eq!((counted0, billed(&md, &ctx, LOGICAL)), (60, 60));
+    let k = key(KEY);
+    let listed = listed_of(BOTH);
+    let mut r = complete_req(&ctx, &k, &listed, 0xC5);
+    r.metered = true;
+    let plan = block_on(plan_complete(&md, &r)).unwrap();
+    let id = OutboxEventId::from_bytes([0xC1; 16]).unwrap();
+    // ordered before the 60-byte version (its order stamp older than the head's): Superseded, nothing billed or counted
+    let (fate, _) = ordered_metered(&md, &ctx, &plan, 0xC5, -1, true, Some(id)).unwrap();
+    assert_eq!(fate, CompleteFate::Superseded);
+    assert!(evidence_of(&md, &ctx, commit(0xC5)).is_empty());
+    assert_eq!(
+        counted(&md, &ctx, b),
+        counted0,
+        "a Superseded Complete counts nothing"
+    );
+
+    let (md, ctx, b) = upload_over(Versioning::Unversioned, Some(60));
+    let mut r = complete_req(&ctx, &k, &listed, 0xC5);
+    r.metered = true;
+    let plan = block_on(plan_complete(&md, &r)).unwrap();
+    let (fate, _) = ordered_metered(&md, &ctx, &plan, 0xC5, 1, true, Some(id)).unwrap();
+    assert_eq!(fate, CompleteFate::Published);
+    let len = i64::try_from(crate::pipeline::multipart::MIN_PART_SIZE + 7).unwrap();
+    let ev = evidence_of(&md, &ctx, commit(0xC5));
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].transition, 2, "a null-version overwrite");
+    assert_eq!(ev[0].deltas, vec![ld(LOGICAL, len - 60)]);
+    assert_eq!(
+        counted(&md, &ctx, b) - counted0,
+        len - 60,
+        "the counter's move, the same"
+    );
+    assert_eq!(billed(&md, &ctx, LOGICAL), counted(&md, &ctx, b));
+    assert_eq!(billed(&md, &ctx, VERSIONS), 1);
+    // the generation the ordered helper publishes (`commit ^ 0x0F`)
+    let generation = InternalGenerationId::from_bytes([0xC5 ^ 0x0F; 16]).unwrap();
+    run(&md, &req(&ctx, &k, generation, 0xD0, None, true)).unwrap();
+    assert_eq!(
+        (billed(&md, &ctx, LOGICAL), billed(&md, &ctx, VERSIONS)),
+        (0, 0)
+    );
+    assert_eq!(counted(&md, &ctx, b), 0);
+}

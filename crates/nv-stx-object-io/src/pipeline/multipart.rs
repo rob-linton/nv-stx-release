@@ -2017,9 +2017,9 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
     writer: Option<&HeldWriter>,
 ) -> Result<CompleteOutcome, NvStxError> {
     complete_precheck(req)?;
-    // SEAM-25 INV-BIL-02: (S4.20) a metered two-sync Complete (the one that moves `0x0004`; the one-sync plan and
-    // ordered publication move none) without its evidence event's ID is a wiring fault: refused before
-    // any transaction, never committed unmetered
+    // SEAM-25 INV-BIL-02: (S4.20) a metered two-sync Complete without its evidence event's ID is a wiring fault:
+    // refused before any transaction, never committed unmetered (the one-sync plan writes nothing; its ordered
+    // publication carries its own ID, `OrderedComplete::metering_event_id`)
     if req.metered && req.metering_event_id.is_none() {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -2540,6 +2540,15 @@ pub struct OrderedComplete<'a> {
     /// (S6.25) The IDs of the T1 `io.object.published` record a published Complete commits with ([`complete_events`]):
     /// a one-sync Complete's are the ones its carrier's audit ref names.
     pub audit: CompleteAudit,
+    /// (S4.20 finding 6; SEAM-21 INV-ADM-02, S4.19 PR-A XO ruling Q1) The node's metering switch, as
+    /// [`CompleteRequest::metered`]: `true` counts a Published Complete's net change on the bucket's usage
+    /// ([`super::quota::count_in`]) and writes its `metering.evidence`; `false` (the default configuration) reads and
+    /// writes no usage, as before.
+    pub metered: bool,
+    /// (S4.20 finding 6, SEAM-25 §3.8) The ID of the `metering.evidence` outbox event a Published Complete commits with
+    /// while `metered` (SEAM-02 0x0022), kernel-minted by the publisher: required then (`ERR_INTERNAL` before any
+    /// transaction otherwise) and unused when not metered.
+    pub metering_event_id: Option<OutboxEventId>,
 }
 
 /// q87 MP2: what an ordered Complete's publication did (each commits its marker).
@@ -2574,6 +2583,16 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
     if req.order_ns <= 0 || req.placement_generation == 0 {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // SEAM-25 INV-BIL-02: (S4.20 finding 6) a metered ordered Complete without its evidence event's ID is a wiring
+    // fault: refused before any transaction, never committed unmetered (the job fails; its carrier stays for the replay)
+    if req.metered && req.metering_event_id.is_none() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let metering = if req.metered {
+        Metering::Enabled
+    } else {
+        Metering::Disabled
+    };
     let upload_key = MultipartUploadKey {
         bucket: req.bucket,
         upload: req.upload_id,
@@ -2632,6 +2651,11 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
+        // SEAM-25 INV-BIL-23: (S4.20 finding 6) with metering on, the owner and whether a replaced current version stays
+        // retained come from the BucketRecord just read with the fence (no extra read), checked before any write as a
+        // one-sync PUT's background publication checks them (`publication::metered_bucket`; a Suspended bucket refused,
+        // owner ruling STOP-5); metering off, nothing is checked
+        let metered = super::publication::metered_bucket(Some(&b), metering)?;
         let Some(upload) = txn.get_for_update::<MultipartUpload>(&upload_key).await? else {
             return Err(integrity(ctx, "an acked Complete's upload is absent"));
         };
@@ -2709,6 +2733,36 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
             return Ok(());
         }
+        // SEAM-21 INV-ADM-02: (S4.20 finding 6; S4.19 PR-A, XO ruling Q1) metering on, the Published Complete's net change
+        // over the head read for update above is counted in this transaction, as a one-sync PUT's background publication
+        // counts its own (`publication`'s metered E8, `quota::count_in`): one point read of the bucket's limits document,
+        // then growth as the Complete's own insert-if-absent UsageDelta row. Never `charge_metered_in`: the Complete was
+        // answered on an unlimited bucket (storage's `one_sync_unlimited`), so a limit set since is the C2 window, counted
+        // on shard 0 and never refused (an acked Complete refused here could never be published). Superseded and
+        // Repeated fates retain no version and count nothing. SEAM-21 INV-ADM-03: metering off, no usage read or write
+        let evidence = match metered {
+            None => None,
+            Some(m) => {
+                let delta = super::quota::net_delta(req.logical_length, true, current.as_ref());
+                super::quota::count_in(txn, req.bucket, req.commit_id, delta).await?;
+                // SEAM-25 INV-BIL-05: the Complete's lifecycle evidence, from values this transaction holds (the head
+                // read for update, the pinned assembled length, the owner from its BucketRecord), captured as the
+                // two-sync Complete's is (`resources::metering::capture_put`)
+                let facts = PutFacts {
+                    bucket: req.bucket,
+                    owner_principal: m.owner,
+                    actor: ctx.principal().principal,
+                    logical_length: req.logical_length,
+                    replaced_length: super::publication::replaced_length(current.as_ref(), m),
+                    commit_id: req.commit_id,
+                    committed_at_ns: req.order_ns,
+                };
+                Some(
+                    metering::capture_put(metering, &facts)
+                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                )
+            }
+        };
         let root = ManifestRootRef {
             manifest_id: req.manifest_id.as_bytes().to_vec(),
             page_count: 1,
@@ -2793,6 +2847,26 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             committed_event_id: req.committed_event_id,
             audit: req.audit,
         })?;
+        // E6 (S4.20 finding 6; SEAM-25 §3.8, §3.10): with metering on, the version's metering.evidence commits with it in
+        // the same emit (the object's partition, as the T1 record's and the two-sync Complete's: one more key, no extra
+        // round trip)
+        let mut events = events;
+        if let Some(d) = &evidence {
+            // SEAM-25 INV-BIL-02: one bounded evidence record of values already held, inside the committing transaction
+            let id = req
+                .metering_event_id
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            events.push(
+                super::metering_event::draft(
+                    ctx,
+                    id,
+                    super::published_audit::object_partition(req.bucket, req.key),
+                    req.order_ns,
+                    d,
+                )
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
         txn.emit_all(events).await?;
         out = (CompleteFate::Published, overrode);
         Ok(())

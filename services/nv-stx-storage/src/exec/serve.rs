@@ -8674,7 +8674,9 @@ impl<S: ExecSource> SessionExec<S> {
                 gate: None,
                 release: None,
                 metered: super::route_put::metered(self.host.metering),
-                // S4.20: the one-sync plan and its ordered publication move no `0x0004` counter and write no evidence
+                // S4.20 finding 6: the one-sync plan writes nothing; its ordered publication counts `0x0004` and writes
+                // its metering.evidence under an ID the publisher draws (`route_put::MdPublisher::complete_upload_ordered`,
+                // the replay's too), so none is drawn here
                 metering_event_id: None,
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {

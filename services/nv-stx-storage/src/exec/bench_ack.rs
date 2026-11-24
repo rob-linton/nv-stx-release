@@ -4490,6 +4490,10 @@ fn complete_job(
             audit_event_id: job.audit_event_id,
             outbox_event_id: job.outbox_event_id,
         },
+        // S4.20 finding 6: the publication port sets the node's metering switch and draws the metering.evidence event's
+        // ID (`route_put::MdPublisher`, which `MdBackground` is), as it does a one-sync PUT's
+        metered: false,
+        metering_event_id: None,
     };
     let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
     tracing::debug!(

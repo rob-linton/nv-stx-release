@@ -699,6 +699,19 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
             }
             None => req,
         };
+        // S4.20 finding 6 (SEAM-25 §3.8; SEAM-21 S4.19 PR-A, XO ruling Q1): as `publish_within`, the node's metering
+        // switch, and with it on the Complete's metering.evidence event ID, drawn here (the storage kernel's, SEAM-02
+        // 0x0022) for the live job and the start's replay alike; no ID refuses the publication rather than publish it
+        // unmetered
+        let Ok(metering_event_id) = metering_event_id(self.6) else {
+            return Err(raised_internal());
+        };
+        let with_metering = multipart::OrderedComplete {
+            metered: metered(self.6),
+            metering_event_id,
+            ..*req
+        };
+        let req = &with_metering;
         let t = super::spans::Timer::start();
         let out = multipart::complete_upload_ordered(self.0, req).await;
         t.end("cp019.complete_ordered", out.is_ok());

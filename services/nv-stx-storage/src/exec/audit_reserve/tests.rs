@@ -367,6 +367,8 @@ fn ordered<'a>(
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0x37; 16]).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes([0x38; 16]).unwrap(),
         },
+        metered: false,
+        metering_event_id: None,
     }
 }
 
