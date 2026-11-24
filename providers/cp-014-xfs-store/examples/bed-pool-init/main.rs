@@ -1,8 +1,8 @@
 //! `bed-pool-init`: writes the development bed's pool root (`<mount>/nv-stx/`, `LOCK`, `t/`, the allocation
 //! directories, one `ALLOC.desc` per allocation and `POOL.desc` last) on an existing, mounted, empty-of-nv-stx XFS
 //! filesystem. Test tooling (SEAM-01 INV-WS-50): `dist --example` builds it as `artifact_kind = "example"`, it is never
-//! packaged, and it stands in on the bed only for SEAM-04's adopt action (§3.2), which has no implementation yet
-//! (OD-PF-06).
+//! packaged. Since q192 G5 PR1 it is a thin caller of CP-014's library adoption (`nv_stx_cp_014_xfs_store::adopt`,
+//! the adopt action of §3.2 in SEAM-04); the command line, the output and the exit codes are unchanged.
 //!
 //! - It never formats, mounts, wipes or cleans anything, and it refuses (exit 1, nothing written) unless the mount,
 //!   its device, mount ID, filesystem type and udev fs UUID all match the flags, the device is not excluded, no
@@ -25,6 +25,7 @@ mod init;
 use std::process::ExitCode;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_cp_014_xfs_store::adopt::HostView;
 
 fn main() -> ExitCode {
     let argv: Result<Vec<String>, _> = std::env::args_os()
@@ -35,31 +36,15 @@ fn main() -> ExitCode {
         eprintln!("bed-pool-init: an argument is not UTF-8\n{}", args::USAGE);
         return ExitCode::from(2);
     };
-    let args = match args::parse(&argv) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("bed-pool-init: {e}\n{}", args::USAGE);
-            return ExitCode::from(2);
-        }
-    };
-    // every ID is drawn before any write; a random-source failure refuses with nothing written
     let rng = SystemRandom::new();
-    let ids = match init::draw(args.allocations.len(), &mut |b| rng.fill(b).map_err(|_| ())) {
-        Ok(ids) => ids,
-        Err(r) => {
-            eprintln!("bed-pool-init: refused ({}): {}", r.kind.as_str(), r.detail);
-            return ExitCode::from(1);
-        }
-    };
-    let (outcome, _trace) = init::run(&args, &init::HostView::card(), &ids, &mut |_, _| false);
-    match outcome {
-        Ok(rep) => {
-            println!("{}", init::report_json(&args, &ids, &rep));
-            ExitCode::SUCCESS
-        }
-        Err(r) => {
-            eprintln!("bed-pool-init: refused ({}): {}", r.kind.as_str(), r.detail);
-            ExitCode::from(1)
-        }
+    let out = init::cli(&argv, &HostView::card(), &mut |b| {
+        rng.fill(b).map_err(|_| ())
+    });
+    if !out.stdout.is_empty() {
+        println!("{}", out.stdout);
     }
+    if !out.stderr.is_empty() {
+        eprintln!("{}", out.stderr);
+    }
+    ExitCode::from(out.code)
 }

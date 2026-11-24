@@ -11,6 +11,9 @@
     clippy::arithmetic_side_effects
 )]
 
+// q192 G5 PR1: pool adoption on a mounted XFS and allocation creation (SEAM-04 §3.2 adopt row, §3.21), moved out of
+// `examples/bed-pool-init`.
+pub mod adopt;
 // S6.29: the data-file read modes (buffered, dontneed, direct) and write DONTNEED, per pool.
 pub mod data_io;
 pub mod discovery;
