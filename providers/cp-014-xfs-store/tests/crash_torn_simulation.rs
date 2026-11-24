@@ -229,6 +229,7 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         complete: None,
         earlier: Vec::new(),
         chain: None,
+        condition: None,
         carrier_is_object: true,
     }
 }
@@ -958,6 +959,108 @@ fn an_unsupported_record_stops_the_scan_with_its_report_and_a_torn_one_does_not(
     );
     assert!(scan.torn.is_empty() && scan.damaged.is_empty() && scan.quarantined.is_empty());
     assert!(scan.scanned.is_empty(), "an unverified tail never settles");
+}
+
+/// S6.21 3e, the SEAM-05 owner's condition 4 (downgrade): a reader refuses a carrier whose condition section it
+/// cannot read; it never replays it as an unconditional PUT. ALLOW: a conditional carrier (sections bit 4,
+/// expect-absent) round-trips through the store, and the start's scan returns it with its condition. DENY: the same
+/// carrier with a sections bit this reader does not define (bit 5, which is to this reader what bit 4 is to a pre-3e
+/// one, whose mask 0x0F the format crate pins in `s621_3e_bit_4_is_outside_the_pre_3e_sections_mask`), its prefix CRC
+/// resealed, stops the start `PF_FORMAT_UNSUPPORTED` with its report, and the scan cuts nothing.
+#[test]
+fn s621_3e_a_carrier_whose_condition_its_reader_cannot_read_stops_the_start() {
+    use nv_stx_format::object_meta::{FIXED, MetaCondition};
+    // the v9 sections byte's condition bit (bit 4)
+    const SECTION_CONDITION: u8 = 1 << 4;
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let w: Vec<(DurabilityReceipt, ObjectMetaV1)> = {
+        let st = store(&pool, 0xB1, TARGET);
+        let v = (0..3)
+            .map(|n| {
+                let mut m = meta(n, 6000);
+                if n == 1 {
+                    m.condition = Some(MetaCondition::ExpectAbsent);
+                }
+                let (r, m) = put_with(&st, n, &pattern(n, 6000), Some(m));
+                (r, m.unwrap())
+            })
+            .collect();
+        st.quiesce_zero_ahead();
+        v
+    };
+    // ALLOW: all three, the middle one with its condition
+    let scan = restart_scan(&pool, 0xB2);
+    assert_eq!(
+        scan.metas
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect::<Vec<_>>(),
+        w.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(scan.metas[1].0.condition, Some(MetaCondition::ExpectAbsent));
+    // DENY: an undefined sections bit in the conditional carrier, CRC-valid
+    let r = &w[1].0;
+    let path = seg_file(&pool, &r.locator.segment_id);
+    let len_before = std::fs::read(&path).unwrap().len();
+    let n = prefix_len(&pool, r);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut p = vec![0u8; n];
+    f.read_exact_at(&mut p, r.locator.offset).unwrap();
+    let value = w[1].1.encode().unwrap();
+    let at = p
+        .windows(value.len())
+        .position(|x| x == value.as_slice())
+        .expect("the value sits in the prefix's TLV area")
+        + FIXED;
+    assert_eq!(
+        p[at] & SECTION_CONDITION,
+        SECTION_CONDITION,
+        "its sections byte"
+    );
+    p[at] |= 0x20;
+    p[184..188].fill(0);
+    let crc = crc32c_table(0, &p);
+    p[184..188].copy_from_slice(&crc.to_le_bytes());
+    f.write_all_at(&p, r.locator.offset).unwrap();
+    // the trailer repeats the prefix CRC (§3.8): written as a writer that knew the bit would have (its own CRC too), so
+    // the record is complete and verified, and only the OBJECT_META field rule can refuse it
+    let trailer_at = span_end(r) - nv_stx_format::record::TRAILER_LEN as u64;
+    let mut t = [0u8; nv_stx_format::record::TRAILER_LEN];
+    f.read_exact_at(&mut t, trailer_at).unwrap();
+    t[32..36].copy_from_slice(&crc.to_le_bytes());
+    let own = crc32c_table(0, &t[..44]);
+    t[44..48].copy_from_slice(&own.to_le_bytes());
+    f.write_all_at(&t, trailer_at).unwrap();
+    let e = store(&pool, 0xB3, TARGET)
+        .scan_object_meta_bounded(&sc)
+        .unwrap_err();
+    assert_eq!(e.error.code(), pf::PF_FORMAT_UNSUPPORTED);
+    let stop = e.stop.expect("a report");
+    assert_eq!(
+        (stop.segment_id, stop.offset, stop.code),
+        (
+            r.locator.segment_id,
+            r.locator.offset,
+            pf::PF_FORMAT_UNSUPPORTED
+        )
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap().len(),
+        len_before,
+        "the scan cut nothing"
+    );
+    assert_eq!(
+        store(&pool, 0xB4, TARGET)
+            .scan_object_meta_blocking(&sc)
+            .unwrap_err()
+            .code(),
+        pf::PF_FORMAT_UNSUPPORTED
+    );
 }
 
 #[test]

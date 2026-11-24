@@ -498,6 +498,17 @@ where
         };
         let cap = *export.as_bytes();
         let store_scope = data.write_scope(&ctx, cap).map_err(|r| r.code())?;
+        // SEAM-05 INV-IO-45: (S6.21 gap 3e fence audit, HIGH) an export package object is a key writer: fenced as a
+        // client PUT on the normal path is, before its commit time, and held until its publication ended, so it never
+        // publishes over (or ahead of) an answered, unpublished one-sync PUT of its key, and no PUT of the key is
+        // answered early meanwhile. A fence that does not clear within the bound refuses retryably (nothing written)
+        let _fence = crate::exec::bench_ack::fence_key_writer(
+            w.bench.as_ref(),
+            bucket,
+            okey.as_bytes(),
+            ctx.deadline(),
+        )
+        .map_err(|e| e.code())?;
         let ordered = w.bench.as_ref().is_some_and(|x| x.object_meta());
         let committed = if ordered {
             match w.reads.fresh_ts(&b.scope).await {

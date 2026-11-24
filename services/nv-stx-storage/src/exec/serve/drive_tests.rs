@@ -1036,6 +1036,7 @@ async fn q79_a_multi_record_one_sync_body_is_rebuilt_from_its_blocks_alone() {
         complete: None,
         earlier,
         chain: None,
+        condition: None,
     };
     let carrier_id = RecordId::from_bytes([0xD9; 16]).unwrap();
     let r = held
@@ -1234,6 +1235,7 @@ async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
         complete: None,
         earlier,
         chain: None,
+        condition: None,
     };
     let value = meta.encode().unwrap();
     // q143 = B: the writer's v9 (v7's carrier-2 shape, whole SHA flag set)
@@ -1833,6 +1835,7 @@ async fn e2_case_with(
                     final_manifest_id: *c.final_ids.manifest_id.as_bytes(),
                     prev: c.prev,
                 }),
+                condition: None,
             };
             if !inject(9) {
                 break 'put;

@@ -1506,6 +1506,17 @@ impl<G: GuardStandIns + Send + Sync + 'static> DerivedSink<G> {
         else {
             return Err(PublishFailure::Retry(err::ERR_INTERNAL));
         };
+        // SEAM-05 INV-IO-45: (S6.21 gap 3e fence audit, HIGH) a derived output is a key writer: fenced as a client PUT on
+        // the normal path is, before its commit time, and held until its publication ended, so it never publishes over
+        // (or ahead of) an answered, unpublished one-sync PUT of its key (a conditional one included), and no PUT of the
+        // key is answered early meanwhile. A fence that does not clear within the bound is retried
+        let _fence = super::bench_ack::fence_key_writer(
+            self.bench.as_ref(),
+            p.bucket,
+            put.key.as_bytes(),
+            ctx.deadline(),
+        )
+        .map_err(|e| PublishFailure::Retry(e.code()))?;
         // S6.22 slice A (SEAM-06 INV-LK-31): with option (A) configured, the output's commit time is a TSO taken now,
         // after its write registered, as a PUT's; no TSO, no publication (retried), never the wall clock
         let ordered = self.bench.as_ref().is_some_and(|b| b.object_meta());

@@ -1756,6 +1756,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             complete: None,
             earlier: Vec::new(),
             chain: None,
+            condition: None,
         };
         // the codec writes v9 only (q143 = B), so the v1 bytes a pre-E3 writer left on pools are built by hand from the
         // layout table (as the CHUNK_LINK v1 precedent): v9's v1-shaped fixed part with `version` 1, then its variable
@@ -1959,6 +1960,7 @@ mod recycling {
             complete: None,
             earlier: Vec::new(),
             chain: None,
+            condition: None,
         };
         object_meta_tlv(meta.encode().unwrap())
     }
