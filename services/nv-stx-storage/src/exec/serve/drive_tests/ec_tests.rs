@@ -6140,6 +6140,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
             versioning: None,
             retention_time: None,
             metered: false,
+            metering_event_id: None,
         },
     )
     .await
@@ -10829,6 +10830,7 @@ async fn s412b_b2_aborting_an_upload_with_multi_stripe_and_page_crossing_parts_l
                 versioning: None,
                 retention_time: None,
                 metered: false,
+                metering_event_id: None,
             },
         )
         .await

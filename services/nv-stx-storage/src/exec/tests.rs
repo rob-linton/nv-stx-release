@@ -4892,6 +4892,7 @@ pub(crate) mod put_admit_gate {
             gate: None,
             release: None,
             metered: false,
+            metering_event_id: None,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
@@ -5028,6 +5029,7 @@ pub(crate) mod put_admit_gate {
             gate: None,
             release: None,
             metered: false,
+            metering_event_id: None,
         };
         let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
         let gate = |receipts| crate::exec::pre_publish::PrePublishGate {

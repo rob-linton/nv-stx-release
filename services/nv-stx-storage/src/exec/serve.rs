@@ -8674,6 +8674,8 @@ impl<S: ExecSource> SessionExec<S> {
                 gate: None,
                 release: None,
                 metered: super::route_put::metered(self.host.metering),
+                // S4.20: the one-sync plan and its ordered publication move no `0x0004` counter and write no evidence
+                metering_event_id: None,
             };
             if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
                 return answer;
@@ -8707,6 +8709,11 @@ impl<S: ExecSource> SessionExec<S> {
             Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             None => None,
         };
+        // S4.20 (SEAM-25 §3.8): with metering on, the Complete's metering.evidence event commits with its version, its
+        // ID drawn here (the storage kernel's, SEAM-02 0x0022); no ID refuses the Complete rather than publish it unmetered
+        let Ok(metering_event_id) = super::route_put::metering_event_id(self.host.metering) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = CompleteRequest {
             // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
             expected_head,
@@ -8736,6 +8743,7 @@ impl<S: ExecSource> SessionExec<S> {
             // this publication's one time sample (7(iii)), taken here, before it
             retention_time: super::put::retention_time_sample(),
             metered: super::route_put::metered(self.host.metering),
+            metering_event_id,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session

@@ -5319,6 +5319,7 @@ mod bed_rerun {
                                 versioning: None,
                                 retention_time: None,
                                 metered: false,
+                                metering_event_id: None,
                             },
                         ))
                     };
@@ -10247,6 +10248,7 @@ mod bed_rerun {
                             versioning: None,
                             retention_time: None,
                             metered: false,
+                            metering_event_id: None,
                         },
                     ))
                     .expect("the Complete over the paged part commits");
@@ -11530,6 +11532,7 @@ mod bed_rerun {
                         versioning: None,
                         retention_time: None,
                         metered: false,
+                        metering_event_id: None,
                     },
                 ));
                 assert_eq!(
@@ -11637,6 +11640,7 @@ mod bed_rerun {
                     versioning: None,
                     retention_time: None,
                     metered: false,
+                    metering_event_id: None,
                 };
                 let initiated = |mem: &crate::exec::audit_sealer::run_tests::Mem| {
                     mem.rows_of::<MultipartUpload>()

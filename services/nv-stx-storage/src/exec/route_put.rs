@@ -294,9 +294,9 @@ pub(crate) fn metered(m: Metering) -> bool {
     m == Metering::Enabled
 }
 
-/// (S4.20, SEAM-25 §3.8) The `metering.evidence` event ID a DELETE commits with under `m`: a fresh kernel-drawn
-/// `OutboxEventId` (SEAM-02 0x0022) when metering is on, `None` when off. `Err` when the draw fails: the caller refuses
-/// the DELETE rather than commit it unmetered.
+/// (S4.20, SEAM-25 §3.8) The `metering.evidence` event ID a DELETE or a two-sync Complete commits with under `m`: a
+/// fresh kernel-drawn `OutboxEventId` (SEAM-02 0x0022) when metering is on, `None` when off. `Err` when the draw fails:
+/// the caller refuses the request rather than commit it unmetered.
 pub(crate) fn metering_event_id(m: Metering) -> Result<Option<OutboxEventId>, ()> {
     if !metered(m) {
         return Ok(None);

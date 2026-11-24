@@ -797,6 +797,9 @@ fn complete_full_as(
             versioning: None,
             retention_time: None,
             metered,
+            // S4.20: a metered Complete commits its evidence event, under an ID of its own
+            metering_event_id: metered
+                .then(|| nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x04; 16]).unwrap()),
         },
         writer,
     ))
@@ -1216,6 +1219,7 @@ fn complete_bound_with(
             versioning: p,
             retention_time: None,
             metered: false,
+            metering_event_id: None,
         },
     ))
 }
@@ -2217,6 +2221,7 @@ fn gated_req<'a>(
         gate: None,
         release: None,
         metered: false,
+        metering_event_id: None,
     }
 }
 
@@ -2575,6 +2580,7 @@ fn complete_req<'a>(
         release: None,
         retention_time: None,
         metered: false,
+        metering_event_id: None,
     }
 }
 

@@ -180,6 +180,7 @@ fn run_pinned(
         gate: None,
         release: None,
         metered: false,
+        metering_event_id: None,
     };
     complete_early(fake, &req, ids())
 }

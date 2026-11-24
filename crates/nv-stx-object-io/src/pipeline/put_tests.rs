@@ -1452,6 +1452,7 @@ async fn preserve_complete_then_get_round_trip() {
             versioning: None,
             retention_time: None,
             metered: false,
+            metering_event_id: None,
         },
     )
     .await

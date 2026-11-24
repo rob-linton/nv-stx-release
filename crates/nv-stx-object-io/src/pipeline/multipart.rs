@@ -107,6 +107,7 @@ use super::publication::{
     version_rows,
 };
 use super::versioning::Supersede;
+use nv_stx_kernel::resources::metering::{self, Metering, PutFacts};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
 
@@ -1528,6 +1529,10 @@ pub struct CompleteRequest<'a> {
     /// length is counted on its metered counter ([`super::quota::charge_metered_in`]). `false` (the default
     /// configuration) charges exactly as before ([`super::quota::charge_in`]): no other usage read or write.
     pub metered: bool,
+    /// (S4.20, SEAM-25 §3.8) The ID of the `metering.evidence` outbox event the Complete commits with while `metered`
+    /// (SEAM-02 0x0022), kernel-minted by the caller: required then (`ERR_INTERNAL` before any transaction otherwise)
+    /// and unused when not metered.
+    pub metering_event_id: Option<OutboxEventId>,
 }
 
 /// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
@@ -2012,6 +2017,12 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
     writer: Option<&HeldWriter>,
 ) -> Result<CompleteOutcome, NvStxError> {
     complete_precheck(req)?;
+    // SEAM-25 INV-BIL-02: (S4.20) a metered two-sync Complete (the one that moves `0x0004`; the one-sync plan and
+    // ordered publication move none) without its evidence event's ID is a wiring fault: refused before
+    // any transaction, never committed unmetered
+    if req.metered && req.metering_event_id.is_none() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let ctx = req.ctx;
     let bucket = ctx
         .bucket()
@@ -2059,6 +2070,16 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
         // any write, as for a PUT; with none, a versioned record fails closed (501). Pure (SEAM-16 INV-EXT-17)
         let disposition =
             super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
+        // SEAM-25 INV-BIL-23: (S4.20) with metering on, the owner and whether a replaced current version stays retained
+        // come from the BucketRecord read above, checked before any write exactly as a PUT publication checks them
+        // (`publication::metered_bucket`: an owner that is not a principal refused, a Suspended bucket refused, owner
+        // ruling STOP-5); metering off, nothing is checked
+        let metering = if req.metered {
+            Metering::Enabled
+        } else {
+            Metering::Disabled
+        };
+        let metered = super::publication::metered_bucket(Some(&b), metering)?;
         // WP-D2-03 task 4 (SEAM-05 INV-IO-05): the caller's gate runs on this attempt's own reads, before any write; it
         // reads nothing itself, and a refusal is never retried
         if let Some(gate) = req.gate {
@@ -2137,6 +2158,31 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
         // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
         // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
         let delta = super::quota::net_delta(a.total, true, current.as_ref());
+        // SEAM-25 INV-BIL-05: (S4.20) the Complete's lifecycle evidence, from values this transaction holds (the head read
+        // for update above, the assembled length, the owner from its BucketRecord), captured as a PUT's is
+        // (`resources::metering::capture_put`): a new current version (none replaced, or a versioning-Enabled bucket,
+        // which keeps the old one noncurrent) is `+L`, versions `+1`; an unversioned overwrite `+L_new − L_old`. The
+        // evidence bills that correct value even where the counter's `delta` above differs: nv-stx8's finding 4, a
+        // versioned two-sync Complete over a current version subtracts `L_old` from `0x0004` (`net_delta(.., true, ..)`
+        // regardless of versioning) although the old version is still retained; the counter fix is nv-stx8's
+        let evidence = match metered {
+            None => None,
+            Some(m) => {
+                let facts = PutFacts {
+                    bucket: req.bucket,
+                    owner_principal: m.owner,
+                    actor: ctx.principal().principal,
+                    logical_length: a.total,
+                    replaced_length: super::publication::replaced_length(current.as_ref(), m),
+                    commit_id: req.commit_id,
+                    committed_at_ns: req.committed_at_ns,
+                };
+                Some(
+                    metering::capture_put(metering, &facts)
+                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                )
+            }
+        };
         // SEAM-21 INV-ADM-03: (S4.19 PR-A, XO ruling Q1) the metering-off Complete gains no usage read or write
         if req.metered {
             super::quota::charge_metered_in(txn, req.bucket, req.commit_id, delta).await?;
@@ -2255,6 +2301,25 @@ pub async fn complete_upload_held<Md: MetadataAuthority>(
             committed_event_id: req.committed_event_id,
             audit: req.audit,
         })?;
+        // E6 (S4.20; SEAM-25 §3.8, §3.10): with metering on, the version's metering.evidence commits with it in the same
+        // emit (the object's partition, as the T1 record's: one more key, no extra round trip)
+        let mut events = events;
+        if let Some(d) = &evidence {
+            // SEAM-25 INV-BIL-02: one bounded evidence record of values already held, inside the committing transaction
+            let id = req
+                .metering_event_id
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            events.push(
+                super::metering_event::draft(
+                    ctx,
+                    id,
+                    super::published_audit::object_partition(req.bucket, req.key),
+                    req.committed_at_ns,
+                    d,
+                )
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
         txn.emit_all(events).await?;
         // S4.6 slice 2b: an Enabled or Suspended bucket's answer names the version (an unversioned one's none)
         let public =

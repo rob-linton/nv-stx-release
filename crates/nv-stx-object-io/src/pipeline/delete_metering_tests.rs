@@ -496,3 +496,267 @@ fn s420_tenancy_the_evidence_names_the_buckets_owner_and_scope_only() {
     // an owner that is not a principal cannot be stored at all (SEAM-03 refuses a BucketRecord whose owner is not a
     // 16-byte non-zero ID), so `delete::meter`'s own refusal of one is defence in depth, unreachable through the store
 }
+
+// ---- S4.20 multipart Complete: its LifecycleDelta in the transaction that moves 0x0004 (XO GO, commit 3) ----
+
+use crate::pipeline::multipart::tests::{E1, E2, two_parts};
+use crate::pipeline::multipart::{CompleteOutcome, CompleteRequest, ListedPart, complete_upload};
+use crate::pipeline::publication::tests::KEY;
+
+/// The Complete's token-bound generation (the multipart fixtures' `COMPLETE_GEN`).
+const COMPLETE_GEN: [u8; 16] = [0xA7; 16];
+
+/// A two-sync Complete of KEY's upload (the multipart fixtures' parts `parts`) under commit `[c; 16]`, metered (with
+/// an evidence ID of its own) or not, under `versioning`.
+fn complete_m(
+    md: &Mem,
+    ctx: &RequestContext,
+    parts: &[(u32, &[u8])],
+    c: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    metered: bool,
+) -> Result<CompleteOutcome, NvStxError> {
+    let k = key(KEY);
+    let listed: Vec<ListedPart<'_>> = parts
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect();
+    block_on(complete_upload(
+        md,
+        &CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: crate::pipeline::multipart::tests::upload_id(),
+            generation: InternalGenerationId::from_bytes(COMPLETE_GEN).unwrap(),
+            commit_id: commit(c),
+            manifest_id: nv_stx_types::id::ManifestId::from_bytes([0xA8; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: NOW,
+            placement_generation: 7,
+            handoff_event_id: OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            committed_event_id: None,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
+            metadata: None,
+            gated: None,
+            gate: None,
+            release: None,
+            versioning,
+            retention_time: None,
+            metered,
+            metering_event_id: metered.then(|| OutboxEventId::from_bytes([c ^ 0x04; 16]).unwrap()),
+        },
+    ))
+}
+
+const BOTH: &[(u32, &[u8])] = &[(1, E1), (2, E2)];
+
+/// A store holding KEY's `Initiated` upload of two parts in a bucket of `versioning`, with, when `prior` is set, a
+/// metered `prior`-byte version of KEY published first (unversioned, so it is the null version and current).
+fn upload_over(
+    versioning: Versioning,
+    prior: Option<u64>,
+) -> (Mem, std::sync::Arc<RequestContext>, BucketId) {
+    let (md, ctx, b) = unlimited();
+    if let Some(len) = prior {
+        // generation 0x53, as the multipart fixtures' prior null version: its records never meet the parts'
+        put_metered(&md, &ctx, &Case::new(0x53, 0x61, &[len]), None);
+    }
+    two_parts(&md, &ctx);
+    if versioning != Versioning::Unversioned {
+        seed_bucket_in(&md, &ctx, versioning, BucketState::Active);
+    }
+    (md, ctx, b)
+}
+
+/// CT-BIL-06 ALLOW (unversioned and versioned buckets): a metered Complete bills `+L` and one version (SEAM-25 §3.8
+/// transition 1, as a PUT of a new current version), in the transaction that moves `0x0004` by the same `+L`; a
+/// DELETE of that object then brings the billed level back to exactly 0, never below, bytes and versions alike.
+#[test]
+fn s420_a_complete_then_a_delete_of_it_nets_the_billed_level_to_zero() {
+    for versioning in [Versioning::Unversioned, Versioning::Enabled] {
+        let (md, ctx, b) = upload_over(versioning, None);
+        let bound: Option<&dyn VersionPolicy> =
+            (versioning != Versioning::Unversioned).then_some(&AWS);
+        let out = complete_m(&md, &ctx, BOTH, 0xC5, bound, true).unwrap();
+        let len = i64::try_from(out.logical_length).unwrap();
+        let ev = evidence_of(&md, &ctx, commit(0xC5));
+        assert_eq!(ev.len(), 1, "{versioning:?}");
+        assert_eq!(ev[0].transition, 1, "a new current version");
+        assert_eq!(ev[0].deltas, vec![ld(LOGICAL, len), ld(VERSIONS, 1)]);
+        assert_eq!(billed(&md, &ctx, LOGICAL), len);
+        assert_eq!(
+            counted(&md, &ctx, b),
+            len,
+            "the counter moved by the same +L"
+        );
+        // the DELETE of the assembled object: a key DELETE (unversioned) or a DELETE naming the version (Enabled)
+        let generation = InternalGenerationId::from_bytes(COMPLETE_GEN).unwrap();
+        let k = key(KEY);
+        let nctx = context_naming(PublicVersionSelector::Id(VersionToken::of(generation)));
+        let dctx: &RequestContext = if bound.is_some() { &nctx } else { &ctx };
+        run(&md, &req(dctx, &k, generation, 0xD0, bound, true)).unwrap();
+        assert_eq!(
+            (billed(&md, &ctx, LOGICAL), billed(&md, &ctx, VERSIONS)),
+            (0, 0),
+            "{versioning:?}: the billed level nets to exactly 0"
+        );
+        assert_eq!(counted(&md, &ctx, b), 0, "{versioning:?}");
+    }
+}
+
+/// nv-stx8's finding 4 (SEAM-25 §3.8, INV-BIL-23): a versioned (Enabled) two-sync Complete over an existing 60-byte
+/// current version keeps that version as noncurrent, so it stays retained: the evidence bills `+L_new` and one version
+/// only, with NO `−60` (transition 1), and the billed level is 60 + L_new. The `0x0004` counter subtracts the old 60
+/// there today (`net_delta(.., true, ..)` whatever the versioning: finding 4); nv-stx8's own PR makes it `+L_new`
+/// (multipart.rs `charge_*` site), after which the two are equal. Until then this test pins the evidence to the correct
+/// value and makes no claim on the counter (a versioned Complete with no current version is asserted equal to the
+/// counter in [`s420_a_complete_then_a_delete_of_it_nets_the_billed_level_to_zero`]). PRESERVE (unversioned): the same Complete replaces
+/// the null version and frees it, billed as a PUT's overwrite (transition 2, `+L_new − 60`, versions 0), which equals
+/// the counter's move.
+#[test]
+fn s420_a_versioned_complete_over_a_current_version_bills_the_new_bytes_only() {
+    let (md, ctx, _) = upload_over(Versioning::Enabled, Some(60));
+    let out = complete_m(&md, &ctx, BOTH, 0xC5, Some(&AWS), true).unwrap();
+    let len = i64::try_from(out.logical_length).unwrap();
+    let ev = evidence_of(&md, &ctx, commit(0xC5));
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].transition, 1);
+    assert_eq!(ev[0].deltas, vec![ld(LOGICAL, len), ld(VERSIONS, 1)]);
+    assert_eq!(
+        billed(&md, &ctx, LOGICAL),
+        60 + len,
+        "the old version is still retained"
+    );
+    assert_eq!(billed(&md, &ctx, VERSIONS), 2);
+
+    let (md, ctx, b) = upload_over(Versioning::Unversioned, Some(60));
+    let counted0 = counted(&md, &ctx, b);
+    complete_m(&md, &ctx, BOTH, 0xC5, None, true).unwrap();
+    let ev = evidence_of(&md, &ctx, commit(0xC5));
+    assert_eq!(ev[0].transition, 2, "a null-version overwrite");
+    assert_eq!(ev[0].deltas, vec![ld(LOGICAL, len - 60)]);
+    assert_eq!(billed(&md, &ctx, LOGICAL), len);
+    assert_eq!(billed(&md, &ctx, VERSIONS), 1);
+    assert_eq!(
+        counted(&md, &ctx, b) - counted0,
+        len - 60,
+        "the counter's move, the same"
+    );
+}
+
+/// DENY (SEAM-25 §6): a Complete that does not commit writes no delta and moves no counter: a listed part that is not
+/// stored (`S3_PART_INVALID`), an injected commit failure (the upload stays `Initiated`), an aborted upload (concealed),
+/// a metered Complete without its evidence ID (`ERR_INTERNAL` before any transaction) and, as a metered PUT is (owner
+/// ruling STOP-5), a Suspended bucket's metered Complete (`ERR_FEATURE_DISABLED`, nothing written). PRESERVE: the same
+/// upload then completes with exactly one row.
+#[test]
+fn s420_deny_a_complete_that_does_not_commit_writes_no_delta() {
+    let (md, ctx, b) = upload_over(Versioning::Unversioned, None);
+    let none = |md: &Mem, why: &str| {
+        assert!(evidence_rows(md, &ctx).is_empty(), "{why}");
+        assert_eq!(counted(md, &ctx, b), 0, "{why}");
+    };
+    let e = complete_m(&md, &ctx, &[(1, E1), (3, E2)], 0xC1, None, true).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::s3::S3_PART_INVALID);
+    none(&md, "a part not stored");
+
+    let next = md.0.lock().unwrap().commits + 1;
+    md.0.lock().unwrap().fail_marker_on.insert(next);
+    assert!(complete_m(&md, &ctx, BOTH, 0xC2, None, true).is_err());
+    md.0.lock().unwrap().fail_marker_on.clear();
+    none(&md, "an injected commit failure");
+
+    let begins = md.0.lock().unwrap().begins;
+    let r = {
+        let k = key(KEY);
+        let listed = [ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        }];
+        let q = CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: crate::pipeline::multipart::tests::upload_id(),
+            generation: InternalGenerationId::from_bytes(COMPLETE_GEN).unwrap(),
+            commit_id: commit(0xC3),
+            manifest_id: nv_stx_types::id::ManifestId::from_bytes([0xA8; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: NOW,
+            placement_generation: 7,
+            handoff_event_id: OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            committed_event_id: None,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
+            metadata: None,
+            gated: None,
+            gate: None,
+            release: None,
+            versioning: None,
+            retention_time: None,
+            metered: true,
+            metering_event_id: None,
+        };
+        block_on(complete_upload(&md, &q))
+    };
+    assert_eq!(r.unwrap_err().code(), err::ERR_INTERNAL);
+    assert_eq!(
+        md.0.lock().unwrap().begins,
+        begins,
+        "refused before any transaction"
+    );
+    none(&md, "no evidence ID");
+
+    // a Suspended bucket's metered Complete is refused before any write, as a metered PUT is (owner ruling STOP-5,
+    // `publication::metered_bucket`), so it never reaches the evidence capture. Were it admitted, its truthful evidence
+    // (the displaced null version's `−L_old`) would differ from the counter, which counts a Suspended publication as
+    // versioned and deliberately over-counts (quota.rs:792-796, `net_delta`), as a Suspended PUT's already does
+    let (smd, sctx, sb) = upload_over(Versioning::Suspended, None);
+    let rows = smd.0.lock().unwrap().rows.clone();
+    let e = complete_m(&smd, &sctx, BOTH, 0xC4, Some(&AWS), true).unwrap_err();
+    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
+    assert_eq!(smd.0.lock().unwrap().rows, rows, "nothing written");
+    assert_eq!(counted(&smd, &sctx, sb), 0);
+
+    // PRESERVE: the upload still completes, once
+    complete_m(&md, &ctx, BOTH, 0xC5, None, true).unwrap();
+    assert_eq!(evidence_rows(&md, &ctx).len(), 1);
+    assert_eq!(evidence_of(&md, &ctx, commit(0xC5)).len(), 1);
+
+    // an aborted upload: concealed, and nothing billed
+    let (amd, actx, ab) = upload_over(Versioning::Unversioned, None);
+    crate::pipeline::multipart::tests::abort(&amd, &actx, KEY, 0xC6).unwrap();
+    assert!(complete_m(&amd, &actx, BOTH, 0xC7, None, true).is_err());
+    assert!(evidence_rows(&amd, &actx).is_empty(), "an aborted upload");
+    assert_eq!(counted(&amd, &actx, ab), 0);
+}
+
+/// SEAM-25 §3.22.4 DENY: with metering off a Complete captures and writes nothing (no evidence row), unversioned and
+/// versioned. PRESERVE: the same Complete metered writes one.
+#[test]
+fn s420_metering_off_a_complete_writes_no_evidence() {
+    for versioning in [Versioning::Unversioned, Versioning::Enabled] {
+        for metered in [false, true] {
+            let (md, ctx, _) = upload_over(versioning, None);
+            let bound: Option<&dyn VersionPolicy> =
+                (versioning != Versioning::Unversioned).then_some(&AWS);
+            complete_m(&md, &ctx, BOTH, 0xC5, bound, metered).unwrap();
+            assert_eq!(
+                evidence_rows(&md, &ctx).len(),
+                usize::from(metered),
+                "{versioning:?} metered {metered}"
+            );
+        }
+    }
+}

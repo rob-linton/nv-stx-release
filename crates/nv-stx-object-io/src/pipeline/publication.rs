@@ -2863,9 +2863,9 @@ fn partition_of_audit(req: &PublishRequest<'_>) -> u16 {
 /// `get_for_update`) or bump a guard this publication holds, so that attribution moves at one instant (SEAM-25
 /// INV-BIL-22).
 #[derive(Clone, Copy, Debug)]
-struct MeteredBucket<'a> {
-    owner: &'a [u8],
-    keeps_old_version: bool,
+pub(crate) struct MeteredBucket<'a> {
+    pub(crate) owner: &'a [u8],
+    pub(crate) keeps_old_version: bool,
 }
 
 /// SEAM-25 §3.8, checked before an attempt's first write. Disabled: nothing is checked or read (`None`). Enabled:
@@ -2873,7 +2873,7 @@ struct MeteredBucket<'a> {
 ///   published unattributed;
 /// - a Suspended bucket refuses it (`ERR_FEATURE_DISABLED`, `Effect::None`, nothing written; owner ruling STOP-5);
 /// - Enabled or Unversioned: the owner, and whether the old version is retained.
-fn metered_bucket<'a>(
+pub(crate) fn metered_bucket<'a>(
     bucket: Option<&'a Versioned<BucketRecord>>,
     metering: Metering,
 ) -> Result<Option<MeteredBucket<'a>>, NvStxError> {
@@ -2899,7 +2899,7 @@ fn metered_bucket<'a>(
         Ok(Versioning::Suspended) => {
             tracing::debug!(
                 origin = ORIGIN,
-                "io.publish: metering is on and the bucket's versioning is Suspended; the PUT is refused"
+                "io.publish: metering is on and the bucket's versioning is Suspended; the PUT or Complete is refused"
             );
             return Err(refuse(err::ERR_FEATURE_DISABLED));
         }
@@ -2927,15 +2927,7 @@ fn capture(
     let Some(bucket) = metered else {
         return Ok(None);
     };
-    let replaced_length = current
-        .filter(|h| !h.record.current.is_empty() && !bucket.keeps_old_version)
-        .map(|h| {
-            if h.record.current_kind == EntryKind::Object as i32 {
-                h.record.summary.as_ref().map_or(0, |s| s.logical_length)
-            } else {
-                0
-            }
-        });
+    let replaced_length = replaced_length(current, bucket);
     let facts = PutFacts {
         bucket: req.put.bucket,
         owner_principal: bucket.owner,
@@ -2948,6 +2940,25 @@ fn capture(
     metering::capture_put(metering, &facts)
         .map(Some)
         .ok_or_else(|| refuse(err::ERR_INTERNAL))
+}
+
+/// SEAM-25 §3.8: the logical length of the current version a new version replaces, read from the head the
+/// transaction holds: `None` when it replaces nothing (no current version, or a versioning-Enabled bucket keeps it as
+/// noncurrent), `Some(0)` for a delete marker. (S4.20) Shared by the PUT capture and the multipart Complete's, so both
+/// bill a replacement the same way.
+pub(crate) fn replaced_length(
+    current: Option<&Versioned<ObjectHead>>,
+    bucket: MeteredBucket<'_>,
+) -> Option<u64> {
+    current
+        .filter(|h| !h.record.current.is_empty() && !bucket.keeps_old_version)
+        .map(|h| {
+            if h.record.current_kind == EntryKind::Object as i32 {
+                h.record.summary.as_ref().map_or(0, |s| s.logical_length)
+            } else {
+                0
+            }
+        })
 }
 
 /// How the retry loop tells time and waits; injected so that tests run on a virtual clock.
