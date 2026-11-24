@@ -2340,14 +2340,29 @@ struct ConcurrentWant<'a> {
 }
 
 /// Judges a `concurrent` put's answers (key, answer), each refusal by [`judge_negative`] and
-/// [`message_mismatch`]: (result, detail, observed guard). More 2xx answers than `admitted` is the forbidden request
-/// accepted ([`OBSERVED_ACCEPTED`]); fewer is a mismatch; a refusal other than the guard leaves it unproven; an
-/// unreached or broken request is the step's own fault.
+/// [`message_mismatch`]: (result, detail, observed guard). The 2xx answers are counted over every request first: more
+/// than `admitted` is the forbidden request accepted ([`OBSERVED_ACCEPTED`]) whatever the other answers are; then a
+/// refusal other than the guard leaves it unproven, an unreached or broken request is the step's own fault, and fewer
+/// than `admitted` is a mismatch.
 fn judge_concurrent(
     want: &ConcurrentWant<'_>,
     answers: &[(String, Result<Answer, Fault>)],
 ) -> (StepResult, Option<String>, Option<String>) {
     let n = answers.len();
+    let admitted = answers
+        .iter()
+        .filter(|(_, a)| matches!(a, Ok(a) if (200..300).contains(&a.status)))
+        .count();
+    if admitted > usize::from(want.admitted) {
+        return (
+            StepResult::Mismatch,
+            Some(format!(
+                "{admitted} of {n} admitted, {} expected: a request over the limit was accepted",
+                want.admitted
+            )),
+            Some(OBSERVED_ACCEPTED.to_owned()),
+        );
+    }
     let mut ok = 0u16;
     let mut observed = None;
     for (key, a) in answers {
@@ -3901,6 +3916,106 @@ mod tests {
             retry_after,
             etag: None,
         }
+    }
+
+    /// A concurrent PUT's answer: 200, or a refusal with `code` and the quota's registered message.
+    fn race_answer(status: u16, code: &str) -> Result<Answer, Fault> {
+        Ok(Answer {
+            code: (status >= 300).then(|| code.to_owned()),
+            message: (status >= 300)
+                .then(|| "The request would exceed a configured quota.".to_owned()),
+            ..answer(status, false)
+        })
+    }
+
+    /// `judge_concurrent` over the two-namespace-quota race (4 PUTs, 1 admitted, 403 QuotaExceeded), mapped through
+    /// the run's grading: (step result, outcome, observed guard).
+    fn judge_race(answers: Vec<Result<Answer, Fault>>) -> (StepResult, Outcome, Option<String>) {
+        let want = ConcurrentWant {
+            status: 403,
+            guard: "QuotaExceeded",
+            message: Some("The request would exceed a configured quota."),
+            admitted: 1,
+        };
+        let answers: Vec<(String, Result<Answer, Fault>)> = answers
+            .into_iter()
+            .enumerate()
+            .map(|(k, a)| (format!("race-{}", k + 1), a))
+            .collect();
+        let (result, _, guard) = judge_concurrent(&want, &answers);
+        // the run's mapping of a negative step's result (run_bound): a Broken guarded step is NoData
+        let outcome = match result {
+            StepResult::AsExpected => Outcome::Pass,
+            StepResult::GuardUnproven | StepResult::Broken => Outcome::NoData,
+            StepResult::NotReached => Outcome::HarnessFailure,
+            _ => Outcome::ProductFailure,
+        };
+        (result, outcome, guard)
+    }
+
+    /// DENY: 2 of 4 admitted with a 503 SlowDown among the refusals is over-admission (red), never hidden as NoData
+    /// by the unexpected refusal, never a Pass.
+    #[test]
+    fn concurrent_over_admission_is_red_whatever_the_refusals() {
+        for order in [[0, 1, 2, 3], [2, 0, 3, 1], [2, 3, 0, 1]] {
+            let pool = [
+                race_answer(200, ""),
+                race_answer(200, ""),
+                race_answer(503, "SlowDown"),
+                race_answer(403, "QuotaExceeded"),
+            ];
+            let mut pool: Vec<Option<_>> = pool.into_iter().map(Some).collect();
+            let answers = order.iter().map(|&i| pool[i].take().unwrap()).collect();
+            let (result, outcome, guard) = judge_race(answers);
+            assert_eq!(result, StepResult::Mismatch, "order {order:?}");
+            assert_eq!(outcome, Outcome::ProductFailure, "order {order:?}");
+            assert_eq!(guard.as_deref(), Some(OBSERVED_ACCEPTED), "order {order:?}");
+        }
+        // over-admission also outranks a harness error on another request
+        let (_, outcome, guard) = judge_race(vec![
+            Err(Fault::Broken("reset".to_owned())),
+            race_answer(200, ""),
+            race_answer(200, ""),
+            race_answer(403, "QuotaExceeded"),
+        ]);
+        assert_eq!(outcome, Outcome::ProductFailure);
+        assert_eq!(guard.as_deref(), Some(OBSERVED_ACCEPTED));
+    }
+
+    /// ALLOW: the intact race, 1 of 4 admitted and 3 expected QuotaExceeded refusals, passes.
+    #[test]
+    fn concurrent_exact_admission_passes() {
+        let (result, outcome, guard) = judge_race(vec![
+            race_answer(403, "QuotaExceeded"),
+            race_answer(200, ""),
+            race_answer(403, "QuotaExceeded"),
+            race_answer(403, "QuotaExceeded"),
+        ]);
+        assert_eq!(result, StepResult::AsExpected);
+        assert_eq!(outcome, Outcome::Pass);
+        assert_eq!(guard.as_deref(), Some("QuotaExceeded"));
+    }
+
+    /// A harness error on one PUT with 1 admitted proves nothing: NoData, not a Pass and not red; so does an
+    /// unexpected refusal with the expected count.
+    #[test]
+    fn concurrent_harness_error_is_no_data() {
+        let (result, outcome, _) = judge_race(vec![
+            race_answer(403, "QuotaExceeded"),
+            race_answer(200, ""),
+            Err(Fault::Broken("connection reset".to_owned())),
+            race_answer(403, "QuotaExceeded"),
+        ]);
+        assert_eq!(result, StepResult::Broken);
+        assert_eq!(outcome, Outcome::NoData);
+        let (result, outcome, _) = judge_race(vec![
+            race_answer(200, ""),
+            race_answer(503, "SlowDown"),
+            race_answer(403, "QuotaExceeded"),
+            race_answer(403, "QuotaExceeded"),
+        ]);
+        assert_eq!(result, StepResult::GuardUnproven);
+        assert_eq!(outcome, Outcome::NoData);
     }
 
     /// `expect.retry_after`: ALLOW when the header's presence is the expected one or none is expected; DENY when a
