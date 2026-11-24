@@ -149,6 +149,28 @@ impl ReleaseTree {
         tree
     }
 
+    /// (s39cp8, bed only) The bed's trees: the node's layout under the bed's state directory `state` (`releases/`,
+    /// `releases-withdrawn/`), owned by the bed's uid `owner`, read by every rule above unchanged (no symlink, nothing
+    /// group- or other-writable, the `0555` entrypoint, each `files[]` digest, the manifest digest naming its
+    /// directory); only the owner differs, and nothing above `state` is checked. A bed has no `nv-stx-helper`, so a kit
+    /// stages the tree.
+    #[cfg(all(
+        feature = "dev-failpoints",
+        feature = "dev-worker",
+        feature = "dev-gate",
+        feature = "bed-config-source"
+    ))]
+    pub(crate) fn bed(state: &std::path::Path, owner: u32) -> Self {
+        ReleaseTree {
+            anchor: state.to_path_buf(),
+            below: Vec::new(),
+            releases: vec![RELEASES.to_owned()],
+            owner,
+            state: OnceLock::new(),
+            withdrawn: OnceLock::new(),
+        }
+    }
+
     /// Trees directly under `dir`, owned by `owner`, with the withdrawal markers in `dir/releases-withdrawn` (tests:
     /// a scratch directory, the test's own uid; nothing above `dir` is checked). [`Self::at_state`] is the node's
     /// layout.

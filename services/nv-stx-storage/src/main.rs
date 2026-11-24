@@ -804,6 +804,46 @@ mod bed_config_source_feature_is_bed_only {
         );
         assert!(closure(&f, "default").contains("provider-cp-019"));
     }
+
+    /// s39cp8 (the XO's condition): the bed resolver's module, which holds the bed slot launcher, is declared exactly
+    /// once in `exec/resolver.rs`, directly under the exact bed gate (`dev-failpoints` and `dev-worker`, with
+    /// `dev-gate` and `bed-config-source` spelled out), so no other code can name it. DENY: neither release set
+    /// reaches `dev-failpoints` or `dev-worker`. PRESERVE pair: `dev-worker` reaches `dev-gate` and
+    /// `bed-config-source` (the gate is strictly bed), and the declaration is found (the scan is not vacuous).
+    #[test]
+    fn the_bed_resolver_is_declared_once_under_the_bed_gate() {
+        const RESOLVER: &str = include_str!("exec/resolver.rs");
+        const GATE: &str = "#[cfg(all(\n    feature = \"dev-failpoints\",\n    feature = \"dev-worker\",\n    \
+                            feature = \"dev-gate\",\n    feature = \"bed-config-source\"\n))]";
+        let declared = RESOLVER
+            .lines()
+            .filter(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                w.windows(2)
+                    .any(|p| p[0] == "mod" && p[1].trim_end_matches([';', '{']) == "bed")
+            })
+            .count();
+        assert_eq!(declared, 1, "mod bed is declared once");
+        assert_eq!(
+            RESOLVER
+                .matches(&format!("{GATE}\npub(crate) mod bed;\n"))
+                .count(),
+            1,
+            "mod bed sits directly under the exact gate"
+        );
+        let f = features();
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            for gate in ["dev-failpoints", "dev-worker"] {
+                assert!(!c.contains(gate), "{set} reaches {gate}: {c:?}");
+            }
+        }
+        let w = closure(&f, "dev-worker");
+        assert!(
+            w.contains("dev-gate") && w.contains("bed-config-source"),
+            "{w:?}"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "provider-cp-019"))]

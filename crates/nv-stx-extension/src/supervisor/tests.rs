@@ -711,6 +711,82 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
     );
 }
 
+/// s39cp8 (SEAM-16 INV-EXT-29, INV-EXT-59): the real SDK worker launched by `LocalDevLauncher::for_release`, pinned to
+/// a release digest that is not its bytes' SHA-256 (a manifest digest, as a release tree pins it).
+/// - ALLOW: the worker completes a real `HELLO` (its echo of `LAUNCH.release_digest` checked against the pinned and
+///   launched digests, `rpc::hello::negotiate`), serves through the supervised gate, and reports the release digest.
+/// - DENY: a key pinning another release is refused before the launching thread is asked: the launcher answers `Err`
+///   where the same launcher with the right key starts this very worker, and no worker runs.
+#[cfg(feature = "local-launch")]
+#[test]
+fn s39cp8_a_release_launch_runs_its_release_and_refuses_another_key() {
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../../tests/support/dep_info.rs"]
+    mod dep_info;
+    use crate::sandbox::unit_launch::PinnedExecutable;
+
+    let exe = dep_info::example("seccomp_worker");
+    let file_digest = sha256_of(&std::fs::read(&exe).unwrap());
+    let release = [0x5A; 32];
+    assert_ne!(
+        release, file_digest,
+        "harness: the release is not the bytes' digest"
+    );
+    let scratch = std::env::temp_dir().join(format!("nvstx-s39cp8-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let key = WorkerKey {
+        binding: [0xB2; 16],
+        generation: 1,
+        digest: release,
+        namespace: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = scratch.clone();
+    std::thread::spawn(move || {
+        let pinned = PinnedExecutable::of_release(exe, file_digest, release);
+        // DENY: another release's key, on a launcher of this one
+        let other = WorkerKey {
+            digest: file_digest,
+            ..key
+        };
+        let l = LocalDevLauncher::for_release(pinned.clone(), s2.clone()).unwrap();
+        let refused = l
+            .launch(&other, &BindingConfigOffer::default())
+            .map(|w| w.pid());
+        // ALLOW twin on the same launcher: the release's own key starts the worker
+        let started = l
+            .launch(&key, &BindingConfigOffer::default())
+            .map(|w| w.digest());
+        drop(l);
+        // ALLOW through the supervised gate: HELLO, then a served call
+        let gate = SupervisedGate::new(LocalDevLauncher::for_release(pinned, s2).unwrap(), key);
+        let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
+        let served = gate.gate(hook(), view(ds), DEADLINE);
+        let running = gate.supervisor().worker_pid().is_some();
+        let _ = tx.send((refused, started, served, running));
+    });
+    let (refused, started, served, running) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the release launch did not finish: a hang");
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert_eq!(refused.err(), Some(ExtError::ProviderUnavailable));
+    assert_eq!(
+        started.ok(),
+        Some(release),
+        "the worker is pinned to the release"
+    );
+    assert_eq!(served, Ok(GateOutcome::Continue));
+    assert!(running, "the release's worker serves");
+}
+
+#[cfg(feature = "local-launch")]
+fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// An arm of `fault` for any hook on `prefix`.
 #[cfg(feature = "dev-failpoints")]
 fn arm(fault: CallFault, prefix: &[u8]) -> FaultArm {

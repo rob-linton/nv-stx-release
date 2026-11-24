@@ -1308,6 +1308,10 @@ fn object_key(ctx: &RequestContext) -> Option<&[u8]> {
 #[cfg(feature = "local-launch")]
 pub struct LocalDevLauncher {
     launches: Mutex<std::sync::mpsc::Sender<LaunchJob>>,
+    /// The executable of [`Self::new`]: each launch pins it to the key's digest.
+    bare: std::path::PathBuf,
+    /// (s39cp8) The release executable of [`Self::for_release`]; it serves only keys of that release.
+    release: Option<crate::sandbox::unit_launch::PinnedExecutable>,
     grants: Option<LocalGrantResolver>,
     /// (S3.8) The capabilities each worker is granted, as far as local development implements them
     /// (`LocalDevWorker::grant_requested`); empty: none, every host call denied.
@@ -1322,7 +1326,7 @@ pub type LocalGrantResolver = std::sync::Arc<
 
 #[cfg(feature = "local-launch")]
 type LaunchJob = (
-    [u8; 32],
+    crate::sandbox::unit_launch::PinnedExecutable,
     BindingConfigOffer,
     std::sync::mpsc::Sender<
         Result<crate::sandbox::local_dev::LocalDevWorker, crate::sandbox::local_dev::LaunchError>,
@@ -1337,22 +1341,42 @@ impl LocalDevLauncher {
     /// # Errors
     /// The launching thread could not be started.
     pub fn new(exe: std::path::PathBuf, scratch: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::launching(exe, None, scratch)
+    }
+
+    /// (s39cp8) A launcher of the release executable `exe` (a release manifest's entrypoint), as
+    /// `SystemdLauncher::for_release` is for the unit route: it serves only keys pinning `exe.release`, the bytes must
+    /// be `exe.file_digest`, and the worker's session is pinned to `exe.release` (`local_dev::launch_release`).
+    ///
+    /// # Errors
+    /// The launching thread could not be started.
+    pub fn for_release(
+        exe: crate::sandbox::unit_launch::PinnedExecutable,
+        scratch: std::path::PathBuf,
+    ) -> std::io::Result<Self> {
+        Self::launching(exe.path.clone(), Some(exe), scratch)
+    }
+
+    fn launching(
+        bare: std::path::PathBuf,
+        release: Option<crate::sandbox::unit_launch::PinnedExecutable>,
+        scratch: std::path::PathBuf,
+    ) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<LaunchJob>();
         std::thread::Builder::new()
             .name("nvstx-worker-launch".into())
             .spawn(move || {
                 // ends when the launcher is dropped; its workers' parent-death signal then ends them too
-                for (digest, config, reply) in rx {
-                    let _ = reply.send(crate::sandbox::local_dev::launch_configured(
-                        &exe,
-                        &scratch,
-                        Some(digest),
-                        &config,
+                for (exe, config, reply) in rx {
+                    let _ = reply.send(crate::sandbox::local_dev::launch_release(
+                        &exe, &scratch, &config,
                     ));
                 }
             })?;
         Ok(LocalDevLauncher {
             launches: Mutex::new(tx),
+            bare,
+            release,
             grants: None,
             capabilities: Vec::new(),
         })
@@ -1382,11 +1406,25 @@ impl WorkerLauncher for LocalDevLauncher {
         key: &WorkerKey,
         config: &BindingConfigOffer,
     ) -> Result<Box<dyn LiveWorker>, ExtError> {
+        use crate::sandbox::unit_launch::PinnedExecutable;
+        let exe = match &self.release {
+            // the bare executable's own bytes are the pin, as before
+            None => PinnedExecutable::bare(self.bare.clone(), key.digest),
+            Some(e) if e.release == key.digest => e.clone(),
+            // SEAM-16 INV-EXT-29: a release's launcher never starts a worker for a key that pins another release
+            // (checked before anything is sent to the launching thread, so nothing is spawned)
+            Some(_) => {
+                tracing::warn!(
+                    "local launch, not isolation evidence: not started (the key pins another release)"
+                );
+                return Err(ExtError::ProviderUnavailable);
+            }
+        };
         let (reply, answer) = std::sync::mpsc::channel();
         self.launches
             .lock()
             .map_err(|_| ExtError::ProviderUnavailable)?
-            .send((key.digest, config.clone(), reply))
+            .send((exe, config.clone(), reply))
             .map_err(|_| ExtError::ProviderUnavailable)?;
         let mut w = answer
             .recv()

@@ -331,6 +331,21 @@ pub const BED_ONLY_FEATURES: [&str; 6] = [
     "provider-cuobject-rdma",
 ];
 
+/// The named error of a dist binary that holds [`BED_SLOT_LAUNCH_MARKER`].
+pub const BED_LAUNCHER_REFUSED: &str = "PACKAGE_SERVICE_BED_LAUNCHER_REFUSED";
+
+/// (s39cp8) The bytes storage's bed slot launcher logs on every launch (`exec::resolver::bed::BED_SLOT_LAUNCH_MARKER`,
+/// compiled only under `dev-failpoints` and `dev-worker`), spelled out here as `ROLE_SYSUSERS_PATH` is, since xtask does
+/// not link storage; the tests pin the two byte for byte. A role binary holding them can reach the bed launcher, so
+/// [`check_dist`] refuses it whatever its build record says: the artifact's own bytes are the oracle.
+pub const BED_SLOT_LAUNCH_MARKER: &str = "BED_SLOT_LAUNCH_MARKER 6f1c2b7e-93d4-4a58-b0e2-5c8a71d94f36: local launch, not isolation evidence";
+
+/// Whether `binary` holds [`BED_SLOT_LAUNCH_MARKER`].
+pub fn holds_bed_launcher(binary: &[u8]) -> bool {
+    let m = BED_SLOT_LAUNCH_MARKER.as_bytes();
+    binary.windows(m.len()).any(|w| w == m)
+}
+
 /// Whether `feature` is one a release-signed role service never carries ([`BED_ONLY_FEATURES`], or a `dev-*` or
 /// `bed-*` name).
 pub fn bed_only_feature(feature: &str) -> bool {
@@ -354,6 +369,14 @@ pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findi
     for feat in d.record.features.iter().filter(|x| bed_only_feature(x)) {
         f.err(format!(
             "{BED_FEATURE_REFUSED}: {}: feature {feat} is bed-only or development and is never packaged for release signing",
+            r.package
+        ));
+    }
+    // SEAM-19 INV-DEP-11: every role binary is scanned (s39cp8), whatever its record names, so a release build that
+    // could reach the bed slot launcher is refused by its own bytes
+    if holds_bed_launcher(&d.binary) {
+        f.err(format!(
+            "{BED_LAUNCHER_REFUSED}: {}: the binary holds the bed slot launcher's marker and is never packaged for release signing",
             r.package
         ));
     }

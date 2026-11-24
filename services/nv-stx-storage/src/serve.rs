@@ -1936,6 +1936,14 @@ async fn start_and_serve(
             return Err(e);
         }
     };
+    // s39cp8: the bed resolver, held for its stop at step 9 (`[dev_resolver]`; none without it)
+    #[cfg(all(
+        feature = "dev-failpoints",
+        feature = "dev-worker",
+        feature = "dev-gate",
+        feature = "bed-config-source"
+    ))]
+    let mut bed_resolver: Option<Arc<crate::exec::resolver::Resolver>> = None;
     // D9-4 PILOT: the exec server over the bed metadata, when this process has it (the pool open pass gives it the
     // GET engine and the store once the pool is open)
     #[cfg(feature = "bed-config-source")]
@@ -2283,6 +2291,66 @@ async fn start_and_serve(
                     crate::exec::failpoint::ExtArms::warn_unused();
                     host
                 }
+            };
+            // s39cp8 (bed only): bound buckets resolve to their release's worker, a local child under this process's
+            // uid (local launch, not isolation evidence); the config refuses `[dev_resolver]` beside `[dev_gate]` and
+            // `[dev_worker]`. Jobs publish only under their own binding's grant, as on a product start
+            #[cfg(all(
+                feature = "dev-failpoints",
+                feature = "dev-worker",
+                feature = "dev-gate",
+                feature = "bed-config-source"
+            ))]
+            let host = match &cfg.dev_resolver {
+                Some(rc) => {
+                    let node = nv_stx_types::id::NodeId::from_bytes(b.own_node).ok();
+                    let resolver =
+                        Arc::new(crate::exec::resolver::bed::bed_resolver(rc, None, node));
+                    bed_resolver = Some(Arc::clone(&resolver));
+                    let Some(committed) =
+                        crate::exec::committed_feed::ResolverDeliver::new(Arc::clone(&resolver))
+                    else {
+                        rpc.unlink();
+                        payload.file.unlink();
+                        return Err(StartError::Internal(
+                            "object.committed: not in the hook catalogue".into(),
+                        ));
+                    };
+                    let committed = committed.with_output(host.inline_max(), host.grant_clock());
+                    let time = bed_time.clone();
+                    #[cfg(feature = "provider-cp-018")]
+                    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                    #[cfg(not(feature = "provider-cp-018"))]
+                    let authz = None;
+                    let none = crate::exec::derived::ExtensionRef {
+                        release_digest: [0u8; 32],
+                        provider_uid: 0,
+                        binding: [0u8; 16],
+                    };
+                    // no host grant and a uid 0 extension: only a bound job (its binding's own grant) publishes
+                    let sink: Arc<dyn nv_stx_extension_api::publication::PublicationSink> = host
+                        .derived_sink(
+                            None,
+                            none,
+                            None,
+                            Arc::new(move || {
+                                let (q, _) = time.as_ref()?.now().ok()?;
+                                Some(crate::exec::derived::window_of(&q))
+                            }),
+                            authz,
+                        );
+                    // CP-008 hashes its source through the job's lease: the job's read context, as the dev worker's
+                    let source = host.source_reader(crate::exec::derived::ExtensionRef {
+                        provider_uid: rustix::process::getuid().as_raw(),
+                        ..none
+                    });
+                    host.with_resolver(resolver).with_committed(
+                        Box::new(committed),
+                        Some(sink),
+                        Some(source),
+                    )
+                }
+                None => host,
             };
             let host = Arc::new(host);
             // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
@@ -2773,6 +2841,16 @@ async fn start_and_serve(
         }
         None => None,
     };
+    // s39cp8: the bed resolver's workers are stopped and joined too
+    #[cfg(all(
+        feature = "dev-failpoints",
+        feature = "dev-worker",
+        feature = "dev-gate",
+        feature = "bed-config-source"
+    ))]
+    if let Some(resolver) = bed_resolver {
+        let _ = tokio::task::spawn_blocking(move || resolver.stop_all(RESOLVER_STOP_JOIN)).await;
+    }
     // the process has ONE producer (owner condition (a)): the product resolver's, else the dev worker's
     #[cfg(feature = "dev-worker")]
     let final_meters = final_meters.or_else(|| plugin_meters.clone());

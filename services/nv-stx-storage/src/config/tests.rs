@@ -3168,6 +3168,78 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
     );
 }
 
+/// s39cp8 DENY half at the parser: every build without the bed resolver's gate (`dev-failpoints` and `dev-worker`:
+/// the default, `generic`, and every bed build lacking either) refuses `[dev_resolver]` as an unknown key (exit 78).
+/// PRESERVE: the same values without it load.
+#[cfg(not(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+)))]
+#[test]
+fn s39cp8_dev_resolver_is_refused_outside_the_bed_resolver_build() {
+    let mut v = values("no-dev-resolver");
+    v["dev_resolver"] = json!({"releases": "/b/rel", "scratch": "/b/s"});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-dev-resolver-ok"), ROLE)).is_ok());
+}
+
+/// s39cp8: `[dev_resolver]` (bed builds with `dev-failpoints` and `dev-worker`). ALLOW: absolute paths and a grant of
+/// supervised-worker capabilities parse, byte for byte; absent, none. DENY (exit 78): beside `[dev_gate]`, beside
+/// `[dev_worker]`, the webhook egress (a local launch has none), a name no supervised worker implements, a name twice,
+/// a relative path, an unknown key.
+#[cfg(all(
+    feature = "dev-failpoints",
+    feature = "dev-worker",
+    feature = "dev-gate",
+    feature = "bed-config-source"
+))]
+#[test]
+fn s39cp8_the_dev_resolver_table_is_checked_and_exclusive() {
+    let ok = json!({"releases": "/b/rel", "scratch": "/b/s", "capabilities": ["derived.create", "source.read"]});
+    let mut v = values("dr");
+    v["dev_resolver"] = ok.clone();
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").dev_resolver,
+        Some(DevResolverConfig {
+            releases: PathBuf::from("/b/rel"),
+            scratch: PathBuf::from("/b/s"),
+            capabilities: vec!["derived.create".to_owned(), "source.read".to_owned()],
+        })
+    );
+    assert!(
+        parse_t(&file(values("dr-absent"), ROLE))
+            .expect("valid")
+            .dev_resolver
+            .is_none()
+    );
+    let d = "5a".repeat(32);
+    let dr_key = |v: Value| matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_RESOLVER_KEY);
+    let mut v = values("dr-gate");
+    v["dev_resolver"] = ok.clone();
+    v["dev_gate"] = json!({"socket": "/run/dev.sock", "release_digest": d, "provider_uid": 1000});
+    assert!(dr_key(v), "accepted beside dev_gate");
+    let mut v = values("dr-worker");
+    v["dev_resolver"] = ok.clone();
+    v["dev_worker"] = json!({"exe": "/w", "scratch": "/s", "release_digest": d});
+    assert!(dr_key(v), "accepted beside dev_worker");
+    for bad in [
+        json!({"releases": "/b/rel", "scratch": "/b/s", "capabilities": ["egress:https-webhook-v1"]}),
+        json!({"releases": "/b/rel", "scratch": "/b/s", "capabilities": ["metadata.read"]}),
+        json!({"releases": "/b/rel", "scratch": "/b/s", "capabilities": ["source.read", "source.read"]}),
+        json!({"releases": "b/rel", "scratch": "/b/s"}),
+        json!({"releases": "/b/rel", "scratch": "s"}),
+    ] {
+        let mut v = values("dr-bad");
+        v["dev_resolver"] = bad.clone();
+        assert!(dr_key(v), "{bad}");
+    }
+    let mut v = values("dr-unknown");
+    v["dev_resolver"] = json!({"releases": "/b/rel", "scratch": "/b/s", "uid": 0});
+    assert!(parse_t(&file(v, ROLE)).is_err());
+}
+
 /// S3.2 output methods, `[dev_worker] output_grant` (authz: the destination grant a job worker's outputs publish
 /// under). ALLOW: a 32-hex ID names the DestinationGrant, byte for byte; absent names none (the worker's output calls
 /// answer `EXT_UNSUPPORTED`). DENY (exit 78): an ID that is short, long, upper-case, not hex or all zero refuses the
