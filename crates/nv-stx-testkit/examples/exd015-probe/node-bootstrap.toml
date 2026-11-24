@@ -1,0 +1,8 @@
+# EX-D0-15 generic probe fixture (WP-D0-03 task 3): a node.toml the agent's own parser accepts, management on loopback
+# only. The negative is this exact file with one unregistered key prepended (a known-invalid input on the same fixture).
+schema = "nv-stx.node-bootstrap.v1"
+instance_id = "exd015-probe"
+
+[management]
+bind = ["127.0.0.1:27748"]
+interface = "lo"

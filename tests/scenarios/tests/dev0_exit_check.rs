@@ -727,6 +727,191 @@ fn the_manifest_of_the_committed_map_is_schema_valid_and_lists_every_linked_run(
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A generic-host record with the EX-D0-15 probe's paired check: the positive and the negative `n` (expected guard
+/// DEP_CONFIG_UNKNOWN_KEY), the negative observing `observed` and passing as given.
+fn paired(outcome: &str, run_id: &str, observed: &str, passed: bool, method: &str) -> Value {
+    let mut r = generic(outcome);
+    r["run_id"] = json!(run_id);
+    r["assertions"] = json!([
+        {"id": "p", "polarity": "positive", "passed": true},
+        {"id": "n", "polarity": "negative", "paired_positive": "p", "expected_guard": "DEP_CONFIG_UNKNOWN_KEY",
+         "observed_guard": observed, "falsified_by": method, "passed": passed}
+    ]);
+    r
+}
+
+/// EX-D0-15 generic (lane nv-stx, 24 Nov 2026), item 5 of the checker's docstring. A falsification run's ProductFailure
+/// is the harness detecting the seeded fault: shown, never judged, and `detected` in the manifest. Worked out by hand:
+/// - not listed, the linked falsify record makes the generic half Fail (a ProductFailure always does);
+/// - listed against the linked honest Pass, the half reads Pass on the honest run and the row lists the falsification;
+/// - DENY (NO DATA, exit 3): a Pass listed as falsification, an unlinked `against`, a falsify record whose other
+///   assertion also failed, a seeded negative that was refused rather than accepted, a counterpart whose negative
+///   expects another guard, or no `why`.
+#[test]
+fn a_falsification_run_is_shown_not_judged_only_when_it_is_the_seeded_failure() {
+    let d = scratch("falsification");
+    let ok = record(
+        &d,
+        "exd015-pass",
+        paired("Pass", "ok", "DEP_CONFIG_UNKNOWN_KEY", true, "KnownInvalid"),
+    );
+    let bad = record(
+        &d,
+        "exd015-falsify",
+        paired("ProductFailure", "bad", "ACCEPTED", false, "BrokenDouble"),
+    );
+    let with = |links: &[&str], fals: Value| {
+        let p = map(&d, links, &[], json!([]));
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        m["rows"][2]["falsification_runs"] = fals;
+        std::fs::write(&p, serde_json::to_vec(&m).unwrap()).unwrap();
+        p
+    };
+    let entry = |path: &str, against: &str, why: &str| json!([{"path": path, "assertion": "n", "against": against, "why": why}]);
+    // not listed: the falsification fails the half
+    let m = with(&[&ok, &bad], json!([]));
+    assert_eq!(row(&check(&[&d, &m]).1, "EX-D0-03")["result"], "Fail");
+    // ALLOW: listed, it is shown and not judged
+    let m = with(&[&ok, &bad], entry(&bad, &ok, "seeded broken double"));
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let r = row(&rep, "EX-D0-03");
+    assert_eq!(r["result"], "Pass");
+    assert_eq!(r["falsification_runs"][0]["path"], bad.as_str());
+    assert_eq!(r["falsification_runs"][0]["detected"], true);
+    let counted: Vec<&str> = r["halves"][0]["counted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(counted, [ok.as_str()]);
+    // ... and in the manifest the seeded assertion reads detected, the honest one too, the run marked (the manifest
+    // reads the seam catalogue from the root)
+    std::fs::create_dir_all(d.join("schemas/workspace")).unwrap();
+    std::fs::copy(
+        repo().join("schemas/workspace/seam-catalogue.toml"),
+        d.join("schemas/workspace/seam-catalogue.toml"),
+    )
+    .unwrap();
+    let out = d.join("manifest.json");
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg(script())
+        .arg("--root")
+        .arg(&d)
+        .arg("--map")
+        .arg(&m)
+        .arg("--manifest")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let man: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let f: Vec<(&str, bool)> = man["falsification"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["assertion"].as_str().unwrap(),
+                x["detected"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(f, [("bad/n", true), ("ok/n", true)]);
+    assert!(
+        man["consumer_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["test"] == "EX-D0-03 generic (falsification)" && x["run_id"] == "bad")
+    );
+    // DENY
+    let pass_as_fals = record(
+        &d,
+        "exd015-pass2",
+        paired(
+            "Pass",
+            "ok2",
+            "DEP_CONFIG_UNKNOWN_KEY",
+            true,
+            "BrokenDouble",
+        ),
+    );
+    let mut two_failed = paired("ProductFailure", "bad2", "ACCEPTED", false, "BrokenDouble");
+    two_failed["assertions"][0]["passed"] = json!(false);
+    let two_failed = record(&d, "exd015-falsify2", two_failed);
+    let refused = record(
+        &d,
+        "exd015-falsify3",
+        paired(
+            "ProductFailure",
+            "bad3",
+            "DEP_CONFIG_INVALID",
+            false,
+            "BrokenDouble",
+        ),
+    );
+    // (pilot HIGH) an honest run that REGRESSED (KnownInvalid, observed ACCEPTED) is never a falsification
+    let regressed = record(
+        &d,
+        "exd015-regressed",
+        paired("ProductFailure", "bad4", "ACCEPTED", false, "KnownInvalid"),
+    );
+    let omitted = record(
+        &d,
+        "exd015-omitted",
+        paired(
+            "ProductFailure",
+            "bad5",
+            "ACCEPTED",
+            false,
+            "DeliberateOmission",
+        ),
+    );
+    let mut other_guard = paired("Pass", "ok3", "IO_FENCED", true, "KnownInvalid");
+    other_guard["assertions"][1]["expected_guard"] = json!("IO_FENCED");
+    let other_guard = record(&d, "exd015-pass3", other_guard);
+    for (links, fals) in [
+        (
+            vec![ok.as_str(), pass_as_fals.as_str()],
+            entry(&pass_as_fals, &ok, "x"),
+        ),
+        (vec![bad.as_str()], entry(&bad, &ok, "x")),
+        (
+            vec![ok.as_str(), two_failed.as_str()],
+            entry(&two_failed, &ok, "x"),
+        ),
+        (
+            vec![ok.as_str(), refused.as_str()],
+            entry(&refused, &ok, "x"),
+        ),
+        (
+            vec![other_guard.as_str(), bad.as_str()],
+            entry(&bad, &other_guard, "x"),
+        ),
+        (vec![ok.as_str(), bad.as_str()], entry(&bad, &ok, "")),
+        (
+            vec![ok.as_str(), regressed.as_str()],
+            entry(&regressed, &ok, "x"),
+        ),
+        (
+            vec![ok.as_str(), omitted.as_str()],
+            entry(&omitted, &ok, "x"),
+        ),
+    ] {
+        let m = with(&links, fals.clone());
+        assert_eq!(check(&[&d, &m]).0, 3, "{fals}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn an_unwritable_manifest_path_exits_non_zero_and_writes_nothing() {
     let d = std::env::temp_dir().join(format!("dev0-exit-manifest-bad-{}", std::process::id()));
