@@ -466,10 +466,18 @@ pub(crate) const PLUGIN_CAPABILITIES_KEY: &str = "plugins.capabilities";
 
 /// S3.8: the capabilities `[plugins] capabilities` may name: those a worker unit implements
 /// (`nv_stx_extension::sandbox::unit_launch::UNIT_PLATFORM_CAPABILITIES`) except the webhook egress, which only the
-/// `[dev_worker]` route configures destinations for.
+/// `[dev_worker]` route configures destinations for. (S3.9 product) With `derived.create` and `source.read`, each
+/// bounded by the job's lease: an output only under the job's own binding's grant, a read only of the committed
+/// generation the job's event names, as that binding's job principal. `catalog.snapshot` stays out: a product start
+/// runs no `job.requested` feed.
 #[cfg(feature = "data-path")]
-pub(crate) const PRODUCT_PLUGIN_CAPABILITIES: [&str; 3] =
-    ["log.emit", "metric.emit", "state.private"];
+pub(crate) const PRODUCT_PLUGIN_CAPABILITIES: [&str; 5] = [
+    "log.emit",
+    "metric.emit",
+    "state.private",
+    "derived.create",
+    "source.read",
+];
 
 /// S3.8: the operator's grant, checked: each name one of [`PRODUCT_PLUGIN_CAPABILITIES`], none twice.
 #[cfg(feature = "data-path")]
@@ -480,7 +488,8 @@ fn plugin_capabilities(v: &PluginsValues) -> Result<Vec<String>, StorageConfigEr
     {
         return Err(field(
             PLUGIN_CAPABILITIES_KEY,
-            "each must be one a bound worker is granted on this route (log.emit, metric.emit, state.private)",
+            "each must be one a bound worker is granted on this route (log.emit, metric.emit, state.private, \
+             derived.create, source.read)",
         ));
     }
     let mut seen = v.capabilities.clone();

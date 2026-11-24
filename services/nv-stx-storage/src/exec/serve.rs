@@ -118,7 +118,7 @@ mod recovery;
 mod export_read;
 
 // (S3.9 slice 3) a job's `read_range`: the committed generation its event names, through this server's GET engine
-#[cfg(feature = "dev-gate")]
+// (S3.9 product: in every data-path build, for the product start's committed feed)
 pub(in crate::exec) mod source_read;
 
 // (S4.24 slice 1) a job's `catalog_snapshot`: its own bucket's current objects, from one pinned metadata snapshot
