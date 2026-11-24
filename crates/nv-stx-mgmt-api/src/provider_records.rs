@@ -259,6 +259,38 @@ pub struct CommitAnswer {
 
 /// (S4.20 P1b-3a) The read of a provider's own administrative rows (`records.read`).
 pub const OPERATION_RECORDS_READ: &str = "records.read";
+/// (S4.20 P4b2; SEAM-25 §3.13, SEAM-03 §3.3 `MeteringReconcile`) CP-023's read of its namespace's mapped ADM committed
+/// levels per bucket, storage's to sum (CP-023 never reads a UsageCounterShard row): admitted only inside the
+/// [`OPERATION_METERING_LEVELS_ROUTE`] dispatch.
+pub const OPERATION_METERING_LEVELS: &str = "records.metering_levels";
+/// (S4.20 P4b2) The one route operation whose dispatch [`OPERATION_METERING_LEVELS`] is relayed inside.
+pub const OPERATION_METERING_LEVELS_ROUTE: &str = "tenants.billing.reconciliations.create";
+/// (S4.20 P4b2) Most buckets one [`MeteringLevelsAnswer`] holds: more is `ERR_LIMIT_EXCEEDED`, never a partial answer.
+pub const MAX_METERING_LEVEL_BUCKETS: usize = 1024;
+
+/// (S4.20 P4b2) [`OPERATION_METERING_LEVELS`]'s body: exactly `{}` (the namespace is the dispatch chain's).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeteringLevelsRead {}
+
+/// (S4.20 P4b2) One bucket's mapped ADM committed levels (SEAM-25 §3.13): `logical_retained` the sum over every escrow
+/// shard of dimensions `0x0001` + `0x0002`, `staged` of dimension `0x0003`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketLevelsRow {
+    /// The BucketId, hex.
+    pub bucket_id: String,
+    pub logical_retained: i64,
+    pub staged: i64,
+}
+
+/// (S4.20 P4b2) [`OPERATION_METERING_LEVELS`]'s answer: every bucket of the namespace holding a shard, ascending by
+/// bucket ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeteringLevelsAnswer {
+    pub buckets: Vec<BucketLevelsRow>,
+}
 /// Most keys, and most rows, one `records.read` names or answers (SEAM-03 owner nv-stx5's C3).
 pub const MAX_RECORDS_READ: u32 = 256;
 /// Most answer bytes one `records.read` takes, hex included (nv-stx5's C3: 1 MiB): the bound reached first yields

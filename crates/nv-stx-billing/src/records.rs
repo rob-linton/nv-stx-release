@@ -63,6 +63,10 @@ pub const CURSOR_KIND_PARTITION: u32 = 1;
 pub const CURSOR_KIND_PRODUCER: u32 = 2;
 /// `cursor_kind` of the namespace's closer cursor (§3.12.2): empty `cursor_key`, `last_interval_end_ms` = closed-through.
 pub const CURSOR_KIND_CLOSER: u32 = 3;
+/// (S4.20 P4b2) `UsageCorrection.source_cursor_kind` of a correction an accepted reconciliation appended (§3.13
+/// "Resolution"): no cursor, no producer; `reconciliation_id` names the source document and `seq` its proposal (1-based).
+/// Never an `IntakeCursor` kind.
+pub const CORRECTION_SOURCE_RECONCILIATION: u32 = 4;
 
 /// `IntervalStatus.state` codes (§3.12.2).
 pub mod interval_state {
@@ -299,6 +303,10 @@ pub struct UsageCorrection {
     /// The corrected interval is a development-run interval (SEAM-25 §9 label).
     #[prost(bool, tag = "15")]
     pub development_interval: bool,
+    /// (S4.20 P4b2) [`CORRECTION_SOURCE_RECONCILIATION`] only (and then required): the accepted `ReconciliationId`, 16
+    /// bytes; empty for an intake correction.
+    #[prost(bytes = "vec", tag = "16")]
+    pub reconciliation_id: Vec<u8>,
 }
 
 /// The key of a `0x1B` UsageCorrection after the family byte (SEAM-25 §3.24, owner ruling of 19 November 2026, nv-stx5's
@@ -1234,7 +1242,23 @@ pub fn check_usage_correction(c: &UsageCorrection) -> Result<(), RecordError> {
     if quantity(&c.quantity)?.0 == 0 && c.level_delta == 0 {
         return Err(RecordError("a correction that changes nothing"));
     }
+    // (S4.20 P4b2) only a reconciliation's correction names a reconciliation
+    if (c.source_cursor_kind == CORRECTION_SOURCE_RECONCILIATION) == c.reconciliation_id.is_empty()
+    {
+        return Err(RecordError(
+            "reconciliation_id is set exactly for a reconciliation's correction",
+        ));
+    }
     match c.source_cursor_kind {
+        // SEAM-25 INV-BIL-12: (S4.20 P4b2) an accepted reconciliation's proposal: no cursor or producer, its document
+        CORRECTION_SOURCE_RECONCILIATION => {
+            nonzero_id(&c.reconciliation_id, "reconciliation_id")?;
+            if !c.producer_id.is_empty() || c.boot_epoch != 0 || c.partition != 0 {
+                return Err(RecordError(
+                    "evidence position fields on a reconciliation's correction",
+                ));
+            }
+        }
         CURSOR_KIND_PARTITION => {
             if !c.producer_id.is_empty() || c.boot_epoch != 0 {
                 return Err(RecordError(

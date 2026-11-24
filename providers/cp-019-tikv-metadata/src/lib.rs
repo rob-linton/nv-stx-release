@@ -60,6 +60,9 @@ pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;
+/// S4.10 P2 (a): SEAM-14 §3.4's administrative credential reset, the CredentialReset `0x27` issue and redeem (purpose
+/// 61).
+pub mod credential_reset;
 /// S6.23 M6b-2: the withdraw-only write set a released process may still commit through its membership fence (the
 /// SEAM-05 owner's four conditions).
 pub mod fence_exemption;

@@ -37,7 +37,23 @@ pub(crate) trait CheckpointStarter: Send + Sync {
         let _ = (body, ids);
         false
     }
+    /// (S4.18 T4-3d) Sends `StageRestore` with `body` under `ids`, without waiting for it, and runs `ended` once the
+    /// dispatch is over (answered or failed); `false` when nothing could be sent (no session: `ended` is not run, the
+    /// caller ends the lease's liveness itself): the restore stays `Staging` and a new start resumes it. The default
+    /// sends nothing.
+    fn start_restore_stage(
+        &self,
+        body: Vec<u8>,
+        ids: DispatchIds,
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        let _ = (body, ids, ended);
+        false
+    }
 }
+
+/// (S4.18 T4-3d) How long one `StageRestore` may run: the restore handle's lifetime (ruling Q-4), never renewed.
+pub(crate) const STAGE_DEADLINE: Duration = crate::recovery_methods::stage::STAGE_LEASE_TTL;
 
 /// (S4.18 T5-1) How long one `Export` may run: its snapshot lease (CP-019 `EXPORT_LEASE_TTL`, never renewed).
 pub(crate) const EXPORT_DEADLINE: Duration = Duration::from_secs(300);
@@ -118,6 +134,40 @@ impl CheckpointStarter for BackupRuns {
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "recovery: the export thread did not start; its lease ends it");
+            return false;
+        }
+        true
+    }
+
+    fn start_restore_stage(
+        &self,
+        body: Vec<u8>,
+        ids: DispatchIds,
+        ended: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        let Some(host) = self.session() else {
+            tracing::warn!(
+                "recovery: no CP-005 session to stage the started restore; it stays staging"
+            );
+            return false;
+        };
+        // the kernel's stage methods write the record (`recovery_methods::stage`); CP-005's answer is only logged
+        let spawned = std::thread::Builder::new()
+            .name("storage-restore-stage".to_owned())
+            .spawn(move || {
+                match host.stage_restore(&body, ids, STAGE_DEADLINE) {
+                    Ok(r) if r.status.is_empty() => {
+                        tracing::info!("recovery: the restore stage answered");
+                    }
+                    Ok(r) => tracing::warn!(status = %r.status, "recovery: the restore stage refused"),
+                    Err(e) => {
+                        tracing::warn!(err.code = e.code_name(), error = ?e, "recovery: the restore stage failed");
+                    }
+                }
+                ended();
+            });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "recovery: the restore stage thread did not start; it stays staging");
             return false;
         }
         true

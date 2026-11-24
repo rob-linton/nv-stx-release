@@ -122,6 +122,7 @@ fn adjustment(b: u8, amount: &str) -> AdjustmentInput {
     AdjustmentInput {
         id: AdjustmentId::from_bytes([b; 16]).unwrap(),
         amount: Money::parse_amount(usd(), amount).unwrap(),
+        estimate: false,
     }
 }
 
@@ -333,7 +334,19 @@ fn deny_an_unresolved_gap_allow_a_covered_one() {
     };
     let mut i = inputs(1);
     i.gaps.push(gap);
-    assert_eq!(code(draft(&scope, &i)), "BIL_UNRESOLVED_GAP");
+    // (S4.20 P4b2) precondition 4 is the finalization's: the draft records the uncovered gap, the finalize refuses it
+    let d = draft(&scope, &i).unwrap();
+    assert_eq!(d.watermark.namespaces[0].gaps, i.gaps);
+    assert_eq!(
+        code(finalize(
+            &scope,
+            &d,
+            &counter(),
+            &request("k", 1),
+            &d.draft_inputs_digest
+        )),
+        "BIL_UNRESOLVED_GAP"
+    );
     i.gaps[0].covered_by = Some(AdjustmentId::from_bytes([0xAC; 16]).unwrap());
     let d = draft(&scope, &i).unwrap();
     assert_eq!(d.watermark.namespaces[0].gaps, i.gaps);
@@ -606,6 +619,7 @@ fn deny_more_lines_than_the_total_limit() {
         i.rating.adjustments.push(AdjustmentInput {
             id: AdjustmentId::from_bytes(id).unwrap(),
             amount: Money::parse_amount(usd(), "0.01").unwrap(),
+            estimate: false,
         });
     };
     for k in 0..255u16 {

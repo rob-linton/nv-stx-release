@@ -136,13 +136,15 @@
 use nv_stx_auth::catalogue::{
     ACTION_NAMESPACES_GET, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTION_SYSTEM_INGRESS_GROUPS_WRITE,
     ACTION_SYSTEM_TIME_POLICY_READ, ACTION_SYSTEM_TIME_POLICY_UPDATE, ACTION_TENANT_LIMITS_UPDATE,
-    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE,
+    ACTION_TENANT_NAMESPACES_LIST, ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE,
+    ACTION_TENANTS_BILLING_ADJUSTMENTS_GET, ACTION_TENANTS_BILLING_CREDIT_NOTES_CREATE,
     ACTION_TENANTS_BILLING_CREDIT_NOTES_GET, ACTION_TENANTS_BILLING_INVOICES_CREATE,
     ACTION_TENANTS_BILLING_INVOICES_DISCARD, ACTION_TENANTS_BILLING_INVOICES_FINALIZE,
     ACTION_TENANTS_BILLING_INVOICES_GET, ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE,
-    ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET, ACTION_TENANTS_GET, ACTION_TENANTS_LIST,
-    ACTION_TENANTS_USERS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE,
-    ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
+    ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET, ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT,
+    ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE, ACTION_TENANTS_BILLING_RECONCILIATIONS_GET,
+    ACTION_TENANTS_GET, ACTION_TENANTS_LIST, ACTION_TENANTS_USERS_CREATE,
+    ACTION_TENANTS_USERS_S3_CREDENTIALS_CREATE, ACTION_TENANTS_USERS_S3_CREDENTIALS_REVOKE,
 };
 use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
@@ -258,6 +260,16 @@ fn system_tenant_action(row: &RouteSpec) -> Option<&'static str> {
             Some(ACTION_TENANTS_BILLING_PAYMENT_RECORDS_CREATE)
         }
         OP_TENANT_BILLING_PAYMENT_RECORDS_GET => Some(ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET),
+        // SEAM-14 INV-AUZ-17: (S4.20 P4b2) a draft's adjustments and the usage reconciliations the same
+        OP_TENANT_BILLING_ADJUSTMENTS_CREATE => Some(ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE),
+        OP_TENANT_BILLING_ADJUSTMENTS_GET => Some(ACTION_TENANTS_BILLING_ADJUSTMENTS_GET),
+        OP_TENANT_BILLING_RECONCILIATIONS_CREATE => {
+            Some(ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE)
+        }
+        OP_TENANT_BILLING_RECONCILIATIONS_GET => Some(ACTION_TENANTS_BILLING_RECONCILIATIONS_GET),
+        OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT => {
+            Some(ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT)
+        }
         _ => None,
     }
 }
@@ -303,9 +315,29 @@ pub(crate) const OP_TENANT_BILLING_PAYMENT_RECORDS_GET: &str =
 pub(crate) const PARAM_CREDIT_NOTE_ID: &str = "credit_note_id";
 /// (S4.20 P4a) The payment-record get's path parameter below the tenant.
 pub(crate) const PARAM_PAYMENT_RECORD_ID: &str = "payment_record_id";
+/// (S4.20 P4b2) `POST T/billing/adjustments` (CP-023's `adjustment_route::ADJUSTMENT_CREATE`): an adjustment of a draft
+/// invoice; the agent lends it one AdjustmentId ([`super::ROUTE_LEND`]).
+pub(crate) const OP_TENANT_BILLING_ADJUSTMENTS_CREATE: &str = "tenants.billing.adjustments.create";
+/// (S4.20 P4b2) `GET T/billing/adjustments/{adjustment_id}`.
+pub(crate) const OP_TENANT_BILLING_ADJUSTMENTS_GET: &str = "tenants.billing.adjustments.get";
+/// (S4.20 P4b2) `POST T/billing/reconciliations` (CP-023's `reconcile_route::RECONCILIATION_CREATE`); one lent
+/// ReconciliationId.
+pub(crate) const OP_TENANT_BILLING_RECONCILIATIONS_CREATE: &str =
+    "tenants.billing.reconciliations.create";
+/// (S4.20 P4b2) `GET T/billing/reconciliations/{reconciliation_id}`.
+pub(crate) const OP_TENANT_BILLING_RECONCILIATIONS_GET: &str =
+    "tenants.billing.reconciliations.get";
+/// (S4.20 P4b2) `POST T/billing/reconciliations/{reconciliation_id}/accept`; sixteen lent UsageCorrectionIds.
+pub(crate) const OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT: &str =
+    "tenants.billing.reconciliations.accept";
+/// (S4.20 P4b2) The adjustment get's path parameter below the tenant.
+pub(crate) const PARAM_ADJUSTMENT_ID: &str = "adjustment_id";
+/// (S4.20 P4b2) The reconciliation rows' path parameter below the tenant.
+pub(crate) const PARAM_RECONCILIATION_ID: &str = "reconciliation_id";
 
-/// (S4.20 P4a) Whether `row` is one of the eight billing rows a super administrator alone acts on (the invoices, the
-/// credit notes and the payment records): each chains `[tenant, namespace]`.
+/// (S4.20 P4a) Whether `row` is one of the billing rows a super administrator alone acts on (the invoices, the credit
+/// notes and the payment records, (S4.20 P4b2) the adjustments and the reconciliations): each chains `[tenant,
+/// namespace]`.
 pub(crate) fn is_billing_row(row: &RouteSpec) -> bool {
     is_invoice_row(row)
         || matches!(
@@ -314,6 +346,11 @@ pub(crate) fn is_billing_row(row: &RouteSpec) -> bool {
                 | OP_TENANT_BILLING_CREDIT_NOTES_GET
                 | OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE
                 | OP_TENANT_BILLING_PAYMENT_RECORDS_GET
+                | OP_TENANT_BILLING_ADJUSTMENTS_CREATE
+                | OP_TENANT_BILLING_ADJUSTMENTS_GET
+                | OP_TENANT_BILLING_RECONCILIATIONS_CREATE
+                | OP_TENANT_BILLING_RECONCILIATIONS_GET
+                | OP_TENANT_BILLING_RECONCILIATIONS_ACCEPT
         )
 }
 
@@ -324,6 +361,8 @@ pub(crate) fn is_billing_create(row: &RouteSpec) -> bool {
         OP_TENANT_BILLING_INVOICES_CREATE
             | OP_TENANT_BILLING_CREDIT_NOTES_CREATE
             | OP_TENANT_BILLING_PAYMENT_RECORDS_CREATE
+            | OP_TENANT_BILLING_ADJUSTMENTS_CREATE
+            | OP_TENANT_BILLING_RECONCILIATIONS_CREATE
     )
 }
 

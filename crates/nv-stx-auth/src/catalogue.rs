@@ -300,6 +300,26 @@ pub const ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET: &str =
 /// ([`crate::rbac::SYSTEM_ROOT_IMPLICIT_ACTIONS`]) does not hold it.
 pub const ACTION_TENANTS_BILLING_INVOICES_DISCARD: &str = "mgmt:tenants.billing.invoices.discard";
 
+/// (S4.20 P4b2; SEAM-25 §3.18 and §3.25) An adjustment of one draft invoice, `POST
+/// /v1/tenants/{tenant_id}/billing/adjustments`: `mgmt:` + SEAM-17's generated `tenants.billing.adjustments.create`.
+/// Scope System, system-only, held by the built-in `system.super-admin` alone (as
+/// [`ACTION_TENANTS_BILLING_INVOICES_DISCARD`]); a tenant-home principal never holds it (INV-AUZ-17).
+pub const ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE: &str =
+    "mgmt:tenants.billing.adjustments.create";
+/// (S4.20 P4b2) One adjustment's read, `GET …/billing/adjustments/{adjustment_id}`; as
+/// [`ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE`].
+pub const ACTION_TENANTS_BILLING_ADJUSTMENTS_GET: &str = "mgmt:tenants.billing.adjustments.get";
+/// (S4.20 P4b2; SEAM-25 §3.13 and §3.25) A usage reconciliation of one namespace, `POST
+/// /v1/tenants/{tenant_id}/billing/reconciliations`; as [`ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE`].
+pub const ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE: &str =
+    "mgmt:tenants.billing.reconciliations.create";
+/// (S4.20 P4b2) One reconciliation's read, `GET …/billing/reconciliations/{reconciliation_id}`.
+pub const ACTION_TENANTS_BILLING_RECONCILIATIONS_GET: &str =
+    "mgmt:tenants.billing.reconciliations.get";
+/// (S4.20 P4b2) A reconciliation's accept, `POST …/billing/reconciliations/{reconciliation_id}/accept`.
+pub const ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT: &str =
+    "mgmt:tenants.billing.reconciliations.accept";
+
 /// (S4.2-C; nv-stx7's SEAM-14 owner ruling of 18 November 2026, item 1) The System super-administrator grant, `POST
 /// /v1/system/role-bindings`: `mgmt:` + SEAM-17's generated `system.role_bindings.create` (the route registry's row;
 /// `tests/auz_catalogue.rs` checks the spelling against it). Scope System, system-only. Held by the built-in
@@ -636,6 +656,52 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    // (S4.20 P4b2) the adjustments of a draft invoice and the usage reconciliations, as the discard
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_ADJUSTMENTS_GET,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_RECONCILIATIONS_GET,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
     // (S4.2-C, nv-stx7's ruling item 1) the request names its subject and role; no reason is ruled
     ActionRow {
         id: ACTION_SYSTEM_ROLE_BINDINGS_CREATE,
@@ -952,6 +1018,12 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_TENANTS_BILLING_PAYMENT_RECORDS_GET,
             // (S4.20 P4b1, SEAM-25 §3.17) a draft invoice's discard
             ACTION_TENANTS_BILLING_INVOICES_DISCARD,
+            // (S4.20 P4b2, SEAM-25 §3.13, §3.18) a draft's adjustments and a namespace's usage reconciliations
+            ACTION_TENANTS_BILLING_ADJUSTMENTS_CREATE,
+            ACTION_TENANTS_BILLING_ADJUSTMENTS_GET,
+            ACTION_TENANTS_BILLING_RECONCILIATIONS_CREATE,
+            ACTION_TENANTS_BILLING_RECONCILIATIONS_GET,
+            ACTION_TENANTS_BILLING_RECONCILIATIONS_ACCEPT,
             // SEAM-14 INV-AUZ-17: super-admin holds infra-admin's §3.9 row-1 actions (ADMIN §2 L87; nv-stx7, 19 Nov)
             ACTION_SYSTEM_INGRESS_GROUPS_READ,
             ACTION_SYSTEM_INGRESS_GROUPS_WRITE,

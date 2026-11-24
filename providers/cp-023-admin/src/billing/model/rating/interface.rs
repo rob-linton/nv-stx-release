@@ -73,6 +73,9 @@ pub struct EntitlementInput {
 pub struct AdjustmentInput {
     pub id: AdjustmentId,
     pub amount: Money,
+    /// (S4.20 P4b2) An `Estimate` adjustment: its line is `LineKind::Estimate` (its own, separately identified line,
+    /// §3.18), not `Adjustment`; its amount counts in `adjustments_total` as every adjustment's does.
+    pub estimate: bool,
 }
 
 /// Everything a rating run reads; nothing else (no clock, no store).
