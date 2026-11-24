@@ -172,6 +172,19 @@ impl FakeHelper {
         d: &Path,
         answer: impl Fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool) + Send + 'static,
     ) -> Self {
+        Self::start_detailed(d, move |r: &HelperRequest| {
+            let (outcome, code, transient) = answer(r);
+            (outcome, code, transient, "fake helper".to_owned())
+        })
+    }
+
+    /// Each result carries `answer`'s detail too (TPR first install: an activation's enable status).
+    fn start_detailed(
+        d: &Path,
+        answer: impl Fn(&HelperRequest) -> (Outcome, Option<&'static str>, bool, String)
+        + Send
+        + 'static,
+    ) -> Self {
         let (queue, results) = (d.join("hq"), d.join("hr"));
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -186,12 +199,12 @@ impl FakeHelper {
                     let req = HelperRequest::parse(&fs::read(e.path()).unwrap()).unwrap();
                     assert_eq!(name, req.file_name());
                     fs::remove_file(e.path()).unwrap();
-                    let (outcome, code, transient) = answer(&req);
+                    let (outcome, code, transient, detail) = answer(&req);
                     let res = HelperResult {
                         request_id: req.request_id,
                         outcome,
                         code: code.map(str::to_owned),
-                        detail: "fake helper".to_owned(),
+                        detail,
                         transient,
                     };
                     let tmp = results.join(format!(".{name}"));
@@ -1823,6 +1836,7 @@ fn s422_the_helper_start_check_reads_systemctl_show() {
 
 // S2.2 task 5b: the update route, and both routes and the operation read over the console channel
 mod channel;
+mod meta_first;
 mod plugin;
 mod provider_edge;
 mod removal;

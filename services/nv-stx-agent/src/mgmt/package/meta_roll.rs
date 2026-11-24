@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use nv_stx_config::helper::{ActivationTarget, HelperAction, LaunchToken, UnitOp};
+use nv_stx_config::helper::{HelperAction, LaunchToken, UnitOp};
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_config::role_activation::{ActivationState, RoleActivation};
 use nv_stx_errors::{dep, err};
@@ -74,11 +74,11 @@ const fn target_of(role: ServiceRole) -> Option<MetaRollTarget> {
 /// Where a job's roll stands, from the role's `RoleActivation` records journalled after its first `running` record.
 #[derive(Debug)]
 pub(super) struct Stood {
-    phase: RollPhase,
+    pub(super) phase: RollPhase,
     /// The boundary: its seq, its record and the generation `ActivateGeneration` expects is current.
-    boundary: Option<(u64, RoleActivation, u64)>,
+    pub(super) boundary: Option<(u64, RoleActivation, u64)>,
     /// The `active` record's seq.
-    active: Option<u64>,
+    pub(super) active: Option<u64>,
 }
 
 /// [`Stood`] for `job` of `role` (module docs, "Journal first").
@@ -239,18 +239,13 @@ pub(super) struct AgentRoll<'a> {
     addrs: BTreeSet<IpAddr>,
     boundary: Option<(u64, RoleActivation, u64)>,
     active: Option<u64>,
+    /// The member unit's enable status after this run's activation (`super::meta_first::activate_member`).
+    enable: Option<String>,
 }
 
 impl AgentRoll<'_> {
     fn log_id(&self) -> String {
         self.job.upgrade_id.to_text()
-    }
-
-    /// Appends `record` under the store's hold; its seq.
-    fn append(&self, record: &RoleActivation) -> Result<u64, String> {
-        self.p
-            .install_txn(|t| Ok(role_launch::append(t.journal, record)))
-            .map_err(|c| format!("the host journal: {}", c.name().unwrap_or("?")))?
     }
 }
 
@@ -305,37 +300,20 @@ impl RollPorts for AgentRoll<'_> {
     }
 
     fn activate(&mut self) -> Activation {
-        let Some((seq, record, expected)) = self.boundary.clone() else {
+        let Some(boundary) = self.boundary.clone() else {
             return Activation::Unknown("no journalled boundary".into());
         };
-        let action = HelperAction::ActivateGeneration {
-            target: ActivationTarget::Role(self.role),
-            artifact: self.job.artifact,
-            generation: expected,
-        };
-        match ask_action(self.p, self.job, seq, action) {
-            Step::Executed => {
-                match self.append(&role_launch::with_state(&record, ActivationState::Active)) {
-                    Ok(active) => {
-                        self.active = Some(active);
-                        Activation::Executed
-                    }
-                    Err(why) => Activation::Unknown(format!(
-                        "activated, but active was not journalled: {why}"
-                    )),
-                }
+        // the helper enables the member's unit after the activation; a failed enable is retried (bounded) through the
+        // same activation's re-run, before `active` is journalled
+        let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        match super::meta_first::activate_member(self.p, self.job, self.role, &boundary, &sleep) {
+            super::meta_first::Activated::Active { seq, enable } => {
+                self.active = Some(seq);
+                self.enable = Some(enable);
+                Activation::Executed
             }
-            Step::Refused(code) => {
-                if let Err(why) =
-                    self.append(&role_launch::with_state(&record, ActivationState::Failed))
-                {
-                    return Activation::Unknown(format!(
-                        "refused ({code}), but failed was not journalled: {why}"
-                    ));
-                }
-                Activation::Refused(code)
-            }
-            Step::Unknown => Activation::Unknown("no helper result in time".into()),
+            super::meta_first::Activated::Refused(code) => Activation::Refused(code),
+            super::meta_first::Activated::Unknown(why) => Activation::Unknown(why),
         }
     }
 
@@ -343,42 +321,58 @@ impl RollPorts for AgentRoll<'_> {
         let Some(seq) = self.active else {
             return Err("no journalled active record".into());
         };
-        // the member's budget is a rendered drop-in, never unit text (review L4); the helper refuses the restart without it
-        let dropins = self.p.preset_dropins();
-        let budget = crate::mgmt::unit_requests::install_unit_action(&dropins, self.unit)
-            .or_else(|| {
-                let unit = self.unit.parse().ok()?;
-                let dropin = nv_stx_config::preset::meta_role_default(self.unit)?;
-                Some(HelperAction::InstallUnit { unit, dropin })
-            })
-            .ok_or("no budget drop-in for the member's unit")?;
-        match ask_action(self.p, self.job, seq, budget) {
-            Step::Executed => {}
-            other => return Err(format!("the budget drop-in was not written: {other:?}")),
-        }
-        let token = InstanceToken::generate().map_err(|e| format!("no launch token: {e:?}"))?;
-        let unit = self
-            .unit
-            .parse()
-            .map_err(|_| "the compiled unit name does not parse".to_owned())?;
-        let action = HelperAction::UnitControl {
-            unit,
-            op: UnitOp::Restart,
-            expected_release: self.job.artifact,
-            instance_token: Some(LaunchToken::from_token(&token)),
-        };
-        match ask_action(self.p, self.job, seq, action) {
-            Step::Executed => {
-                tracing::info!(f.upgrade_id = %self.log_id(), f.unit = self.unit, f.journal_seq = seq,
-                    "service upgrade: the metadata member is restarted on the release");
-                Ok(())
-            }
-            other => Err(format!("the restart was not executed: {other:?}")),
-        }
+        restart_member(self.p, self.job, self.unit, seq)
     }
 
     fn wait(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// The member `unit`'s budget drop-in (`InstallUnit`), then its `UnitControl` restart with a fresh launch token, both
+/// bound to the role's `active` record at `seq`: a roll's restart, and (`super::meta_first`) a first install's start.
+///
+/// # Errors
+/// No drop-in, no token, or a helper answer other than Executed (the text names which).
+pub(super) fn restart_member(
+    p: &PackageHost,
+    job: &Job,
+    unit: &'static str,
+    seq: u64,
+) -> Result<(), String> {
+    // the member's budget is a rendered drop-in, never unit text (review L4); the helper refuses the restart without it
+    let dropins = p.preset_dropins();
+    let budget = crate::mgmt::unit_requests::install_unit_action(&dropins, unit)
+        .or_else(|| {
+            let parsed = unit.parse().ok()?;
+            let dropin = nv_stx_config::preset::meta_role_default(unit)?;
+            Some(HelperAction::InstallUnit {
+                unit: parsed,
+                dropin,
+            })
+        })
+        .ok_or("no budget drop-in for the member's unit")?;
+    match ask_action(p, job, seq, budget) {
+        Step::Executed => {}
+        other => return Err(format!("the budget drop-in was not written: {other:?}")),
+    }
+    let token = InstanceToken::generate().map_err(|e| format!("no launch token: {e:?}"))?;
+    let parsed = unit
+        .parse()
+        .map_err(|_| "the compiled unit name does not parse".to_owned())?;
+    let action = HelperAction::UnitControl {
+        unit: parsed,
+        op: UnitOp::Restart,
+        expected_release: job.artifact,
+        instance_token: Some(LaunchToken::from_token(&token)),
+    };
+    match ask_action(p, job, seq, action) {
+        Step::Executed => {
+            tracing::info!(f.upgrade_id = %job.upgrade_id.to_text(), f.unit = unit, f.journal_seq = seq,
+                "service upgrade: the metadata member is restarted on the release");
+            Ok(())
+        }
+        other => Err(format!("the restart was not executed: {other:?}")),
     }
 }
 
@@ -398,6 +392,16 @@ pub(super) fn run_job(p: &PackageHost, job: &Job) -> Step {
         MetaRollTarget::Tikv => TIKV_UNIT,
         MetaRollTarget::Pd => PD_UNIT,
     };
+    // TPR first install: a member planned as this node's first (no record of the role before the job's start) is
+    // installed, activated at generation 0 and started without PD's view: there is no cluster to drain or ask yet
+    match super::meta_first::is_first_install(p, job, role) {
+        Ok(true) => return super::meta_first::run_job(p, job, role, target, unit),
+        Ok(false) => {}
+        Err(why) => {
+            tracing::warn!(f.upgrade_id = %id, reason = %why, "service upgrade: the role's journal cannot be read");
+            return Step::Refused(name(err::ERR_FAILED_PREREQUISITE));
+        }
+    }
     let stood = match phase_of(p, job, role) {
         Ok(s) => s,
         Err(why) => {
@@ -460,13 +464,16 @@ pub(super) fn run_job(p: &PackageHost, job: &Job) -> Step {
         addrs,
         boundary: stood.boundary,
         active: stood.active,
+        enable: None,
     };
     tracing::info!(f.upgrade_id = %id, phase = ?stood.phase, member = ?ports.member, "service upgrade: metadata member roll");
     let end = run(stood.phase, target, &mut ports, &limits);
     match end {
         RollEnd::Activated => {
             tracing::info!(f.upgrade_id = %id, "service upgrade: the metadata member is rolled, ready and resumed");
-            Step::Executed
+            // the enable status of this run's activation, which the settle record names (none on a resumed roll whose
+            // activation had already been journalled)
+            ports.enable.map_or(Step::Executed, Step::Activated)
         }
         RollEnd::Failed { failure, reason } => {
             let code = match failure {

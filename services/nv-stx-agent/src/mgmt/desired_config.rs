@@ -121,6 +121,15 @@ pub(crate) fn applied_generation(frames: &[Frame]) -> Result<u64, &'static str> 
         }))
 }
 
+/// The applied document `frames` hold, folded as the store's start-up fold does; `Ok(None)` while none is applied. The
+/// TPR first-install inference reads storage's `metadata.pd_endpoints` from it (`super::package::meta_first`).
+///
+/// # Errors
+/// A static reason when the `0x8081` history is damaged.
+pub(crate) fn applied_document(frames: &[Frame]) -> Result<Option<Applied>, &'static str> {
+    fold_frames(frames.iter())
+}
+
 /// The wire view of a checked document.
 pub(crate) fn document_view(d: &DesiredDocument) -> DesiredDocumentView {
     DesiredDocumentView {

@@ -310,6 +310,10 @@ pub(crate) struct PackageHost {
     /// OQ-D0-17 (B) slice 1 (`roll_safety`): the CP-019 broker client (`storage.broker.local`) the third-party-runtime
     /// roll's quorum gate reads PD's view through. Unset (a test's store): no view can be read, so every roll is refused.
     broker: std::sync::OnceLock<Arc<dyn super::search::BrokerClient>>,
+    /// TPR first install (`meta_first`): the host facts the first-install inference and job read (`roles/<role>/`,
+    /// systemd, the member's `services/` directory). Unset (a test's store): no first install is ever inferred, and a
+    /// third-party-runtime plan takes the roll gate as before.
+    meta_host: std::sync::OnceLock<Arc<dyn meta_first::MetaHost>>,
     /// Held by a metadata member roll's job for its whole run and by `meta_roll::reconcile_left_scheduler` while it
     /// reads and acts: the reconcile never resumes a store a roll is draining.
     pub(crate) roll_guard: Mutex<()>,
@@ -1114,6 +1118,7 @@ impl PackageHost {
             preset_dropins: std::sync::OnceLock::new(),
             card_facts: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
+            meta_host: std::sync::OnceLock::new(),
             roll_guard: Mutex::new(()),
             inner: Mutex::new(Inner::default()),
         };
@@ -2592,6 +2597,16 @@ impl PackageHost {
     /// The CP-019 broker client; `None` before [`Self::set_broker`] (a test's store).
     pub(crate) fn broker(&self) -> Option<Arc<dyn super::search::BrokerClient>> {
         self.broker.get().cloned()
+    }
+
+    /// Sets the host facts of a TPR first install (`meta_first`), once, at agent start.
+    pub(crate) fn set_meta_host(&self, h: Arc<dyn meta_first::MetaHost>) {
+        let _ = self.meta_host.set(h);
+    }
+
+    /// The host facts of a TPR first install; `None` before [`Self::set_meta_host`] (a test's store).
+    pub(crate) fn meta_host(&self) -> Option<Arc<dyn meta_first::MetaHost>> {
+        self.meta_host.get().cloned()
     }
 
     /// Sets the admitted node facts and their BOM (S2.13 PR-4, `dev.bundles.capture`), once, at agent start.
@@ -5235,6 +5250,8 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
 
 /// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
 /// OQ-D0-17 (B) slice 1: the quorum gate of a third-party-runtime (TiKV/PD) member roll.
+/// TPR first install: the inference, the job and the renderer of a single-member PD or TiKV.
+pub(crate) mod meta_first;
 pub(crate) mod meta_roll;
 pub(crate) mod roll_safety;
 pub(crate) mod service_upgrades;

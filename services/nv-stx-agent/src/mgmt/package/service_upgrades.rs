@@ -89,7 +89,9 @@
 //! start's job is `super::meta_roll`'s: `InstallRelease`, the gate read again immediately before the drain, the drain,
 //! the boundary journalled, the activation, the restart, readiness and the resume, journal first, so [`resume`] picks
 //! it up at the next agent start. Its `succeeded` rev is shown `activated`. `/cancel` stays a Reserved route, so it is
-//! refused before and after the install/restart boundary.
+//! refused before and after the install/restart boundary. **TPR first install** (`super::meta_first`): on a node with
+//! no existing-install signal for the member, the plan is a first install instead (no broker, no drain), a mixed state
+//! is `ERR_FAILED_PREREQUISITE`, and a live member keeps the roll gate.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
@@ -276,6 +278,9 @@ fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
 /// verdict from PD's view through the CP-019 broker on a blocking thread ([`roll_safety::assess`]). `Unsafe` and
 /// `Unknown` are `DEP_ROLL_QUORUM_UNSAFE` (unknown counts as unsafe, SEAM-11's `SafetyReport` rule); `Safe` is `None`:
 /// the plan is journalled, and the roll (slice 3, `super::meta_roll`) reads the gate again immediately before its drain.
+/// TPR first install: with the host facts attached, the mode is inferred first (`super::meta_first::infer`): a clean
+/// host is a first install (for TiKV only once PD is active), a mixed state `ERR_FAILED_PREREQUISITE`, and only a
+/// live member reaches the quorum gate.
 async fn tpr_gate(p: &PackageHost, digest: &ArtifactDigest) -> Option<Refusal> {
     let target = match roll_safety::roll_target(p, digest) {
         Ok(t) => t,
@@ -285,6 +290,32 @@ async fn tpr_gate(p: &PackageHost, digest: &ArtifactDigest) -> Option<Refusal> {
             return Some(Refusal::field("staged_artifact_digest"));
         }
     };
+    // TPR first install: the mode is inferred from this node's own facts (`super::meta_first`, module doc
+    // "Inference"); a live member goes on to the roll gate below, unchanged
+    if let Some(host) = p.meta_host() {
+        let s = super::meta_first::signals(p, host.clone(), target).await;
+        match super::meta_first::infer(&s) {
+            super::meta_first::Inferred::FirstInstall => {
+                if target == nv_stx_topology::meta_quorum::MetaRollTarget::Tikv {
+                    // asks systemd, as the data-service gate does before the hold
+                    if let Err(why) = super::meta_first::pd_ready(p, host.as_ref()) {
+                        tracing::warn!(f.artifact = %digest, member = ?target, reason = %why,
+                            "service upgrade: third-party-runtime first install refused before any write (PD first)");
+                        return Some(Refusal::problem(err::ERR_FAILED_PREREQUISITE));
+                    }
+                }
+                tracing::info!(f.artifact = %digest, member = ?target,
+                    "service upgrade: third-party-runtime first install (no existing-install signal on this node)");
+                return None;
+            }
+            super::meta_first::Inferred::Mixed(why) => {
+                tracing::warn!(f.artifact = %digest, member = ?target, reason = %why,
+                    "service upgrade: third-party-runtime refused before any write (neither a clean host nor a live member)");
+                return Some(Refusal::problem(err::ERR_FAILED_PREREQUISITE));
+            }
+            super::meta_first::Inferred::LiveMember => {}
+        }
+    }
     let broker = p.broker();
     let verdict = tokio::task::spawn_blocking(move || {
         roll_safety::assess(broker.as_ref(), target, roll_safety::local_addrs)
@@ -1114,6 +1145,9 @@ fn get(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Executed,
+    /// (TPR) A metadata member's job ended activated, with the status of its unit's enable (enabled, or NOT enabled:
+    /// it will not return after a reboot), which the settle record names; journalled as `succeeded`, as Executed.
+    Activated(String),
     /// Refused or failed, with the registered SEAM-20 code name to journal.
     Refused(String),
     /// No result within the wait: the outcome is unknown.
@@ -1259,9 +1293,20 @@ fn ask(p: &PackageHost, job: &Job) -> Step {
 /// Queues `action` for `job`, bound to the journal record at `seq` and the job's epoch, and waits for its result
 /// ([`ask`]'s rules: a refusal only when provably refused or never taken, otherwise unknown).
 pub(super) fn ask_action(p: &PackageHost, job: &Job, seq: u64, action: HelperAction) -> Step {
+    ask_action_detail(p, job, seq, action).0
+}
+
+/// [`ask_action`], with the helper's detail of an Executed answer (empty for every other answer): a metadata member's
+/// activation names there whether its unit was enabled (`super::meta_first::activate_and_enable`).
+pub(super) fn ask_action_detail(
+    p: &PackageHost,
+    job: &Job,
+    seq: u64,
+    action: HelperAction,
+) -> (Step, String) {
     let (queue, results, wait) = p.helper();
     let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
-        return Step::Refused(name(err::ERR_INTERNAL));
+        return (Step::Refused(name(err::ERR_INTERNAL)), String::new());
     };
     let verb = action.verb();
     let req = HelperRequest {
@@ -1273,8 +1318,12 @@ pub(super) fn ask_action(p: &PackageHost, job: &Job, seq: u64, action: HelperAct
     };
     let id = job.upgrade_id.to_text();
     tracing::info!(f.upgrade_id = %id, f.verb = verb, f.journal_seq = seq, "service upgrade: helper request");
-    match helper::submit(queue, results, &req, wait) {
-        Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
+    let mut executed = String::new();
+    let step = match helper::submit(queue, results, &req, wait) {
+        Ok(Some((Outcome::Executed, _, detail))) => {
+            executed = detail;
+            Step::Executed
+        }
         Ok(Some((Outcome::Refused, code, _))) => {
             // the record carries a registered code only: the helper's, else its generic refusal
             let code = code
@@ -1308,7 +1357,8 @@ pub(super) fn ask_action(p: &PackageHost, job: &Job, seq: u64, action: HelperAct
                 Step::Unknown
             }
         }
-    }
+    };
+    (step, executed)
 }
 
 /// Journals the outcome of `job` as the operation's next rev: `succeeded`, `failed` with the code, or (once)
@@ -1324,7 +1374,9 @@ fn finish(p: &PackageHost, job: &Job, step: &Step) {
             return Err(err::ERR_FAILED_PREREQUISITE);
         };
         let op = match step {
-            Step::Executed => ops::next(&prev, OperationState::Succeeded, None, t.now_unix_ms),
+            Step::Executed | Step::Activated(_) => {
+                ops::next(&prev, OperationState::Succeeded, None, t.now_unix_ms)
+            }
             Step::Refused(code) => ops::next(
                 &prev,
                 OperationState::Failed,
@@ -1350,9 +1402,20 @@ fn finish(p: &PackageHost, job: &Job, step: &Step) {
         Ok(state)
     });
     match done {
-        Ok(state) => {
-            tracing::info!(f.upgrade_id = %job.upgrade_id.to_text(), f.artifact = %job.artifact, state = ?state, outcome = ?step, "service upgrade settled");
-        }
+        Ok(state) => match step {
+            // TPR: the member is active, but its unit was not enabled: it will not return after a reboot
+            Step::Activated(enable) if enable.contains(super::meta_first::NOT_ENABLED) => {
+                tracing::warn!(f.upgrade_id = %job.upgrade_id.to_text(), f.artifact = %job.artifact, state = ?state,
+                    f.enable = %enable, "service upgrade settled");
+            }
+            Step::Activated(enable) => {
+                tracing::info!(f.upgrade_id = %job.upgrade_id.to_text(), f.artifact = %job.artifact, state = ?state,
+                    f.enable = %enable, "service upgrade settled");
+            }
+            _ => {
+                tracing::info!(f.upgrade_id = %job.upgrade_id.to_text(), f.artifact = %job.artifact, state = ?state, outcome = ?step, "service upgrade settled");
+            }
+        },
         Err(code) => {
             tracing::error!(f.upgrade_id = %job.upgrade_id.to_text(), f.code = code.name().unwrap_or("?"), outcome = ?step, "service upgrade: the outcome was not journalled; the next start asks again");
         }

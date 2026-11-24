@@ -421,9 +421,9 @@ fn other_kinds_are_refused_and_nothing_is_journalled() {
 }
 
 /// Third-party-runtime releases of each member, and one naming both units (OQ-D0-17 (B) slice 1).
-const TIKV_RT: &[u8] =
+pub(super) const TIKV_RT: &[u8] =
     br#"{"artifact_kind":"third-party-runtime","name":"tikv","units":[{"unit":"nv-stx-tikv.service"}]}"#;
-const PD_RT: &[u8] =
+pub(super) const PD_RT: &[u8] =
     br#"{"artifact_kind":"third-party-runtime","name":"pd","units":[{"unit":"nv-stx-pd.service"}]}"#;
 const BOTH_RT: &[u8] = br#"{"artifact_kind":"third-party-runtime","name":"meta","units":[{"unit":"nv-stx-pd.service"},{"unit":"nv-stx-tikv.service"}]}"#;
 
@@ -437,7 +437,7 @@ impl crate::mgmt::search::BrokerClient for GateBroker {
 }
 
 /// A meta-health view of `hosts.len()` PD members and TiKV stores, one of each per host, all healthy and Up.
-fn gate_view(hosts: &[&str], max_replicas: u64) -> Vec<u8> {
+pub(super) fn gate_view(hosts: &[&str], max_replicas: u64) -> Vec<u8> {
     use nv_stx_metadata::broker::{BrokerAnswer, MetaHealth, PdMember, TikvStore, encode_answer};
     encode_answer(&BrokerAnswer::Health(MetaHealth {
         members: hosts

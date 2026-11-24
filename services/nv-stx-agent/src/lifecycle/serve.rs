@@ -812,6 +812,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         p.set_broker(std::sync::Arc::new(mgmt::search::UnixBrokerClient::under(
             &runtime_dir,
         )));
+        // TPR first install: the host facts its inference and job read; attached before the resume below, which tells
+        // a first install's job from a roll's by them
+        p.set_meta_host(std::sync::Arc::new(mgmt::package::meta_first::CardMetaHost));
         // OQ-D0-17 (B) slice 3: a metadata member roll left unsettled resumes once its broker client is attached; it
         // waits, bounded, for the broker to answer (storage may still be starting)
         mgmt::package::service_upgrades::resume_meta_rolls(p);
