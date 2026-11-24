@@ -940,6 +940,62 @@ mod grant_verb {
         assert!(!rec.snapshot().contains_key(&grant_key(&scope())));
     }
 
+    /// DENY (nv-stx7's MED): a bucket of the namespace that is not `Active` (`Deleting`, `Tombstoned`) is refused,
+    /// nothing written; PRESERVE: the same bucket back at `Active` is granted.
+    #[test]
+    fn deny_a_bucket_that_is_not_active_is_refused_and_nothing_written() {
+        use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+        use nv_stx_metadata::authority::BucketRecordKey;
+        use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+        let i = inputs("grant-state", "dev-t1");
+        let rk = BucketRecordKey { bucket: bucket() }
+            .encode_in(&scope())
+            .unwrap();
+        let set_state = |rec: &Recording, state: BucketState| {
+            let mut store = rec.store.lock().unwrap();
+            let mut b: BucketRecord = decode(&rk, &store[&rk]);
+            b.state = state as i32;
+            let v = encode_owned(&scope(), &rk, &b).unwrap();
+            store.insert(rk.clone(), v);
+        };
+        for state in [BucketState::Deleting, BucketState::Tombstoned] {
+            let rec = Recording::seeded();
+            set_state(&rec, state);
+            let before = rec.snapshot();
+            let (code, out, err) = run_with(grant_args(&i, &[]), &rec);
+            assert_eq!(code, seed::EXIT_REFUSED, "{state:?}: {err}");
+            assert!(err.contains("no such active bucket"), "{state:?}: {err}");
+            assert!(out.is_empty());
+            assert_eq!(rec.snapshot(), before, "{state:?}: the refused run wrote");
+            assert!(!rec.snapshot().contains_key(&grant_key(&scope())));
+            // PRESERVE: the harness's rewrite is the only difference
+            set_state(&rec, BucketState::Active);
+            let (code, _, err) = run_with(grant_args(&i, &[]), &rec);
+            assert_eq!(code, seed::EXIT_WRITTEN, "{state:?} restored: {err}");
+        }
+    }
+
+    /// DENY: the same namespace ID and bucket ID under another tenant is another namespace; the bucket is not found
+    /// there, nothing written under either tenant.
+    #[test]
+    fn deny_the_same_namespace_and_bucket_ids_under_another_tenant() {
+        let rec = Recording::seeded();
+        let before = rec.snapshot();
+        let i = inputs("grant-tenant", "dev-t1");
+        let foreign = NamespaceScope {
+            tenant: TenantId::from_bytes([0x9E; 16]).unwrap(),
+            ..scope()
+        };
+        let tn = foreign.tenant.to_text();
+        let (code, out, err) = run_with(grant_args(&i, &[("--tenant", tn.as_str())]), &rec);
+        assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+        assert!(err.contains("no such active bucket"), "{err}");
+        assert!(out.is_empty());
+        assert_eq!(rec.snapshot(), before);
+        assert!(!rec.snapshot().contains_key(&grant_key(&foreign)));
+        assert!(!rec.snapshot().contains_key(&grant_key(&scope())));
+    }
+
     /// DENY: a grant ID the namespace already holds is refused and the stored grant is left byte for byte.
     #[test]
     fn deny_an_existing_grant_id_is_refused_and_nothing_written() {
