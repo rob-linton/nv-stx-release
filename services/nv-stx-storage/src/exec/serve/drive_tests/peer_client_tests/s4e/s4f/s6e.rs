@@ -834,8 +834,8 @@ enum Shown {
     /// (f) (#4127 review M1, XO MAJOR) gone from the snapshot: neither the node nor its pools are named, so its server
     /// is unknown.
     Forgotten,
-    /// (f') only the LAST lost node is gone from the snapshot (the first one shown as it is): two lost, the second
-    /// one's node missing.
+    /// (f') only the LAST node of the lost list is gone from the snapshot (the others shown as they are): two lost, the
+    /// second one's node missing (the caller orders the list so the forgotten node holds the higher member).
     SecondForgotten,
 }
 
@@ -1078,8 +1078,9 @@ fn s432_s6e_allow_two_lost_on_two_servers_rebuild_both() {
         "s6e-2l2x",
         true,
         |b| {
+            // the lower member's node first, so SecondForgotten forgets the higher member's (the M1 shape)
             let (x, y) = singles(b);
-            vec![x, y]
+            vec![y, x]
         },
         ((true, 3, 0), (false, 3, 1)),
     );
@@ -1096,8 +1097,10 @@ fn s432_s6e_allow_two_lost_the_second_node_missing_from_the_snapshot_rebuilds_bo
         "s6e-2l2f",
         true,
         |b| {
+            // `singles` gives the higher member's node first: the LAST node of the list, the one forgotten, holds the
+            // higher member, so the first lost member is shown as it is and a LATER one is gone (the M1 shape)
             let (x, y) = singles(b);
-            vec![x, y]
+            vec![y, x]
         },
         Shown::SecondForgotten,
         ((true, 3, 0), (false, 3, 1)),
