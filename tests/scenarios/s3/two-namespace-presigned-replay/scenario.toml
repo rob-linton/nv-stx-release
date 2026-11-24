@@ -1,0 +1,116 @@
+# A presigned URL replayed across namespaces (S5.11, WP-D4-11 task 2 "replayed presigned URLs"; the single-card subset
+# of MVP §18 test 2). Format: tests/scenarios/src/scenario/mod.rs ("Isolation steps"). Actors as in
+# tests/scenarios/s3/two-namespace-isolation/scenario.toml.
+#
+# NOT_AVAILABLE on main (the `[[not_available]]` entry below, copied into the run's steps.json.raw): presigned
+# authentication is a DEV-1 row of SEAM-07 (§3.6.1, INV-S3-22). CP-021 refuses every request carrying X-Amz-Algorithm,
+# X-Amz-Credential or X-Amz-Signature in its query at Authorization parse time, before any credential lookup
+# (providers/cp-021-s3/src/sigv4/mod.rs:248-258, `SigV4Error::PresignedNotImplemented`), so a presigned URL of one
+# namespace can never be honoured on another's endpoint, and the replay itself cannot be asked. What the card shows is
+# that refusal, exactly: `S3_PRESIGNED_NOT_IMPLEMENTED` (schemas/errors/s3.v1.toml:462-471), kind unsupported_feature =
+# 501 NotImplemented (schemas/errors/s3-mapping.v1.toml:165-168), whose <Message> is that code's own template (CP-021
+# `render_error`): no other registered code renders it. Unit evidence: providers/cp-021-s3/tests/ct_s3_49_adapter.rs:860
+# `ct_s3_49_presigned_is_501_not_403`, providers/cp-021-s3/tests/ct_s3_02_sigv4_verify.rs:233.
+#
+# The presigned requests are real SigV4 query authentication (nv_stx_scenarios::sigv4::presign, checked against the AWS
+# S3 documentation's example), so once DEV-1 serves presigned URLs this scenario's expectations change to the replay
+# itself: a's URL on its own endpoint 200, on b's endpoint refused.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "two-namespace-presigned-replay"
+seed    = 20261125
+purpose = "A presigned GET, on its own namespace's endpoint and replayed on the other namespace's, is refused 501 S3_PRESIGNED_NOT_IMPLEMENTED before any lookup, while the same GET header-signed is served on each endpoint (presigned replay itself NOT_AVAILABLE before DEV-1)."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[not_available]]
+case    = "presigned-url-replay"
+missing = "presigned authentication is DEV-1 (SEAM-07 3.6.1, INV-S3-22): providers/cp-021-s3/src/sigv4/mod.rs:248-258 refuses every presigned request before any lookup; unit: providers/cp-021-s3/tests/ct_s3_49_adapter.rs:860, providers/cp-021-s3/tests/ct_s3_02_sigv4_verify.rs:233"
+deny    = "a-presigned-on-b"
+
+[[not_available]]
+case    = "presigned-url-own-endpoint"
+missing = "presigned authentication is DEV-1 (SEAM-07 3.6.1, INV-S3-22): providers/cp-021-s3/src/sigv4/mod.rs:248-258 refuses every presigned request before any lookup, so a presigned GET on the signer's own endpoint is refused too and proves no isolation; unit: providers/cp-021-s3/tests/ct_s3_49_adapter.rs:860"
+deny    = "a-presigned-own"
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/two-namespace-presigned-replay/object-1"
+size  = 16384
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/two-namespace-presigned-replay/object-1"
+size  = 16384
+
+[[step]]
+actor  = "a"
+id     = "a-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-own"
+op     = "get"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+# a's presigned GET on a's own endpoint
+[[step]]
+actor     = "a"
+id        = "a-presigned-own"
+op        = "get"
+key       = "scenarios/s3/two-namespace-presigned-replay/object-1"
+presigned = true
+expect    = { status = 501, retry_after = false, message = "Presigned URL authentication is not implemented." }
+negative  = { paired_positive = "a-own", pairing = "denied-vs-permitted-same-fixture", guard = "NotImplemented", falsified_by = "deliberate-omission" }
+
+# a's presigned GET replayed on b's endpoint (same bucket name and key)
+[[step]]
+actor     = "a"
+via       = "b"
+id        = "a-presigned-on-b"
+op        = "get"
+key       = "scenarios/s3/two-namespace-presigned-replay/object-1"
+presigned = true
+expect    = { status = 501, retry_after = false, message = "Presigned URL authentication is not implemented." }
+negative  = { paired_positive = "b-own", pairing = "denied-vs-permitted-same-fixture", guard = "NotImplemented", falsified_by = "known-invalid" }
+
+[[step]]
+actor  = "a"
+id     = "a-after"
+op     = "get"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-after"
+op     = "get"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-presigned-replay/object-1"
+expect = { status = 204 }

@@ -1,0 +1,181 @@
+# A LIST continuation token replayed across namespaces (S5.11, WP-D4-11 task 2 "replayed continuation tokens"; the
+# single-card subset of MVP §18 test 2 and SEAM-07 CT-S3-12). Format: tests/scenarios/src/scenario/mod.rs ("Isolation
+# steps"). Actors as in tests/scenarios/s3/two-namespace-isolation/scenario.toml: both name the same bucket and the
+# same keys.
+#
+# What main answers (code reading, not a card run): the continuation token is the SEAM-02 envelope with a SEAM-03
+# payload, sealed by CP-019 under a per-namespace key and opened against the request's own scope; CP-021 and nv-stx-lb
+# treat it as opaque bytes (SEAM-07 INV-S3-12, INV-S3-13). Opening another namespace's token fails, and every token
+# failure is the one uniform `MD_TOKEN_INVALID` (providers/cp-019-tikv-metadata/src/token_seal_tests.rs:233
+# `deny_every_mismatch_is_one_uniform_refusal`, :371 `deny_a_rewritten_header_fails_the_per_namespace_key`;
+# services/nv-stx-lb/src/meta/tests.rs:463 `deny_a_list_page_beyond_max_keys_or_a_foreign_scope`), kind
+# invalid_argument = 400 InvalidArgument, <Message> its template (schemas/errors/md.v1.toml:211-218). So each
+# tenant's token, replayed on the other's endpoint with the other's credential, is refused exactly as a token that was
+# never issued (the garbage-token step): nothing about the foreign listing is disclosed. Each tenant's own token still
+# gives its own next page.
+#
+# NEEDS: the keys below absent in both namespaces before the run (the scenario puts and deletes them).
+# Stays multi-card (DEV-4): the replay through another lb member.
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "s3"
+name    = "two-namespace-continuation-replay"
+seed    = 20261126
+purpose = "Each tenant's LIST continuation token gives its own next page, and replayed by the other tenant on its own endpoint against the same bucket name is refused 400 MD_TOKEN_INVALID exactly as a never-issued token is."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k1"
+size  = 1024
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k2"
+size  = 1024
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k3"
+size  = 1024
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k1"
+size  = 1024
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k2"
+size  = 1024
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/s3/two-namespace-continuation-replay/k3"
+size  = 1024
+
+# each tenant's first page of one key, and its token
+[[step]]
+actor    = "a"
+id       = "a-page-1"
+op       = "list"
+key      = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys = 1
+save     = { a_next = "NextContinuationToken" }
+
+[[step]]
+actor    = "b"
+id       = "b-page-1"
+op       = "list"
+key      = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys = 1
+save     = { b_next = "NextContinuationToken" }
+
+# the permitted controls: each tenant's own token on its own endpoint
+[[step]]
+actor              = "a"
+id                 = "a-page-2"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "{a_next}"
+
+[[step]]
+actor              = "b"
+id                 = "b-page-2"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "{b_next}"
+
+# the replays: b with a's token, a with b's, each with its own credential on its own endpoint
+[[step]]
+actor              = "b"
+id                 = "b-replays-a-token"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "{a_next}"
+expect             = { status = 400, message = "The continuation token is invalid." }
+negative           = { paired_positive = "b-page-2", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+[[step]]
+actor              = "a"
+id                 = "a-replays-b-token"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "{b_next}"
+expect             = { status = 400, message = "The continuation token is invalid." }
+negative           = { paired_positive = "a-page-2", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+# a token never issued (well-formed unpadded base64url): the same answer, so the replay discloses nothing more
+[[step]]
+actor              = "b"
+id                 = "b-never-issued-token"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+expect             = { status = 400, message = "The continuation token is invalid." }
+negative           = { paired_positive = "b-page-2", pairing = "denied-vs-permitted-same-fixture", guard = "InvalidArgument", falsified_by = "known-invalid" }
+
+# a's own token still serves a (nothing about it changed)
+[[step]]
+actor              = "a"
+id                 = "a-page-2-again"
+op                 = "list"
+key                = "scenarios/s3/two-namespace-continuation-replay/"
+max_keys           = 1
+continuation_token = "{a_next}"
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k2"
+expect = { status = 204 }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k3"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k1"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k2"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/s3/two-namespace-continuation-replay/k3"
+expect = { status = 204 }

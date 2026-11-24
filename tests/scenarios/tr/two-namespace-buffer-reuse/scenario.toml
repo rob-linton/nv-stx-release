@@ -1,0 +1,175 @@
+# Pooled buffers reused across namespaces expose nothing of the last owner (S5.11, WP-D4-11 task 6, the pooling
+# paragraph's single-card subset: MVP §18 L1295 "after revoke/fence and completion, prove cleared memory/resources can be
+# reassigned without old capabilities observing new data"; SEAM-09 INV-TR-05, INV-TR-31). Format:
+# tests/scenarios/src/scenario/mod.rs. Actors as in tests/scenarios/s3/two-namespace-isolation/scenario.toml: both name
+# the same bucket and keys, served by one lb and one storage on one pool, so their requests take turns on the same
+# pooled relay windows, frame buffers and session buffers.
+#
+# What it shows, black-box: GETs of the two namespaces alternate, each object of the other size, a small object read
+# right after a large one of the other namespace (where a buffer reassigned without clearing would show the last
+# owner's tail): every body is byte-exact its own put's (length and SHA-256), and each namespace's request for a key
+# only the other holds, or that it deleted, is refused 404 as an unknown key (ERR_CONCEALED_NOT_FOUND, <Message> its
+# template, schemas/errors/err.v1.toml:383-390). What it cannot show, NOT_AVAILABLE (entry below): an OLD capability
+# (a stale `owner_gen` completion, notice or window release) cannot be presented over S3; the mechanism is unit-proven
+# at crates/nv-stx-kernel/src/resources/buffers/tests.rs:130 (`twin_reuse_isolation_b_never_sees_a_and_reads_back_its_own_bytes`),
+# services/nv-stx-lb/src/session/relay.rs:508 (`a_slot_relabelled_to_another_namespace_never_shows_the_last_owners_bytes`),
+# services/nv-stx-lb/src/session/tests.rs:2236, :2312, crates/nv-stx-transport/src/mint.rs:167, :211 (CT-TR-54) and
+# crates/nv-stx-transport/tests/ct_tr_03_04_slot_lifecycle.rs:36; reuse raced against late completions stays
+# multi-card (CT-TR-21).
+#
+# Run: nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#      --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "tr"
+name    = "two-namespace-buffer-reuse"
+seed    = 20261129
+purpose = "Alternating GETs of two namespaces' same-named objects of different sizes through one lb and storage each return exactly their own bytes, and a key only the other namespace holds, or one deleted, is refused 404."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+[[not_available]]
+case    = "old-capability-after-reassignment"
+missing = "a stale owner_gen completion, notice or window release cannot be presented over S3; unit: crates/nv-stx-kernel/src/resources/buffers/tests.rs:130, services/nv-stx-lb/src/session/relay.rs:508, crates/nv-stx-transport/src/mint.rs:167,211"
+deny    = "a-x-deleted"
+
+# the same key, 4 MiB in A, 1000 bytes in B; another key the other way round
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/tr/two-namespace-buffer-reuse/x"
+size  = 4194304
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/tr/two-namespace-buffer-reuse/x"
+size  = 1000
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/tr/two-namespace-buffer-reuse/y"
+size  = 3000
+
+[[step]]
+actor = "b"
+op    = "put"
+key   = "scenarios/tr/two-namespace-buffer-reuse/y"
+size  = 2097152
+
+[[step]]
+actor = "a"
+op    = "put"
+key   = "scenarios/tr/two-namespace-buffer-reuse/a-only"
+size  = 65536
+
+[[step]]
+actor  = "a"
+id     = "a-x-1"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-x-1"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-y-1"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/y"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "a"
+id     = "a-y-1"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/y"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "a"
+id     = "a-x-2"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "b"
+id     = "b-x-2"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor  = "a"
+id     = "a-only-own"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/a-only"
+expect = { status = 200, body = "same-as-put" }
+
+# B, right after A's read of a key only A holds: an unknown key, nothing of A's
+[[step]]
+actor    = "b"
+id       = "b-reads-a-only"
+op       = "get"
+key      = "scenarios/tr/two-namespace-buffer-reuse/a-only"
+expect   = { status = 404, message = "The resource does not exist." }
+negative = { paired_positive = "b-x-2", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "known-invalid" }
+
+# A deletes its x: B's x is intact and byte-exact, A's is gone
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+id     = "b-x-after-a-delete"
+op     = "get"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 200, body = "same-as-put" }
+
+[[step]]
+actor    = "a"
+id       = "a-x-deleted"
+op       = "get"
+key      = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect   = { status = 404, message = "The resource does not exist." }
+negative = { paired_positive = "a-x-2", pairing = "expired-or-revoked-vs-valid", guard = "NoSuchKey", falsified_by = "deliberate-omission" }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/tr/two-namespace-buffer-reuse/x"
+expect = { status = 204 }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/tr/two-namespace-buffer-reuse/y"
+expect = { status = 204 }
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/tr/two-namespace-buffer-reuse/y"
+expect = { status = 204 }
+
+[[step]]
+actor  = "a"
+op     = "delete"
+key    = "scenarios/tr/two-namespace-buffer-reuse/a-only"
+expect = { status = 204 }
