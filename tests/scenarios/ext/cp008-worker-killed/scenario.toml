@@ -1,33 +1,44 @@
 # S3.9 (WP-D2-09 task 6), CP-008 real-card scenario 4 of 11: worker killed mid-job. CT-ERR-29. The set, its bed and
 # its gaps: ../cp008-single-put/README.md. Format: tests/scenarios/src/scenario/mod.rs.
 #
-# What it shows (the part the product can inject today): with the bed failpoint `ext.worker.kill` armed for
-# object.committed calls under this scenario's `killed/` prefix, the CP-008 worker is stopped, the job's INVOKE sent,
-# and the worker killed while the call waits (EXT_WORKER_CRASHED; crates/nv-stx-extension/src/supervisor.rs module
-# docs "Failpoints"). The killed job publishes nothing (no partial, no duplicate output), the acknowledged PUT is
-# unchanged, and the next call (a source outside the prefix) is served by a fresh worker that publishes its summary.
+# What it shows, with the shipped one-shot form of #4047 (cc7f062038): the bed failpoint `ext.worker.kill` armed
+# with a count of 1 for object.committed calls under this scenario's `killed/` prefix. The first attempt of the killed
+# source's job has its CP-008 worker stopped, its INVOKE sent and the worker killed while the call waits
+# (EXT_WORKER_CRASHED; crates/nv-stx-extension/src/supervisor.rs module docs "Failpoints"). That call spends the count:
+# the arm disarms and logs "bed failpoint disarmed: this call spends its count" (supervisor.rs:254-261). The killed
+# attempt publishes nothing and the job is retried. The retry runs on a fresh worker and publishes the killed source's
+# summary. The acknowledged PUT is unchanged, and the next call (a source outside the prefix) is served by the
+# replacement worker, which publishes its summary.
 #
-# NOT_AVAILABLE (product, README "Gaps" P3, SEAM-16 with SEAM-17's failpoint registry):
-# - "one kill, then lease expiry, retry and exactly one output": `ext.worker.kill` fires on EVERY call whose key
-#   matches (supervisor.rs "Failpoints"; no hit count), so every retry of the killed job is killed too and the job ends
-#   dead-lettered; it is armed only from NVSTX_BED_FAILPOINTS at start (`armed_by = "bed-env"`, no dev.faults.arm row
-#   with max_hits), so no step can arm it once or disarm it between attempts;
-# - the kill is a crash answered at once, not a worker that holds its lease past expiry; no failpoint holds a job's
-#   worker past its lease;
-# - the failpoint acts only on the bed `[dev_worker]` supervisor (services/nv-stx-storage/src/exec/put_admit.rs, the
-#   `ExtArms::from_env().apply(...)` calls), not on the product binding resolver's per-binding supervisors
-#   (services/nv-stx-storage/src/exec/resolver.rs, `WorkerSupervisor::new` without failpoints), so it cannot reach a
-#   job of a binding created through /v1 as in the rest of this set.
-# NOT_AVAILABLE (scenario format, H5): "no duplicate output" for a job that does publish would need the output key's
-# version count.
+# Why the retry publishes (code at #4047):
+# - the arm: `ext.worker.kill@object.committed:1=<prefix>` "kills a job's first attempt and lets its retry run"
+#   (services/nv-stx-storage/src/exec/failpoint.rs:376-378; parsed and logged "bed failpoint armed" with its count at
+#   :486-505). It is applied to the bed `[dev_worker]` supervisor the committed feed delivers through
+#   (services/nv-stx-storage/src/exec/put_admit.rs:666, :683);
+# - the killed attempt is `Delivery::Retry` with EXT_WORKER_CRASHED (services/nv-stx-storage/src/exec/committed_feed.rs
+#   :3892-3895), never a refusal;
+# - `Finish::Retry` leaves the job `retryable`, due after SEAM-20's `ext.job` delay for attempt 1 (1 s ± 20 %; 5
+#   attempts before dead-letter) (services/nv-stx-storage/src/exec/jobs.rs:576-590; crates/nv-stx-errors/src/backoff.rs
+#   :32-38);
+# - the supervisor replaces the killed worker after its restart backoff (100 ms, supervisor.rs:82). The retry's
+#   acknowledged call answers its staged output (committed_feed.rs:4147), and the feed publishes it ("object.committed
+#   feed: derived output published", committed_feed.rs:1921);
+# - #4047's own test of the same path on the resolver route:
+#   services/nv-stx-storage/src/exec/committed_feed/resolver_deliver/tests.rs:220
+#   (`s39_a_bound_job_killed_once_is_retried_and_answers_exactly_one_output`).
+#
+# NOT_AVAILABLE (product, README "Gaps" P3): lease expiry. The kill is a crash answered at once, not a worker that
+# holds its lease past expiry, and no failpoint holds a job's worker past its lease.
+# NOT_AVAILABLE (scenario format, H5): "exactly one output" is checked as the summary present; a second publication
+# under the same key would add a version of the output key, which the format cannot count.
 #
 # Bed condition (README "Bed", B3): this scenario runs on the bed `[dev_worker]` route, not on a /v1 binding:
 # nv-stx-storage built with `dev-worker` and `dev-failpoints`, `[dev_worker]` naming the CP-008 worker (`exe`,
 # `release_digest`, `slot_uid` for the systemd unit route), `committed = true`, `output_grant` = the destination grant
 # of the run's bucket (32 hex), `capabilities = ["derived.create", "source.read"]`, and started with
-#   NVSTX_BED_FAILPOINTS=ext.worker.kill@object.committed=scenarios/ext/cp008-worker-killed/killed/
-# Storage's log carries the independent evidence of each kill (the supervisor's EXT_WORKER_CRASHED delivery result and
-# the job's dead-letter); the run captures it.
+#   NVSTX_BED_FAILPOINTS=ext.worker.kill@object.committed:1=scenarios/ext/cp008-worker-killed/killed/
+# Storage's log carries the independent evidence: the armed line with count 1, one EXT_WORKER_CRASHED delivery result,
+# the disarmed line, and the published output. The run captures it.
 #
 # Vars: none. Run: nv-stx-scenarios scenario run <this file> --endpoint <ip:port> --host <sni> --ca <ca.pem>
 #      --creds <0600 file> --bucket <the [dev_worker] output_grant's bucket> --probes <probes.toml> --out <dir> ...
@@ -35,7 +46,7 @@ schema  = "nv-stx.scenario.v1"
 code    = "ext"
 name    = "cp008-worker-killed"
 seed    = 20261126
-purpose = "A CP-008 job whose worker the ext.worker.kill bed failpoint kills mid-call publishes no output and leaves the acknowledged PUT unchanged, and a fresh worker serves the next job and publishes its summary (CT-ERR-29, the injectable part)."
+purpose = "A CP-008 job whose worker the one-shot ext.worker.kill bed failpoint kills mid-call is retried on a fresh worker that publishes its summary, the acknowledged PUT is unchanged, and the next job is served and publishes its summary (CT-ERR-29; lease expiry not injectable)."
 
 [health]
 probes = ["s3-endpoint-reachable"]
@@ -64,7 +75,7 @@ key    = "scenarios/ext/cp008-worker-killed/control-2"
 size   = 65536
 expect = { status = 200 }
 
-# 4. The killed job's attempts (each killed) and the controls' jobs settle.
+# 4. The killed job's first attempt (killed), its retry (about 1 s later) and the controls' jobs settle.
 [[step]]
 op = "wait"
 ms = 30000
@@ -82,13 +93,12 @@ op     = "get"
 key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/control-2/v1.summary.json"
 expect = { status = 200 }
 
-# 6. DENY: the killed job published nothing.
+# 6. ALLOW (CT-ERR-29, one-shot form): the killed job's retry published the killed source's summary.
 [[step]]
-id       = "get-summary-killed"
-op       = "get"
-key      = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/killed/src-1/v1.summary.json"
-expect   = { status = 404 }
-negative = { paired_positive = "get-summary-control-after", pairing = "denied-vs-permitted-same-fixture", guard = "NoSuchKey", falsified_by = "known-invalid" }
+id     = "get-summary-killed"
+op     = "get"
+key    = ".nvstx-derived/cp-008/scenarios/ext/cp008-worker-killed/killed/src-1/v1.summary.json"
+expect = { status = 200 }
 
 # 7. The acknowledged PUT whose job was killed reads back unchanged (CT-EXT-29's rule on the same fixture).
 [[step]]

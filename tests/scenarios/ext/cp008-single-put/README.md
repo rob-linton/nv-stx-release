@@ -9,7 +9,7 @@ header states what it shows, what it needs and what it cannot assert.
 | 1 | `cp008-single-put` | CT-IO-25, CT-S3-19 (subset) | Yes; body, HEAD headers and range not asserted (H1, H2, H3) |
 | 2 | `cp008-duplicate-event` | CT-EXT-39, CT-ERR-30 | Yes, on bed B2; output version count not asserted (H5) |
 | 3 | `cp008-two-versions` | CT-EXT-39 | Yes, on bed B2 and an unversioned bucket, version 1 settled before version 2; two live versions reordered NOT_AVAILABLE (P5); per-summary content not asserted (H1, H5) |
-| 4 | `cp008-worker-killed` | CT-ERR-29 | Partly, on bed B3: kill, no output, fresh worker; one-kill-then-retry and lease expiry NOT_AVAILABLE (P3) |
+| 4 | `cp008-worker-killed` | CT-ERR-29 | Yes on bed B3 with #4047's one-shot arm: one kill, retry on a fresh worker, its summary published; lease expiry NOT_AVAILABLE (P3), output version count not asserted (H5) |
 | 5 | `cp008-cancel-disable` | CT-EXT-38 | Stops `Unsupported` at the disable with `cancel` (P1); stale in-flight worker NOT_AVAILABLE (P4) |
 | 6 | `cp008-job-failure` | CT-EXT-29 | Yes |
 | 7 | `cp008-source-acl-revoked` | CT-EXT-32, CT-AUZ-49 | Yes, on bed B4 (class `tier-b`); range and COPY source NOT_AVAILABLE (H3, H4) |
@@ -40,7 +40,8 @@ deployed through the console channel only (`/nv-dev-deploy plugin ...`), never c
 - **B3 (scenario 4 only).** The bed `[dev_worker]` route instead of a /v1 binding: `exe` and `release_digest` of the
   CP-008 worker, `slot_uid`, `committed = true`, `output_grant` = the run bucket's grant (32 hex),
   `capabilities = ["derived.create", "source.read"]`, built with `dev-worker` and `dev-failpoints`, and started with
-  `NVSTX_BED_FAILPOINTS=ext.worker.kill@object.committed=scenarios/ext/cp008-worker-killed/killed/`.
+  `NVSTX_BED_FAILPOINTS=ext.worker.kill@object.committed:1=scenarios/ext/cp008-worker-killed/killed/` (the
+  one-shot form of #4047; the always-on form kills every retry and is not what the scenario asserts).
 - **B4 (scenario 7).** `[dev_gate] lineage = true` and `[dev_gate] owner_principal` = the bucket owner. CP-018 selected
   for the namespace. A second principal `n` of the namespace that is not the owner and holds `s3:GetObject` through a
   namespace role binding. An owner-only security descriptor file (`--var sd_owner_only`). The nv-stxctl binding
@@ -72,9 +73,9 @@ Product:
   (`providers/cp-019-tikv-metadata/src/plugin_binding.rs`, `output_grant`), and the sink publishes into the source
   bucket (`services/nv-stx-storage/src/exec/derived.rs`). Writing into a second bucket under a DestinationGrant
   (INV-AUZ-36, CT-AUZ-34) is therefore not possible.
-- P3 (SEAM-16, failpoint registry SEAM-17). `ext.worker.kill` fires on every matching call, is armed from the bed
-  environment only (no `dev.faults.arm` with a hit count), and acts only on the `[dev_worker]` supervisor, not on the
-  binding resolver's (`services/nv-stx-storage/src/exec/resolver.rs`).
+- P3 (SEAM-16, failpoint registry SEAM-17). Closed by #4047 except lease expiry: `ext.worker.kill` takes a hit count
+  (`:1`, bed form) and is armable at run time through `dev.faults.arm` with `max_hits`, also on the binding resolver's
+  supervisors. Still open: no failpoint holds a job's worker past its lease, so lease expiry cannot be shown.
 - P4 (SEAM-16). No failpoint holds a job's worker in flight across a disable or past its lease, so a scenario cannot
   test CT-EXT-38's stale worker.
 - P5 (SEAM-05/SEAM-16). Derived output is refused in a versioned bucket: the sink publishes with `versioning: None`
