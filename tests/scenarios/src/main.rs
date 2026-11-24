@@ -3036,4 +3036,203 @@ mod tests {
             "the dump must name its files"
         );
     }
+
+    /// A scripted bed answering the preflight for `nvme1n1` with that namespace's model, on `product`.
+    fn bed_of(model: &str, product: &str) -> Bed {
+        Bed {
+            out: Box::leak(
+                format!(
+                    "write_cache=write through\nmodel={model}\nns=nvme0n1 {EBS_RAW}\nns=nvme1n1 {model}\n\
+                     product_name={product}\nvirt=amazon\n"
+                )
+                .into_boxed_str(),
+            ),
+            status: Some(0),
+            calls: 0,
+        }
+    }
+
+    /// EX-D0-15 generic (S1.3 / WP-D0-03; lane nv-stx; XO rulings (a) and (c) of 24 Nov 2026): the three committed
+    /// plans under `tests/benchmarks/dev0/runs/exd015/` are one paired check that differ only where each owed clause
+    /// needs it, run on a fresh i7ie.2xlarge with its instance-store NVMe as the guard device (the 19 Nov probe's class;
+    /// the fail-closed guard refuses an EBS-only host), and the runner's own `assemble` gives each the outcome its
+    /// clause needs, as a valid record:
+    /// - pass: the positive and its paired negative (DEP_CONFIG_UNKNOWN_KEY on the same fixture) hold: `Pass`;
+    /// - falsify: the seeded broken double accepts the known-invalid input: `ProductFailure`, the negative observed
+    ///   ACCEPTED (detected, never a pass);
+    /// - nodata: the induced-down readiness probe is unhealthy before the run: `NoData`, the workload never started.
+    #[test]
+    fn exd015_plans_give_pass_falsification_and_no_data_on_an_instance_store_host() {
+        use nv_stx_testkit::evidence::{OBSERVED_ACCEPTED, Outcome, ProbeRecord, ProbeResult};
+        use nv_stx_testkit::runner::{Execution, sha256_hex};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let fixture = std::fs::read(
+            root.join("../crates/nv-stx-testkit/examples/exd015-probe/node-bootstrap.toml"),
+        )
+        .unwrap();
+        let sha = sha256_hex(&fixture);
+        let plan_path = |k: &str| {
+            root.join(format!(
+                "benchmarks/dev0/runs/exd015/dev0-exd015-generic-x86_64-{k}-1.plan.json"
+            ))
+            .to_str()
+            .unwrap()
+            .to_owned()
+        };
+        // a real host-profile guard result (the 19 Nov generic probe's), completed, every required source ok
+        let guard: nv_stx_testkit::guard::GuardResult = serde_json::from_slice(
+            &std::fs::read(
+                root.join("../evidence/runs/dev0-wp-d0-03-probe-generic-x86_64-2/result.json.raw"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let healthy = |n: &str| ProbeRecord {
+            name: n.into(),
+            result: ProbeResult::Healthy {},
+        };
+        let mut plans = Vec::new();
+        for k in ["pass", "falsify", "nodata"] {
+            let path = plan_path(k);
+            // a definition: refused for its missing build provenance only, as every committed generic plan
+            let err = load_host_plan(&path).unwrap_err();
+            assert!(err.contains("needs build provenance"), "{k}: {err}");
+            let mut p = read_plan(&path).unwrap();
+            interim_provenance(&mut p);
+            assert_eq!(validate_plan(&p, Target::GenericHost), Ok(()), "{k}");
+            assert!(!p.guard.uses_data_disk, "{k}");
+            assert!(
+                p.dev_limitations
+                    .iter()
+                    .any(|d| d == "ephemeral-instance-store")
+            );
+            apply_instance_store_models(&mut p, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+            // DENY: the same plan on an EBS-only host (nvstx-bench-x86-2's class) is refused before anything starts,
+            // and on another instance type too
+            let e =
+                host_preflight(&mut p.clone(), &mut bed_of(EBS_RAW, "i7ie.2xlarge")).unwrap_err();
+            assert!(e.contains("is ebs on this bed"), "{k}: {e}");
+            assert!(host_preflight(&mut p.clone(), &mut bed_of(IS_RAW, "c7i.16xlarge")).is_err());
+            // ALLOW: the i7ie.2xlarge's instance store, which fills the write cache
+            host_preflight(&mut p, &mut bed_of(IS_RAW, "i7ie.2xlarge")).unwrap();
+            assert_eq!(
+                p.target.as_ref().unwrap().write_cache.as_deref(),
+                Some("disabled")
+            );
+            plans.push(p);
+        }
+        // the three differ only in run ID, scratch directory, the falsify workload's double, the negative's
+        // falsification method and the nodata probe
+        let norm = |p: &RunPlan| {
+            let mut v = serde_json::to_value(p).unwrap();
+            for k in ["run_id", "scratch_dir", "probes"] {
+                v[k] = serde_json::Value::Null;
+            }
+            v["guard"]["run_id"] = serde_json::Value::Null;
+            v["guard"]["workload"] = serde_json::Value::Null;
+            v["assertions"][2]["falsified_by"] = serde_json::Value::Null;
+            v
+        };
+        assert_eq!(norm(&plans[0]), norm(&plans[1]));
+        assert_eq!(norm(&plans[0]), norm(&plans[2]));
+        assert_eq!(
+            plans[1].guard.workload,
+            ["./exd015-probe", "guard", "--double", "accept-all"]
+        );
+        assert_eq!(plans[0].guard.workload, ["./exd015-probe", "guard"]);
+        assert_eq!(plans[2].probes.len(), plans[0].probes.len() + 1);
+        // the positive pins the committed fixture's bytes
+        assert!(
+            serde_json::to_string(&plans[0])
+                .unwrap()
+                .contains(&format!("exd015-accepted p-fixture-parsed sha256={sha}"))
+        );
+        let ran = |p: &RunPlan, stdout: String| {
+            let x = Execution {
+                started_s: 1_795_000_000.0,
+                ended_s: 1_795_000_010.0,
+                pre: vec![healthy("ssh-reachable"), healthy("clock-preflight")],
+                post: vec![healthy("clock-preflight"), healthy("ssh-reachable")],
+                guard: Some(guard.clone()),
+                workload_started: true,
+                files: vec![("workload.stdout".into(), stdout.into_bytes())],
+                ..Default::default()
+            };
+            let mut r = assemble(p, &x);
+            r.source_revision = "0".repeat(40);
+            r.secrets_removed = true;
+            r
+        };
+        let positive = format!("exd015-accepted p-fixture-parsed sha256={sha}\n");
+        // pass
+        let r = ran(
+            &plans[0],
+            format!(
+                "{positive}nvstx-guard n-unknown-key-refused DEP_CONFIG_UNKNOWN_KEY\nexd015-done\n"
+            ),
+        );
+        assert_eq!(r.outcome, Outcome::Pass, "{r:?}");
+        let v = nv_stx_testkit::evidence::validate(&r);
+        assert!(v.is_valid(), "{:?}", v.errors);
+        let n = r
+            .assertions
+            .iter()
+            .find(|a| a.polarity == nv_stx_testkit::evidence::Polarity::Negative);
+        assert_eq!(
+            n.and_then(|a| a.paired_positive.as_deref()),
+            Some("p-fixture-parsed")
+        );
+        // falsify: the broken double is detected
+        let r = ran(
+            &plans[1],
+            format!("{positive}nvstx-accepted n-unknown-key-refused\nexd015-done\n"),
+        );
+        assert_eq!(r.outcome, Outcome::ProductFailure, "{r:?}");
+        let v = nv_stx_testkit::evidence::validate(&r);
+        assert!(v.is_valid(), "{:?}", v.errors);
+        let n = r
+            .assertions
+            .iter()
+            .find(|a| a.id == "n-unknown-key-refused")
+            .unwrap();
+        assert!(!n.passed);
+        assert_eq!(n.observed_guard.as_deref(), Some(OBSERVED_ACCEPTED));
+        // ... and the same double on the pass plan is never a Pass either
+        let r = ran(
+            &plans[0],
+            format!("{positive}nvstx-accepted n-unknown-key-refused\nexd015-done\n"),
+        );
+        assert_eq!(r.outcome, Outcome::ProductFailure);
+        // nodata: the readiness probe is down before the run, so nothing is copied and the workload never starts
+        let x = Execution {
+            started_s: 1_795_000_000.0,
+            ended_s: 1_795_000_001.0,
+            pre: vec![
+                healthy("ssh-reachable"),
+                healthy("clock-preflight"),
+                ProbeRecord {
+                    name: "management-readiness".into(),
+                    result: ProbeResult::Unhealthy {
+                        reason: "exit Some(1)".into(),
+                    },
+                },
+            ],
+            post: vec![healthy("ssh-reachable")],
+            ..Default::default()
+        };
+        let mut r = assemble(&plans[2], &x);
+        r.source_revision = "0".repeat(40);
+        r.secrets_removed = true;
+        assert_eq!(r.outcome, Outcome::NoData, "{r:?}");
+        assert!(r.assertions.is_empty());
+        let v = nv_stx_testkit::evidence::validate(&r);
+        assert!(v.is_valid(), "{:?}", v.errors);
+        assert!(
+            v.no_data_reasons
+                .iter()
+                .any(|m| m.contains("management-readiness")),
+            "{:?}",
+            v.no_data_reasons
+        );
+    }
 }
