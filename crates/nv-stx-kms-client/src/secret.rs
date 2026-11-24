@@ -62,9 +62,27 @@ impl Dek {
     /// # Errors
     /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
     pub fn expose_to(&self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
+        note_exposure();
         self.slot
             .expose(|b| sink.import(b))
             .ok_or(crate::KeyError::SecretMemory)
+    }
+
+    /// The read side of [`SingleUseDek::expose_once_deriving`]: one exposure of the DEK that lends it to `sink` (if any)
+    /// and derives `label`'s [`SubKey`] over it in its own slot, consuming the DEK (S6.21 3f(i) B, SEAM-15 owner
+    /// condition 1: the open side's derivation runs inside the DEK's exposure).
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read or written, or the derivation fails.
+    pub fn expose_deriving(
+        self,
+        sink: Option<&mut dyn KeyImportSink>,
+        label: &SubKeyLabel<'_>,
+    ) -> Result<SubKey, crate::KeyError> {
+        note_exposure();
+        let mut slot = self.slot;
+        derive_in_place(&mut slot, sink, label)?;
+        Ok(SubKey { slot })
     }
 }
 
@@ -80,9 +98,115 @@ impl SingleUseDek {
     /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
     pub fn expose_once(self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
         // SEAM-15 INV-KEY-13: consumed by value; a retry needs a new DEK
+        note_exposure();
         self.slot
             .expose(|b| sink.import(b))
             .ok_or(crate::KeyError::SecretMemory)
+    }
+
+    /// [`Self::expose_once`]'s one exposure, which also derives a [`SubKey`] from the DEK (S6.21 3f(i) B, SEAM-15 owner
+    /// condition 1: the sealed OBJECT_META key). Inside the one access to the locked slot, HKDF-Extract reads the DEK,
+    /// `sink` is lent it, then HKDF-Expand writes the sub-key over the DEK in the same slot. The DEK is gone when this
+    /// returns; the sub-key lives in its slot and is zeroized when the [`SubKey`] drops (module docs, [`SubKey`]).
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read or written, or the derivation fails: no key, and the
+    /// slot is zeroized as it drops.
+    pub fn expose_once_deriving(
+        self,
+        sink: &mut dyn KeyImportSink,
+        label: &SubKeyLabel<'_>,
+    ) -> Result<SubKey, crate::KeyError> {
+        // SEAM-15 INV-KEY-13: consumed by value; the sink and the derivation share this one exposure
+        note_exposure();
+        let mut slot = self.slot;
+        derive_in_place(&mut slot, Some(sink), label)?;
+        Ok(SubKey { slot })
+    }
+}
+
+/// The HKDF-SHA256 inputs of a [`SubKey`]: a fixed `salt` naming its use, and `info` slices that the caller makes
+/// unambiguous (fixed widths; HKDF concatenates them with no separator).
+#[derive(Clone, Copy, Debug)]
+pub struct SubKeyLabel<'a> {
+    /// HKDF-Extract's salt (public).
+    pub salt: &'a [u8],
+    /// HKDF-Expand's info, concatenated in order (public).
+    pub info: &'a [&'a [u8]],
+}
+
+/// Length of a [`SubKey`]: an AES-256 key, the DEK slot's length.
+pub const SUB_KEY_LEN: usize = DEK_LEN;
+
+/// A key derived from one DEK by HKDF-SHA256 (S6.21 3f(i) B, SEAM-15 owner condition 1), held in that DEK's own locked,
+/// non-dumpable slot, which the derivation overwrote: it shares the DEK's arena and its lifetime rules (zeroized on drop
+/// and before the slot's reuse), `!Clone`, redacted `Debug`, and its bytes reach only a [`KeyImportSink`]. There is no
+/// `as_bytes()`. HKDF key separation makes it a different key from the DEK, so nonces under it never meet the DEK's.
+pub struct SubKey {
+    slot: SecretSlot,
+}
+
+impl core::fmt::Debug for SubKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-15 INV-KEY-27: never a key byte
+        f.write_str("SubKey(<redacted>)")
+    }
+}
+
+impl SubKey {
+    /// Lends the sub-key's bytes to `sink`, read in place from the locked slot.
+    ///
+    /// # Errors
+    /// [`crate::KeyError::SecretMemory`] if the slot cannot be read.
+    pub fn expose_to(&self, sink: &mut dyn KeyImportSink) -> Result<(), crate::KeyError> {
+        self.slot
+            .expose(|b| sink.import(b))
+            .ok_or(crate::KeyError::SecretMemory)
+    }
+}
+
+/// HKDF-SHA256's output length as `aws-lc-rs` asks for it.
+struct SubKeyLen;
+
+impl aws_lc_rs::hkdf::KeyType for SubKeyLen {
+    fn len(&self) -> usize {
+        SUB_KEY_LEN
+    }
+}
+
+/// Derives `label`'s sub-key from the DEK in `slot` into the same slot, lending the DEK to `sink` (if any) in between,
+/// all within one access to the slot.
+fn derive_in_place(
+    slot: &mut SecretSlot,
+    sink: Option<&mut dyn KeyImportSink>,
+    label: &SubKeyLabel<'_>,
+) -> Result<(), crate::KeyError> {
+    use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
+    let done = slot.fill(|b| {
+        if b.len() != SUB_KEY_LEN {
+            return false;
+        }
+        // SEAM-15 OD-KEY-23: HKDF-Extract runs first, on the DEK in the locked software slot (before any engine import,
+        // SEAM-10 included); aws-lc-rs keeps its own copy of the input in a zeroize-on-drop heap box until `prk` drops
+        // below, and aws-lc's HKDF cleanses its pseudo-random key on its stack
+        let prk = Salt::new(HKDF_SHA256, label.salt).extract(b);
+        if let Some(s) = sink {
+            s.import(b);
+        }
+        // SEAM-15 INV-KEY-12: the sub-key is written straight into the locked slot over the DEK, never through an
+        // unlocked buffer of this crate's (not `UnboundKey::from(Okm)`, which leaves an unwiped stack copy)
+        let ok = prk
+            .expand(label.info, SubKeyLen)
+            .and_then(|okm| okm.fill(b))
+            .is_ok();
+        if !ok {
+            b.fill(0);
+        }
+        ok
+    });
+    match done {
+        Some(true) => Ok(()),
+        _ => Err(crate::KeyError::SecretMemory),
     }
 }
 
@@ -193,6 +317,46 @@ impl DekArena {
     }
 }
 
+/// Counts one DEK exposure on this thread for [`test_dek::exposures`]; nothing outside test builds.
+#[inline]
+fn note_exposure() {
+    #[cfg(any(test, feature = "test-provider"))]
+    test_dek::EXPOSURES.with(|n| n.set(n.get().saturating_add(1)));
+}
+
+/// DEKs of chosen bytes for unit tests of a DEK's consumers (feature `test-provider`, and this crate's own tests; a
+/// consumer enables it on its dev-dependency only, so it never reaches a release build: SEAM-15 `TestKeyProvider` rule),
+/// in slots of the caller's own locked arena, and a per-thread count of DEK exposures (`expose_to`, `expose_once` and
+/// the deriving forms), so a test can show a consumer exposes a DEK exactly once.
+#[cfg(any(test, feature = "test-provider"))]
+pub mod test_dek {
+    use super::{DEK_LEN, Dek, SecretSlot, SingleUseDek};
+
+    std::thread_local! {
+        pub(super) static EXPOSURES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// DEK exposures on this thread so far.
+    #[must_use]
+    pub fn exposures() -> usize {
+        EXPOSURES.with(core::cell::Cell::get)
+    }
+
+    /// A write DEK of `bytes` in `slot` (a [`DEK_LEN`]-byte slot); `None` for another slot length.
+    #[must_use]
+    pub fn single_use(mut slot: SecretSlot, bytes: &[u8; DEK_LEN]) -> Option<SingleUseDek> {
+        slot.fill(|b| (b.len() == DEK_LEN).then(|| b.copy_from_slice(bytes)))??;
+        Some(SingleUseDek { slot })
+    }
+
+    /// A read DEK of `bytes` in `slot` (a [`DEK_LEN`]-byte slot); `None` for another slot length.
+    #[must_use]
+    pub fn read(mut slot: SecretSlot, bytes: &[u8; DEK_LEN]) -> Option<Dek> {
+        slot.fill(|b| (b.len() == DEK_LEN).then(|| b.copy_from_slice(bytes)))??;
+        Some(Dek { slot })
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -270,6 +434,73 @@ mod tests {
         assert_eq!(
             DekArena::new(usize::MAX).map(|_| ()),
             Err(ArenaError::BadSize)
+        );
+    }
+
+    /// Copies what it is lent (synthetic test keys only).
+    #[derive(Default)]
+    struct Keep(Vec<Vec<u8>>);
+
+    impl KeyImportSink for Keep {
+        fn import(&mut self, key: &[u8]) {
+            self.0.push(key.to_vec());
+        }
+    }
+
+    /// RFC 5869 HKDF-SHA256 through `aws-lc-rs`'s HMAC (a different API from the `hkdf` module the derivation uses).
+    fn hkdf_by_hmac(ikm: &[u8], salt: &[u8], info: &[u8]) -> Vec<u8> {
+        use aws_lc_rs::hmac::{HMAC_SHA256, Key, sign};
+        let prk = sign(&Key::new(HMAC_SHA256, salt), ikm);
+        let mut t = info.to_vec();
+        t.push(1);
+        sign(&Key::new(HMAC_SHA256, prk.as_ref()), &t)
+            .as_ref()
+            .to_vec()
+    }
+
+    /// S6.21 3f(i) B (SEAM-15 owner condition 1; INV-KEY-12, INV-KEY-13). ALLOW: `expose_once_deriving` lends the DEK
+    /// to the sink exactly once, then leaves HKDF-SHA256(DEK, salt, info) in the DEK's own slot (checked against an
+    /// HMAC-built HKDF), one counted exposure; `Dek::expose_deriving` derives the same sub-key. DENY: the slot no longer
+    /// holds the DEK (the sub-key overwrote it), the sub-key's `Debug` is redacted, and when the `SubKey` drops its slot
+    /// is zeroed and back in the arena (the DEK's lifetime rules).
+    #[test]
+    fn s621_3f_sealed_a_sub_key_shares_the_deks_one_exposure_slot_and_lifetime() {
+        let arena = DekArena::new(2).unwrap();
+        let dek = [0x11u8; DEK_LEN];
+        let (salt, kc, rid) = (b"nvstx-object-meta-seal-v1", [0x2Cu8; 40], [0x66u8; 16]);
+        let info: [&[u8]; 2] = [&kc, &rid];
+        let label = SubKeyLabel { salt, info: &info };
+        let want = hkdf_by_hmac(&dek, salt, &[kc.as_slice(), &rid].concat());
+        let slot = arena.alloc().unwrap();
+        let index = slot.index();
+        let d = test_dek::single_use(slot, &dek).unwrap();
+        let mut sink = Keep::default();
+        let before = test_dek::exposures();
+        let sub = d.expose_once_deriving(&mut sink, &label).unwrap();
+        assert_eq!(test_dek::exposures() - before, 1);
+        assert_eq!(sink.0, vec![dek.to_vec()], "the sink got the DEK, once");
+        let mut got = Keep::default();
+        sub.expose_to(&mut got).unwrap();
+        assert_eq!(got.0, vec![want.clone()], "HKDF-SHA256 in the slot");
+        assert_ne!(got.0[0], dek.to_vec(), "the DEK is overwritten");
+        assert_eq!(format!("{sub:?}"), "SubKey(<redacted>)");
+        assert_eq!(
+            arena.available().unwrap(),
+            1,
+            "the sub-key holds the DEK's slot"
+        );
+        // the read side, no sink
+        let r = test_dek::read(arena.alloc().unwrap(), &dek).unwrap();
+        let sub2 = r.expose_deriving(None, &label).unwrap();
+        let mut got2 = Keep::default();
+        sub2.expose_to(&mut got2).unwrap();
+        assert_eq!(got2.0, vec![want]);
+        drop(sub2);
+        drop(sub);
+        assert_eq!(arena.available().unwrap(), 2);
+        assert!(
+            arena.arena.raw_slot(index).iter().all(|&b| b == 0),
+            "the dropped sub-key's slot is zeroed"
         );
     }
 }

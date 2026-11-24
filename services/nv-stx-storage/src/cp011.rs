@@ -48,7 +48,7 @@ use nv_stx_kms_client::pool::{
     DekBatch, KeyDomain, KeyVersion, RewrapRequest, UnwrapRequest, envelope_key_ref,
 };
 use nv_stx_kms_client::provider::{KeyPurpose, KeyStatus};
-use nv_stx_kms_client::secret::KeyImportSink;
+use nv_stx_kms_client::secret::{KeyImportSink, SingleUseDek, SubKey, SubKeyLabel};
 use nv_stx_kms_client::session::ClientError;
 use nv_stx_kms_client::{KeyError, KeyProviderHandle};
 use nv_stx_locks::MonotonicClock;
@@ -257,6 +257,50 @@ impl KeyImportSink for UnboundSink {
     }
 }
 
+/// One record's DEK, exposed exactly once (SEAM-15 INV-KEY-13: `dek` is consumed by value): the payload's AES-256-GCM
+/// key and, when `meta` names the record's KEY_CONTEXT and ID, the record's sealed-OBJECT_META key `K_meta` (S6.21 3f(i)
+/// B; [`meta_seal`]), derived inside that same exposure into the DEK's own locked slot. Without `meta` it is the plain
+/// `expose_once` the seal always made.
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` when the DEK's slot cannot be read (or K_meta derived): the PUT fails closed;
+/// `ERR_INTERNAL` when the engine refused the key.
+fn record_keys(
+    dek: SingleUseDek,
+    meta: Option<(
+        &[u8; nv_stx_format::object_meta_sealed::KEY_CONTEXT_LEN],
+        &[u8; 16],
+    )>,
+) -> Result<(UnboundKey, Option<SubKey>), NvStxError> {
+    let read_failed = |e: KeyError| {
+        tracing::warn!(error = ?e, "storage: CP-011: the write DEK could not be read; the PUT fails closed");
+        refuse(err::ERR_DEPENDENCY_UNAVAILABLE)
+    };
+    let mut sink = UnboundSink::default();
+    let k_meta = match meta {
+        Some((key_context, record_id)) => {
+            let info: [&[u8]; 2] = [key_context, record_id];
+            let label = SubKeyLabel {
+                salt: meta_seal::META_KEY_SALT,
+                info: &info,
+            };
+            // SEAM-15 INV-KEY-13: one exposure lends the DEK to the payload key and derives K_meta over it (nv-stx7's
+            // condition 1: no second exposure, the DEK never copied out of its locked slot by this crate)
+            Some(
+                dek.expose_once_deriving(&mut sink, &label)
+                    .map_err(read_failed)?,
+            )
+        }
+        None => {
+            // SEAM-15 INV-KEY-13: the DEK is consumed by this one record
+            dek.expose_once(&mut sink).map_err(read_failed)?;
+            None
+        }
+    };
+    let unbound = sink.0.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    Ok((unbound, k_meta))
+}
+
 /// (S4.10b2-2; nv-stx7's SEAM-15 ruling Q2 (c)) The KMS's refusal of one PUT's `IssueDekBatch`: the security domain the
 /// batch asked for, the `KeyStatus` and the SEAM-20 code the KMS answered. Never key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +329,11 @@ pub(crate) struct Cp011Sealer {
     aad: Vec<u8>,
     /// (S4.10b2-2) The KMS's refusal of this PUT's `IssueDekBatch`, if it refused one.
     refused: IssueRefusalNote,
+    /// (S6.21 3f(i) B) Whether each seal also derives the record's `K_meta` ([`Self::with_meta_keys`]); off by default.
+    meta_keys: bool,
+    /// (S6.21 3f(i) B) The last sealed record's ID and `K_meta`, kept until its meta is sealed at the flush
+    /// ([`Self::take_meta_key`]); a later seal replaces it, and dropping it zeroizes its locked slot.
+    meta_key: Option<([u8; 16], SubKey)>,
 }
 
 impl core::fmt::Debug for Cp011Sealer {
@@ -293,6 +342,8 @@ impl core::fmt::Debug for Cp011Sealer {
         f.debug_struct("Cp011Sealer")
             .field("left", &self.left)
             .field("batch", &self.batch)
+            .field("meta_keys", &self.meta_keys)
+            .field("meta_key", &self.meta_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -318,7 +369,42 @@ impl Cp011Sealer {
             rng: SystemRandom::new(),
             aad: Vec::with_capacity(256),
             refused: IssueRefusalNote::default(),
+            meta_keys: false,
+            meta_key: None,
         })
+    }
+
+    /// (S6.21 3f(i) B) This sealer, deriving each record's `K_meta` inside its DEK's one exposure and keeping the last
+    /// one for [`Self::take_meta_key`]. Nothing on a live path asks for it yet (slice B2: key `object_meta_one_sync_sealed`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S6.21 3f(i) B2 wires it behind object_meta_one_sync_sealed"
+        )
+    )]
+    pub(crate) fn with_meta_keys(mut self) -> Self {
+        self.meta_keys = true;
+        self
+    }
+
+    /// (S6.21 3f(i) B) The `K_meta` of the last record this sealer sealed, if it is `record_id` (the held carrier, whose
+    /// meta is sealed at the flush with [`meta_seal::seal_object_meta`]); taken once.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S6.21 3f(i) B2 wires it behind object_meta_one_sync_sealed"
+        )
+    )]
+    pub(crate) fn take_meta_key(&mut self, record_id: &[u8; 16]) -> Option<SubKey> {
+        match self.meta_key.take() {
+            Some((id, key)) if id == *record_id => Some(key),
+            other => {
+                self.meta_key = other;
+                None
+            }
+        }
     }
 
     /// (S4.10b2-2) The note this sealer leaves a refused `IssueDekBatch` in, for the PUT's caller.
@@ -398,13 +484,17 @@ impl RecordSealer for Cp011Sealer {
             value: envelope.key_context.to_vec(),
         });
         record_aad_into(header, &mut self.aad).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let mut sink = UnboundSink::default();
-        // SEAM-15 INV-KEY-13: the DEK is consumed by this one record
-        dek.expose_once(&mut sink).map_err(|e| {
-            tracing::warn!(error = ?e, "storage: CP-011: the write DEK could not be read; the PUT fails closed");
-            refuse(err::ERR_DEPENDENCY_UNAVAILABLE)
-        })?;
-        let unbound = sink.0.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // a sealer that keeps no K_meta drops the last one now, so a stale key never outlives its record's seal
+        self.meta_key = None;
+        let record_id = header.record_id;
+        let (unbound, k_meta) = record_keys(
+            dek,
+            self.meta_keys
+                .then_some((&envelope.key_context, &record_id)),
+        )?;
+        if let Some(k) = k_meta {
+            self.meta_key = Some((record_id, k));
+        }
         let params = SoftwareEngine
             .seal_in_place(unbound, nonce, &self.aad, buf)
             .map_err(|e| {
@@ -962,6 +1052,7 @@ fn wall_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+pub(crate) mod meta_seal;
 pub(crate) mod retire_census;
 pub(crate) mod rewrap_step;
 

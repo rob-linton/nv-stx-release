@@ -22,7 +22,7 @@ fn scope() -> NamespaceScope {
     *ctx().scope()
 }
 
-fn encrypted(suite: ReprTag) -> Arc<RequestContext> {
+pub(crate) fn encrypted(suite: ReprTag) -> Arc<RequestContext> {
     ctx_for(
         scope(),
         BucketEncryptionSummary {

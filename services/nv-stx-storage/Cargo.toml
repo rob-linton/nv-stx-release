@@ -299,6 +299,9 @@ nv-stx-cp-023-admin = { workspace = true }
 # kill-at-three-points tests; a dev edge, so no storage artifact carries them
 nv-stx-cp-005-backup = { workspace = true, features = ["failpoints"] }
 nv-stx-provider-sdk = { workspace = true }
+# S6.21 3f(i) B: DEKs of chosen bytes in a test-owned locked arena and the per-thread exposure count (SEAM-15
+# `TestKeyProvider` rule: a dev-dependency feature only, never in a release build)
+nv-stx-kms-client = { workspace = true, features = ["test-provider"] }
 
 # S4.12 slice 2 (test tooling, never packaged): a provider library of the test family `nv-stx.test.xor.v1`, built by
 # `cargo test` beside the unit tests, which load it through storage's `[ec_provider]` path and expect the family refusal
