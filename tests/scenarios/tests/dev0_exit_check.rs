@@ -858,6 +858,23 @@ fn a_falsification_run_is_shown_not_judged_only_when_it_is_the_seeded_failure() 
             "BrokenDouble",
         ),
     );
+    // (pilot HIGH) an honest run that REGRESSED (KnownInvalid, observed ACCEPTED) is never a falsification
+    let regressed = record(
+        &d,
+        "exd015-regressed",
+        paired("ProductFailure", "bad4", "ACCEPTED", false, "KnownInvalid"),
+    );
+    let omitted = record(
+        &d,
+        "exd015-omitted",
+        paired(
+            "ProductFailure",
+            "bad5",
+            "ACCEPTED",
+            false,
+            "DeliberateOmission",
+        ),
+    );
     let mut other_guard = paired("Pass", "ok3", "IO_FENCED", true, "KnownInvalid");
     other_guard["assertions"][1]["expected_guard"] = json!("IO_FENCED");
     let other_guard = record(&d, "exd015-pass3", other_guard);
@@ -880,6 +897,14 @@ fn a_falsification_run_is_shown_not_judged_only_when_it_is_the_seeded_failure() 
             entry(&bad, &other_guard, "x"),
         ),
         (vec![ok.as_str(), bad.as_str()], entry(&bad, &ok, "")),
+        (
+            vec![ok.as_str(), regressed.as_str()],
+            entry(&regressed, &ok, "x"),
+        ),
+        (
+            vec![ok.as_str(), omitted.as_str()],
+            entry(&omitted, &ok, "x"),
+        ),
     ] {
         let m = with(&links, fals.clone());
         assert_eq!(check(&[&d, &m]).0, 3, "{fals}");
