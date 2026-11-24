@@ -368,6 +368,7 @@ message AuditDetails {
     ExtJobReplayed ext_job_replayed = 524310;                         // 0x00080016, SEAM-16 (S3.7, ruling R45)
     ExtTenantInstallationEnabled ext_tenant_installation_enabled = 524311;   // 0x00080017, SEAM-16 (S2.7 task 3)
     ExtTenantInstallationDisabled ext_tenant_installation_disabled = 524312; // 0x00080018, SEAM-16 (S2.7 task 3)
+    ExtInstallationConfigured ext_installation_configured = 524313;   // 0x00080019, SEAM-16 (EX-D0-04 configure)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     DepUpgradeSettled dep_upgrade_settled = 655373;                   // 0x000A000D, SEAM-19
@@ -1770,6 +1771,25 @@ message ExtBindingConfigUpdated {
   uint64 binding_generation = 4;                // the binding's generation after, >= 1
   uint64 binding_set_generation = 5;            // the bucket's BindingSetGeneration after, >= 1
   uint32 changed_count = 6;                     // the request's changes that changed a value, 0..=256 (0: none)
+}
+
+// ext.installation.configured (0x00080019, EX-D0-04 configure; nv-stx3's SEAM-18 bounds of 24 November 2026): a plugin
+// installation's system-scope settings changed, in the host-journal batch of the 0x8032 version-6 record that stores
+// them. The installation is also the envelope's target. Digests, revisions and paths only: never a value (old or new)
+// and never a type. changed_paths packs the changed RFC 6901 JSON Pointers (no repeated field, §3.5 "Singular"): 1-32
+// pointers joined by one LF (0x0A), each 1-256 bytes, starting with "/", with no control character and every "~"
+// followed by "0" or "1", in strictly increasing byte order (sorted, no duplicate), so one change set has one text.
+message ExtInstallationConfigured {
+  bytes installation_id = 1;                    // 16 B, never all-zero
+  bytes artifact = 2;                           // 32 B: the release's SEAM-19 ArtifactDigest
+  uint64 generation = 3;                        // the record's generation (key 4), >= 1
+  uint64 old_revision = 4;                      // the installation's revision before (0 on a create)
+  uint64 new_revision = 5;                      // old_revision + 1: the revision of the record this batch writes
+  bytes old_settings_digest = 6;                // empty when the installation had no settings (always on a create), else 32 B
+  bytes new_settings_digest = 7;                // 32 B: the record's key 27
+  bytes schema_digest = 8;                      // 32 B: the descriptor schema_digest validated against (key 28)
+  string changed_paths = 9;                     // 1-32 JSON Pointers, LF-separated, sorted and unique (above)
+  bool paths_truncated = 10;                    // true only when more than 32 paths changed (then exactly 32 are named)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

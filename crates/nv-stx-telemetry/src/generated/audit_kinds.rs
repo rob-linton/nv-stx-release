@@ -271,6 +271,9 @@ pub const EXT_TENANT_INSTALLATION_ENABLED: u32 = 0x0008_0017;
 /// `ext.tenant_installation.disabled` (owner SEAM-16).
 pub const EXT_TENANT_INSTALLATION_DISABLED: u32 = 0x0008_0018;
 
+/// `ext.installation.configured` (owner SEAM-16).
+pub const EXT_INSTALLATION_CONFIGURED: u32 = 0x0008_0019;
+
 /// `bak.policy.created` (owner SEAM-24).
 pub const BAK_POLICY_CREATED: u32 = 0x0009_0001;
 
@@ -1288,6 +1291,15 @@ pub const KINDS: &[KindRow] = &[
         streams: &[Stream::Administrative],
         requirement: Requirement::A1,
         details_schema: "audit-event.v1.proto#ExtTenantInstallationDisabled",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-16",
+    },
+    KindRow {
+        code: EXT_INSTALLATION_CONFIGURED,
+        name: "ext.installation.configured",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#ExtInstallationConfigured",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-16",
     },

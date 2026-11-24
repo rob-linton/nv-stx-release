@@ -338,6 +338,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_JOB_REPLAYED, &LEAF),
         (kinds::EXT_TENANT_INSTALLATION_ENABLED, &LEAF),
         (kinds::EXT_TENANT_INSTALLATION_DISABLED, &LEAF),
+        (kinds::EXT_INSTALLATION_CONFIGURED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_SETTLED, &MGT_MEMBER),
@@ -504,6 +505,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtJobReplayed(_) => kinds::EXT_JOB_REPLAYED,
         Details::ExtTenantInstallationEnabled(_) => kinds::EXT_TENANT_INSTALLATION_ENABLED,
         Details::ExtTenantInstallationDisabled(_) => kinds::EXT_TENANT_INSTALLATION_DISABLED,
+        Details::ExtInstallationConfigured(_) => kinds::EXT_INSTALLATION_CONFIGURED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::DepUpgradeSettled(_) => kinds::DEP_UPGRADE_SETTLED,
@@ -1255,6 +1257,62 @@ fn binding_config_updated_ok(b: &proto::ExtBindingConfigUpdated) -> Result<(), A
     ensure(
         b.changed_count <= MAX_CONFIG_CHANGED_COUNT,
         "details.changed_count",
+    )
+}
+
+/// The most changed paths one `ext.installation.configured` names (nv-stx3's SEAM-18 bound).
+pub const MAX_CONFIGURED_PATHS: usize = 32;
+/// The longest changed path one `ext.installation.configured` names, in bytes (nv-stx3's SEAM-18 bound).
+pub const MAX_CONFIGURED_PATH_BYTES: usize = 256;
+
+/// One changed path of `ext.installation.configured`: 1..=[`MAX_CONFIGURED_PATH_BYTES`] bytes of an RFC 6901 JSON
+/// Pointer naming a member (it starts with `/`; every `~` is followed by `0` or `1`) with no control character (so the
+/// LF separator never occurs inside one).
+fn configured_path_ok(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.len() <= MAX_CONFIGURED_PATH_BYTES
+        && b.first() == Some(&b'/')
+        && !p.chars().any(char::is_control)
+        && b.iter()
+            .enumerate()
+            .filter(|(_, c)| **c == b'~')
+            .all(|(i, _)| matches!(b.get(i + 1), Some(b'0' | b'1')))
+}
+
+/// `ExtInstallationConfigured` (EX-D0-04 configure; nv-stx3's SEAM-18 bounds of 24 November 2026): the installation ID
+/// (16 bytes, not all-zero), the artifact (32 bytes), a generation of at least 1, `new_revision` = `old_revision` + 1,
+/// the old settings digest empty or 32 bytes (empty when `old_revision` is 0: a create has no settings before), the new
+/// settings digest and the schema digest 32 bytes each, and 1..=[`MAX_CONFIGURED_PATHS`] changed paths packed with one
+/// LF between them, each [`configured_path_ok`], in strictly increasing byte order (sorted, no duplicate);
+/// `paths_truncated` only with exactly [`MAX_CONFIGURED_PATHS`] paths. No value has a field.
+fn installation_configured_ok(c: &proto::ExtInstallationConfigured) -> Result<(), AuditCodecError> {
+    ensure(id16(&c.installation_id), "details.installation_id")?;
+    ensure(c.artifact.len() == 32, "details.artifact")?;
+    ensure(c.generation >= 1, "details.generation")?;
+    ensure(
+        c.old_revision.checked_add(1) == Some(c.new_revision),
+        "details.new_revision",
+    )?;
+    ensure(
+        (c.old_settings_digest.is_empty() || c.old_settings_digest.len() == 32)
+            && (c.old_revision >= 1 || c.old_settings_digest.is_empty()),
+        "details.old_settings_digest",
+    )?;
+    ensure(
+        c.new_settings_digest.len() == 32,
+        "details.new_settings_digest",
+    )?;
+    ensure(c.schema_digest.len() == 32, "details.schema_digest")?;
+    let paths: Vec<&str> = c.changed_paths.split('\n').collect();
+    ensure(
+        paths.len() <= MAX_CONFIGURED_PATHS
+            && paths.iter().all(|p| configured_path_ok(p))
+            && paths.windows(2).all(|w| w.first() < w.get(1)),
+        "details.changed_paths",
+    )?;
+    ensure(
+        !c.paths_truncated || paths.len() == MAX_CONFIGURED_PATHS,
+        "details.paths_truncated",
     )
 }
 
@@ -2576,6 +2634,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             2,
         ),
         Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
+        Details::ExtInstallationConfigured(c) => installation_configured_ok(c),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
@@ -3088,6 +3147,150 @@ mod tests {
         assert_eq!(d.bytes(), bytes.as_slice());
         assert_eq!(d.event(), &base());
         assert_eq!(d.kind().to_string(), "mgt.claim.renewed");
+    }
+
+    /// A valid `ext.installation.configured` event (EX-D0-04 configure) whose details are `c`.
+    fn configured(c: proto::ExtInstallationConfigured) -> AuditEvent {
+        let mut ev = base();
+        ev.kind_code = kinds::EXT_INSTALLATION_CONFIGURED;
+        ev.details = Some(AuditDetails {
+            details: Some(Details::ExtInstallationConfigured(c)),
+        });
+        ev
+    }
+
+    fn configured_ok() -> proto::ExtInstallationConfigured {
+        proto::ExtInstallationConfigured {
+            installation_id: vec![0x17; 16],
+            artifact: vec![0x40; 32],
+            generation: 1,
+            old_revision: 1,
+            new_revision: 2,
+            old_settings_digest: vec![0x51; 32],
+            new_settings_digest: vec![0x52; 32],
+            schema_digest: vec![0x53; 32],
+            changed_paths: "/a~1b\n/level\n/note".into(),
+            paths_truncated: false,
+        }
+    }
+
+    /// CT-TEL-60 ALLOW/DENY (EX-D0-04 configure; nv-stx3's SEAM-18 bounds): `ext.installation.configured` round-trips at
+    /// its bounds (32 paths truncated, one path of 256 bytes, a create's empty old digest at revision 0) and the codec refuses,
+    /// at encode and at decode, an unsorted or duplicated path list, more than 32 paths, a path over 256 bytes or not a
+    /// pointer, truncated with fewer than 32 paths, a digest of the wrong length and a revision that does not advance
+    /// by one.
+    #[test]
+    fn ct_tel_60_installation_configured_bounds() {
+        let ok = configured_ok();
+        let path = |i: usize| format!("/p{i:02}");
+        let full: Vec<String> = (0..MAX_CONFIGURED_PATHS).map(path).collect();
+        let create = proto::ExtInstallationConfigured {
+            old_revision: 0,
+            new_revision: 1,
+            old_settings_digest: Vec::new(),
+            ..ok.clone()
+        };
+        let longest = format!("/{}", "p".repeat(MAX_CONFIGURED_PATH_BYTES - 1));
+        for c in [
+            ok.clone(),
+            create,
+            proto::ExtInstallationConfigured {
+                changed_paths: full.join("\n"),
+                paths_truncated: true,
+                ..ok.clone()
+            },
+            proto::ExtInstallationConfigured {
+                changed_paths: longest,
+                ..ok.clone()
+            },
+        ] {
+            let ev = configured(c);
+            let bytes = encode(&ev).unwrap();
+            let d = decode(&bytes).unwrap();
+            assert_eq!(d.event(), &ev);
+            assert_eq!(d.kind().to_string(), "ext.installation.configured");
+        }
+        let with = |f: &dyn Fn(&mut proto::ExtInstallationConfigured)| {
+            let mut c = ok.clone();
+            f(&mut c);
+            configured(c)
+        };
+        let over = format!("{}\n{}", full.join("\n"), path(99));
+        let long = format!("/{}", "p".repeat(MAX_CONFIGURED_PATH_BYTES));
+        for (ev, field) in [
+            (
+                with(&|c| c.changed_paths = "/level\n/a".into()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths = "/a\n/a".into()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths.clone_from(&over)),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths.clone_from(&long)),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths = String::new()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths = "level".into()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths = "/a~2".into()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.changed_paths = "/a\t".into()),
+                "details.changed_paths",
+            ),
+            (
+                with(&|c| c.paths_truncated = true),
+                "details.paths_truncated",
+            ),
+            (
+                with(&|c| c.new_settings_digest = vec![0x52; 31]),
+                "details.new_settings_digest",
+            ),
+            (
+                with(&|c| c.old_settings_digest = vec![0x51; 33]),
+                "details.old_settings_digest",
+            ),
+            (
+                with(&|c| c.schema_digest = Vec::new()),
+                "details.schema_digest",
+            ),
+            (
+                with(&|c| c.artifact = vec![0x40; 31]),
+                "details.artifact",
+            ),
+            (
+                with(&|c| {
+                    c.old_revision = 0;
+                    c.new_revision = 1;
+                }),
+                "details.old_settings_digest",
+            ),
+            (with(&|c| c.new_revision = 3), "details.new_revision"),
+            (with(&|c| c.generation = 0), "details.generation"),
+            (
+                with(&|c| c.installation_id = vec![0; 16]),
+                "details.installation_id",
+            ),
+        ] {
+            assert_eq!(encode(&ev), Err(AuditCodecError::Invalid(field)), "{field}");
+            assert_eq!(
+                decode(&ev.encode_to_vec()).map(|_| ()),
+                Err(AuditCodecError::Invalid(field)),
+                "{field}"
+            );
+        }
     }
 
     /// CT-TEL-60 PRESERVE/DENY (S2.7 3e B1): `InstallStateCode` 6 `installed` round-trips as a removal's prior state,

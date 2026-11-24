@@ -651,6 +651,9 @@ pub mod audit_details {
         /// 0x00080018 `ext.tenant_installation.disabled` (SEAM-16; S2.7 task 3 lend).
         #[prost(message, tag = "524312")]
         ExtTenantInstallationDisabled(super::ExtTenantInstallationDisabled),
+        /// 0x00080019 `ext.installation.configured` (SEAM-16; EX-D0-04 configure).
+        #[prost(message, tag = "524313")]
+        ExtInstallationConfigured(super::ExtInstallationConfigured),
         /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
         #[prost(message, tag = "655369")]
         DepUpgradePlanned(super::DepUpgradePlanned),
@@ -3622,6 +3625,44 @@ pub struct ExtBindingConfigUpdated {
     /// How many of the request's changes changed a value, 0..=256 (0: nothing changed); a count only (ruling R27).
     #[prost(uint32, tag = "6")]
     pub changed_count: u32,
+}
+
+/// `ExtInstallationConfigured` (SEAM-16; EX-D0-04 configure, nv-stx3's SEAM-18 bounds of 24 November 2026): the details
+/// of `ext.installation.configured`, a plugin installation's system-scope settings changed in the batch of the `0x8032`
+/// version-6 record that stores them. Digests, revisions and paths only: never a value, old or new, and never a type.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationConfigured {
+    /// 16 bytes, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes: the release's SEAM-19 `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// The record's generation (key 4), at least 1.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// The installation's revision before the write (0 on a create).
+    #[prost(uint64, tag = "4")]
+    pub old_revision: u64,
+    /// `old_revision + 1`: the revision of the record the batch writes.
+    #[prost(uint64, tag = "5")]
+    pub new_revision: u64,
+    /// Empty when the installation had no settings (always on a create), else 32 bytes.
+    #[prost(bytes = "vec", tag = "6")]
+    pub old_settings_digest: Vec<u8>,
+    /// 32 bytes: the record's key 27.
+    #[prost(bytes = "vec", tag = "7")]
+    pub new_settings_digest: Vec<u8>,
+    /// 32 bytes: the descriptor `schema_digest` the settings were validated against (key 28).
+    #[prost(bytes = "vec", tag = "8")]
+    pub schema_digest: Vec<u8>,
+    /// 1-32 RFC 6901 JSON Pointers joined by one LF, each 1-256 bytes, in strictly increasing byte order (packed: §3.5
+    /// has no repeated field). Never a value.
+    #[prost(string, tag = "9")]
+    pub changed_paths: String,
+    /// True only when more than 32 paths changed; then exactly 32 are named.
+    #[prost(bool, tag = "10")]
+    pub paths_truncated: bool,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

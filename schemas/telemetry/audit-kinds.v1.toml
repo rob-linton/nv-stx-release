@@ -653,6 +653,27 @@ details_schema = "audit-event.v1.proto#ExtTenantInstallationDisabled"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §20 L1511 (disabling commits a new generation); SEAM-16 §3.7.2 (installation lifecycle)"
 
+# `installation.configured` (EX-D0-04 "configure", the storage half; nv-stx3's SEAM-18 grant of 24 November 2026, ledger
+# row 158; nv-stx6 copied as SEAM-16 owner): a plugin installation's system-scope settings were changed, in the same
+# host-journal batch as the 0x8032 version-6 record that stores them (A1, J1; no answer before the batch is durable,
+# INV-TEL-02). Written by an accepted PATCH /v1/system/plugin-installations/{installation_id} `config` (action 74,
+# `system.plugin_installations.update`) and by POST /v1/system/plugin-installations whose `initial_config` stored
+# settings (action 73, beside that batch's `ext.installation.installed`). A refused change, and a PATCH `{}` or one that
+# changes no value, writes no event. The actor is the caller; the target is the installation (resource_kind
+# "plugin_installation"). Details: the installation, its release, its generation, the old and new revision, the old
+# settings digest (empty when the installation had none) and the new one, the descriptor schema_digest validated
+# against, and the changed JSON Pointer paths (at most 32, each at most 256 bytes, sorted and unique, LF-separated:
+# packed, since §3.5 has no repeated field) with a truncated flag only when more than 32 changed. Never a value, old or
+# new, and never a type (nv-stx3's bounds; SEAM-17 INV-MGT-13).
+[[kind]]
+code           = 0x00080019
+name           = "ext.installation.configured"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationConfigured"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); PCFG §4 L91 (configuration persists with its audit); SEAM-19 §3.17 (installation records)"
+
 # `installed` (S2.7 3e B1; nv-stx3's SEAM-18 allocation of 16 November 2026; 0x0008000C-0x00080010 are held by other
 # slices): the plugin form of POST /v1/system/plugin-installations journalled a plugin installation's 0x8032 version-5
 # `installed` record (state 6, InstallStateCode INSTALLED), in the same host-journal batch as that record and its
