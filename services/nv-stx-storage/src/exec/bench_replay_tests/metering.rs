@@ -532,6 +532,78 @@ fn a_replayed_publication_is_metered_once_with_the_metas_actor() {
     assert_eq!(versions(&mem).len(), 1);
 }
 
+/// RED (XO MAJOR 24 Nov, durability; SEAM-05 INV-IO-01): an acknowledged one-sync PUT answered while its bucket was
+/// Enabled must still be published after the bucket's versioning became Suspended before that publication ran. The
+/// live path is drained (`versioning_gates`), but a crash before the publication leaves the change to commit through a
+/// node with no one-sync window, and the start's replay then meets a Suspended bucket. Today, with metering on, the
+/// publication re-reads the bucket at its own snapshot and refuses it (`metered_bucket`, STOP-5,
+/// `ERR_FEATURE_DISABLED`), so the acked PUT is never readable. PRESERVE pair: metering off, the same replay publishes.
+#[test]
+fn red_an_acked_put_replayed_into_a_bucket_suspended_after_its_answer_is_published() {
+    let _bound = crate::exec::versioning::bind_for_test(&S3_ROWS);
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    for m in [Metering::Disabled, Metering::Enabled] {
+        let mem = Arc::new(Mem::default());
+        // the PUT was answered one-sync while the bucket was Enabled; the change to Suspended committed before its
+        // publication ran (the holder crashed first): the replay reads the bucket as it is now
+        seed_bucket(&mem, &job(b"k1", 1, 100), Versioning::Suspended);
+        let port = ReplayOver {
+            mem: Arc::clone(&mem),
+            port: background(&mem, m),
+            rt: rt(),
+        };
+        let mut n = 0u8;
+        let mut ids = || -> Result<EventIds, NvStxError> {
+            n += 1;
+            Ok((
+                tid::<AuditEventKind>(n),
+                tid::<OutboxEventKind>(n),
+                tid::<OutboxEventKind>(n + 100),
+            ))
+        };
+        let r = replay_namespace(
+            &port,
+            &live(),
+            vec![meta(BUCKET, b"k1", 1, 100)],
+            &dl,
+            &mut ids,
+            &mut |_| false,
+        );
+        tracing::warn!(metering = ?m, replay = ?r.as_ref().map(|r| r.published), "red: replay outcome");
+        assert_eq!(
+            versions(&mem).len(),
+            1,
+            "{m:?}: the acked PUT was not published by the replay (outcome {:?})",
+            r.map(|r| r.published)
+        );
+    }
+}
+
+/// RED (same MAJOR, the live background half): the answered PUT's own background publication, if it runs after the
+/// bucket became Suspended, must publish it. Today, with metering on, it is refused `ERR_FEATURE_DISABLED`.
+#[test]
+fn red_an_acked_puts_background_publication_after_a_suspend_is_published() {
+    let _bound = crate::exec::versioning::bind_for_test(&S3_ROWS);
+    let rt = rt();
+    let mem = Arc::new(Mem::default());
+    let j = job(b"k", 1, 100);
+    seed_bucket(&mem, &j, Versioning::Suspended);
+    let out = publish_settled_with(
+        &background(&mem, Metering::Enabled),
+        rt.handle(),
+        &j,
+        Duration::from_secs(5),
+        |_| Duration::ZERO,
+    );
+    tracing::warn!(outcome = ?out.as_ref().map(|_| ()).map_err(|e| e.code()), "red: background outcome");
+    assert_eq!(
+        versions(&mem).len(),
+        1,
+        "the acked PUT was not published (outcome {:?})",
+        out.map(|_| ()).map_err(|e| e.code())
+    );
+}
+
 // ---------------------------------------------------------------- the start switch
 
 /// Owner ruling STOP-4: `metering_enabled = true` turns metering on with one WARN naming the development-only state;
