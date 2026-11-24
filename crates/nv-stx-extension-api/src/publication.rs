@@ -97,6 +97,11 @@ pub struct DerivedOutputProposal {
     /// (S3.5 slice 3b-ii) The source version's InternalGenerationId, from the committed event (kernel authority, never
     /// provider input): the exact version a lineage record names.
     pub source_generation: [u8; 16],
+    /// (S3.9 P5, SEAM-16 owner nv-stx6's ruling (c)) The source version's public S3 `versionId` (SEAM-02 OD-DM-02
+    /// form; its kind is the variant), filled by the host from the delivery's own version row (kernel authority, never
+    /// provider input); `None` when the row was absent when the event was read (the version was deleted before the
+    /// job), which the sink refuses: no output, never another version substituted.
+    pub source_version: Option<nv_stx_types::version::PublicVersionId>,
     /// The output.
     pub output: DerivedOutput,
     /// The job's §3.18.3 idempotency key.

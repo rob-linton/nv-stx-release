@@ -35,6 +35,10 @@
 //!   first read and the publication transaction (refused, nothing in `derived`), an expiry at an unsynchronised grant
 //!   clock (deferred, nothing written), and a live grant (the output, its version and `0x17` row in `derived`, naming
 //!   the source bucket, key and version).
+//! - S3.9 P5 VERSIONED SOURCE (SEAM-16 owner nv-stx6's ruling; last, as it turns `photos` Enabled):
+//!   [`versioned_halves`]: two versions' outputs delivered in reverse order are two keys, each one versioned version
+//!   naming its own source versionId; a duplicate delivery writes no second version; a source deleted before the job
+//!   publishes nothing.
 //!
 //! A sibling `#[ignore]` measurement (`s35_stripe0_serialisation_measure_on_pinned_tikv_pd`, never a gate) publishes
 //! eight lineage-on outputs concurrently into one bucket, then eight with the key off, and logs the timings.
@@ -493,6 +497,8 @@ fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> Deri
         bucket: photos(),
         source_key: source.to_vec(),
         source_generation: SOURCE_GENERATION,
+        // (S3.9 P5) the delivery's source version: `photos` is unversioned, so its null version
+        source_version: Some(nv_stx_types::version::PublicVersionId::Null),
         output: DerivedOutput {
             key: out_key(source),
             content_type: b"text/plain".to_vec(),
@@ -511,7 +517,7 @@ fn proposal_job(source: &[u8], (job, idempotency): ([u8; 16], [u8; 32])) -> Deri
 /// `photos`' policy generation as seeded (the CP-018 search fixture's, on its BucketRecord and every bucket stripe).
 const BUCKET_POLICY: u64 = 9;
 
-/// `photos`' BucketRecord `0x03` (unversioned: a derived output publishes only there) at bucket policy `generation`,
+/// `photos`' BucketRecord `0x03` (unversioned; S3.9 P5's halves turn it Enabled last) at bucket policy `generation`,
 /// as an encoded `(key, value)` row under the namespace's logical key.
 fn photos_record(generation: u64) -> (Vec<u8>, Vec<u8>) {
     let s = scope();
@@ -645,6 +651,7 @@ fn seed_rows(place: nv_stx_cp_019_tikv_metadata::head_place::Placement) -> Vec<(
     for (job, idem) in core::iter::once((JOB, [0x1D; 32]))
         .chain(extras.iter().map(|i| extra(*i).1))
         .chain((0..SECOND_JOBS.len()).map(second_job))
+        .chain((0..P5_JOBS.len()).map(p5_job))
     {
         let (k, v) = job_row(job, idem);
         put(k, v);
@@ -1327,6 +1334,263 @@ async fn halves(
     report.push(race_revoke(&bed, &source).await?);
     // CT-AUZ-34: the same source's output into the second bucket of the namespace
     report.extend(second_bucket_halves(&bed, &source).await?);
+    // S3.9 P5: last, as it turns `photos` Enabled: derived output from a versioned source into a versioned bucket
+    report.extend(versioned_halves(&bed, &source).await?);
+    Ok(report)
+}
+
+// ---- S3.9 P5 (SEAM-16 owner nv-stx6's ruling): derived output from a VERSIONED source -----------------------------
+
+/// The P5 jobs (`JOB` with its last byte set): version 2's output, version 1's, a deleted source's, and a fresh job
+/// re-deriving version 1's output key.
+const P5_JOBS: [u8; 4] = [0x70, 0x71, 0x72, 0x73];
+/// Versions 1 and 2 of `ALLOWED_SOURCE` once `photos` is Enabled (the deliveries' generations), and a version 3 whose
+/// row was gone when its event was read.
+const P5_V1: [u8; 16] = [0x71; 16];
+const P5_V2: [u8; 16] = [0x72; 16];
+const P5_V3: [u8; 16] = [0x73; 16];
+
+fn p5_job(i: usize) -> ([u8; 16], [u8; 32]) {
+    let (mut job, mut idem) = (JOB, [0x1D; 32]);
+    job[15] = P5_JOBS[i];
+    idem[31] = P5_JOBS[i];
+    (job, idem)
+}
+
+/// CP-008's output key for version `seq` of `ALLOWED_SOURCE` (`.nvstx-derived/cp-008/<key>/v<seq>.summary.json`).
+fn cp008_key(seq: u64) -> Vec<u8> {
+    format!(".nvstx-derived/cp-008/photos/1.jpg/v{seq}.summary.json").into_bytes()
+}
+
+/// P5 job `job`'s proposal of version `seq`'s output, of the source version `generation` of `ALLOWED_SOURCE`; `named`:
+/// the host named it (versioned) from its row, else the row was gone when the event was read and it named none.
+fn p5_proposal(job: usize, seq: u64, generation: [u8; 16], named: bool) -> DerivedOutputProposal {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    DerivedOutputProposal {
+        source_generation: generation,
+        source_version: named.then(|| {
+            PublicVersionId::Versioned(VersionToken::of(
+                InternalGenerationId::from_bytes(generation).unwrap(),
+            ))
+        }),
+        output: DerivedOutput {
+            key: cp008_key(seq),
+            content_type: b"application/json".to_vec(),
+            body: format!("{{\"version_seq\":{seq}}}").into_bytes(),
+        },
+        ..proposal_job(ALLOWED_SOURCE, p5_job(job))
+    }
+}
+
+/// Version `seq`'s output in `rows` (a raw scan): its head and its version rows, decoded.
+fn p5_versions(
+    meta: &SharedAuthority,
+    rows: &[(Vec<u8>, Vec<u8>)],
+    seq: u64,
+) -> Result<(Option<ObjectHead>, Vec<ObjectVersion>), Failure> {
+    let out = cp008_key(seq);
+    let head_key = meta.authority().placement().store_key(
+        ObjectHeadKey {
+            bucket: photos(),
+            key: ObjectKey::from_wire_bytes(&out).unwrap(),
+        }
+        .encode_in(&scope())
+        .unwrap(),
+    );
+    let head = match rows.iter().find(|(k, _)| *k == head_key) {
+        Some((k, v)) => Some(decode::<ObjectHead>(k, v)?.0),
+        None => None,
+    };
+    let vp = version_prefix(&out);
+    let versions = rows
+        .iter()
+        .filter(|(k, _)| k.starts_with(&vp))
+        .map(|(k, v)| decode::<ObjectVersion>(k, v).map(|(r, _)| r))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((head, versions))
+}
+
+/// ALLOW check of version `seq`'s output: `got` is a fresh version, the only version at its key, the head's current, a
+/// `versioned` version (public kind 2, the bucket Enabled), whose metadata names `want_id` (the source's versionId,
+/// written here by hand from the generation's canonical base32, never by `PublicVersionId`) and kind `versioned`.
+fn p5_check(
+    meta: &SharedAuthority,
+    rows: &[(Vec<u8>, Vec<u8>)],
+    seq: u64,
+    got: &Result<PublishedVersion, PublishFailure>,
+    want_id: &str,
+) -> Result<String, Failure> {
+    let half = format!("S39-P5 ALLOW (v{seq})");
+    let published = match got {
+        Ok(PublishedVersion {
+            generation,
+            replayed: false,
+            ..
+        }) => *generation,
+        other => {
+            return Err(Failure::Product(format!(
+                "{half}: publish answered {other:?}, not a fresh version"
+            )));
+        }
+    };
+    let (head, versions) = p5_versions(meta, rows, seq)?;
+    check(
+        head.as_ref()
+            .is_some_and(|h| h.current == published.to_vec()),
+        || format!("{half}: the output key's head does not name the published version"),
+    )?;
+    let [version] = versions.as_slice() else {
+        return Err(Failure::Product(format!(
+            "{half}: {} versions at the output key, not one",
+            versions.len()
+        )));
+    };
+    check(version.generation == published.to_vec(), || {
+        format!("{half}: the one version is not the published one")
+    })?;
+    // PublicVersionKind 2: versioned (a new versionId), never the unversioned null version
+    check(version.public_version == 2, || {
+        format!(
+            "{half}: public_version {}, not versioned",
+            version.public_version
+        )
+    })?;
+    let meta_of: Vec<(&[u8], &[u8])> = version
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.as_slice(), e.value.as_slice()))
+        .collect();
+    let want: Vec<(&[u8], &[u8])> = vec![
+        (b"nvstx-source-version-id", want_id.as_bytes()),
+        (b"nvstx-source-version-kind", b"versioned"),
+    ];
+    check(meta_of == want, || {
+        format!(
+            "{half}: the output's lineage metadata {meta_of:?} does not name its own source version"
+        )
+    })?;
+    let line = format!(
+        "{half} E2E: publish -> Ok(generation {}); store read (raw scan): head current = it, 1 version at the \
+         key, public_version {} (versioned), version_seq {}, source versionId {want_id}",
+        hex(&published),
+        version.public_version,
+        version.version_seq,
+    );
+    println!("{line}");
+    Ok(line)
+}
+
+/// S3.9 P5 over the real store: `photos` turned Enabled (its stored record with only `versioning` changed), and the
+/// sink with lineage off (the source rows are the deliveries' word; the product's lineage metadata is on every output).
+/// - ALLOW: two versions of `photos/1.jpg`, delivered in REVERSE order (version 2's job first): two output keys
+///   (`…/v2…`, `…/v1…`), each a new versioned version, the only one at its key, naming its own source version.
+/// - DENY (duplicate delivery): version 1's job delivered again answers its recorded output (`replayed`), and a fresh
+///   job re-deriving the same key is refused `IO_PRECONDITION_FAILED`: still one version at that key.
+/// - DENY (deleted before the job): a delivery naming no source version is refused `IO_NOT_FOUND` with the store and the
+///   pool unchanged: nothing published, nothing substituted.
+async fn versioned_halves(
+    bed: &Bed,
+    source: &nv_stx_types::context::RequestContext,
+) -> Result<Vec<String>, Failure> {
+    let s = scope();
+    let meta = &bed.meta;
+    // `photos` Enabled: its record as stored now, with only `versioning` changed
+    let k = BucketRecordKey { bucket: photos() }.encode_in(&s).unwrap();
+    let placed = meta.authority().placement().store_key(k.clone());
+    let rows = scan_ns(meta).await?;
+    let (_, v) = rows
+        .iter()
+        .find(|(rk, _)| *rk == placed)
+        .ok_or_else(|| Failure::NoData("S39-P5: no stored photos BucketRecord".into()))?;
+    let (mut rec, _) = decode::<BucketRecord>(&placed, v)?;
+    rec.versioning = Versioning::Enabled as i32;
+    let v = encode_owned(&s, &k, &rec).unwrap();
+    put_raw_rows(meta.authority(), vec![(placed, v)])
+        .await
+        .map_err(|e| Failure::NoData(format!("S39-P5: turn photos Enabled: {:?}", e.code())))?;
+    let sink = bed.sink(None, None);
+    let mut report = Vec::new();
+
+    // ALLOW: reverse order, version 2 first, then version 1
+    let v2 = sink
+        .publish_derived(source, &p5_proposal(0, 2, P5_V2, true))
+        .await;
+    let v1 = sink
+        .publish_derived(source, &p5_proposal(1, 1, P5_V1, true))
+        .await;
+    let rows = scan_ns(meta).await?;
+    report.push(p5_check(
+        meta,
+        &rows,
+        2,
+        &v2,
+        "13je9s74wkje9s74wkje9s74wkj",
+    )?);
+    report.push(p5_check(
+        meta,
+        &rows,
+        1,
+        &v1,
+        "13he5rq2wbhe5rq2wbhe5rq2wbh",
+    )?);
+    let first = v1.as_ref().map(|v| v.generation).unwrap_or_default();
+
+    // DENY: version 1's delivery again (its job): the recorded output, no second version
+    let again = sink
+        .publish_derived(source, &p5_proposal(1, 1, P5_V1, true))
+        .await;
+    // DENY: a fresh job re-deriving version 1's key: refused, no second version
+    let fresh = sink
+        .publish_derived(source, &p5_proposal(3, 1, P5_V1, true))
+        .await;
+    let rows = scan_ns(meta).await?;
+    let (head, versions) = p5_versions(meta, &rows, 1)?;
+    let line = format!(
+        "S39-P5 E2E DENY (duplicate delivery): same job -> {again:?}; a fresh job on the same key -> {fresh:?}; store \
+         read (raw scan): versions at the v1 key {}, head current {}",
+        versions.len(),
+        head.as_ref()
+            .map_or_else(|| "none".into(), |h| hex(&h.current)),
+    );
+    println!("{line}");
+    check(
+        matches!(&again, Ok(PublishedVersion { generation, replayed: true, .. }) if *generation == first),
+        || format!("{line}: the same job's redelivery is not its recorded output"),
+    )?;
+    check(
+        fresh == Err(PublishFailure::Refused(io::IO_PRECONDITION_FAILED)),
+        || format!("{line}: a fresh job re-deriving the key is not refused IO_PRECONDITION_FAILED"),
+    )?;
+    check(
+        versions.len() == 1 && head.is_some_and(|h| h.current == first.to_vec()),
+        || format!("{line}: the v1 output key holds a second version or another current"),
+    )?;
+    report.push(line);
+
+    // DENY: version 3's row was gone when its event was read (deleted before the job): refused, nothing written
+    let (before, files_before) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let gone = sink
+        .publish_derived(source, &p5_proposal(2, 3, P5_V3, false))
+        .await;
+    let (after, files_after) = (scan_ns(meta).await?, files(&bed.pool_root));
+    let (head3, versions3) = p5_versions(meta, &after, 3)?;
+    let line = format!(
+        "S39-P5 E2E DENY (source deleted before the job): publish -> {gone:?}; store read (raw scan): after == before \
+         {}; v3 key head {} versions {}; pool files before {} after {}",
+        after == before,
+        head3.is_some(),
+        versions3.len(),
+        files_before.len(),
+        files_after.len(),
+    );
+    println!("{line}");
+    check(
+        gone == Err(PublishFailure::Refused(io::IO_NOT_FOUND))
+            && after == before
+            && files_after == files_before,
+        || format!("{line}: a deleted source's output was not refused with nothing written"),
+    )?;
+    report.push(line);
     Ok(report)
 }
 
