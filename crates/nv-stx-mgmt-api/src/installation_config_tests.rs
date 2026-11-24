@@ -382,3 +382,40 @@ fn a_release_change_revalidates_the_stored_settings() {
         err::ERR_FEATURE_PLANNED
     );
 }
+
+/// DENY (review M1; nv-stx3's SEAM-17 field term (a)): a key the caller put INSIDE a set value (an undeclared member
+/// of a declared object property) is never echoed: the refusal names the request's own `set` path, so the problem field
+/// and the refusal log carry no key taken from a value. A pointer outside every set path (an unset, or the set path
+/// itself) is unchanged.
+#[test]
+fn a_key_inside_a_set_value_is_never_the_refusals_pointer() {
+    let d = desc(
+        json!({"type": "object", "additionalProperties": false, "properties": {
+            "obj": {"type": "object", "additionalProperties": false,
+                    "properties": {"a": {"type": "integer", "minimum": 0, "maximum": 9}}}}}),
+        false,
+    );
+    let r = run(&d, None, &[set("/obj", json!({"LEAKKEY-7c1": 1}))]);
+    let p = r.as_ref().unwrap_err().pointer.clone();
+    assert_eq!(p.as_deref(), Some("/obj"), "{r:?}");
+    assert!(!format!("{r:?}").contains("LEAKKEY"));
+    // a declared member with a wrong type is also named by the set path, never deeper
+    let r = run(&d, None, &[set("/obj", json!({"a": "x"}))]);
+    assert_eq!(r.unwrap_err().pointer.as_deref(), Some("/obj"));
+    // the set path itself undeclared: named as before
+    assert_eq!(
+        run(&d, None, &[set("/other", json!(1))])
+            .unwrap_err()
+            .pointer
+            .as_deref(),
+        Some("/other")
+    );
+    // a deeper set path is the caller's own: kept whole
+    assert_eq!(
+        run(&d, None, &[set("/obj/zz", json!(1))])
+            .unwrap_err()
+            .pointer
+            .as_deref(),
+        Some("/obj/zz")
+    );
+}

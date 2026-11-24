@@ -141,6 +141,30 @@ fn field_refusal(errors: &[FieldError]) -> ConfigRefusal {
     }
 }
 
+/// [`field_refusal`] for a request's `changes`: a pointer strictly under one of its `set` paths names a key that came
+/// from inside the caller's VALUE (an undeclared member of a set object), so the refusal names that `set` path instead.
+/// SEAM-17 (nv-stx3's field term (a), review M1): the problem field and the refusal log carry only the request's own
+/// path, never a key taken from a value.
+fn change_refusal(errors: &[FieldError], changes: &[Change]) -> ConfigRefusal {
+    let mut r = field_refusal(errors);
+    if let Some(p) = r.pointer.as_deref() {
+        let own = changes.iter().find_map(|c| match c {
+            Change::Set { path, .. }
+                if p.len() > path.len()
+                    && p.starts_with(path.as_str())
+                    && p.as_bytes().get(path.len()) == Some(&b'/') =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        });
+        if let Some(own) = own {
+            r.pointer = Some(own);
+        }
+    }
+    r
+}
+
 /// Whether the raw `descriptor` declares a secret-bearing field for the `system` scope (module doc, step 3), read fail
 /// closed from the raw descriptor rather than the lint's subset, so a later widening of the lint cannot let a plain
 /// write store a secret.
@@ -237,10 +261,10 @@ pub fn configure_system(
     // SEAM-17 INV-MGT-20: omitted fields keep their values; the complete candidate is what is validated
     let candidate = linted
         .apply_changes(SYSTEM_SCOPE, &before, changes)
-        .map_err(|e| field_refusal(&e))?;
+        .map_err(|e| change_refusal(&e, changes))?;
     linted
         .validate_settings(SYSTEM_SCOPE, &candidate)
-        .map_err(|e| field_refusal(&e))?;
+        .map_err(|e| change_refusal(&e, changes))?;
     // SEAM-17 INV-MGT-39: a declared validate callback must run, and the agent runs none: never accepted without it
     if linted.validate_callback(SYSTEM_SCOPE).is_some() {
         return Err(refusal(mgt::MGT_VALIDATION_UNAVAILABLE));
