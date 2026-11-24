@@ -9,6 +9,10 @@
 //!   Active, `state_generation` 1.
 //!
 //! The tenant is the caller's verified one; the key encoders still take it from the scope, never from these rows.
+//!
+//! (S3.6 MAJOR, tenancy) [`local_user_principal`] is the one definition of a new tenant-homed local user's Principal
+//! `0x04` body: the root's row above, and the row `tenants.users.create` writes for the user it creates (CP-019
+//! `principal_admin::create_tenant_user`), are the same bytes for the same (tenant, principal).
 
 use nv_stx_types::id::{PrincipalId, TenantId};
 use nv_stx_types::name::TenantName;
@@ -41,6 +45,18 @@ pub struct TenantRows {
     pub principal: PrincipalRecord,
 }
 
+/// A new local user's Principal `0x04` (0x0331), homed `Tenant(tenant)` (never System): kind `LocalUser`, `Active`,
+/// `state_generation` 1. Pure; the one builder of that row for every writer (module docs).
+pub fn local_user_principal(tenant: TenantId, principal: PrincipalId) -> PrincipalRecord {
+    PrincipalRecord {
+        principal_id: principal.as_bytes().to_vec(),
+        kind: ROOT_KIND_LOCAL_USER,
+        home_tenant_id: tenant.as_bytes().to_vec(),
+        state: PRINCIPAL_ACTIVE,
+        state_generation: 1,
+    }
+}
+
 /// The rows of `c` (module docs). Pure: the same input gives the same bytes on every caller.
 pub fn tenant_create_rows(c: &TenantCreate) -> TenantRows {
     let tenant = c.tenant.as_bytes().to_vec();
@@ -55,15 +71,7 @@ pub fn tenant_create_rows(c: &TenantCreate) -> TenantRows {
             state_generation: 1,
             name: c.name.as_str().to_owned(),
         },
-        name_index: TenantNameIndex {
-            tenant_id: tenant.clone(),
-        },
-        principal: PrincipalRecord {
-            principal_id: c.root.as_bytes().to_vec(),
-            kind: ROOT_KIND_LOCAL_USER,
-            home_tenant_id: tenant,
-            state: PRINCIPAL_ACTIVE,
-            state_generation: 1,
-        },
+        name_index: TenantNameIndex { tenant_id: tenant },
+        principal: local_user_principal(c.tenant, c.root),
     }
 }

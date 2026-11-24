@@ -68,6 +68,7 @@ fn user_scope(n: u8) -> MetadataScope {
             namespace: ns(n),
         },
         allow(),
+        PrincipalId::from_bytes(USER).unwrap(),
         CommitId::from_bytes([0xC4; 16]).unwrap(),
         deadline(),
     )

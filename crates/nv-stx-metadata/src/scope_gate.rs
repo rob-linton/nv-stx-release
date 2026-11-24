@@ -432,6 +432,17 @@
 //! codec-moved header fields differ), and the outbox head and event its audit `emit` writes. No range read, no other
 //! `0x45` write, no mirror write, no delete, no marker (the commit is self-marked), no other family, never a `0x45` of
 //! another credential or namespace. The administrative domain keeps the three arms above, unchanged.
+//!
+//! (S3.6 MAJOR, tenancy; SEAM-03 co-owner nv-stx5) One exception to the allow arm's "no write of `0x04`", for the
+//! grant-built create-user scope of `POST /v1/tenants/{tenant_id}/users` only
+//! ([`MetadataScope::tenant_user_created_principal`], the principal its kernel grant names): ONE insert-if-absent of
+//! that principal's Principal `0x04`, its key exactly `01 20 01 ‖ scope tenant ‖ 04 ‖ principal` (built by the codec
+//! from the verified scope), its body byte for byte the new local user's row
+//! ([`crate::records::tenant_create::local_user_principal`]: `LocalUser`, `Active`, `state_generation` 1), so
+//! `namespaces.role_bindings.create` and the S4.19 T3 user limits find the user they name. Never a plain put, a
+//! replace, a compare-and-set, a delete, a second insert, another principal's or another home's row, any other value,
+//! or the PrincipalByLoginName `0x05` index (the route carries no login name); the add-credential, revoke and S3
+//! CreatePrincipal scopes (no created principal) gain nothing, and no other purpose changes.
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -1616,6 +1627,11 @@ pub struct ScopeGate {
     /// ([`MetadataScope::tenant_user_credential_revoke`]): its three exact keys and its two writes. `Some` marks the gate
     /// as that scope's ([`ScopeGate::principal_admin_revoke`]); `None` for every other (boxed, as `feed_audit`).
     credential_revoke: Option<Box<RevokeArm>>,
+    /// (S3.6 MAJOR, tenancy) A grant-built create-user `PrincipalAdmin` scope
+    /// ([`MetadataScope::tenant_user_created_principal`]): the exact key of its new principal's Principal `0x04`, homed
+    /// in its own tenant, the one administrative row it may write ([`ScopeGate::inserts_user_principal`]). `None` for
+    /// every other scope (boxed, as `feed_audit`).
+    user_principal: Option<Box<UserPrincipalArm>>,
     /// (S4.10a) A `BucketAdmin` scope of CreateBucket ([`OP_CREATE_BUCKET`]): the one scope that may write a
     /// BucketEncryptionProfile `0xC1` row, and only insert-if-absent ([`ScopeGate::put`]).
     bucket_create: bool,
@@ -1650,6 +1666,21 @@ struct CredentialArm {
     mirror_absent: bool,
     /// The one backfill insert is staged (at most once per transaction).
     backfilled: bool,
+}
+
+/// (S3.6 MAJOR, tenancy) The create-user arm: its new principal's Principal `0x04` key, built by the codec under the
+/// verified scope from the grant alone (home `Tenant(scope tenant)`), the one value it may insert there, and whether
+/// this transaction already inserted it.
+#[derive(Debug)]
+struct UserPrincipalArm {
+    /// `01 20 01 ‖ tenant ‖ 04 ‖ principal`.
+    key: Vec<u8>,
+    /// The scope's tenant and the grant's principal: the only body the insert may carry is
+    /// [`crate::records::tenant_create::local_user_principal`] of them.
+    tenant: nv_stx_types::id::TenantId,
+    principal: nv_stx_types::id::PrincipalId,
+    /// The one insert was queued in this transaction.
+    inserted: bool,
 }
 
 /// (S3.6 slice 4; SEAM-03 owner nv-stx's ruling 14a Q2) The revoke-credential arm's keys, each built by the codec under
@@ -2474,6 +2505,27 @@ impl ScopeGate {
             }
             _ => None,
         };
+        // SEAM-03 INV-MD-02: (S3.6 MAJOR, tenancy) a create-user scope's one Principal 0x04 key, built by the codec under
+        // the verified scope from the grant's new principal alone, homed in the scope's own tenant; every other scope
+        // gets none
+        let user_principal = match (scope.purpose(), scope.tenant_user_created_principal()) {
+            (ScopePurpose::PrincipalAdmin, Some(principal)) => {
+                let Some(tenant) = scope.tenant_id() else {
+                    return Err(violation());
+                };
+                Some(Box::new(UserPrincipalArm {
+                    key: PrincipalKey {
+                        home: Some(tenant),
+                        principal,
+                    }
+                    .encode(scope)?,
+                    tenant,
+                    principal,
+                    inserted: false,
+                }))
+            }
+            _ => None,
+        };
         // SEAM-03 INV-MD-02: (S4.18 T4-3a, ruling Q2) a staging scope's three pins, built by the codec under the verified
         // scope from its one restore: the 0x31 header, its RestoreRecord key and its namespace's RestoreHead key
         let stage = match (scope.purpose(), scope.stage_restore(), t, n) {
@@ -2551,6 +2603,7 @@ impl ScopeGate {
             credential_mirror,
             export_read,
             credential_revoke,
+            user_principal,
             bucket_create: scope.purpose() == ScopePurpose::BucketAdmin
                 && scope.operation() == Some(OP_CREATE_BUCKET),
         })
@@ -3423,6 +3476,44 @@ impl ScopeGate {
                 .any(|(f, k)| *f == family && k.as_slice() == key)
         });
         if exact { Ok(()) } else { Err(violation()) }
+    }
+
+    /// (S3.6 MAJOR, tenancy; SEAM-03 co-owner nv-stx5) Whether writing `v` at `key` with `expected` is the one
+    /// Principal `0x04` write a grant-built create-user `PrincipalAdmin` scope may make (`user_principal`): the
+    /// administrative `0x04` family, exactly its grant principal's key homed in its own tenant, insert-if-absent
+    /// (`expected` `Some(None)`; never a plain put, a replace or a compare-and-set), a body byte for byte
+    /// [`crate::records::tenant_create::local_user_principal`] of (scope tenant, grant principal) (kind `LocalUser`,
+    /// `Active`, `state_generation` 1), and not yet inserted in this transaction. `false` for every other scope, family,
+    /// key, value or expectation, so [`ScopeGate::put`] leaves the write to the allow arm, which refuses it.
+    // SEAM-03 INV-MD-02: (S3.6 MAJOR) one exact key from the grant, inserted once; never another principal's or home's row
+    fn inserts_user_principal<R: Record>(
+        &self,
+        domain: DomainClass,
+        family: u8,
+        key: &[u8],
+        v: &R,
+        expected: Option<Option<u64>>,
+    ) -> bool {
+        let Some(arm) = self.user_principal.as_deref() else {
+            return false;
+        };
+        if self.purpose != ScopePurpose::PrincipalAdmin
+            || domain != DomainClass::Administrative
+            || family != FAMILY_PRINCIPAL
+            || arm.inserted
+            || expected != Some(None)
+            || key != arm.key.as_slice()
+        {
+            return false;
+        }
+        use crate::records::cluster_session::PrincipalRecord;
+        let want = crate::records::tenant_create::local_user_principal(arm.tenant, arm.principal);
+        let (mut got, mut exact) = (Vec::new(), Vec::new());
+        R::SCHEMA_ID == <PrincipalRecord as Record>::SCHEMA_ID
+            && R::SCHEMA_VERSION == <PrincipalRecord as Record>::SCHEMA_VERSION
+            && v.encode_body(&mut got).is_ok()
+            && want.encode_body(&mut exact).is_ok()
+            && got == exact
     }
 
     /// (S3.6 slice 2; SEAM-03 owner nv-stx's M1 ruling (iii) of 20 November 2026) The fourth `PrincipalAdmin` arm: under
@@ -4572,7 +4663,16 @@ impl ScopeGate {
             return Err(violation());
         }
         self.principal_admin_fence(R::DOMAIN, R::FAMILY, None)?;
-        self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        // SEAM-03 INV-MD-16: (S3.6 MAJOR, tenancy) a create-user scope's one Principal 0x04 write is the insert-if-absent
+        // of its grant's new principal, homed in its own tenant, with exactly the new local user's row, once; every
+        // other 0x04 or 0x06 write under the purpose stays refused by the allow arm
+        if self.inserts_user_principal(R::DOMAIN, R::FAMILY, key, v, expected) {
+            if let Some(arm) = self.user_principal.as_deref_mut() {
+                arm.inserted = true;
+            }
+        } else {
+            self.principal_admin_allow(R::DOMAIN, R::FAMILY, None)?;
+        }
         self.principal_admin_idem(
             R::DOMAIN,
             R::FAMILY,
