@@ -37,6 +37,12 @@ name = "host-facts"
 path = "examples/host-facts/main.rs"
 test = true
 
+# EX-D0-15 generic (S1.3 / WP-D0-03 tasks 2-3): the paired node.toml check, its broken double and the induced-down probe
+[[example]]
+name = "exd015-probe"
+path = "examples/exd015-probe/main.rs"
+test = true
+
 [[example]]
 name = "membw"
 path = "examples/membw/main.rs"
