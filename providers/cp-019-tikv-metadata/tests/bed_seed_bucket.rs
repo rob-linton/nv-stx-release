@@ -30,13 +30,16 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
 };
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, NamespaceKey, PolicyStripeKey,
-    StripeScope,
+    StripeScope, UsageCounterShardKey,
 };
 use nv_stx_metadata::key::DomainClass;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning, assemble_bucket,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_metadata::records::quota::{
+    COVERAGE_SINCE_CREATE, SCOPE_KIND_BUCKET, UsageCounterShard,
+};
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, NamespaceId, PrincipalId, SecurityDomainId, TenantId,
 };
@@ -378,7 +381,8 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
     for (k, v) in &before {
         assert_eq!(after.get(k), Some(v), "a namespace record changed");
     }
-    // exactly the new keys: catalog, record, the 16 bucket stripes, the document; every one in this namespace
+    // exactly the new keys: catalog, record, the 16 bucket stripes, the document and (S4.20 f7) the usage shard 0;
+    // every one in this namespace
     let sc = scope();
     let name_key = BucketNameKey {
         name: seed::DEFAULT_BUCKET.as_bytes().to_vec(),
@@ -387,6 +391,7 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
     .unwrap();
     let record_key = BucketRecordKey { bucket }.encode_in(&sc).unwrap();
     let doc_key = BucketPolicyDocumentKey { bucket }.encode_in(&sc).unwrap();
+    let shard_key = usage_shard0_key(&sc, bucket);
     let stripe_keys: Vec<Vec<u8>> = (0..16)
         .map(|stripe| {
             PolicyStripeKey {
@@ -397,7 +402,7 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
             .unwrap()
         })
         .collect();
-    let mut want: Vec<&Vec<u8>> = vec![&name_key, &record_key, &doc_key];
+    let mut want: Vec<&Vec<u8>> = vec![&name_key, &record_key, &doc_key, &shard_key];
     want.extend(stripe_keys.iter());
     want.sort();
     let mut new: Vec<&Vec<u8>> = after.keys().filter(|k| !before.contains_key(*k)).collect();
@@ -461,6 +466,7 @@ fn preserve_a_seeded_namespace_gets_exactly_the_bucket_records() {
     let doc: PolicyDocument = decode(&doc_key, &after[&doc_key]);
     assert_eq!(doc.document, NO_STATEMENT_POLICY);
     assert!(!String::from_utf8_lossy(&doc.document).contains("allow"));
+    assert_seeded_shard0(&shard_key, &after[&shard_key], bucket);
     // the principal the writer saw is the argument's, unchanged
     let p: PrincipalId = r["owner"].as_str().unwrap().parse().unwrap();
     assert_eq!(p, principal());
@@ -563,6 +569,37 @@ fn plant_ns_at(store: &mut Stored, scope: &NamespaceScope, stripes: &[u16], gene
 }
 
 /// The bucket stripe keys `0..n` of `bucket` in `scope`.
+/// The bucket's UsageCounterShard `0x61` shard 0 key of `logical_total_bytes`.
+fn usage_shard0_key(scope: &NamespaceScope, bucket: BucketId) -> Vec<u8> {
+    UsageCounterShardKey::bucket(
+        bucket,
+        nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        0,
+    )
+    .encode_in(scope)
+    .unwrap()
+}
+
+/// S4.20 f7 (SEAM-21 INV-ADM-03; SEAM-21 owner approval, 24 November 2026): the seeded bucket's shard 0, decoded with
+/// nv-stx-metadata's own decoder, is the row S3 CreateBucket writes with metering on: this bucket's, nothing counted
+/// or reserved, coverage SINCE_CREATE (so a metered DELETE there may take `decrement_fast`, never the 8-shard lock), not
+/// sealed. RED before the fix: the seed wrote no shard 0 (the fold later made one with coverage unknown).
+fn assert_seeded_shard0(key: &[u8], value: &[u8], bucket: BucketId) {
+    let z: UsageCounterShard = decode(key, value);
+    assert_eq!(z.scope_kind, SCOPE_KIND_BUCKET);
+    assert_eq!(z.scope_id, bucket.as_bytes().to_vec());
+    assert_eq!(
+        z.dimension,
+        u32::from(nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0)
+    );
+    assert_eq!((z.shard, z.committed, z.reserved), (0, 0, 0));
+    assert_eq!(
+        z.coverage, COVERAGE_SINCE_CREATE,
+        "counted from its first byte"
+    );
+    assert!(!z.sealed);
+}
+
 fn bucket_stripe_keys(scope: &NamespaceScope, bucket: BucketId, n: u16) -> Vec<Vec<u8>> {
     (0..n)
         .map(|stripe| {
@@ -647,8 +684,10 @@ fn preserve_the_bucket_seed_writes_only_bucket_records_and_nothing_for_its_princ
     let seed = bucket_seed(sc, stranger, 0xA4, 16);
     let (got, inserts) = bucket_in(&mut store, &seed);
     assert_eq!(got, Ok(BucketSeedOutcome::Written));
-    // the write set, from the typed builders: catalog, record, the S bucket stripes, the document; nothing else
+    // the write set, from the typed builders: catalog, record, the S bucket stripes, the document and (S4.20 f7) the
+    // bucket's usage shard 0, which names the bucket only; nothing else
     let mut want = vec![
+        usage_shard0_key(&sc, seed.bucket),
         BucketNameKey {
             name: seed.name.clone(),
         }
@@ -691,7 +730,7 @@ fn preserve_the_bucket_seed_writes_only_bucket_records_and_nothing_for_its_princ
     for k in &new {
         let family = key_header(k).family;
         assert!(
-            [0x02, 0x03, 0x05, 0x06].contains(&family),
+            [0x02, 0x03, 0x05, 0x06, 0x61].contains(&family),
             "family {family:#x}"
         );
         if family == 0x05 {
@@ -712,6 +751,8 @@ fn preserve_the_bucket_seed_writes_only_bucket_records_and_nothing_for_its_princ
     let rk = want_key(&want, 0x03);
     let record: BucketRecord = decode(&rk, &store[&rk]);
     assert_eq!(record.owner_principal, stranger.as_bytes().to_vec());
+    let sk = usage_shard0_key(&sc, seed.bucket);
+    assert_seeded_shard0(&sk, &store[&sk], seed.bucket);
 }
 
 #[test]

@@ -1727,6 +1727,91 @@ fn s419_t2_a_dead_fold_changes_nothing_and_a_full_fold_moves_every_delta_once() 
     }
 }
 
+/// f7 hot row (nv-stx8 delgrp x86 run #346, bed Adn, cell O32: 9910 `MD_CONFLICT` on UsageCounterShard `0x61`, 997
+/// DELETEs "still conflicting" at stage `quota_free`). The O32 bucket there was bed-seeded, and `bed_source::bucket_rows`
+/// wrote no shard 0, so the fold created it with coverage unknown: `decrement_fast` stops at its M32 coverage gate and
+/// every metered DELETE takes `decrement_unlimited`, all 8 metered shards read LOCKED, one hot row set. The fix is the
+/// bed seed (cp-019 `bed_source::bucket_rows` now writes shard 0 with coverage SINCE_CREATE through CreateBucket's
+/// `coverage_row`; asserted there, `bed_source_tests`), never a reorder of `decrement_fast` (rule (iii) before the gate
+/// can free a bucket below zero: [`f7_an_uncounted_bucket_never_nets_a_free_below_zero_through_rule_iii`]).
+///
+/// object-io cannot link cp-019, so this test starts from the shard 0 the seed now writes (SINCE_CREATE; here holding
+/// earlier objects' folded bytes, as Adn's OP0 rows were folded before O32). Another DELETE of the bucket in flight
+/// holds the 8 shard rows locked (the double's `held`: a locked read is `MD_CONFLICT`, as CP-019 maps TiKV's
+/// pessimistic-lock conflict). ALLOW: the seeded (SINCE_CREATE) bucket's DELETE commits through the fast path, locking
+/// no `0x61` row. Intended contrast (the coverage gate kept): a genuinely uncounted bucket (coverage unknown) still
+/// takes the locked slow path and, under that contention, is refused `IO_PUBLISH_CONFLICT`, nothing committed.
+#[test]
+fn f7_metered_delete_of_a_seeded_unlimited_bucket_locks_no_usage_shard() {
+    for coverage in [COVERAGE_SINCE_CREATE, COVERAGE_UNKNOWN] {
+        let (md, ctx, b) = unlimited();
+        plant_shard(&md, &ctx, b, 0, 4_096, coverage);
+        let k = case_at(0x30, b"k", 10);
+        put_on(&md, &ctx, &k, [0x40; 16]);
+        assert_eq!(
+            deltas_of(&md, &ctx, b),
+            vec![(k.commit, 10)],
+            "the PUT's own unfolded row"
+        );
+        {
+            let sc = scope(&ctx);
+            let mut s = md.0.lock().unwrap();
+            for shard in 0..METERED_SHARDS {
+                s.held.insert(
+                    UsageCounterShardKey::bucket(b, DIMENSION, shard)
+                        .encode(&sc)
+                        .unwrap(),
+                );
+            }
+        }
+        let out = delete_of(&md, &ctx, &k, 0xD3, true);
+        if coverage == COVERAGE_SINCE_CREATE {
+            out.expect("f7: the seeded bucket's metered DELETE locks no 0x61 shard");
+            assert_eq!(sum_of(&md, &ctx, b), 4_096, "exactly its 10 bytes freed");
+        } else {
+            assert_eq!(
+                out.unwrap_err().code(),
+                nv_stx_errors::io::IO_PUBLISH_CONFLICT,
+                "an uncounted bucket keeps the locked slow path (the M32 coverage gate)"
+            );
+            assert_eq!(sum_of(&md, &ctx, b), 4_096 + 10, "nothing committed");
+        }
+    }
+}
+
+/// Why rule (iii) must stay behind `decrement_fast`'s M32 coverage gate (SEAM-21 owner, 24 November 2026; pins the
+/// order so a future reorder fails red). On an UNCOUNTED unlimited bucket (shard 0 never written: coverage unknown) the
+/// bucket's Σ need not cover its objects: (1) X was written while metering was off (never counted), then a metered PUT
+/// of V (L bytes) leaves Σ = its own unfolded row, `+L`; (2) a metered DELETE of X (L_x ≤ L) takes the slow path, sees
+/// Σ = L ≥ L_x, does not clamp, and leaves Σ = L − L_x; (3) a metered DELETE of V. Rule (iii) alone would accept it (V's
+/// own row `+L` covers L) and write `−L`, leaving Σ = −L_x. Behind the gate it takes the slow path's clamp, which frees
+/// at most Σ: the bucket's sum never goes below 0 (here exactly 0).
+#[test]
+fn f7_an_uncounted_bucket_never_nets_a_free_below_zero_through_rule_iii() {
+    let (md, ctx, b) = unlimited();
+    let (l, l_x) = (100_i64, 40_i64);
+    let x = case_at(0x31, b"x", l_x.unsigned_abs());
+    // X published with metering off: no usage row at all
+    publish(&md, &ctx, &x, None).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), 0, "X was never counted");
+    let v = case_at(0x32, b"v", l.unsigned_abs());
+    put_on(&md, &ctx, &v, [0x42; 16]);
+    assert_eq!(deltas_of(&md, &ctx, b), vec![(v.commit, l)], "(1) Σ = +L");
+    assert!(
+        shards_of(&md, &ctx, b).is_empty(),
+        "uncounted: no shard 0, coverage unknown"
+    );
+    delete_of(&md, &ctx, &x, 0xD4, true).unwrap();
+    assert_eq!(sum_of(&md, &ctx, b), l - l_x, "(2) Σ = L − L_x, no clamp");
+    delete_of(&md, &ctx, &v, 0xD5, true).unwrap();
+    let sum = sum_of(&md, &ctx, b);
+    assert!(
+        sum >= 0,
+        "(3) a metered DELETE of V took Σ to {sum}: rule (iii) ran before the M32 coverage gate"
+    );
+    assert_eq!(sum, 0, "the slow path's clamp frees at most Σ");
+}
+
 /// T3 (C2): a PUT whose W1 and publication snapshot saw the bucket unlimited, still in flight when the bucket's limit
 /// commits (the double's `before_commit` writes the limits document between its reads and its commit), lands its delta
 /// after the limit: it is counted, nothing is lost, and the sum is exact. The limited bucket then exceeds its ceiling by

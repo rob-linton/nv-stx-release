@@ -869,6 +869,24 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
     .encode_in(s)?;
     let v06 = crate::record_value::encode_owned(s, &k06, &document)?;
     rows.push((k06, v06));
+    // SEAM-21 INV-ADM-03: (S4.20 f7, SEAM-21 owner approval of 24 November 2026) the seeded bucket is new and empty, so
+    // it is counted from its first byte as S3 CreateBucket's is with metering on (`bucket_admin::stage_create`,
+    // `metered`): shard 0 of `logical_total_bytes` with coverage SINCE_CREATE, built by the same `coverage_row`.
+    // Without it the fold created shard 0 with coverage unknown, and every metered DELETE of a seeded bucket took the
+    // locked slow path over all 8 shards (`quota::decrement_unlimited`; nv-stx8's delgrp #346, bed Adn, O32: 9910
+    // MD_CONFLICT on 0x61). With metering off nothing reads the coverage (no metered decrement runs).
+    let k61 = nv_stx_metadata::authority::UsageCounterShardKey::bucket(
+        seed.bucket,
+        nv_stx_admission::DimensionCode::LOGICAL_TOTAL_BYTES.0,
+        0,
+    )
+    .encode_in(s)?;
+    let v61 = crate::record_value::encode_owned(
+        s,
+        &k61,
+        &crate::bucket_admin::coverage_row(seed.bucket),
+    )?;
+    rows.push((k61, v61));
     Ok(rows)
 }
 

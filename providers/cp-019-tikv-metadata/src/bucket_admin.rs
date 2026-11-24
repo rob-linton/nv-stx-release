@@ -681,7 +681,8 @@ fn encryption_profile_record(
 }
 
 /// (S4.19 PR-A) The shard 0 a bucket created while metering is on starts with: nothing counted, coverage SINCE_CREATE.
-fn coverage_row(bucket: BucketId) -> UsageCounterShard {
+/// Shared with the bed seed (`bed_source::bucket_rows`, S4.20 f7), so both write the same row.
+pub(crate) fn coverage_row(bucket: BucketId) -> UsageCounterShard {
     UsageCounterShard {
         scope_kind: SCOPE_KIND_BUCKET,
         scope_id: bucket.as_bytes().to_vec(),
