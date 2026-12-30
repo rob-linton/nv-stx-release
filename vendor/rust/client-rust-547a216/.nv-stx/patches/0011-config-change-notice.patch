@@ -1,0 +1,12 @@
+nv-stx patch 0011 records the modification to Config made by patch 0001.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,4 +1,5 @@
+ // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
++// Modified by nv-stx to configure multiple gRPC connections per TiKV store (patch 0001).
+ 
+ use std::path::PathBuf;
+ use std::time::Duration;

@@ -1,0 +1,29 @@
+name: Portable tests and research tables
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Recalculate the publication and restart results
+        run: python3 -I -B -S docs/research/check_results.py
+      - name: Install the compiler pinned by the workspace
+        run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+      - name: Validate the workspace
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+      - name: Check domain types, admission and the provider ABI
+        run: cargo test --locked -p nv-stx-types -p nv-stx-admission -p nv-stx-provider-abi
+      - name: Run publication and recovery tests on Linux
+        run: cargo test --locked -p nv-stx-object-io --lib -- publication::tests reconcile::tests

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 972 398" role="img" aria-labelledby="title desc">
+<title id="title">Mean server time for single-stream 1 MiB PUTs</title>
+<desc id="desc">The baseline rose from 17.673 to 23.267 milliseconds, with 5.580 milliseconds of the increase in publication. Asynchronous commit rose from 17.119 to 18.939 milliseconds. Table 1 of the paper gives the exact measurements.</desc>
+<rect width="972" height="398" rx="9" fill="#f7f9fb"/>
+<g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" fill="#182d40">
+<text x="30" y="39" font-size="22" font-weight="650">Where time went during a 1 MiB PUT</text>
+<text x="30" y="67" font-size="16" fill="#43566b">Mean server time in milliseconds  ·  one stream  ·  fresh state and after the small-write workload</text>
+<rect x="30" y="89" width="19" height="14" rx="2" fill="#12685d"/><text x="57" y="102" font-size="15">Body</text>
+<rect x="198" y="89" width="19" height="14" rx="2" fill="#32579c"/><text x="225" y="102" font-size="15">Publication</text>
+<rect x="407" y="89" width="19" height="14" rx="2" fill="#d1dce8"/><text x="434" y="102" font-size="15">Other phases</text>
+<path d="M216 131V349" stroke="#dce4eb"/><text x="216" y="374" text-anchor="middle" font-size="15" fill="#415567">0</text>
+<path d="M346 131V349" stroke="#dce4eb"/><text x="346" y="374" text-anchor="middle" font-size="15" fill="#415567">5</text>
+<path d="M476 131V349" stroke="#dce4eb"/><text x="476" y="374" text-anchor="middle" font-size="15" fill="#415567">10</text>
+<path d="M606 131V349" stroke="#dce4eb"/><text x="606" y="374" text-anchor="middle" font-size="15" fill="#415567">15</text>
+<path d="M736 131V349" stroke="#dce4eb"/><text x="736" y="374" text-anchor="middle" font-size="15" fill="#415567">20</text>
+<path d="M866 131V349" stroke="#dce4eb"/><text x="866" y="374" text-anchor="middle" font-size="15" fill="#415567">25</text>
+<text x="30" y="163" font-size="16">Baseline · fresh</text>
+<rect x="216.000" y="140" width="187.512" height="34" fill="#12685d"/>
+<text x="309.756" y="163" text-anchor="middle" fill="#ffffff" font-size="15">7.212</text>
+<rect x="403.512" y="140" width="161.434" height="34" fill="#32579c"/>
+<text x="484.229" y="163" text-anchor="middle" fill="#ffffff" font-size="15">6.209</text>
+<rect x="564.946" y="140" width="110.552" height="34" fill="#d1dce8"/>
+<text x="620.222" y="163" text-anchor="middle" fill="#162f48" font-size="15">4.252</text>
+<text x="684.50" y="163" font-size="16" font-weight="650">17.673 ms</text>
+<text x="30" y="211" font-size="16">Baseline · after load</text>
+<rect x="216.000" y="188" width="183.846" height="34" fill="#12685d"/>
+<text x="307.923" y="211" text-anchor="middle" fill="#ffffff" font-size="15">7.071</text>
+<rect x="399.846" y="188" width="306.514" height="34" fill="#32579c"/>
+<text x="553.103" y="211" text-anchor="middle" fill="#ffffff" font-size="15">11.789</text>
+<rect x="706.360" y="188" width="114.582" height="34" fill="#d1dce8"/>
+<text x="763.651" y="211" text-anchor="middle" fill="#162f48" font-size="15">4.407</text>
+<text x="829.94" y="211" font-size="16" font-weight="650">23.267 ms</text>
+<text x="30" y="279" font-size="16">Async · fresh</text>
+<rect x="216.000" y="256" width="181.220" height="34" fill="#12685d"/>
+<text x="306.610" y="279" text-anchor="middle" fill="#ffffff" font-size="15">6.970</text>
+<rect x="397.220" y="256" width="155.480" height="34" fill="#32579c"/>
+<text x="474.960" y="279" text-anchor="middle" fill="#ffffff" font-size="15">5.980</text>
+<rect x="552.700" y="256" width="108.394" height="34" fill="#d1dce8"/>
+<text x="606.897" y="279" text-anchor="middle" fill="#162f48" font-size="15">4.169</text>
+<text x="670.09" y="279" font-size="16" font-weight="650">17.119 ms</text>
+<text x="30" y="327" font-size="16">Async · after load</text>
+<rect x="216.000" y="304" width="184.756" height="34" fill="#12685d"/>
+<text x="308.378" y="327" text-anchor="middle" fill="#ffffff" font-size="15">7.106</text>
+<rect x="400.756" y="304" width="195.338" height="34" fill="#32579c"/>
+<text x="498.425" y="327" text-anchor="middle" fill="#ffffff" font-size="15">7.513</text>
+<rect x="596.094" y="304" width="112.320" height="34" fill="#d1dce8"/>
+<text x="652.254" y="327" text-anchor="middle" fill="#162f48" font-size="15">4.320</text>
+<text x="717.41" y="327" font-size="16" font-weight="650">18.939 ms</text>
+</g></svg>

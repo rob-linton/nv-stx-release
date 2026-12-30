@@ -1,0 +1,10 @@
+series,restarts,puts,multipart_completions,deletes,final_ok,final_unanswered_write_match,any_failed_key,http_503,segments_scanned
+deletes,20,5253,0,699,317,3,0,0,0
+hard_stop,10,2807,0,453,157,3,0,0,0
+fresh_delay,3,529,0,83,47,1,0,26,0
+filled_pause,3,701,0,115,48,0,0,0,0
+filled_short_delay,3,967,0,118,48,0,0,0,0
+filled_long_delay,3,881,0,118,48,0,0,14,0
+large_rehearsal,1,8,9,2,8,0,0,0,0
+multipart,5,155,141,38,40,0,0,0,0
+large_put,5,75,0,9,20,0,0,0,0

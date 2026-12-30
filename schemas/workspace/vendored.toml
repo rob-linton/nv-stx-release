@@ -53,14 +53,15 @@
 # S6.28 q126 M1, measurement only): pd_tso_site_total{site, thread}, one count per client call that asks PD for a
 # timestamp, read by storage's NV_STX_PROF_TSO profile. Patch 0010 (S6.23 M6a, 15 Nov 2026): a read accessor for the
 # transaction's latest for_update_ts, at which CP-019's membership fence reads instead of taking a TSO of its own.
-# tree-sha256 is the tree with all ten patches applied.
+# Patch 0011 adds the change notice for the Config modification in patch 0001.
+# tree-sha256 is the tree with the full patch series applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "d602aabbe45fd6695c63bbbc45e5364d71d1287edfc4b7c66141714d51cc644a"
+tree-sha256 = "0ed736e85afceff56dedc3db50a27e09596378bfb32819a2867134eb7df07cbd"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
@@ -69,4 +70,5 @@ patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-o
                "0003-skip-relock-of-held-keys.patch", "0004-insert-constraint-check.patch",
                "0005-first-lock-at-start-ts.patch", "0006-async-commit.patch",
                "0007-lock-resolution-as-client-go.patch", "0008-lock-wait-observer.patch",
-               "0009-tso-site-counts.patch", "0010-for-update-timestamp.patch"]
+               "0009-tso-site-counts.patch", "0010-for-update-timestamp.patch",
+               "0011-config-change-notice.patch"]
