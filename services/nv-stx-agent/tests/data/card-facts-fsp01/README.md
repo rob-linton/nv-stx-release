@@ -3,7 +3,7 @@
 A probe root for `lifecycle::tests_probe`: the sysfs files the agent's card-fact probes read, at their paths, with
 the values fsp01 gave unprivileged (uid 1000, no sudo) on 6 November 2026 at 17:39Z (lane nv-stx2). Each file holds one
 line copied from the redacted capture `card-facts-unpriv.txt`, committed as
-[`evidence/runs/ex-d0-02-card-facts-fsp01-20261106/`](../../../../../evidence/runs/ex-d0-02-card-facts-fsp01-20261106/README.md),
+`evidence/runs/ex-d0-02-card-facts-fsp01-20261106/`,
 with the newline sysfs puts after every attribute. No other source was used, and the raw capture was not read.
 
 | Path below this directory | Capture lines |
@@ -24,3 +24,5 @@ Differences from the card, all of them:
   confirmed on fsp01 by lane nv-stx2 on 7 November 2026 (a real directory; the file root-owned 0644, 9 bytes,
   `3.5.0098`).
 - No other attribute (GUIDs, VPD, serials) is copied.
+
+> **Source availability.** The capture path above records the origin of the fixture. The original evidence directory is excluded from this source distribution.

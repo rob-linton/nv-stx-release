@@ -15,6 +15,19 @@ cargo test --locked -p nv-stx-types -p nv-stx-admission -p nv-stx-provider-abi
 python3 -I -B -S docs/research/check_results.py
 ```
 
+### Selecting the pinned compiler
+
+Check `rustc --version` and `cargo --version` before testing. A system installation earlier on `PATH` can bypass the repository's Rust toolchain file. If either version differs, use rustup to select the compiler and Cargo together in the current shell.
+
+```sh
+rustup toolchain install 1.98.1 --profile minimal
+export PATH="$(dirname "$(rustup which --toolchain 1.98.1 rustc)"):$PATH"
+rustc --version
+cargo --version
+```
+
+### What the checks cover
+
 The Rust suite includes negative compilation tests for APIs that restrict who may construct certain types. The [calculation check](research/check_results.py) reads the [PUT windows](research/nv-stx-put.csv) and [restart group totals](research/nv-stx-restarts.csv). It compares the phase differences and totals with the paper. Empty phase fields indicate unavailable measurements. The original performance and power interruption trials were not repeated.
 
 ## Object publication on Linux

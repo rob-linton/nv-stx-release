@@ -30,7 +30,7 @@ cmake-build-*/
 compile_commands.json
 .cache/
 
-# Secrets never live in the repo: they go in AWS SSM (see .claude/skills/SsmSecrets).
+# Keep live credentials and machine-specific settings outside the checkout.
 # A test fixture (e.g. a throwaway TLS key) can still be added deliberately with `git add -f`.
 NOTTRACKED/
 .env

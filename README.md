@@ -101,7 +101,7 @@ The [script](docs/research/check_results.py) checks the 13 client windows and ni
 
 ### Exercise the portable Rust code
 
-Use the [pinned Rust toolchain](rust-toolchain.toml) and Cargo from the repository root. Cargo may download registry dependencies on the first run. These tests need no storage cluster, cloud account, attached accelerator or signing credentials.
+Use [Rust 1.98.1](rust-toolchain.toml) and Cargo from the repository root. If a system installation overrides the pin, [select the compiler and Cargo together](docs/verification.md#selecting-the-pinned-compiler). Cargo may download registry dependencies on the first run. These tests need no storage cluster, cloud account, attached accelerator or signing credentials.
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1

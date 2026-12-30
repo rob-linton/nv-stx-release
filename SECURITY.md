@@ -10,4 +10,4 @@ Keep tokens, environment overrides, credentials and service state outside the ch
 
 ## Reporting a concern
 
-Contact Rob Linton privately through GitHub. If private vulnerability reporting is enabled, use the repository's Security tab. Include the affected revision, component and a minimal description using synthetic data. Keep private keys, live tokens, customer data, machine inventories and unpublished logs out of public issues.
+Security fixes target the current main branch. Use **Security → Report a vulnerability** when available. Otherwise contact Rob Linton privately or request a private channel without posting details. Include the affected revision, component and a minimal description using synthetic data. Keep private keys, live tokens, customer data, machine inventories and unpublished logs out of public issues.
